@@ -132,7 +132,7 @@ describe('sentence highlight (#49)', () => {
 });
 
 describe('Lesson reader (#53, #57)', () => {
-  function setUp({ autoRead = false, interacted = true } = {}) {
+  function setUp({ autoRead = false, interacted = true, opened = true } = {}) {
     document.body.innerHTML = ['a', 'b', 'c']
       .map((id) => `<section id="step-${id}"><h2>Step ${id}</h2><p>Text ${id}.</p></section>`)
       .join('');
@@ -145,7 +145,7 @@ describe('Lesson reader (#53, #57)', () => {
       getVoices: () => [],
     };
     const reader = createReadAloud(synth, (text) => ({ text, onend: null }) as unknown as SpeechSynthesisUtterance);
-    const steps = createStepStore({ ids: ['a', 'b', 'c'], index: 0 });
+    const steps = createStepStore(opened ? { ids: ['a', 'b', 'c'], index: 0 } : undefined);
     // Stands in for LessonSteps: shows whatever Step is requested.
     steps.onRequest((index) => steps.set({ ids: steps.get().ids, index }));
     const lesson = createLessonReader(reader, steps, {
@@ -196,6 +196,16 @@ describe('Lesson reader (#53, #57)', () => {
     steps.set({ ids: steps.get().ids, index: 1 });
     expect(reader.get().owner).toBe('step-b');
     expect(spoken.map((u) => u.text)).toEqual(['Step b.']);
+  });
+
+  it('never reads the Step the page opens on, even when the reader starts watching first (#57)', () => {
+    // On a slow machine the Read Aloud island can hydrate before the Step navigation has opened the addressed Step.
+    const { reader, steps, spoken } = setUp({ autoRead: true, interacted: true, opened: false });
+    steps.set({ ids: ['a', 'b', 'c'], index: 1 });
+    expect(reader.get().status).toBe('idle');
+    expect(spoken).toHaveLength(0);
+    steps.set({ ids: steps.get().ids, index: 2 });
+    expect(reader.get().owner).toBe('step-c');
   });
 
   it('without auto-read, moving Step only stops what was being read', () => {

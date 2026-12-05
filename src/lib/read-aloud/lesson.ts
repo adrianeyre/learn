@@ -63,8 +63,16 @@ export function createLessonReader(
     },
     watchSteps() {
       let last = steps.get().index;
+      let opened = steps.get().ids.length > 0;
       return steps.subscribe(() => {
         const { index, ids } = steps.get();
+        // The Step navigation's first Step (the one the address names) is the page opening, not the Learner moving:
+        // never read it out, whichever island hydrated first.
+        if (!opened) {
+          opened = ids.length > 0;
+          last = index;
+          return;
+        }
         if (index === last) return;
         last = index;
         const { owner } = reader.get();
