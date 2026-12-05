@@ -1,0 +1,228 @@
+---
+title: Promoting Between Environments
+description: Choose how to lay out environments in a GitOps repository, with a file or folder per environment rather than a branch per environment, then promote a new café image from dev to prod with two pull requests and watch Argo CD deploy each one.
+estimatedMinutes: 30
+recommendedLessons:
+  - helm-and-gitops/why-package-kubernetes-apps
+  - git/branches
+  - git/pull-requests-and-collaboration
+  - helm-and-gitops/argo-cd-basics
+  - helm-and-gitops/templates-values
+relatedCheatsheets:
+  - gitops-at-a-glance
+  - helm-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Argo CD: '3.6.4'
+    Helm: '4.3.2'
+    kind: '0.33.0'
+    Kubernetes: '1.37.0'
+    kubectl: '1.36.1'
+    Git: '2.54'
+    GitHub CLI: '2.103.3'
+---
+
+<Overview>
+The café runs in two **environments**: `dev`, where the team tries out changes, and `prod`, where real customers order coffee. In the last Lesson, Argo CD started deploying both from your `cafe-gitops` repository. This Lesson is about the everyday job that follows: moving a change from one environment to the next. That's called **promotion**.
+
+First you'll look at how the repository holds two environments, and compare the ways teams lay out environments in Git: a **file or folder per environment** on one branch, a **branch per environment**, or a **repository per environment**. You'll see why the café keeps one branch with a values file for each environment, and why a branch per environment, which sounds tidy, causes trouble.
+
+Then you'll promote a new release of the café, image `1.1`, the GitOps way. You won't run `helm upgrade` or `kubectl` to deploy anything. You'll change one line in Git, open a **pull request**, and merge it. Argo CD sees the merge and updates `dev`. Once you've checked `dev`, a second pull request makes the same change for `prod`.
+
+This matters because every change to prod now has a reviewed pull request, a commit that says who changed what and when, and a way back: Git's history. In three Terminal Labs you'll explore the layout, promote `1.1` to dev, and then promote the same image to prod.
+</Overview>
+
+<Step id="environments-in-git" title="One repository, two environments">
+Your `cafe-gitops` repository holds everything both environments need. There's one chart, and a small **values file** for each environment that holds only what's different:
+
+```text caption="cafe-gitops at the start of this Lesson"
+cafe-gitops/
+├── apps/
+│   ├── cafe-dev.yaml        Argo CD Application for dev
+│   └── cafe-prod.yaml       Argo CD Application for prod
+└── charts/learn-cafe/
+    ├── Chart.yaml
+    ├── values.yaml          shared by every environment
+    ├── values-dev.yaml      only what dev changes
+    ├── values-prod.yaml     only what prod changes
+    └── templates/
+```
+
+Each environment is an Argo CD **Application**. Both read the **same chart**, from the **same branch**, `main`. The only differences are which values file they use and which namespace they deploy to:
+
+| Application | Reads                                  | Values file        | Deploys to  |
+| ----------- | -------------------------------------- | ------------------ | ----------- |
+| `cafe-dev`  | `charts/learn-cafe` on `main`          | `values-dev.yaml`  | `cafe-dev`  |
+| `cafe-prod` | `charts/learn-cafe` on `main`          | `values-prod.yaml` | `cafe-prod` |
+
+```yaml caption="The part of apps/cafe-prod.yaml that picks prod's values"
+source:
+  repoURL: https://github.com/your-user/cafe-gitops.git
+  targetRevision: main
+  path: charts/learn-cafe
+  helm:
+    releaseName: cafe
+    valueFiles:
+      - values-prod.yaml
+```
+
+So the question "what is prod running?" has a simple answer: whatever `values.yaml` plus `values-prod.yaml` say on `main`. Neither file sets `image.tag` yet, so both environments use the chart's `appVersion`, `1.0`.
+
+To get ready for real, run `bash learn/sample-app/helm/start.sh 9` from your home folder. It installs Argo CD and deploys dev and prod from your repository. Then, in a second terminal, keep Argo CD's port open with `kubectl port-forward service/argocd-server -n argocd 8443:443`.
+
+<TerminalLab id="two-environments" />
+</Step>
+
+<Step id="layout-folders" title="A file or folder per environment">
+There are three common ways to hold several environments in Git. The first, and the one most teams choose, is a **file or folder per environment**, all on one branch.
+
+The café uses a **file** per environment: `values-dev.yaml` and `values-prod.yaml`, next to the chart. Bigger teams often use a **folder** per environment instead, because each environment needs more than one file:
+
+```text caption="The same idea with a folder per environment"
+environments/
+├── dev/
+│   ├── values.yaml
+│   └── application.yaml
+├── staging/
+│   ├── values.yaml
+│   └── application.yaml
+└── prod/
+    ├── values.yaml
+    └── application.yaml
+```
+
+Either way, the rules are the same:
+
+- **One branch, `main`, is the truth for every environment.** Open the repository and you can see every environment at once.
+- **Each environment's file holds only what's different.** Everything shared, such as the templates and most settings, lives in one place, so a fix reaches every environment.
+- **Promoting means editing a file**: copy a line, such as the image tag, from dev's file into prod's file, in a pull request.
+- **`git diff` compares environments**, because they're just files side by side: `diff values-dev.yaml values-prod.yaml` shows exactly how dev and prod differ.
+
+A third option, a **repository per environment**, is a stronger version of the same idea. Some teams keep prod in its own repository so that only a few people can change it. It adds work, because every change must be copied between repositories, so start with one repository and split it only when you need different permissions.
+</Step>
+
+<Step id="layout-branches" title="Why not a branch per environment?">
+The other common idea is a **branch per environment**: a `dev` branch and a `prod` branch, each holding the same files with different settings. Promoting would mean merging `dev` into `prod`. It sounds neat, but it causes problems:
+
+| Problem                         | What happens at the café                                                                              |
+| ------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| **Merges carry everything**     | Merging `dev` into `prod` brings **every** change on dev, including the half-finished one you didn't mean to promote. |
+| **Settings get overwritten**    | Prod needs 3 replicas and dev needs 1. A merge can quietly copy dev's `1` into prod.                  |
+| **Branches drift apart**        | Fixes made straight on `prod` never reach `dev`, so the two branches slowly stop matching.            |
+| **No single view**              | To see what each environment runs, you have to check out each branch in turn.                        |
+
+The fix is to keep **what changes between environments** in files, and use branches only for what branches are good at: short-lived **feature branches** that become a pull request and are then deleted. That's exactly what you'll do in this Lesson.
+
+| Layout                                    | Use it?                                                        |
+| ----------------------------------------- | -------------------------------------------------------------- |
+| A file or folder per environment, one branch | Yes: the default choice                                     |
+| A repository per environment              | When prod needs different people or permissions              |
+| A branch per environment                  | Avoid: merges carry changes you didn't mean, and branches drift |
+
+<PreferenceBlock for="visual" title="Picture the two layouts">
+
+Draw one long line for `main`, with two boxes hanging off it: `values-dev.yaml` and `values-prod.yaml`. Promotion is an arrow between the boxes. Now draw two lines, `dev` and `prod`, that split apart and never meet again. That gap is the drift.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="promotion" title="Promotion: one image, one environment at a time">
+A **promotion** moves a change that worked in one environment into the next. At the café, the change is a new version of the app: image `learn-cafe:1.1`.
+
+Three rules make promotion safe:
+
+1. **Build the image once.** CI builds `learn-cafe:1.1` one time. Dev and prod both run that exact image, so what you tested in dev is what customers get. Never rebuild it for prod.
+2. **Change Git, not the cluster.** The only thing that changes is one line: `image.tag: '1.1'`. You never run `helm upgrade` or `kubectl set image`; Argo CD does the deploying.
+3. **One environment at a time, each with its own pull request.** First dev. Check it. Then prod.
+
+```yaml caption="The whole change for dev: two lines added to values-dev.yaml"
+replicaCount: 1
+
+image:
+  tag: '1.1'
+```
+
+Why the quotes? Without them, YAML reads `1.10` as the number `1.1`. Quoting a tag keeps it text.
+
+A **pull request** (PR) is a request to merge one branch into another, with a place for teammates to review it. In GitOps, merging the PR **is** the deploy. That gives you a record of every change, a review before it happens, and the commit to revert if it goes wrong.
+
+| Step                        | Command                                         |
+| --------------------------- | ----------------------------------------------- |
+| Make a branch               | `git switch -c dev-cafe-1.1`                    |
+| Change the file             | Edit `values-dev.yaml` in your editor           |
+| Commit and push             | `git commit -am "..."`, `git push -u origin ...` |
+| Open the pull request       | `gh pr create`, or your Git host's web page     |
+| Merge it                    | `gh pr merge`, or the **Merge** button           |
+| Watch Argo CD deploy it     | `argocd app get cafe-dev --refresh`             |
+
+The **GitHub CLI**, `gh`, opens and merges pull requests from the terminal. If you use the practice Git server instead of GitHub, open and merge the pull request in its web page at `http://localhost:3000/` (keep its port-forward running, as `start.sh` explains); everything else is the same.
+</Step>
+
+<Step id="pull-request-to-dev" title="Promote 1.1 to dev with a pull request">
+Time to do it. You'll make a branch called `dev-cafe-1.1`, add the image tag to `values-dev.yaml` in your editor, then commit, push and open a pull request.
+
+Once it's merged, Argo CD notices the new commit on `main`. It checks Git every three minutes; `--refresh` asks it to look now. It fills in the chart with the new values, sees that the Deployment's image has changed, and syncs. Because the café's Deployment uses a **rolling update**, the new Pod starts and passes its readiness check before the old one stops, so dev never goes down. After the sync, Argo CD runs the chart's smoke test, as a **PostSync** hook, before it calls the sync a success.
+
+<TerminalLab id="promote-to-dev" />
+</Step>
+
+<Step id="check-dev" title="Check dev before you promote">
+Merging is not the end. Before you touch prod, check that dev really is healthy on the new version. Argo CD gives you two answers:
+
+| Status      | Question it answers                                 | Good value |
+| ----------- | --------------------------------------------------- | ---------- |
+| **Sync**    | Does the cluster match Git?                         | `Synced`   |
+| **Health**  | Are the objects working: Pods ready, rollout done?  | `Healthy`  |
+
+`Synced` alone isn't enough: a Deployment can match Git perfectly and still have Pods that crash. Wait for `Synced` **and** `Healthy`, then check the app itself, such as the image the Pods run, or a quick request to the café.
+
+`argocd app history cafe-dev` lists each sync, with the Git commit it deployed. That's the link between "what changed in Git" and "what changed in the cluster", and the start of a rollback, which is the next Lesson.
+
+In a real team, this is also when you'd run longer tests against dev, or let the change sit for a day. Only promote what you've seen working.
+
+<PreferenceBlock for="hands-on" title="Ask the café itself">
+
+In a second terminal, run `kubectl port-forward service/cafe -n cafe-dev 8080:80`, then `curl -s localhost:8080/` in the first. The greeting ends `(dev)!`, from `values-dev.yaml`: you're talking to dev, on the new Pod.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="promote-to-prod" title="Promote the same image to prod">
+Dev is `Synced` and `Healthy` on `1.1`. Promoting to prod is the same small change, in prod's file, in a second pull request: `image.tag: '1.1'` in `values-prod.yaml`.
+
+Notice what **doesn't** change: you don't build anything, and you don't touch prod's other settings, such as its 3 replicas and its Redis cache. The pull request's diff is two lines, which makes it easy to review and easy to trust.
+
+When it's merged, Argo CD syncs `cafe-prod`. Prod has 3 replicas, so the rolling update replaces them one at a time. At the end, `git log` tells the whole story: two merged pull requests, each with the commit that changed one environment.
+
+<TerminalLab id="promote-to-prod" />
+</Step>
+
+<Step id="how-it-fits" title="How promotion fits together">
+Here's the whole path of a change from dev to prod, the GitOps way:
+
+1. **One repository, one branch**: the chart, plus a values file per environment.
+2. **CI builds the image once**: `learn-cafe:1.1`.
+3. **Pull request to dev**: a branch that changes one line in `values-dev.yaml`. Review it, merge it.
+4. **Argo CD syncs dev**, runs the smoke test, and reports `Synced` and `Healthy`.
+5. **Check dev**: health, the image the Pods run, the app itself.
+6. **Pull request to prod**: the same line in `values-prod.yaml`. Review it, merge it.
+7. **Argo CD syncs prod**. Git's history now records both promotions.
+
+| Idea                  | At the café                                                     |
+| --------------------- | --------------------------------------------------------------- |
+| Environment           | An Argo CD Application with its own values file and namespace  |
+| Layout                | One branch, a values file per environment                       |
+| Promotion             | The same image tag, copied from dev's file to prod's            |
+| Deploy                | Merging a pull request                                          |
+| Record                | `git log` and `argocd app history`                              |
+
+Some teams automate the first pull request: CI opens it for dev as soon as the image is built, and tools such as Argo CD Image Updater can even commit the new tag themselves. The idea stays the same: every change to an environment is a commit in Git.
+</Step>
+
+<KeyPoints>
+- Keep every environment on one branch, with a file or folder per environment that holds only what's different; Argo CD has one Application per environment.
+- Avoid a branch per environment: merges carry changes you didn't mean to promote, settings get overwritten, and the branches drift apart.
+- Build the image once, then promote it by changing its tag in Git, one environment at a time, each with its own pull request.
+- Merging the pull request is the deploy: Argo CD syncs the environment, and you check it's `Synced` and `Healthy` before promoting further.
+</KeyPoints>

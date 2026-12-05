@@ -1,0 +1,220 @@
+---
+title: Pub/Sub & Streams
+description: Send and receive the café's "order ready" messages with PUBLISH and SUBSCRIBE, see why pub/sub forgets messages nobody hears, then keep every order in a Redis Stream with XADD, XRANGE and consumer groups, and compare Streams with Kafka.
+estimatedMinutes: 30
+recommendedLessons:
+  - redis-and-caching/redis-basics
+  - event-driven-architecture/publish-subscribe-vs-queues
+  - kafka/event-streaming-explained
+  - kafka/consumers-and-consumer-groups
+  - redis-and-caching/cache-invalidation
+  - redis-and-caching/data-types
+relatedCheatsheets:
+  - redis-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Redis: '8.12.0'
+    redis-cli: '8.12.0'
+    Python: '3.15.2'
+    redis-py: '8.2.0'
+    curl: '8.7.1'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+So far, Redis has been a place to keep things: cached menus, keys and values. This Lesson uses it to **pass messages** between programs. When a barista finishes an order, the café wants to tell everyone who cares: the screen over the counter, the customer's app, the till. The menu service shouldn't need to know who all of those are. It just wants to say "order 42 is ready" once, and let whoever is listening hear it.
+
+Redis has two ways to do that. **Pub/sub** (publish and subscribe) is the simplest: a program publishes a message on a **channel**, and every program subscribed to that channel gets it, straight away. It's fast and simple, but it's like shouting across the café: anyone who wasn't listening at that moment misses it, and the message is gone for good.
+
+**Redis Streams** fix that. A stream is a list of messages that Redis **keeps**, in order, each with its own ID. Programs can read it whenever they like, catch up on what they missed, and share the work in a **consumer group**, so each order is handled by one barista. If that sounds like Kafka, it is a lot like it, and you'll finish by comparing the two, so you know when Redis is enough and when you need Kafka.
+
+In two Terminal Labs you'll subscribe to the café's `orders:ready` channel and hear the menu service's "order ready" messages, see a message vanish when nobody is listening, then read the same orders back from the `orders:events` stream and share them out between two baristas with a consumer group.
+</Overview>
+
+<Step id="telling-everyone" title="Telling everyone an order is ready">
+When an order is ready, several things at the café want to know:
+
+- the **screen** over the counter, which shows "42 ready";
+- the **customer's app**, which buzzes their phone;
+- the **till**, which marks the order as done.
+
+The simplest code would have the menu service call each of them in turn. But then the menu service has to know every one of them, wait for each to answer, and be changed every time something new wants to know. If the screen is switched off, the call fails.
+
+A better way is to **send one message** to a middleman, and let anything that cares pick it up. The sender doesn't know or care who's listening. That's called **messaging**, and Redis can be the middleman.
+
+The café's menu service already does this. `POST /orders/<id>/ready` runs `order_ready`:
+
+```python caption="order_ready in menu/app.py: tell everyone, and keep a record"
+def order_ready(order_id):
+    """Tells everyone listening right now that an order is ready, and keeps a record of it in a stream."""
+    message = f"Order {order_id} is ready"
+    listeners = cache.publish("orders:ready", message)
+    entry_id = cache.xadd("orders:events", {"order": order_id, "status": "ready"})
+    return {"order": order_id, "message": message, "listeners": listeners, "stream_id": entry_id}
+```
+
+Two lines do the work: `publish` sends the message with pub/sub, and `xadd` adds it to a stream. This Lesson takes them one at a time.
+</Step>
+
+<Step id="publish-subscribe" title="PUBLISH and SUBSCRIBE">
+Pub/sub has three parts:
+
+- A **channel** is a name, such as `orders:ready`. It isn't a key, and nothing is stored in it. It's more like a radio frequency.
+- A **publisher** sends a message on a channel with **`PUBLISH channel message`**. Redis answers with the number of subscribers that got it.
+- A **subscriber** listens with **`SUBSCRIBE channel`**. From then on, its connection does nothing but wait for messages, and prints each one as it arrives.
+
+```text caption="A subscriber's terminal: subscribed, then two messages arrive"
+$ docker compose exec redis redis-cli SUBSCRIBE orders:ready
+1) "subscribe"
+2) "orders:ready"
+3) (integer) 1
+1) "message"
+2) "orders:ready"
+3) "Order 42 is ready"
+1) "message"
+2) "orders:ready"
+3) "Order 43 is ready"
+```
+
+The first three lines confirm the subscription: the word `subscribe`, the channel, and how many channels this connection now listens to. After that, every message comes as three lines too: the word `message`, the channel it came on, and the message itself.
+
+Because a subscribed connection only waits, you need **two terminals**: one to subscribe, and one to publish. Press **Ctrl+C** to stop subscribing.
+
+A few related commands:
+
+| Command                           | What it does                                                                 |
+| --------------------------------- | ---------------------------------------------------------------------------- |
+| `PUBSUB CHANNELS`                 | Lists the channels that have at least one subscriber right now              |
+| `PUBSUB NUMSUB orders:ready`      | Counts the subscribers on a channel                                          |
+| `PSUBSCRIBE orders:*`             | Subscribes to every channel whose name matches a pattern                    |
+
+In this Terminal Lab you'll subscribe to `orders:ready` in one terminal, then send "order ready" messages from the menu service and from redis-cli in a second terminal.
+
+<TerminalLab id="order-ready-messages" />
+</Step>
+
+<Step id="fire-and-forget" title="Fire and forget">
+Pub/sub is **fire and forget**. Redis hands each message to the subscribers connected at that moment, and then forgets it. It isn't stored anywhere.
+
+That has three results you have to plan for:
+
+1. **No listeners, no message.** If nobody is subscribed, `PUBLISH` answers `(integer) 0` and the message is simply gone. In the Lab, order 44 was announced to nobody.
+2. **No catching up.** If the screen restarts for ten seconds, every order announced in those ten seconds is lost to it. When it subscribes again, it only hears new messages.
+3. **No "done".** Redis doesn't know whether a subscriber did anything with a message. If the app crashes halfway through buzzing a phone, nobody finds out.
+
+So pub/sub is good for messages where **missing one doesn't matter much**, or where the next one makes up for it:
+
+| Good for pub/sub                                                | Not good for pub/sub                                   |
+| --------------------------------------------------------------- | ------------------------------------------------------ |
+| "Order 42 is ready" on a screen that also shows a list          | Taking a payment                                       |
+| Telling other servers "the menu changed, delete your copies"   | An order the kitchen must make, even after a restart  |
+| A live count of people in the café                              | Anything you'd need to replay or audit later           |
+
+The second example links back to Cache Invalidation: when several servers each keep their own copy of the menu, the one that changes a price can `PUBLISH` "menu changed", and every server deletes its own copy. If one misses the message, its copy's TTL fixes it in the end.
+
+For messages that must not be lost, Redis has something better: Streams.
+</Step>
+
+<Step id="streams" title="Redis Streams">
+A **stream** is a Redis data type that **keeps messages**, in the order they arrived. Think of the order book on the counter: every order is written on the next line, and stays there for anyone to read, now or later.
+
+**`XADD key * field value …`** adds an **entry** to the end of a stream. An entry is a small set of fields and values, like a hash. The `*` asks Redis to choose the entry's **ID**, which it makes from the time in milliseconds and a sequence number, such as `1796331428475-0`. IDs always go up, so they also say what order the entries came in.
+
+```text caption="Add order 45 to the orders:events stream"
+127.0.0.1:6379> XADD orders:events * order 45 status ready
+"1796331428475-0"
+127.0.0.1:6379> XLEN orders:events
+(integer) 3
+```
+
+**`XRANGE key start end`** reads entries back. `-` means the very first and `+` the very last, so `XRANGE orders:events - +` reads the whole stream. Add `COUNT 1` to read just one.
+
+```text caption="Read the first entry of the stream"
+127.0.0.1:6379> XRANGE orders:events - + COUNT 1
+1) 1) "1796331418880-0"
+   2) 1) "order"
+      2) "42"
+      3) "status"
+      4) "ready"
+```
+
+Each entry comes back as its ID, then its fields and values in pairs: `order` is `42` and `status` is `ready`.
+
+Reading doesn't remove anything. The stream is a **log**: it keeps every entry until you trim it (`XTRIM`, or `MAXLEN` on `XADD`), so a program that was switched off can come back and read everything it missed, starting from the last ID it saw. A program can also wait for new entries with `XREAD BLOCK`, a bit like `SUBSCRIBE`, but without losing anything that arrived while it was away.
+</Step>
+
+<Step id="consumer-groups" title="Share the work with a consumer group">
+Suppose two baristas, Sam and Alex, take orders from the stream. You want each order made **once**, by one of them, not twice. That's what a **consumer group** does.
+
+- **`XGROUP CREATE orders:events baristas 0`** makes a group called `baristas` that starts reading from the beginning of the stream (`0`).
+- **`XREADGROUP GROUP baristas sam COUNT 1 STREAMS orders:events >`** asks for the next entry that **nobody in the group** has had yet. The `>` means "new to the group". Redis gives it to Sam, and remembers that Sam has it.
+- When Alex asks the same way, Redis hands him the **next** entry, not Sam's.
+- **`XACK orders:events baristas <id>`** says "done". Until then, the entry stays on the group's **pending** list.
+- **`XPENDING orders:events baristas`** shows what has been handed out but not acknowledged, and to whom.
+
+```text caption="Sam has acknowledged order 42; Alex still has order 44 pending"
+127.0.0.1:6379> XPENDING orders:events baristas
+1) (integer) 1
+2) "1796331426902-0"
+3) "1796331426902-0"
+4) 1) 1) "alex"
+      2) "1"
+```
+
+The pending list is what makes streams safe. If Alex's program crashes before `XACK`, the order isn't lost: it's still pending, and another consumer can take it over with `XCLAIM` or `XAUTOCLAIM`. Pub/sub can't do any of that.
+
+In this Terminal Lab you'll read the orders from `orders:events`, add one by hand, and share them between Sam and Alex with a consumer group.
+
+<TerminalLab id="orders-in-a-stream" />
+</Step>
+
+<Step id="pubsub-or-streams" title="Pub/sub or Streams?">
+Both carry "order ready" messages, but they behave very differently:
+
+| Question                                       | Pub/sub                                   | Streams                                                        |
+| ---------------------------------------------- | ----------------------------------------- | -------------------------------------------------------------- |
+| Is the message kept?                           | No: delivered, then forgotten             | Yes, until you trim the stream                                 |
+| Hear messages sent while you were away?        | No                                        | Yes: read from the last ID you saw                             |
+| Every listener gets every message?             | Yes                                       | Yes with `XREAD`; shared out with a consumer group             |
+| Know a message was handled?                    | No                                        | Yes: `XACK`, and `XPENDING` shows what wasn't                  |
+| Is it a key?                                   | No: `TYPE orders:ready` says `none`       | Yes: `TYPE orders:events` says `stream`                        |
+| Costs                                          | Almost nothing                            | Memory for every entry kept                                    |
+
+Choose **pub/sub** when a message only matters right now and missing one is fine: live screens, "delete your cached copy" announcements, chat-style updates.
+
+Choose **Streams** when every message matters: orders the kitchen must make, events you want to replay, work shared between several workers. That's why the café's menu service does both: `PUBLISH` for the screen that only cares about now, and `XADD` so the till and the kitchen never miss an order.
+</Step>
+
+<Step id="streams-and-kafka" title="Redis Streams and Kafka">
+If you've done the Kafka Course, a stream will feel familiar. Kafka is a system built for exactly this: a log of events that many programs read, each at its own pace, with consumer groups to share the work. Redis Streams borrowed many of the same ideas.
+
+| Idea                         | Redis Streams                                          | Kafka                                                               |
+| ---------------------------- | ------------------------------------------------------ | ------------------------------------------------------------------- |
+| A log of events              | A stream, such as `orders:events`                      | A topic, such as `orders`                                           |
+| Position in the log          | Entry ID: `1796331418880-0`                            | Offset: `0`, `1`, `2`, … in each partition                          |
+| Sharing the work             | Consumer groups, one entry to one consumer             | Consumer groups, one partition to one consumer                      |
+| Saying "done"                | `XACK` for each entry                                  | Committing an offset                                                |
+| Where the data lives         | In memory (saved to disk if persistence is on)         | On disk, copied to several brokers                                  |
+| How much it keeps            | As much as fits in memory; usually trimmed to recent   | Days, months or forever, often terabytes                            |
+| Scaling out                  | One stream lives on one Redis server                   | A topic is split into partitions across many brokers                |
+| Running it                   | You probably already run Redis                         | A cluster of brokers to run and look after                          |
+
+The short version: **Redis Streams are a light, in-memory log**, great when you already have Redis, the messages are small, and you only need to keep the recent ones: a few thousand orders today, not every order ever. **Kafka is a heavy, durable log**, built for huge volumes, long history, replaying months of events and many teams reading the same data.
+
+For the café, Redis Streams are plenty. A chain of a thousand cafés sending every till's events to a dozen systems would outgrow them, and that's when Kafka earns its keep.
+
+<PreferenceBlock for="reading-writing" title="Three ways to send a message, in one line each">
+
+Pub/sub shouts it to whoever's listening; a Redis Stream writes it in a book on the counter; Kafka files it in a warehouse that keeps every book for years.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- `PUBLISH channel message` sends a message to every program that has run `SUBSCRIBE channel`, straight away, and answers with how many got it. The menu service publishes "Order N is ready" on `orders:ready`.
+- Pub/sub is fire and forget: a message nobody hears is lost, a subscriber that was away can't catch up, and nothing says the message was handled. Use it when only "now" matters.
+- A **Redis Stream** keeps entries in order with time-based IDs: `XADD` adds, `XRANGE` reads without removing, and **consumer groups** (`XGROUP CREATE`, `XREADGROUP … >`, `XACK`, `XPENDING`) share entries out so each is handled once and none is lost.
+- Streams work like a small, in-memory Kafka: Kafka keeps far more history on disk across many brokers and scales further, while Redis Streams are simpler when you already run Redis and only need recent messages.
+</KeyPoints>

@@ -1,0 +1,210 @@
+---
+title: Cross-Site Scripting & Output Encoding
+description: See how text a customer typed can turn into a script on someone else's screen. Plant a script in an order's note and watch it reach the kitchen screen, then close the hole with context-aware output encoding, meet autoescaping templates, and add Content Security Policy as a second layer.
+estimatedMinutes: 30
+recommendedLessons:
+  - secure-coding/never-trust-input
+  - secure-coding/injection
+  - secure-coding/secure-by-default
+  - api-design/request-and-response-shapes
+relatedCheatsheets:
+  - owasp-top-10-at-a-glance
+  - secure-code-review-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    FastAPI: '0.165.1'
+    pytest: '9.2.0'
+    Git: '2.54'
+    curl: '8.7'
+---
+
+<Overview>
+A web page is made of **HTML**, a language of tags such as `<p>` for a paragraph and `<script>` for a little program the browser runs. When a page shows something a customer typed, such as their name on the order-ready screen or the note on their order, that text goes into the middle of the HTML. If the page puts it in exactly as typed, a customer can type tags instead of words, and the browser will believe them.
+
+That's **cross-site scripting**, or **XSS**: getting your own script to run inside someone else's page, in someone else's browser. It's one of the most common weaknesses on the web. The script runs as if the website wrote it, so it can read the page, act as whoever is logged in, or change what they see. It's the same mistake as injection in Lesson 3, in a new place: text from outside is mixed into code, and the code can't tell them apart.
+
+The fix is **output encoding**: whenever you put text into a page, turn the characters that mean something in HTML, such as `<` and `>`, into harmless codes that the browser shows as the characters themselves. Done the right way for each place in the page, and done automatically by a template, it stops XSS. **Content Security Policy** then adds a second lock, in case one slips through.
+
+In the Terminal Labs you'll put a script into an order's note and watch it land, as it is, in the HTML of the café's kitchen screen. Then you'll bring in a test that proves the hole, close it with `html.escape`, and send the attack again to see it shown as plain, harmless text.
+</Overview>
+
+<Step id="text-or-code" title="When text turns into code">
+Every web page you see started as HTML text. A browser reads it from the top and does what the tags say. Here is a tiny piece of the café's kitchen screen:
+
+```html caption="Part of the kitchen screen's HTML"
+<li><h2>Order 4</h2><p>1 x Latte, 1 x Blueberry muffin</p><p>Note: Warm the muffin, please</p></li>
+```
+
+`Warm the muffin, please` is a customer's note. The café's code took the note from the order and pasted it in between `<p>Note: ` and `</p>`. That's fine while the note is just words. But what if the note is this?
+
+```text caption="A note that is a little program"
+<script>alert(1)</script>
+```
+
+Pasted in as it is, the browser can't know that part of the page came from a customer. It sees a `<script>` tag and runs what's inside. `alert(1)` only pops up a box, which is why testers use it: it's a harmless way to prove "my script ran". A real attacker would write something much worse.
+
+There are three kinds of XSS, named after where the script comes from:
+
+- **Stored XSS**: the script is saved, for example in an order, a review or a customer's name, and runs for everyone who later opens a page that shows it. This Lesson's weakness is stored XSS, and it's the most dangerous kind, because the victim only has to look at an ordinary page.
+- **Reflected XSS**: the script is in a link, such as a search page that says "No results for ..." followed by whatever was in the address. The attacker has to trick someone into clicking the link.
+- **DOM-based XSS**: the page's own JavaScript takes text, such as the part of the address after `#`, and puts it into the page with something like `innerHTML`. The server never sees it at all.
+
+The cure is the same for all three: **text that came from outside goes into a page as text, never as HTML.**
+</Step>
+
+<Step id="exploit-stored-xss" title="Plant a script in an order's note">
+The café has a **kitchen screen**, `GET /kitchen`, a web page the staff keep open all day showing the orders still to make, with each customer's note. Only staff can open it. Any customer can write a note. That makes it a trust boundary: text written by customers is shown to staff.
+
+At `lesson-7-start`, here is how the kitchen screen builds each note:
+
+```python caption="The note on the kitchen screen in cafe/app.py at lesson-7-start"
+note = f"<p>Note: {order['note']}</p>" if order["note"] else ""
+```
+
+An **f-string** pastes the note into the HTML exactly as the customer wrote it. The same mistake would be just as dangerous with a customer's name on the order-ready screen by the counter, or a review on the menu page: anywhere a page shows what a customer typed.
+
+The note did pass Lesson 2's validation: it's under 200 characters. Validation checks a value is the right size and shape for the café, but it can't decide that `<` is never allowed in a note: a customer might write `Less sugar please <3`, with a heart. Making text safe for a web page is a different job, done at a different moment.
+
+Remember the rule: you're about to attack **your own local copy**, and nothing else.
+
+In this Terminal Lab you'll start Lesson 7 and the café, log in as Sam in a second terminal, order a tea with a script as its note, then log in as Martin, who works in the kitchen, and fetch the kitchen screen.
+
+<TerminalLab id="exploit-stored-xss" />
+</Step>
+
+<Step id="what-a-script-can-do" title="What a planted script can do">
+An `alert` box sounds harmless. So why does XSS matter so much?
+
+A browser keeps websites apart with a rule called the **same-origin policy**: a page from one website can't read pages or data from another. But a planted script isn't from another website. It's inside the café's own page, so the browser treats it as the café's own code. On the kitchen screen it runs with everything Martin's browser has for the café. It could:
+
+- **Act as Martin**: send requests to the café's API as a member of staff, such as marking every order "collected" so nothing gets made.
+- **Steal secrets**: read anything the page can reach, such as a login token kept in the browser's storage, and send it to the attacker's own server.
+- **Change what Martin sees**: hide orders, or show a fake "your session has ended, please log in again" box that sends Martin's password to the attacker.
+- **Keep going**: the kitchen screen is open all day, and the note stays until the order is made, so the script runs every time the page loads.
+
+In STRIDE terms, from Lesson 1, that's **spoofing** (acting as Martin), **tampering** (changing orders), **information disclosure** (stealing tokens) and **elevation of privilege** (a customer gets staff powers), all from one note.
+
+Notice that `POST /orders` sent the note back as **JSON**, with the `<script>` in it, and that was safe. The response's `Content-Type` was `application/json`, so a browser treats it as data, not as a page. The danger is only where text goes **into HTML**.
+</Step>
+
+<Step id="output-encoding" title="Encode for the place it goes">
+**Output encoding** (also called **escaping**) means changing the characters that have a special meaning in a place, at the moment you put text there, into a safe form that means "just this character". In HTML, these five matter:
+
+| Character | Means in HTML                 | Encoded as |
+| --------- | ----------------------------- | ---------- |
+| `<`       | the start of a tag            | `&lt;`     |
+| `>`       | the end of a tag              | `&gt;`     |
+| `&`       | the start of an encoded character | `&amp;`    |
+| `"`       | the start or end of an attribute value | `&quot;`   |
+| `'`       | the start or end of an attribute value | `&#x27;`   |
+
+A browser shows `&lt;` as a `<` on the screen, but never treats it as the start of a tag. So the customer's note appears exactly as they typed it, and nothing in it runs. Python has this built in, in the standard library:
+
+```python caption="html.escape, run in Python 3.15"
+>>> import html
+>>> print(html.escape("<script>alert(1)</script>"))
+&lt;script&gt;alert(1)&lt;/script&gt;
+```
+
+The important word is **context**: the right encoding depends on where in the page the text goes. That's why it's called **context-aware** output encoding.
+
+| Where the text goes                                     | What to do                                                                                     |
+| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| Between tags, such as `<p>…</p>`                        | HTML-encode it (`html.escape`)                                                                  |
+| Inside an attribute, such as `title="…"`                | HTML-encode it, and always put the value in quotes                                              |
+| Inside a link, such as `href="…"`                       | Only allow addresses that start `https://` (or `http://`), then HTML-encode                     |
+| Inside a `<script>` block                               | Don't. Put the data in the page as JSON in an attribute, or fetch it, and read it as data       |
+| Inside a style, or as a tag or attribute name           | Don't. Choose from a fixed list of your own instead                                             |
+
+The link row is there because HTML encoding isn't enough everywhere. `html.escape("javascript:alert(1)")` gives back `javascript:alert(1)` unchanged, because it has no special HTML characters, yet a link to it runs a script when clicked. Each place has its own rules, so each needs its own encoding, or no customer text at all.
+
+Two habits make this work:
+
+- **Store what the customer typed, and encode on the way out.** The café keeps the note as written and sends it as written in JSON, where it's safe. Only the HTML page encodes it, because only HTML needs it. If you encoded on the way in, the JSON would show `&lt;3` to every app, and a page that encoded again would show `&amp;lt;3`.
+- **Encode everything, not just what looks dangerous.** Menu item names come from the café's own database, but they're encoded too. Data has a habit of coming from somewhere new one day.
+</Step>
+
+<Step id="test-then-fix" title="Prove it with a test, then escape it">
+As in every Lesson, the fix comes in this order: a test that fails because the hole is there, then the fix, then the test passes.
+
+The test for this Lesson is `tests/test_xss.py` at `lesson-7-done`. It logs in as Sam, places an order with an attack as the note, opens the kitchen screen as Martin, and checks the attack is shown as encoded text and never appears as it was. It tries two attacks: a `<script>` tag, and an `<img>` tag whose `onerror` attribute runs a script when the picture fails to load, which proves that banning the word `script` would never be enough. A third test checks an ordinary note still looks the same.
+
+```python caption="One of the tests in tests/test_xss.py"
+def test_a_note_is_shown_as_text_never_run_as_html(attack, shown):
+    page = kitchen_with_note(attack)
+    assert attack not in page
+    assert f"<p>Note: {shown}</p>" in page
+```
+
+In this Terminal Lab you'll stop the café, bring in the test and watch it fail, look at the fix, then bring the fix in and watch every test pass.
+
+<TerminalLab id="escape-then-test" />
+</Step>
+
+<Step id="replay-the-attack" title="Replay the attack">
+The tests pass, but the real proof is to send the attack again, exactly as before, to the fixed café, and look at what the kitchen screen sends back.
+
+In this Terminal Lab you'll place the order with the script again, add one with the `<img>` attack, and fetch the kitchen screen as Martin.
+
+<TerminalLab id="replay-escaped" />
+
+<PreferenceBlock for="hands-on" title="See it in a real browser">
+
+The kitchen screen needs a token, so a browser can't open it directly, but you can save it to a file and open that. With the café at `lesson-7-start`, run `curl -s http://127.0.0.1:8000/kitchen -H "Authorization: Bearer $MARTIN" > kitchen.html` and open `kitchen.html` in your browser: the `alert` box pops up. Do the same at `lesson-7-done` and the note shows `<script>alert(1)</script>` as plain words. Delete the file when you're done.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="autoescaping-templates" title="Let the template escape for you">
+The café's fix calls `html.escape` by hand, in two places. That works for one small page, but real websites have hundreds of places that show data, and the one you forget is the hole. So most websites don't build HTML with f-strings at all. They use a **template**: an HTML file with gaps marked in it, which a **template engine** fills in.
+
+A template engine with **autoescaping** turned on encodes every value it puts in a gap, unless you say otherwise. Then the safe way is the default way, and forgetting does nothing. Here is Jinja2, the template engine most Python websites use, with autoescaping off and then on:
+
+```python caption="kitchen_template.py, with Jinja2 3.1.6"
+from jinja2 import Environment
+
+note = "<script>alert(1)</script>"
+page = "<p>Note: {{ note }}</p>"
+
+print(Environment(autoescape=False).from_string(page).render(note=note))
+print(Environment(autoescape=True).from_string(page).render(note=note))
+```
+
+```text caption="Output of python kitchen_template.py"
+<p>Note: <script>alert(1)</script></p>
+<p>Note: &lt;script&gt;alert(1)&lt;/script&gt;</p>
+```
+
+Most frameworks turn autoescaping on for you: Django's templates, Jinja2 as Flask and FastAPI set it up for HTML files, and React, which encodes everything you put in `{ }` in its JSX. The holes come back when someone switches it off for one value, with names that are meant to sound alarming:
+
+- `|safe` or `Markup(...)` in Jinja2, and `mark_safe` in Django, mean "this is already safe HTML, don't encode it".
+- `dangerouslySetInnerHTML` in React, and `innerHTML` in plain JavaScript, put a string into the page as HTML. Use `textContent` to put in text.
+
+When you review code, look for these words first. If the value came from a customer, it almost certainly shouldn't be there. If you truly need customers to write some formatting, such as bold text in a review, use a well-tested **HTML sanitiser** library that keeps only an allow-list of harmless tags, rather than writing your own.
+</Step>
+
+<Step id="content-security-policy" title="Content Security Policy, a second lock">
+Encoding is the fix. But one forgotten `|safe` brings the hole back, so careful websites add a second layer, in case. This idea of several layers, so that one mistake isn't enough for an attacker, is called **defence in depth**.
+
+**Content Security Policy** (**CSP**) is a header the server sends with a page, telling the browser what that page is allowed to load and run. The browser enforces it, whatever the HTML says. For example:
+
+```http caption="The Content Security Policy header the kitchen screen could send"
+Content-Security-Policy: default-src 'none'; frame-ancestors 'none'
+```
+
+`default-src 'none'` means "this page may load and run nothing from anywhere": no scripts, no pictures, no styles from elsewhere. The kitchen screen is plain HTML and needs none of them, so this costs nothing. If a planted `<script>` ever slipped through, the browser would refuse to run it. `frame-ancestors 'none'` stops other websites showing the page inside their own.
+
+A page that does need scripts can allow only its own, with `script-src 'self'`. Then the browser runs scripts from the café's own address, but not **inline** scripts (ones written into the page itself), which is exactly what a planted `<script>` is. Two words undo all that: `'unsafe-inline'` allows inline scripts again, so avoid it. You can try a policy out first with the header `Content-Security-Policy-Report-Only`, which reports what it would have blocked without blocking anything.
+
+CSP is a seat belt, not brakes. It only works in browsers that support it, it does nothing for a page sent without the header, and a policy loose enough to allow `'unsafe-inline'` stops very little. **Encoding is still the fix; CSP limits the damage when encoding fails.** In Lesson 10, Secure by Default, the café sends exactly the header above with every page.
+</Step>
+
+<KeyPoints>
+- Cross-site scripting (XSS) is getting your own script to run in someone else's page. Stored XSS, such as a script in an order's note, runs for everyone who opens a page that shows it.
+- At `lesson-7-start` the kitchen screen pasted each note into its HTML as it was, so a note of `<script>alert(1)</script>` became a real script on the staff's screen.
+- The fix is context-aware output encoding: encode text for the exact place it goes, at the moment it goes there. `html.escape` turns `<`, `>`, `&`, `"` and `'` into codes the browser shows but never runs.
+- Store what was typed and encode on the way out, everywhere. Autoescaping templates make that the default; `|safe`, `Markup`, `innerHTML` and `dangerouslySetInnerHTML` switch it off, so look for them.
+- Content Security Policy is a second layer: a header that tells the browser which scripts a page may run, so a script that slips through still can't run. It limits the damage; it doesn't replace encoding.
+</KeyPoints>

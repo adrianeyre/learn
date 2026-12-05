@@ -1,0 +1,163 @@
+---
+title: Context Windows
+description: Learn what a model's context window holds, why an app sends the whole conversation on every call, and what happens when a chat grows too long. Watch a customer's nut allergy fall out of the window, then keep it by trimming, summarising or retrieving.
+estimatedMinutes: 25
+recommendedLessons:
+  - how-llms-work/tokens-and-tokenisation
+  - how-llms-work/predicting-the-next-token
+  - how-llms-work/embeddings-and-meaning
+relatedCheatsheets:
+  - llm-terms-at-a-glance
+  - choosing-a-model-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+Chat with an assistant for long enough and it starts to forget things you told it at the start. That isn't the model getting tired. Every model has a **context window**: a limit on how many tokens it can see at once. The system prompt, the whole conversation, any documents and the reply it is writing all have to fit inside it. Whatever doesn't fit, the model never sees.
+
+For the Learn Café this matters a lot. Martin wants "Ask the Café" to answer allergen questions. If a customer mentions a nut allergy at the start of a long chat, and that message has dropped out of the window by the time they ask for a cake, the assistant can cheerfully recommend the walnut carrot cake. Nothing crashes, and nothing warns anyone.
+
+This Lesson builds on tokens (Lesson 2) and next-token prediction (Lesson 3). You'll see why the app has to send the whole conversation on every call, what happens when it grows past the limit, and three ways to stay inside it: **trimming** the oldest messages, **summarising** them, and **retrieving** the ones that matter. Retrieving uses embeddings, which Lesson 6 explains.
+
+In three Terminal Labs you'll run `python -m cafe context` on a long café chat that is too big for the Practice Model's 512-token window, watch the model refuse it, trim it until the allergy is gone, then bring the allergy back with `--strategy summarise` and `--strategy retrieve` and run the tests that check it.
+</Overview>
+
+<Step id="what-the-model-sees" title="Everything the model sees">
+A model has no memory between calls. Each time the café's app asks it something, the model starts from nothing, reads what it has been sent, predicts a reply one token at a time, and then forgets the lot.
+
+So how does a chat assistant remember what you said a minute ago? It doesn't: **the app** remembers. It keeps the conversation in a list, and on every call it sends the **whole** conversation again, with the new message on the end:
+
+```json caption="What the app sends on the third turn of a chat: every message so far, not just the newest one"
+[
+  { "role": "system", "content": "You are Ask the Café, the assistant in the Learn Café's ordering app. ..." },
+  { "role": "user", "content": "Hi! Before anything else: I have a nut allergy, ..." },
+  { "role": "assistant", "content": "Thanks for telling me. I'll keep your nut allergy in mind, ..." },
+  { "role": "user", "content": "Which cake would you recommend for me?" }
+]
+```
+
+The **context window** is everything the model can see in one call, measured in tokens. Four things share it:
+
+| What                | Example in Ask the Café                                      |
+| ------------------- | ------------------------------------------------------------ |
+| The system prompt   | "You are Ask the Café... answer in one or two sentences"     |
+| The conversation    | Every user and assistant message so far                      |
+| Any documents       | The menu or the allergen sheet, pasted in for the model      |
+| The model's reply   | The tokens it writes, one at a time, are part of the window too |
+
+The last one surprises people. The reply is written into the same window, so an app has to leave room for it. If the prompt fills the window right up, the reply gets cut off part-way through.
+
+The Practice Model's window is tiny on purpose: **512 tokens**, a few screens of chat, so you can watch it fill up. It is a small teaching stand-in that gives the same output every run. Real models have windows of tens of thousands of tokens, and some over a million. But every window has an edge, and a bigger window costs more and runs slower on every call, because the whole conversation is sent and read again each time.
+</Step>
+
+<Step id="a-long-conversation" title="A long conversation">
+The café has a sample chat in `data/conversation.json`. A customer waiting for a table chats with Ask the Café for a while: an oat flat white, the soup, the Wi-Fi, closing time, a coffee for a friend, bags of beans. Their very first message says they have a **nut allergy**. Their last asks which cake they should have.
+
+`python -m cafe context` adds the system prompt in front, counts every message's tokens with the Practice Model's tokeniser, and keeps a running total. Then it sends the whole thing to the model, exactly as an app would.
+
+In this Terminal Lab you'll start Lesson 5, read the first and last messages, and send the conversation as it is.
+
+<TerminalLab id="fill-the-window" />
+</Step>
+
+<Step id="past-the-limit" title="Past the limit">
+The conversation is 575 tokens and the window holds 512. Sent as it is, the Practice Model refuses with an error: the request is bigger than its window. Real model APIs do the same, with an error that the request is too long.
+
+That error is the honest outcome. The dangerous one is what an app does next to make the error go away. Something has to leave the window, and whatever leaves, the model simply never sees. It can't tell you it has forgotten something, because from its point of view that message never existed.
+
+Remember the reply needs room too. The café's `context` command keeps **100 tokens free for the reply**, so the messages it sends must fit in 412. Leave no room and the model stops writing when the window is full, mid-sentence.
+
+Two more things get worse as a conversation grows, even inside the window:
+
+- **Cost and speed.** You pay for every token you send, on every call, and longer prompts take longer to read. A 50-message chat resends all 50 messages each turn.
+- **Attention.** Models are often worse at using facts buried in the middle of a very long prompt than facts near the start or end. Fitting in the window doesn't guarantee the model makes good use of everything in it.
+
+<PreferenceBlock for="visual" title="Picture the window as a tray">
+
+Picture a tray that holds 512 tokens. The system prompt sits at the left. Each message is a block added on the right, and the reply needs a 100-token space at the far end. When the blocks reach the edge, either the tray is refused or blocks start sliding off the left side, and the first block on the left is the nut allergy.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="trimming" title="Trimming the oldest messages">
+The simplest fix is **trimming**: keep the system prompt, drop the **oldest** messages one at a time until the rest fits, and send what's left. Lots of chat apps do exactly this, sometimes called a **sliding window**. Recent messages are usually the most useful, it costs nothing extra, and it's a few lines of code:
+
+```python caption="cafe/context.py: trim keeps the system prompt and drops the oldest messages until there's room for the reply"
+def trim(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Keep the system prompt and the newest messages that fit, leaving room for the reply; return (kept, dropped)."""
+    system, rest = messages[0], list(messages[1:])
+    dropped = []
+    while tokens_in([system, *rest]) > CONTEXT_WINDOW - REPLY_ROOM:
+        dropped.append(rest.pop(0))
+    return [system, *rest], dropped
+```
+
+The trouble is that "oldest" and "least important" aren't the same thing. In the café's chat, the oldest message is the allergy. Trimming drops six messages to fit, the allergy goes first, and the model, which now has no idea, recommends the carrot cake, with walnuts.
+
+In this Terminal Lab you'll trim the conversation and read the code that did it.
+
+<TerminalLab id="trim-the-oldest" />
+</Step>
+
+<Step id="summarising" title="Summarising what you drop">
+**Summarising** keeps the gist of the old messages in fewer tokens. Before dropping them, the app asks the model to summarise them, then puts the short summary in their place, just after the system prompt:
+
+```text caption="The Practice Model's summary of the six trimmed messages: 55 tokens as a note, instead of 197"
+The customer has a nut allergy. They ordered an oat flat white to drink in at the big table by the window, and asked about the soup.
+```
+
+The summary prompt asks it to keep "anything we must remember about the customer", so the allergy survives. The newest messages stay as they were. Ask the Café now suggests the lemon drizzle cake, which has no nuts.
+
+Summarising has costs too:
+
+- It's an **extra model call**, which takes time and money, every time the chat outgrows the window.
+- A summary **loses detail**. Whatever the summary leaves out is gone for good, and a real model may leave out the one thing that mattered, or get it slightly wrong.
+- The summary takes room of its own, so a few more messages may have to go. In the café's chat, summarising drops seven messages instead of six.
+</Step>
+
+<Step id="retrieving" title="Retrieving what matters">
+**Retrieving** takes a different approach. Trim as before, but keep the dropped messages to one side. When a new question arrives, search them for the ones most **similar in meaning** to the question, and bring those back into the window.
+
+To compare meanings, the app turns each message into an **embedding**: a list of numbers that describes what it's about, so that messages about similar things get similar numbers. Lesson 6 explains embeddings properly. For now, all you need is that the app can score how close each old message is to "Which cake would you recommend for me?" and bring back the top two.
+
+The café's `--strategy retrieve` brings back the allergy message. It also brings back the message about the **soup**. Why? The soup message mentions bread, and bread and cake are both baked, so by the Practice Model's numbers the soup message is the closest match to a question about cake. It scored higher than the allergy message, which only just made the top two.
+
+That's the lesson in one result: **similarity isn't the same as relevance**. Retrieval finds what sounds alike, not what matters, and a safety fact can lose to a chat about soup. Searching well is a whole subject of its own, taught in the Retrieval-Augmented Generation (RAG) Course.
+
+In this Terminal Lab you'll bring in `lesson-5-done`, try both new strategies, and run the tests that check them.
+
+<TerminalLab id="keep-the-allergy" />
+</Step>
+
+<Step id="choosing-a-strategy" title="Choosing a strategy">
+None of the three is right every time. Real apps often combine them:
+
+| Strategy  | What it keeps                       | Good for                              | Watch out for                                 |
+| --------- | ----------------------------------- | ------------------------------------- | --------------------------------------------- |
+| Trim      | The system prompt and newest messages | Short, casual chats; it's free and simple | Silently losing anything said early on       |
+| Summarise | A short summary of the old messages | Long chats where the gist matters     | An extra model call, and lost or wrong details |
+| Retrieve  | Old messages similar to the question | Long histories and big document sets  | Similar isn't relevant; it can miss what matters |
+
+For Ask the Café, the team decides that an allergy is too important to leave to any of them. A fact the app must never forget shouldn't live only in the chat history. The app should store it **outside** the conversation (on the customer's order, say) and add it to the system prompt on every call, so no trimming can ever remove it. The conversation can then be trimmed or summarised safely around it. Building with LLMs, the next Course, shows how an app manages its prompts and messages like this.
+
+When you choose a model (Lesson 9), its context window is one of the things to compare. Remember that a bigger window delays the problem but doesn't remove it, and makes every call cost more.
+
+<PreferenceBlock for="listening" title="Explain the forgotten allergy">
+
+Explain out loud, without code, why Ask the Café recommended the walnut carrot cake to a customer who had said they had a nut allergy. Use the words "context window", "whole conversation" and "oldest". Then say which fix you'd choose for the café, and why.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- The context window is everything a model sees in one call, in tokens: the system prompt, the conversation, any documents and its own reply.
+- A model remembers nothing between calls, so the app resends the whole conversation every time, and every call costs more as the chat grows.
+- Past the limit, the request is refused, or something is dropped and the model never knows: trimming the café's chat lost the nut allergy, and it recommended the walnut carrot cake.
+- Trimming is free but forgets the oldest messages; summarising keeps the gist for an extra call; retrieving brings back similar messages using embeddings, but similar isn't always relevant.
+- Facts that must never be lost, such as an allergy, belong outside the chat history, added to every call.
+</KeyPoints>

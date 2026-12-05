@@ -1,0 +1,248 @@
+---
+title: Remote State & Locking
+description: See why a state file on one laptop breaks for a team, move the café's state into a shared PostgreSQL database that locks, meet the lock when a teammate is mid-apply, and keep the orders password out of the state.
+estimatedMinutes: 25
+recommendedLessons:
+  - docker/docker-compose
+  - docker/volumes-and-bind-mounts
+  - command-line/environment-variables-path
+  - terraform/providers-resources-state
+  - terraform/terraform-in-ci-cd
+relatedCheatsheets:
+  - state-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Terraform: '1.17.3'
+    Docker provider: '4.7.0'
+    Docker Engine: '29.10'
+    PostgreSQL: '19.0'
+    Redis: '8.12.0'
+    Git: '2.54'
+---
+
+<Overview>
+Terraform remembers everything it has made in its **state**. So far that has been a file, `terraform.tfstate`, on your own computer. That's fine when you're the only person changing the café. As soon as a second person joins, it breaks: each laptop has its own copy of the truth, nothing stops two people applying at once, and the state can be lost with the laptop. The state can also hold secrets, such as passwords, in plain text.
+
+This Lesson fixes both problems. You'll move the café's state into a **remote backend**: a shared place that everyone's Terraform reads and writes. Here it's a PostgreSQL database in a container on your own computer, so it's free and you can watch it work. A good backend also **locks** the state while someone is changing it, so two changes can never collide. Then you'll keep the orders store's password out of the state altogether, and see what a team on AWS would use instead: the **S3 backend**.
+
+Every team that uses Terraform at work keeps its state like this. Knowing why, and what the lock error means when you meet it, saves you from the most painful Terraform mistakes: lost state, two applies fighting, and passwords leaking from a file nobody thought to protect. The next Lesson, Terraform in the Cloud, makes real resources in AWS, and the CI/CD Lesson keeps its state in S3 with a lock.
+
+In the Terminal Labs you'll find a password sitting in plain text in the state file, start the state database and move your state into it, change the code so the password never reaches the state, and meet the lock while your teammate Sam is halfway through an apply.
+</Overview>
+
+<Step id="why-local-state-breaks" title="Why a state file on your laptop breaks for a team">
+The **state** is Terraform's memory: a list of every resource it made, with its id and settings. When you run `terraform plan`, Terraform compares three things: your code, the state, and the real world. If the state is wrong or missing, its plan is wrong too.
+
+So far the state has lived in `terraform.tfstate`, next to your code. Now picture the café with two people looking after its infrastructure: you, and **Sam**, who works on the same code from her own laptop. Each of you has your own state file, and things start to go wrong:
+
+- **Two copies of the truth.** You create the menu page. Sam's state file doesn't know about it, so her plan tries to create it again, and fails because the name is taken. Or her copy is a week old, and her plan quietly undoes your latest change.
+- **Two applies at once.** You and Sam both apply at the same moment. Each Terraform changes things the other doesn't know about, and whoever finishes last writes their version of the state. The other person's changes are forgotten, though the resources still exist.
+- **Lost with the laptop.** If the laptop breaks, the state goes with it. Terraform no longer knows what it made, so it can't change or delete any of it.
+
+Committing the state to Git doesn't fix this. Git copies are only as fresh as your last pull, two people's changes to the same state make a merge conflict, and, as you'll see next, the state can hold secrets that should never be in Git's history. That's why `.gitignore` in the practice repository leaves out `*.tfstate`.
+
+The fix is a **remote backend**. A **backend** is where Terraform keeps its state. The default is the **local backend**, a file in the folder. A remote backend keeps it somewhere shared instead, such as a database or a cloud storage bucket, so everybody's Terraform reads and writes the same state. Most remote backends also **lock** the state while someone is using it.
+</Step>
+
+<Step id="secrets-in-state" title="Secrets end up in the state">
+At `lesson-7-start`, the café's orders store has a password, so only staff can read or place orders. The password is an input variable marked **`sensitive = true`**, which tells Terraform to hide it on screen:
+
+```hcl caption="The password variable, in variables.tf at lesson-7-start"
+variable "orders_password" {
+  description = "The password that protects the orders store."
+  type        = string
+  sensitive   = true
+}
+```
+
+```hcl caption="Redis is told the password when it starts, in orders.tf at lesson-7-start"
+  # Only staff with the password can read or place orders.
+  command = ["redis-server", "--requirepass", var.orders_password]
+```
+
+The variable has no default, so you have to give it a value. Typing it into a `.tfvars` file would put it in a file that might be committed. Instead, you set an **environment variable**: Terraform reads any variable called `TF_VAR_` followed by a variable's name, such as `TF_VAR_orders_password`.
+
+In the Labs you'll use **`terraform apply -auto-approve`**. `-auto-approve` skips the "Enter a value:" question, so the Lab doesn't need a second answer from you. In real work, leave it off: read the plan, then type `yes`.
+
+<TerminalLab id="password-in-state" />
+
+<TryIt>
+
+```bash caption="Start Lesson 7, set the password for this terminal, apply, and look for the password in the state"
+git switch --create lesson-7 lesson-7-start
+terraform init
+export TF_VAR_orders_password=flat-white-42
+terraform apply -auto-approve
+grep -n flat-white terraform.tfstate
+```
+
+</TryIt>
+
+The plan showed the password as `(sensitive value)`, but the state file had it in plain text. That's the catch with `sensitive = true`: it **only hides a value in plans and outputs**. Terraform still writes it into the state, because it has to remember what it set. So treat the state itself as a secret, wherever you keep it.
+</Step>
+
+<Step id="a-remote-backend" title="Move the state into a shared database">
+The café keeps its shared state in **PostgreSQL**, a popular database, using Terraform's **`pg` backend**. In real life the database would be on a server the whole team can reach. In the practice repository it's a container on your own computer, described in `state-db/compose.yaml` and started with Docker Compose, so it's free and you can see exactly what it does.
+
+You tell Terraform about a backend with a `backend` block inside the `terraform { }` block. At `lesson-7-done` it's in its own file:
+
+```hcl caption="backend.tf at lesson-7-done"
+terraform {
+  backend "pg" {
+    conn_str = "postgres://terraform@localhost:15432/terraform_state?sslmode=disable"
+  }
+}
+```
+
+`conn_str` is the **connection string**: who to log in as (`terraform`), where the database is (`localhost`, port `15432`) and which database to use (`terraform_state`). A backend block can't use variables, because Terraform needs it before it reads anything else.
+
+Changing the backend means running `terraform init` again. **`-migrate-state`** copies the state you already have into the new backend, so Terraform doesn't forget the café it made. Terraform asks before it copies, and **`-force-copy`** answers yes for you.
+
+Afterwards, **delete the old local state files**: `terraform.tfstate`, and `terraform.tfstate.backup`, the copy of the previous state Terraform keeps in case the last write went wrong. They're out of date, they still hold the password, and someone could run Terraform against them by mistake.
+
+<TerminalLab id="move-state-to-postgres" />
+
+Inside the database, the `pg` backend keeps each state as one row of a table called `states`, in a **schema** (a named group of tables) called `terraform_remote_state`. You never need to touch it yourself: Terraform reads and writes it for you, and `terraform state pull` prints it.
+
+<TryIt>
+
+```bash caption="Start the state database, then move your existing state into the pg backend"
+docker compose --file state-db/compose.yaml up --detach --wait
+terraform init -migrate-state -force-copy
+rm terraform.tfstate terraform.tfstate.backup
+```
+
+</TryIt>
+</Step>
+
+<Step id="keep-secrets-out" title="Keep the password out of the state">
+Moving the state into a database means everyone shares it. It doesn't stop the password being in it: the database now holds the password in plain text instead of your laptop. The real fix is to **never give Terraform the secret at all**.
+
+There are three ways to do that:
+
+- **Give Terraform a file path, not the secret.** This is what `lesson-7-done` does. `setup.sh` made `secrets/orders.conf` holding a random password, and `.gitignore` keeps it out of Git. Terraform shares that file with the container as Redis's settings file. The state holds the file's **path** on your computer, never what's inside it.
+- **Ephemeral values** (Terraform 1.10 and later). An input variable or output marked **`ephemeral = true`**, or an **ephemeral resource** that fetches a secret from a secret store, is used during a run and then forgotten: it's never written to the plan or the state.
+- **Write-only arguments** (Terraform 1.11 and later). Some provider arguments accept a value but never store it. AWS's database resource has `password_wo`, with `password_wo_version`: change the number to tell Terraform the password has changed, since it can't compare what it never kept.
+
+```hcl caption="An example with the AWS provider: the password is read from AWS Secrets Manager and never stored"
+ephemeral "aws_secretsmanager_secret_version" "orders" {
+  secret_id = "learn-cafe/orders-password"
+}
+
+resource "aws_db_instance" "orders" {
+  # …the database's other settings…
+  password_wo         = ephemeral.aws_secretsmanager_secret_version.orders.secret_string
+  password_wo_version = 1
+}
+```
+
+Write-only arguments only exist where a provider adds them. The Docker provider has none, which is why the café uses a file path.
+
+<TerminalLab id="keep-the-password-out" />
+
+<TryIt>
+
+```bash caption="Forget the password, apply the new code, and check the state no longer holds it"
+unset TF_VAR_orders_password
+terraform apply -auto-approve
+terraform state pull | grep -c flat-white
+docker exec cafe-orders redis-cli ping
+```
+
+</TryIt>
+
+Keeping secrets out is the best protection, but state always holds things worth guarding, such as names, addresses and the layout of your systems. So also **protect the remote state itself**:
+
+- **Restrict who can read and write it**: only the people and CI/CD jobs that run Terraform.
+- **Encrypt it**, both **at rest** (where it's stored) and **in transit** (on its way to and from Terraform).
+- **Keep old versions**, so a bad write can be undone.
+
+The practice database breaks the first two rules on purpose: it has no password and `sslmode=disable`. That's only safe because it never leaves your computer.
+</Step>
+
+<Step id="locking" title="Locking: one change at a time">
+Before Terraform changes anything, it takes a **state lock**: a note in the backend that says "someone is using this state". Anyone else's Terraform that tries to use the state while it's locked stops with an error, before it does anything. When the first run finishes, the lock is released. The `pg` backend uses one of PostgreSQL's own locks for this.
+
+The lock is held for the **whole** run, including while `terraform apply` waits for you to type `yes`. Here's Sam's laptop. She wants to try the name "Learn Café on Sunday", and her apply is waiting at its question:
+
+```text caption="Sam's terminal: her apply is waiting for her to type yes (shortened)"
+sam@sams-laptop:~/learn-terraform-practice$ terraform apply -var='cafe_name=Learn Café on Sunday'
+docker_volume.orders: Refreshing state... [id=cafe-orders-data]
+…
+  # module.menu.docker_container.site must be replaced
+-/+ resource "docker_container" "site" {
+…
+Plan: 2 to add, 0 to change, 2 to destroy.
+
+Do you want to perform these actions?
+  Terraform will perform the actions described above.
+  Only 'yes' will be accepted to approve.
+
+  Enter a value:
+```
+
+While that's on her screen, Sam holds the lock. See what happens when you try to plan:
+
+<TerminalLab id="meet-the-lock" />
+
+The lock error tells you who has the lock (`Who:`), what their Terraform is doing (`Operation:`) and when they took it (`Created:`). Usually the right thing is to **wait**, or ask them. `-lock-timeout=5m` makes Terraform wait up to five minutes for the lock instead of stopping straight away.
+
+Sometimes a lock is left behind, for example when a laptop loses power mid-apply. Then `terraform force-unlock` with the lock's `ID` removes it. Only use it when you're **sure** nobody is still running: unlocking under someone's apply brings back exactly the problem the lock exists to stop.
+
+When you've finished, tidy up with `terraform destroy`, as the Lab does. Leave the state database running if you're going on to the next Lessons, which use it too. `docker compose --file state-db/compose.yaml down` stops it, and the `cafe-state-data` volume keeps the state safe until you start it again.
+
+<TryIt>
+
+```bash caption="Remove the café; the state database keeps running for later Lessons"
+terraform destroy -auto-approve
+```
+
+</TryIt>
+
+<PreferenceBlock for="hands-on" title="Hold the lock yourself">
+
+Open a second terminal in `learn-terraform-practice` and run `terraform apply` without `-auto-approve`. Leave it at "Enter a value:". In your first terminal, run `terraform plan`: the lock error names you this time. Type `no` in the second terminal, and plan again.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="s3-backend" title="A team on AWS: the S3 backend">
+A team that works in AWS usually keeps its state in an **S3 bucket**, AWS's file storage. The café does this in the CI/CD Lesson:
+
+```hcl caption="aws/backend.tf at lesson-10-done: the state in S3, locked with a lock file"
+terraform {
+  backend "s3" {
+    key          = "learn-cafe/aws.tfstate"
+    region       = "eu-west-2"
+    use_lockfile = true
+  }
+}
+```
+
+- **`key`** is the state file's name inside the bucket.
+- **`use_lockfile = true`** turns on locking. While Terraform works, it writes a small lock file next to the state, here `learn-cafe/aws.tfstate.tflock`, and nobody else can write one until it's deleted. Older set-ups locked with a separate DynamoDB table; the lock file replaces that.
+- **The bucket's name is missing on purpose.** It's given when you run `terraform init`, with `-backend-config="bucket=…"`, so the same code works with each team's bucket. This is called **partial configuration**.
+
+The same rules for protecting state apply. Make the bucket private and limit who can use it with **IAM**, AWS's permissions. S3 encrypts every new file at rest by default, and Terraform talks to it over HTTPS. Turn on **versioning**, so every old state is kept and a bad write can be undone. Other clouds have backends of their own that work the same way, such as `gcs` for Google Cloud and `azurerm` for Azure.
+
+<PreferenceBlock for="reading-writing" title="Local and remote state side by side">
+
+|                     | Local backend                  | Remote backend (`pg`, `s3`…)                 |
+| ------------------- | ------------------------------ | -------------------------------------------- |
+| Where the state is  | `terraform.tfstate` on a laptop | A shared database or bucket                  |
+| Who can use it      | Whoever has the laptop          | Everyone with access                          |
+| Two applies at once | Nothing stops them              | The lock stops the second one                 |
+| If a laptop breaks  | The state is lost               | Nothing is lost                               |
+| Protecting secrets  | The file's permissions          | Access rules, encryption and old versions     |
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- With a state file on each laptop, teammates have different copies of the truth, two applies can collide, and the state can be lost, so teams use a remote backend.
+- A `backend` block (such as `pg` or `s3`) keeps the state in a shared place. `terraform init -migrate-state` moves existing state into it; then delete the old local state files and backups.
+- A remote backend with locking lets only one run change the state at a time. The lock error says who holds it; wait for them, and use `force-unlock` only when you're sure nobody is running.
+- `sensitive = true` only hides a value in plans and outputs: it's still in the state. Keep secrets out with a file path, ephemeral values or write-only arguments.
+- Protect the remote state: restrict who can read it, encrypt it, and keep old versions. On AWS, use the S3 backend with `use_lockfile = true`.
+</KeyPoints>

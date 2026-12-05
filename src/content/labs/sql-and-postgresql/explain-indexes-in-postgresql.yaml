@@ -1,0 +1,397 @@
+# Terminal Labs for SQL & PostgreSQL › EXPLAIN & Indexes in PostgreSQL.
+# Output captured from learn-sql-practice after ./reset.sh --lesson 10 (postgres:19.0-trixie, Docker 29.10.1,
+# Docker Compose 5.8.1), typed into one psql 19.0 session through `docker compose exec db psql` in a real terminal,
+# in the order of the Lesson (the Labs and the Steps' examples). The plans and their cost estimates are the same on
+# every computer (the server runs with default_statistics_target=1000). The timings in EXPLAIN ANALYZE, in
+# pg_stat_statements and in pg_stat_statements_reset(), and the Buffers counts, change every run.
+labs:
+  - id: read-a-plan
+    title: Read the café's query plans
+    intro: You're in the café's practice folder on your laptop, with its database running. Put the database back as this Lesson starts, then ask PostgreSQL how it plans to find one customer's orders, and how it really did.
+    prompt: 'you@laptop:~/learn-sql-practice$'
+    points: 30
+    steps:
+      - guide: "`./reset.sh --lesson 10` rebuilds the café's database as this Lesson starts: every table, but only the indexes that come with primary keys and `UNIQUE` columns. None of the foreign keys has an index yet."
+        task: Type `./reset.sh --lesson 10` and press Enter.
+        hint: Dot, slash, `reset.sh`, then `--lesson 10`.
+        accept:
+          - ./reset.sh --lesson 10
+          - bash reset.sh --lesson 10
+          - ./reset.sh --lesson=10
+          - ./reset.sh -l 10
+        output: |
+          ✓ The café's database is ready for Lesson 10. Connect with: docker compose exec db psql
+        explain: A fresh café, with 99,977 orders and 163,769 order lines to search through.
+
+      - guide: Connect to it with psql.
+        task: Type `docker compose exec db psql` and press Enter.
+        hint: '`docker compose exec db psql`'
+        accept:
+          - docker compose exec db psql
+          - docker compose exec -it db psql
+          - docker compose exec db psql cafe
+        output: |
+          psql (19.0 (Debian 19.0-2.pgdg13+1))
+          Type "help" for help.
+        explain: You're at the `cafe=#` prompt.
+        prompt: 'cafe=#'
+
+      - guide: "Put `EXPLAIN` in front of a query and PostgreSQL shows its **plan**, how it would find the answer, without running it. Ask how it would find customer 42's orders."
+        task: Type `EXPLAIN SELECT * FROM orders WHERE customer_id = 42;` and press Enter.
+        hint: '`EXPLAIN`, then the query as normal.'
+        accept:
+          - EXPLAIN SELECT * FROM orders WHERE customer_id = 42;
+          - explain select * from orders where customer_id = 42;
+        output: |2
+                                  QUERY PLAN
+          -----------------------------------------------------------
+           Seq Scan on orders  (cost=0.00..2142.71 rows=44 width=39)
+             Filter: (customer_id = 42)
+          (2 rows)
+        explain: "A **Seq Scan** (sequential scan): read every row of `orders` and keep the ones where the `Filter` is true. `cost=0.00..2142.71` is the planner's guess at the work, in its own units: 0.00 before the first row, 2142.71 for all of them. `rows=44` is how many rows it expects back, and `width=39` how many bytes each one is."
+
+      - guide: Now look up one order by its `order_id`, the table's primary key.
+        task: Type `EXPLAIN SELECT * FROM orders WHERE order_id = 42;` and press Enter.
+        hint: The same, with `order_id` instead of `customer_id`.
+        accept:
+          - EXPLAIN SELECT * FROM orders WHERE order_id = 42;
+          - explain select * from orders where order_id = 42;
+        output: |2
+                                          QUERY PLAN
+          ---------------------------------------------------------------------------
+           Index Scan using orders_pkey on orders  (cost=0.29..8.31 rows=1 width=39)
+             Index Cond: (order_id = 42)
+          (2 rows)
+        explain: 'An **Index Scan** using `orders_pkey`, the index every primary key gets. It looks 42 up in the index and goes straight to that one row: a cost of 8.31 instead of 2142.71. `Index Cond` is the condition the index answers.'
+
+      - guide: '`EXPLAIN ANALYZE` **runs** the query, then shows the plan with what really happened next to each guess. Its times are different on every run and every computer, so compare them with each other, not with these.'
+        task: Type `EXPLAIN ANALYZE SELECT * FROM orders WHERE customer_id = 42;` and press Enter.
+        hint: '`EXPLAIN ANALYZE`, then the customer 42 query.'
+        accept:
+          - EXPLAIN ANALYZE SELECT * FROM orders WHERE customer_id = 42;
+          - explain analyze select * from orders where customer_id = 42;
+          - EXPLAIN (ANALYZE) SELECT * FROM orders WHERE customer_id = 42;
+        output: |2
+                                                         QUERY PLAN
+          ---------------------------------------------------------------------------------------------------------
+           Seq Scan on orders  (cost=0.00..2142.71 rows=44 width=39) (actual time=0.027..3.037 rows=44.00 loops=1)
+             Filter: (customer_id = 42)
+             Rows Removed by Filter: 99933
+             Buffers: shared hit=893
+           Planning Time: 0.068 ms
+           Execution Time: 3.051 ms
+          (6 rows)
+        explain: "`actual time=0.027..3.037` is in milliseconds: first row, then last. `rows=44.00` is how many really came back, which matches the guess. `Rows Removed by Filter: 99933` is the giveaway: it read 99,977 rows to keep 44. `Buffers: shared hit=893` says it read 893 pages of 8 kB, all of the table, from memory. 3 ms sounds fast, but it's a whole-table read for every customer who opens the app."
+
+      - guide: "A bigger plan is a tree. Read it from the **most indented** line outwards: each `->` is a step whose rows feed the line above it. Ask for customer 42's order lines, which needs a join."
+        task: Type `EXPLAIN SELECT o.order_id, l.menu_item_id FROM orders o JOIN order_lines l ON l.order_id = o.order_id WHERE o.customer_id = 42;` and press Enter.
+        hint: It's long, so press Show me to fill it in, then read it piece by piece.
+        accept:
+          - EXPLAIN SELECT o.order_id, l.menu_item_id FROM orders o JOIN order_lines l ON l.order_id = o.order_id WHERE o.customer_id = 42;
+          - explain select o.order_id, l.menu_item_id from orders o join order_lines l on l.order_id = o.order_id where o.customer_id = 42;
+        output: |2
+                                          QUERY PLAN
+          ---------------------------------------------------------------------------
+           Hash Join  (cost=2143.26..5539.87 rows=72 width=8)
+             Hash Cond: (l.order_id = o.order_id)
+             ->  Seq Scan on order_lines l  (cost=0.00..2966.69 rows=163769 width=8)
+             ->  Hash  (cost=2142.71..2142.71 rows=44 width=4)
+                   ->  Seq Scan on orders o  (cost=0.00..2142.71 rows=44 width=4)
+                         Filter: (customer_id = 42)
+          (6 rows)
+        explain: "From the inside out: a Seq Scan of `orders` finds customer 42's 44 orders, and `Hash` builds a quick lookup of their ids. A second Seq Scan reads **all** 163,769 order lines, and the `Hash Join` keeps the ones whose `order_id` is in the lookup. Two whole-table reads to find about 72 lines. In the next Lab you'll fix both."
+
+  - id: index-a-foreign-key
+    title: Index the foreign keys
+    intro: You're at the cafe=# prompt. Customer 42's orders take a whole-table read of orders and another of order_lines. Add a B-tree index to each foreign key and watch the plans change.
+    prompt: 'cafe=#'
+    points: 30
+    steps:
+      - guide: "`\\di` lists the indexes. Check what the café has before you add any."
+        task: Type `\di` and press Enter.
+        hint: A backslash, then `di`.
+        accept:
+          - \di
+        output: |2
+                                  List of indexes
+           Schema |         Name         | Type  |  Owner   |    Table
+          --------+----------------------+-------+----------+-------------
+           public | customers_email_key  | index | postgres | customers
+           public | customers_pkey       | index | postgres | customers
+           public | menu_items_name_key  | index | postgres | menu_items
+           public | menu_items_pkey      | index | postgres | menu_items
+           public | order_lines_pkey     | index | postgres | order_lines
+           public | orders_pkey          | index | postgres | orders
+           public | stock_ingredient_key | index | postgres | stock
+           public | stock_pkey           | index | postgres | stock
+           public | suppliers_name_key   | index | postgres | suppliers
+           public | suppliers_pkey       | index | postgres | suppliers
+          (10 rows)
+        explain: 'Ten indexes: a `_pkey` for each primary key and a `_key` for each `UNIQUE` column. PostgreSQL makes those by itself. It never makes one for a foreign key, so `orders.customer_id` and `order_lines.order_id` have none.'
+
+      - guide: "`CREATE INDEX name ON table (column)` builds a **B-tree** index, PostgreSQL's usual kind: the column's values kept in sorted order, each pointing at its row. Name it after the table and column, ending `_idx`."
+        task: Type `CREATE INDEX orders_customer_id_idx ON orders (customer_id);` and press Enter.
+        hint: '`CREATE INDEX`, the name, `ON orders`, then the column in brackets.'
+        accept:
+          - CREATE INDEX orders_customer_id_idx ON orders (customer_id);
+          - create index orders_customer_id_idx on orders (customer_id);
+          - CREATE INDEX orders_customer_id_idx ON orders USING btree (customer_id);
+        output: |
+          CREATE INDEX
+        explain: Built in a moment. PostgreSQL read every order once to make it, and from now on keeps it up to date on every insert, update and delete.
+
+      - guide: Run the customer 42 query again with `EXPLAIN ANALYZE`.
+        task: Type `EXPLAIN ANALYZE SELECT * FROM orders WHERE customer_id = 42;` and press Enter.
+        hint: Press the up arrow in a real terminal to find it again.
+        accept:
+          - EXPLAIN ANALYZE SELECT * FROM orders WHERE customer_id = 42;
+          - explain analyze select * from orders where customer_id = 42;
+          - EXPLAIN (ANALYZE) SELECT * FROM orders WHERE customer_id = 42;
+        output: |2
+                                                                       QUERY PLAN
+          ------------------------------------------------------------------------------------------------------------------------------------
+           Bitmap Heap Scan on orders  (cost=4.63..148.88 rows=44 width=39) (actual time=0.021..0.083 rows=44.00 loops=1)
+             Recheck Cond: (customer_id = 42)
+             Heap Blocks: exact=41
+             Buffers: shared hit=41 read=2
+             ->  Bitmap Index Scan on orders_customer_id_idx  (cost=0.00..4.62 rows=44 width=0) (actual time=0.013..0.013 rows=44.00 loops=1)
+                   Index Cond: (customer_id = 42)
+                   Index Searches: 1
+                   Buffers: shared read=2
+           Planning:
+             Buffers: shared hit=17 read=1
+           Planning Time: 0.139 ms
+           Execution Time: 0.095 ms
+          (12 rows)
+        explain: 'Now a **Bitmap Index Scan** finds the 44 orders in the new index (2 pages), and a **Bitmap Heap Scan** fetches just the 41 pages they live on, instead of 893. The cost guess fell from 2142.71 to 148.88, and it ran in about 0.1 ms instead of 3 ms: around thirty times faster here, though your times will differ.'
+
+      - guide: Try the join again, with `EXPLAIN ANALYZE` this time.
+        task: Type `EXPLAIN ANALYZE SELECT o.order_id, l.menu_item_id FROM orders o JOIN order_lines l ON l.order_id = o.order_id WHERE o.customer_id = 42;` and press Enter.
+        hint: Press Show me to fill it in.
+        accept:
+          - EXPLAIN ANALYZE SELECT o.order_id, l.menu_item_id FROM orders o JOIN order_lines l ON l.order_id = o.order_id WHERE o.customer_id = 42;
+          - explain analyze select o.order_id, l.menu_item_id from orders o join order_lines l on l.order_id = o.order_id where o.customer_id = 42;
+        output: |2
+                                                                             QUERY PLAN
+          ------------------------------------------------------------------------------------------------------------------------------------------------
+           Hash Join  (cost=149.43..3546.03 rows=72 width=8) (actual time=0.136..11.927 rows=83.00 loops=1)
+             Hash Cond: (l.order_id = o.order_id)
+             Buffers: shared hit=1372
+             ->  Seq Scan on order_lines l  (cost=0.00..2966.69 rows=163769 width=8) (actual time=0.005..5.588 rows=163769.00 loops=1)
+                   Buffers: shared hit=1329
+             ->  Hash  (cost=148.88..148.88 rows=44 width=4) (actual time=0.098..0.099 rows=44.00 loops=1)
+                   Buckets: 1024  Batches: 1  Memory Usage: 10kB
+                   Buffers: shared hit=43
+                   ->  Bitmap Heap Scan on orders o  (cost=4.63..148.88 rows=44 width=4) (actual time=0.016..0.089 rows=44.00 loops=1)
+                         Recheck Cond: (customer_id = 42)
+                         Heap Blocks: exact=41
+                         Buffers: shared hit=43
+                         ->  Bitmap Index Scan on orders_customer_id_idx  (cost=0.00..4.62 rows=44 width=0) (actual time=0.009..0.009 rows=44.00 loops=1)
+                               Index Cond: (customer_id = 42)
+                               Index Searches: 1
+                               Buffers: shared hit=2
+           Planning:
+             Buffers: shared hit=9
+           Planning Time: 0.129 ms
+           Execution Time: 11.953 ms
+          (20 rows)
+        explain: "The orders half now uses the new index, but the order lines are still a **Seq Scan** of all 163,769 rows, and that's where nearly all of the 12 ms goes. `rows=83.00` against a guess of 72 is close enough. The other foreign key needs an index too."
+
+      - guide: Index `order_lines.order_id`, the foreign key the join uses.
+        task: Type `CREATE INDEX order_lines_order_id_idx ON order_lines (order_id);` and press Enter.
+        hint: '`CREATE INDEX order_lines_order_id_idx ON order_lines (order_id);`'
+        accept:
+          - CREATE INDEX order_lines_order_id_idx ON order_lines (order_id);
+          - create index order_lines_order_id_idx on order_lines (order_id);
+          - CREATE INDEX order_lines_order_id_idx ON order_lines USING btree (order_id);
+        output: |
+          CREATE INDEX
+        explain: A second B-tree index, this one with 163,769 entries.
+
+      - guide: Run the join once more.
+        task: Type `EXPLAIN ANALYZE SELECT o.order_id, l.menu_item_id FROM orders o JOIN order_lines l ON l.order_id = o.order_id WHERE o.customer_id = 42;` and press Enter.
+        hint: Press Show me to fill it in.
+        accept:
+          - EXPLAIN ANALYZE SELECT o.order_id, l.menu_item_id FROM orders o JOIN order_lines l ON l.order_id = o.order_id WHERE o.customer_id = 42;
+          - explain analyze select o.order_id, l.menu_item_id from orders o join order_lines l on l.order_id = o.order_id where o.customer_id = 42;
+        output: |2
+                                                                              QUERY PLAN
+          --------------------------------------------------------------------------------------------------------------------------------------------------
+           Nested Loop  (cost=5.05..513.78 rows=72 width=8) (actual time=0.015..0.315 rows=83.00 loops=1)
+             Buffers: shared hit=178 read=40
+             ->  Bitmap Heap Scan on orders o  (cost=4.63..148.88 rows=44 width=4) (actual time=0.011..0.050 rows=44.00 loops=1)
+                   Recheck Cond: (customer_id = 42)
+                   Heap Blocks: exact=41
+                   Buffers: shared hit=43
+                   ->  Bitmap Index Scan on orders_customer_id_idx  (cost=0.00..4.62 rows=44 width=0) (actual time=0.005..0.005 rows=44.00 loops=1)
+                         Index Cond: (customer_id = 42)
+                         Index Searches: 1
+                         Buffers: shared hit=2
+             ->  Index Scan using order_lines_order_id_idx on order_lines l  (cost=0.42..8.27 rows=2 width=8) (actual time=0.006..0.006 rows=1.89 loops=44)
+                   Index Cond: (order_id = o.order_id)
+                   Index Searches: 44
+                   Buffers: shared hit=135 read=40
+           Planning:
+             Buffers: shared hit=35 read=6
+           Planning Time: 0.225 ms
+           Execution Time: 0.329 ms
+          (18 rows)
+        explain: 'A different plan: a **Nested Loop**. For each of the 44 orders (`loops=44`), an Index Scan on the new index finds its lines, about 1.89 each. No whole-table reads at all. The cost guess fell from 5539.87 at the start to 513.78, and the time from about 12 ms to 0.3 ms.'
+
+      - guide: "`\\d` shows a table's indexes along with its foreign keys, so you can see at a glance whether a foreign key has one."
+        task: Type `\d order_lines` and press Enter.
+        hint: '`\d`, a space, then `order_lines`.'
+        accept:
+          - \d order_lines
+          - \d public.order_lines
+        output: |2
+                                       Table "public.order_lines"
+              Column     |     Type     | Collation | Nullable |           Default
+          ---------------+--------------+-----------+----------+------------------------------
+           order_line_id | integer      |           | not null | generated always as identity
+           order_id      | integer      |           | not null |
+           menu_item_id  | integer      |           | not null |
+           quantity      | integer      |           | not null |
+           unit_price    | numeric(5,2) |           | not null |
+           options       | jsonb        |           | not null | '{}'::jsonb
+          Indexes:
+              "order_lines_pkey" PRIMARY KEY, btree (order_line_id)
+              "order_lines_order_id_idx" btree (order_id)
+          Check constraints:
+              "order_lines_quantity_check" CHECK (quantity > 0)
+          Foreign-key constraints:
+              "order_lines_menu_item_id_fkey" FOREIGN KEY (menu_item_id) REFERENCES menu_items(menu_item_id)
+              "order_lines_order_id_fkey" FOREIGN KEY (order_id) REFERENCES orders(order_id) ON DELETE CASCADE
+        explain: '`order_id` now has a `btree` index. `menu_item_id` is a foreign key without one, which is fine while nobody searches order lines by menu item. Index the foreign keys your queries actually join and filter on.'
+
+  - id: find-slow-queries
+    title: Find the slowest query with pg_stat_statements
+    intro: You're at the cafe=# prompt, with the indexes from this Lesson's Steps. Turn on pg_stat_statements, run a few of the café's everyday queries, then ask which one is slowest and fix it.
+    prompt: 'cafe=#'
+    points: 30
+    steps:
+      - guide: "The café's server already loads **pg_stat_statements** when it starts. `CREATE EXTENSION` switches it on in this database, adding a view you can query."
+        task: Type `CREATE EXTENSION pg_stat_statements;` and press Enter.
+        hint: '`CREATE EXTENSION`, then the name.'
+        accept:
+          - CREATE EXTENSION pg_stat_statements;
+          - create extension pg_stat_statements;
+          - CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+        output: |
+          CREATE EXTENSION
+        explain: From now on, PostgreSQL keeps a running total for every different query it runs.
+
+      - guide: '`pg_stat_statements_reset()` empties the totals, so you start counting from now.'
+        task: Type `SELECT pg_stat_statements_reset();` and press Enter.
+        hint: '`SELECT`, then the function with empty brackets.'
+        accept:
+          - SELECT pg_stat_statements_reset();
+          - select pg_stat_statements_reset();
+        output: |2
+             pg_stat_statements_reset
+          -------------------------------
+           2026-12-03 19:08:17.212676+00
+          (1 row)
+        explain: It answers with the moment it reset the totals. Yours will show your own date and time.
+
+      - guide: Now play the café's app. First, how many orders were placed on 14 March? `ordered_at::date` turns each order's time into just its date.
+        task: "Type `SELECT count(*) FROM orders WHERE ordered_at::date = '2026-03-14';` and press Enter."
+        hint: The date goes in single quotes.
+        accept:
+          - "SELECT count(*) FROM orders WHERE ordered_at::date = '2026-03-14';"
+          - "select count(*) from orders where ordered_at::date = '2026-03-14';"
+        output: |2
+           count
+          -------
+             700
+          (1 row)
+        explain: 700 orders on a Saturday in March.
+
+      - guide: Next, customer 42's orders.
+        task: Type `SELECT count(*) FROM orders WHERE customer_id = 42;` and press Enter.
+        hint: '`count(*)` where `customer_id = 42`.'
+        accept:
+          - SELECT count(*) FROM orders WHERE customer_id = 42;
+          - select count(*) from orders where customer_id = 42;
+        output: |2
+           count
+          -------
+              44
+          (1 row)
+        explain: Customer 42's 44 orders, found through the index you made in the last Lab.
+
+      - guide: 'And how many order lines asked for oat milk? `@>` asks whether the JSONB `options` **contain** `{"milk": "oat"}`.'
+        task: 'Type `SELECT count(*) FROM order_lines WHERE options @> ''{"milk": "oat"}'';` and press Enter.'
+        hint: The JSON goes in single quotes, with double quotes inside it.
+        accept:
+          - 'SELECT count(*) FROM order_lines WHERE options @> ''{"milk": "oat"}'';'
+          - 'select count(*) from order_lines where options @> ''{"milk": "oat"}'';'
+        output: |2
+           count
+          -------
+            7865
+          (1 row)
+        explain: 7,865 oat milk drinks. The JSONB & Full-Text Search Lesson covers `@>` in full.
+
+      - guide: 'Now ask pg_stat_statements which queries took longest on average. `calls` is how many times each ran and `mean_exec_time` its average time in milliseconds, rounded here to 2 places. The `query` column shows each query with its values replaced by `$1`, so the same query with different values counts as one.'
+        task: Type `SELECT calls, round(mean_exec_time::numeric, 2) AS mean_ms, query FROM pg_stat_statements ORDER BY mean_exec_time DESC LIMIT 3;` and press Enter.
+        hint: Press Show me to fill it in.
+        accept:
+          - SELECT calls, round(mean_exec_time::numeric, 2) AS mean_ms, query FROM pg_stat_statements ORDER BY mean_exec_time DESC LIMIT 3;
+          - select calls, round(mean_exec_time::numeric, 2) as mean_ms, query from pg_stat_statements order by mean_exec_time desc limit 3;
+        output: |2
+           calls | mean_ms |                          query
+          -------+---------+---------------------------------------------------------
+               1 |    4.08 | SELECT count(*) FROM orders WHERE ordered_at::date = $1
+               1 |    2.98 | SELECT count(*) FROM order_lines WHERE options @> $1
+               1 |    0.12 | SELECT pg_stat_statements_reset()
+          (3 rows)
+        explain: "The orders-by-date query is slowest, at about 4 ms. Your times will differ, but it should still come top. Customer 42's query was so quick it didn't make the top 3. On a real server, sort by `total_exec_time` too: a 4 ms query run a million times a day matters more than a 1-second report run once."
+
+      - guide: Ask for its plan.
+        task: "Type `EXPLAIN SELECT count(*) FROM orders WHERE ordered_at::date = '2026-03-14';` and press Enter."
+        hint: '`EXPLAIN`, then the date query.'
+        accept:
+          - "EXPLAIN SELECT count(*) FROM orders WHERE ordered_at::date = '2026-03-14';"
+          - "explain select count(*) from orders where ordered_at::date = '2026-03-14';"
+        output: |2
+                                     QUERY PLAN
+          -----------------------------------------------------------------
+           Aggregate  (cost=2393.90..2393.91 rows=1 width=8)
+             ->  Seq Scan on orders  (cost=0.00..2392.65 rows=500 width=0)
+                   Filter: ((ordered_at)::date = '2026-03-14'::date)
+          (3 rows)
+        explain: "A Seq Scan of every order. There's no index on `ordered_at`, and even with one, the `::date` would hide it: an index on `ordered_at` is sorted by the time itself, not by what the time turns into."
+
+      - guide: Index `ordered_at`. Then ask for the same day as a **range** of times, from midnight up to (but not including) the next midnight, so the column is left untouched and the index can be used.
+        task: Type `CREATE INDEX orders_ordered_at_idx ON orders (ordered_at);` and press Enter.
+        hint: '`CREATE INDEX orders_ordered_at_idx ON orders (ordered_at);`'
+        accept:
+          - CREATE INDEX orders_ordered_at_idx ON orders (ordered_at);
+          - create index orders_ordered_at_idx on orders (ordered_at);
+        output: |
+          CREATE INDEX
+        explain: A B-tree index of every order's time, in order.
+
+      - guide: Ask the same question as a range.
+        task: "Type `EXPLAIN ANALYZE SELECT count(*) FROM orders WHERE ordered_at >= '2026-03-14' AND ordered_at < '2026-03-15';` and press Enter."
+        hint: '`>=` the day, `AND`, `<` the next day.'
+        accept:
+          - "EXPLAIN ANALYZE SELECT count(*) FROM orders WHERE ordered_at >= '2026-03-14' AND ordered_at < '2026-03-15';"
+          - "explain analyze select count(*) from orders where ordered_at >= '2026-03-14' and ordered_at < '2026-03-15';"
+        output: |2
+                                                                                     QUERY PLAN
+          ----------------------------------------------------------------------------------------------------------------------------------------------------------------
+           Aggregate  (cost=23.95..23.96 rows=1 width=8) (actual time=0.080..0.081 rows=1.00 loops=1)
+             Buffers: shared hit=1 read=4
+             ->  Index Only Scan using orders_ordered_at_idx on orders  (cost=0.29..22.21 rows=696 width=0) (actual time=0.022..0.059 rows=700.00 loops=1)
+                   Index Cond: ((ordered_at >= '2026-03-14 00:00:00+00'::timestamp with time zone) AND (ordered_at < '2026-03-15 00:00:00+00'::timestamp with time zone))
+                   Heap Fetches: 0
+                   Index Searches: 1
+                   Buffers: shared hit=1 read=4
+           Planning:
+             Buffers: shared hit=16 read=1
+           Planning Time: 0.128 ms
+           Execution Time: 0.092 ms
+          (11 rows)
+        explain: 'An **Index Only Scan**: the 700 times sit side by side in the index, so PostgreSQL counts them there without visiting the table at all (`Heap Fetches: 0`), reading 5 pages instead of 893. About 0.1 ms instead of 4 ms. pg_stat_statements found the problem, EXPLAIN showed why, and an index and a small rewrite fixed it.'

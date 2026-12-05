@@ -1,0 +1,25 @@
+from cafe.messages import OrderPlaced, OrderReady
+
+
+class Kitchen:
+    """Makes what was ordered."""
+
+    def __init__(self, bus):
+        self.bus = bus
+        self.down = False
+        self.made = []
+        self.queue = None  # in a rush, drinks go on a work queue for the baristas
+        bus.subscribe(OrderPlaced, "kitchen", self.on_order_placed)
+
+    def on_order_placed(self, event):
+        if self.down:
+            raise RuntimeError("kitchen is down")
+        if self.queue is not None:
+            for item in event.items:
+                self.queue.put((item, event.order_id))
+            return
+        self.made.append(event.order_id)
+        print(f"kitchen: making {', '.join(event.items)} for order {event.order_id}")
+        ready = OrderReady(event.order_id)
+        print(f"kitchen: published {ready}")
+        self.bus.publish(ready)

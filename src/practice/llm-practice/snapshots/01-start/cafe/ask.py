@@ -1,0 +1,35 @@
+"""python -m cafe ask "QUESTION": ask the "Ask the Café" assistant a question, the way the ordering app would.
+
+The app sends two messages: a system prompt saying who the assistant is and how to answer, then the customer's
+question. The options change what goes into the system prompt.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+
+from .common import SYSTEM_PROMPT, ask_model, content_of
+
+HELP = 'Ask the "Ask the Café" assistant a question, as the ordering app would.'
+
+
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("prompt", help="what the customer asks")
+    parser.add_argument("--system", help="use this system prompt instead of the app's usual one")
+    parser.add_argument("--raw", action="store_true", help="print the API's whole JSON reply, not just the answer")
+
+
+def system_prompt(args: argparse.Namespace) -> str:
+    return args.system or SYSTEM_PROMPT
+
+
+def run(args: argparse.Namespace) -> int:
+    messages = [{"role": "system", "content": system_prompt(args)}, {"role": "user", "content": args.prompt}]
+    reply = ask_model(messages)
+    if args.raw:
+        print(json.dumps(reply, indent=2, ensure_ascii=False))
+        return 0
+    answer = content_of(reply)
+    print(answer)
+    return 0

@@ -1,0 +1,287 @@
+---
+title: Closures & Partial Application
+description: Learn how a function made inside another function remembers the variables around it, which is called a closure, and how functools.partial makes a new function by filling in some of another function's arguments. Replace the café's two copied discount functions with one configurable discount, built once with a closure and once with partial.
+estimatedMinutes: 30
+recommendedLessons:
+  - functional-programming-concepts/comprehensions-and-generators
+  - functional-programming-concepts/composition-and-pipelines
+  - functional-programming-concepts/pure-functions
+  - design-patterns/strategy
+  - design-patterns/decorator
+  - design-patterns/patterns-the-pythonic-way
+  - functional-programming-concepts/functions-as-values
+  - functional-programming-concepts/higher-order-functions
+relatedCheatsheets:
+  - functional-python-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    hypothesis: '6.170.27'
+    Git: '2.54'
+---
+
+<Overview>
+The café has two discount functions that are almost exactly the same: one takes 25% off for staff, the other 10% off for students. The only difference is one number. If the café adds a 15% loyalty discount, someone will copy the function a third time. What you really want is **one** discount function that you can set up with a percentage, and then use anywhere a discount function is needed.
+
+Python gives you two ways to do that, and both come from functional programming. A **closure** is a function made inside another function, which remembers the variables around it even after the outer function has finished. **Partial application** makes a new function from an old one by filling in some of its arguments in advance; Python does it with `functools.partial`. Both turn "a function that needs a percentage" into "a function that already knows its percentage".
+
+These ideas are everywhere once you know them. Decorators are closures. Callbacks that need extra information are often a `partial`. Every time you've passed `key=` to `sorted` with a function that "knows" something, you've been close to this.
+
+In this Lesson you'll write functions that make functions, look inside a closure to see what it captured, learn the one trap closures set in loops, and pre-fill arguments with `partial`. In two Terminal Labs you'll replace the café's copied discounts with a closure called `percent_off` and with `partial(take_percent_off, 10)`, prove both give the same prices, and use `partial` in the report too.
+</Overview>
+
+<Step id="two-near-copies" title="Two near-copies">
+At the start of this Lesson, the café's discounts look like this:
+
+```python caption="cafe/pricing.py at lesson-7-start: two functions that differ by one number"
+def staff_discount(unit_price, quantity):
+    """25% off for the café's staff."""
+    cost = unit_price * quantity
+    return cost - cost * 25 // 100
+
+
+def student_discount(unit_price, quantity):
+    """10% off for students."""
+    cost = unit_price * quantity
+    return cost - cost * 10 // 100
+```
+
+The obvious fix is one function with the percentage as an argument:
+
+```python caption="One function for any percentage"
+def take_percent_off(percent, unit_price, quantity):
+    """The price of quantity items at unit_price, less percent per cent (rounded down to the penny)."""
+    cost = unit_price * quantity
+    return cost - cost * percent // 100
+```
+
+But there's a catch. In Lesson 4, the café put its discount functions in a dictionary, and `line_price` calls whichever one it finds with exactly **two** arguments:
+
+```python caption="line_price calls every discount function the same way"
+DISCOUNTS = {
+    "": no_discount,
+    "STAFF": staff_discount,
+    "STUDENT": student_discount,
+    "TWOFORONE": two_for_one,
+}
+
+
+def line_price(unit_price, quantity, discount):
+    price = DISCOUNTS.get(discount, no_discount)
+    return price(unit_price, quantity)
+```
+
+`take_percent_off` needs **three**. You can't put it in the dictionary as it is, because `line_price` doesn't know any percentage to pass. What you need is a way to take `take_percent_off`, fix its percentage at 25, and get back a function of two arguments. The rest of this Lesson shows two ways.
+</Step>
+
+<Step id="functions-that-make-functions" title="Functions that make functions">
+In Python, a function is a value, like a number or a string: you met this in Lesson 4. So a function can **return** a function, just as it can return a number. And you can write a `def` inside another `def`:
+
+```python caption="A function that makes and returns a new function"
+def make_greeter(greeting):
+    def greet(name):
+        return f"{greeting}, {name}!"
+
+    return greet
+
+
+hello = make_greeter("Hello")
+morning = make_greeter("Good morning")
+hello("Sam")      # 'Hello, Sam!'
+morning("Sam")    # 'Good morning, Sam!'
+```
+
+Notice the brackets. `return greet` hands back the function itself, without calling it. `hello` is now a function, and `hello("Sam")` calls it.
+
+Each call to `make_greeter` makes a **new** `greet` function. The two greeters work the same way, but they say different things. That's exactly what the café needs: one function that makes discount functions, each with its own percentage.
+
+| Name        | What it is                      | What you do with it      |
+| ----------- | ------------------------------- | ------------------------ |
+| `make_greeter` | The **outer** function: a function factory | Call it once for each greeter you want |
+| `greet`     | The **inner** function            | Returned; never called inside `make_greeter` |
+| `hello`     | One greeter, made by the factory | Call it as often as you like |
+</Step>
+
+<Step id="closures" title="Closures">
+Look again at `greet`. It uses `greeting`, but `greeting` isn't one of its arguments and it isn't made inside `greet`. It belongs to `make_greeter`. And by the time you call `hello("Sam")`, `make_greeter` has already finished. So how does `greet` still know the greeting?
+
+Because Python saves it. When an inner function uses a variable from the function around it, Python packs that variable up with the inner function. The inner function plus the variables it carries with it is called a **closure**, and the variables are said to be **captured**. It's like a backpack: wherever the function goes, it takes its captured variables with it.
+
+Here's the café's closure:
+
+```python caption="percent_off in cafe/pricing.py at lesson-7-done: a closure that remembers its percent"
+def percent_off(percent):
+    """A discount function that takes percent per cent off. It's a closure: it remembers percent."""
+
+    def discount(unit_price, quantity):
+        return take_percent_off(percent, unit_price, quantity)
+
+    return discount
+```
+
+`percent_off(25)` makes a `discount` function that has captured `percent = 25`. It takes two arguments, the same as every other discount function, so it fits straight into the dictionary:
+
+```python caption="The STAFF code now uses a closure"
+DISCOUNTS = {
+    "": no_discount,
+    "STAFF": percent_off(25),
+    ...
+}
+```
+
+You can even see the backpack. Every function has a `__code__.co_freevars` that names the variables it captured, and a `__closure__` that holds their values. You won't need these in everyday code, but they prove there's no magic.
+
+In this Terminal Lab you'll start Lesson 7, read the two near-copies, copy in `percent_off`, then make discount functions with it and look inside one.
+
+<TerminalLab id="meet-a-closure" />
+
+<PreferenceBlock for="visual" title="Picture the backpack">
+
+Picture `percent_off` as a workshop. Each time you ask for a discount, it builds a small machine and straps a backpack to it with a number inside: 25, or 10, or 50. The workshop closes, but the machines go out into the world with their backpacks on, and each one uses the number in its own backpack every time it runs.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="what-a-closure-captures" title="What a closure captures">
+A closure captures the **variable**, not the value it had at the time. Usually that makes no difference. In a loop, it does:
+
+```python caption="A trap: every lambda sees the last value of p"
+discounts = [lambda cost: cost - cost * p // 100 for p in (10, 25)]
+[d(1000) for d in discounts]
+# [750, 750], not [900, 750]
+```
+
+There's only one `p`, and the loop changes it. Both lambdas captured that same `p`, and by the time they run, the loop has finished and `p` is 25. This is called **late binding**, and it catches out experienced programmers too.
+
+The fix is to make each function in its own call to a factory, so each gets its own variable:
+
+```python caption="The fix: one call to percent_off for each percentage"
+discounts = [percent_off(p) for p in (10, 25)]
+[d(1000, 1) for d in discounts]
+# [900, 750]
+```
+
+Each call to `percent_off` has its own `percent`, so each closure's backpack holds a different number.
+
+A closure can also **change** a captured variable, if the inner function says `nonlocal`:
+
+```python caption="A closure with state: it changes what it captured, so it isn't pure"
+def make_counter():
+    count = 0
+
+    def next_number():
+        nonlocal count
+        count = count + 1
+        return count
+
+    return next_number
+```
+
+Call `next_number()` three times and you get 1, 2 and 3: the same arguments (none), three different answers. That's a hidden input and a side effect, exactly what Lesson 2 warned about, just tucked inside a closure. Functional code uses closures that **only read** what they captured, and captures values that don't change, such as a number or a tuple. `percent_off` does both, so every discount it makes is pure.
+</Step>
+
+<Step id="partial-application" title="Partial application with functools.partial">
+A closure needed a factory function with a `def` inside it. Python's standard library has a shorter way to do the same job: `functools.partial`.
+
+`partial(function, some arguments)` gives you a new function that calls `function` with those arguments already filled in, followed by whatever arguments you give it later. Filling in some of a function's arguments ahead of time is called **partial application**.
+
+```python caption="partial pre-fills the first argument of take_percent_off"
+from functools import partial
+
+ten_off = partial(take_percent_off, 10)
+ten_off(320, 2)                 # 576, the same as...
+take_percent_off(10, 320, 2)    # 576
+```
+
+`ten_off` takes two arguments, `unit_price` and `quantity`, because `percent` is already filled in. So it fits in the dictionary just like the closure does:
+
+```python caption="DISCOUNTS at lesson-7-done: a closure for STAFF, partial for STUDENT"
+DISCOUNTS = {
+    "": no_discount,
+    "STAFF": percent_off(25),
+    "STUDENT": partial(take_percent_off, 10),
+    "TWOFORONE": two_for_one,
+}
+```
+
+The café uses one of each so you can compare them; in your own code, pick one and use it for both.
+
+You can also pre-fill arguments **by name**. Then the arguments you give later fill in whatever is left:
+
+```python caption="Pre-filling by keyword: one latte, at any discount"
+one_latte = partial(take_percent_off, unit_price=320, quantity=1)
+one_latte(25)   # 240
+one_latte(10)   # 288
+```
+
+Unlike a closure, a `partial` tells you what it is. `ten_off.func` is the function it wraps, and `ten_off.args` holds the arguments it pre-filled: `(10,)`. Printing it shows both.
+
+<PreferenceBlock for="listening" title="Say it as a sentence">
+
+Read `partial(take_percent_off, 10)` out loud as "take percent off, with the percent already set to ten". Read `percent_off(25)` as "a discount that takes twenty-five per cent off". If you can say what the new function does in one sentence, you've named it well.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="partial-in-the-cafe" title="partial in the café's report">
+Partial application isn't only for discounts. Since Lesson 5, the report has priced every sale like this:
+
+```python caption="daily_report at lesson-7-start: a lambda that only passes prices through"
+    costs = tuple(map(lambda sale: sale_price(prices, sale), sales))
+```
+
+`map` needs a function of **one** argument, a sale, but `sale_price` takes two: the price list and the sale. The `lambda` exists only to pass `prices` along. That's exactly what `partial` is for:
+
+```python caption="daily_report at lesson-7-done: partial pre-fills the price list"
+    costs = tuple(map(partial(sale_price, prices), sales))
+```
+
+`partial(sale_price, prices)` is "price a sale, with this price list". It reads more directly than the lambda, and it doesn't capture a variable that could change later, which avoids the late-binding trap.
+
+The tag `lesson-7-done` also adds three tests: one checks that `percent_off` remembers its percent, one that `partial` pre-fills it, and a `hypothesis` property that a closure and a `partial` give the same price for every percentage from 0 to 100, every price and every quantity.
+
+In this Terminal Lab you'll spring the late-binding trap and fix it, use `partial` on the café's pricing, look inside a `partial`, then copy in the finished code, run the tests and commit.
+
+<TerminalLab id="pre-fill-with-partial" />
+
+<PreferenceBlock for="hands-on" title="Add a loyalty discount">
+
+On your `lesson-7` branch, add a `"LOYALTY"` code to `DISCOUNTS` that takes 15% off, first with `percent_off(15)` and then with `partial(take_percent_off, 15)`. Check with `python -c "from cafe.pricing import line_price; print(line_price(320, 2, 'LOYALTY'))"`: both should print 544. That's the whole change: no new function to copy.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="closure-partial-or-lambda" title="Closure, partial or lambda?">
+You now have three ways to make a function that "already knows" something:
+
+| Way                    | Looks like                               | Good for                                                            | Watch out for                               |
+| ---------------------- | ---------------------------------------- | ------------------------------------------------------------------- | ------------------------------------------- |
+| `partial`              | `partial(take_percent_off, 10)`          | Pre-filling arguments of a function that already exists            | Can only fill in arguments, not add new steps |
+| Closure (factory)      | `percent_off(25)`                        | When the inner function does more work, or deserves its own name and docstring | Captured variables that change later; `nonlocal` state |
+| `lambda`               | `lambda sale: sale_price(prices, sale)` | Tiny one-off functions, such as a `key=` for `sorted`              | Late binding in loops; hard to name or test |
+
+A few rules of thumb:
+
+- If all you're doing is filling in arguments, use **`partial`**. It's short, it shows what it holds when you print it, and it captures values, not variables.
+- If the new function needs its own logic, or you'll make lots of them and want a clear name like `percent_off`, write a **closure factory**.
+- Keep **lambdas** for one short expression used in one place.
+- Whichever you pick, capture values that don't change. Then the functions you make are pure, easy to test, and safe to pass anywhere.
+
+Closures and partial application are how functional code builds **configurable** behaviour without classes: instead of an object with a `percent` attribute and a `price` method, you have a function with its percentage built in. Lesson 8 uses `partial` again to snap small functions together into a pipeline.
+
+<PreferenceBlock for="reading-writing" title="Find a near-copy">
+
+Look for two functions in your own code that differ only by a number, a string or a setting. Write down how you'd replace them with one function plus either a closure factory or `partial`. Which reads better at the place where it's used?
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A function can make and return another function; each call to the outer function makes a new inner function.
+- A closure is an inner function that remembers variables from the function around it, even after that function has finished; the variables are captured.
+- Closures capture variables, not values, so lambdas made in a loop all see the loop variable's last value; make each one in its own call to a factory, or use `partial`.
+- `functools.partial(function, arguments)` makes a new function with some arguments already filled in, by position or by name.
+- Closures that only read values that never change, and partials, make pure, configurable functions without copying code.
+</KeyPoints>

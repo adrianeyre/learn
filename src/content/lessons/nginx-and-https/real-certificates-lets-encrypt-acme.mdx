@@ -1,0 +1,211 @@
+---
+title: "Real Certificates: Let's Encrypt & ACME"
+description: See how a public certificate authority such as Let's Encrypt checks you control a domain with the ACME HTTP-01 and DNS-01 challenges, read certbot's output and the Nginx lines it changes, find out why certificates are short-lived and renewal must be automatic, and turn on HSTS without locking visitors out.
+estimatedMinutes: 30
+recommendedLessons:
+  - nginx-and-https/https-with-your-own-certificate
+  - networking-for-developers/tls-https
+  - networking-for-developers/dns
+  - http-and-curl/headers-content-types
+relatedCheatsheets:
+  - tls-openssl-commands
+lastVerified:
+  date: 2026-12-05
+  tools:
+    nginx: '1.30.8'
+    curl: '8.23.0'
+    OpenSSL: '3.5.9'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+In the last Lesson you made your own certificate authority, and only `curl --cacert` trusted it. A real website needs a certificate that every browser already trusts, signed by a **public certificate authority**. The best known is **Let's Encrypt**, which gives certificates away free to anyone who can prove they control a domain, and signs most of the web's certificates.
+
+How does a CA know the café really owns `learn-cafe.example`, without a person checking? It sets a small test that only the domain's owner could pass: put a file on the website, or a record in the domain's DNS. The rules for that conversation are called **ACME**, and a program on your server, usually **certbot**, has it for you: it proves the domain, gets the certificate, puts it where Nginx can find it, and renews it before it runs out.
+
+This matters because certificates now last weeks, not years, and they're getting shorter. A certificate that someone renews by hand will one day be forgotten, and the site goes down with a scary browser warning. So you'll see why renewal must be automatic, and how to check it. You'll also meet **HSTS**, a header that tells browsers to use only HTTPS, and why turning it on too early can lock your own visitors out.
+
+ACME needs a real domain on the internet, so you can't get a public certificate on your own computer. Instead, certbot's commands are shown with the output they really print, in a Terminal Lab on a pretend server. Everything else you'll run for real: serving an ACME token over plain HTTP exactly as a CA would fetch it, checking your certificate's lifetime with `openssl`, and seeing the HSTS header. Start where the last Lesson finished, or run `scripts/nginx-lesson.sh 6` in the `sample-app` folder.
+</Overview>
+
+<Step id="prove-you-own-the-domain" title="How a public CA checks it's your domain">
+A public CA signs a certificate saying "this key belongs to `learn-cafe.example`". Every browser trusts that CA, so it must only ever say so to the real owner. Before it signs, the CA asks your server to prove it **controls** the domain right now. This is called **domain validation**.
+
+**ACME** (Automatic Certificate Management Environment, RFC 8555) is the set of rules for doing that with no humans involved. Let's Encrypt invented it, and many other CAs use it now. An **ACME client**, such as certbot, runs on your server and has this conversation with the CA:
+
+1. **Account.** The client makes an **account key** and registers it with the CA. Every later message is signed with it.
+2. **Order.** "I'd like a certificate for `learn-cafe.example` and `www.learn-cafe.example`."
+3. **Challenge.** For each name, the CA replies with a **token**, a random string, and a choice of tests. The two you'll meet are **HTTP-01** (put a file on the website) and **DNS-01** (put a record in DNS).
+4. **Prove it.** The client sets up the answer: the token joined to a fingerprint of the account key, called the **key authorisation**. Then it tells the CA it's ready.
+5. **Check.** The CA looks for the answer from the internet, ideally from several places in the world at once, so an attacker can't fool it from just one network.
+6. **Finalise.** The client sends a **certificate signing request**, just like `server.csr` in the last Lesson. The CA signs it, and the client downloads the certificate and the CA's **intermediate** certificate that links it to a trusted root.
+
+Only the CSR goes to the CA. The private key is made on your server and never leaves it, as before.
+
+At the café, it's like a supplier checking you really run the shop before sending stock on account: they post a code to the shop's address and ask you to read it back. Only someone with the keys to the shop could.
+</Step>
+
+<Step id="http-01" title="The HTTP-01 challenge">
+With **HTTP-01**, the client writes the key authorisation into a file named after the token, and the CA fetches it with a plain HTTP request:
+
+```text caption="Where the CA looks for the answer in an HTTP-01 challenge"
+http://learn-cafe.example/.well-known/acme-challenge/<token>
+```
+
+The rules are strict: it's always plain `http://`, always port **80**, and always that path. If the CA gets back exactly the key authorisation, the domain is proved. Only whoever controls the web server for that name could have put the file there.
+
+That's a problem for the café's config: plain HTTP now redirects everything to HTTPS. Let's Encrypt does follow a redirect, but serving the token straight over plain HTTP is simpler, and still works when HTTPS is broken or not set up yet, which is exactly when you need a new certificate. So this Lesson's end config adds one `location` to the plain HTTP server, and moves the redirect into `location /`:
+
+```nginx caption="The plain HTTP server in nginx/lessons/06-real-certificates-lets-encrypt-acme/end/default.conf"
+server {
+    listen 8080;
+    server_name localhost;
+
+    # ACME HTTP-01: a certificate authority fetches http://<your domain>/.well-known/acme-challenge/<token> to check
+    # you control the domain. Serve those files from the folder an ACME client (such as certbot --webroot) writes to.
+    location /.well-known/acme-challenge/ {
+        root /var/www/acme;
+        default_type text/plain;
+    }
+
+    location / {
+        return 301 https://$host:8443$request_uri;
+    }
+}
+```
+
+`/.well-known/acme-challenge/` is a longer prefix than `/`, so it wins for token requests, and everything else still redirects. `root /var/www/acme;` serves the file from `/var/www/acme/.well-known/acme-challenge/<token>`. The Sample App mounts `nginx/acme/` there, so a file you put in `nginx/acme/.well-known/acme-challenge/` is served. On a real server, certbot writes the token there itself.
+
+In this Terminal Lab you'll put the end config in place, play the ACME client by writing a token file, fetch it over plain HTTP on port 8080 (standing in for port 80) exactly as the CA would, then delete it.
+
+<TerminalLab id="serve-an-acme-token" />
+</Step>
+
+<Step id="dns-01" title="The DNS-01 challenge">
+With **DNS-01**, the client proves control of the domain's **DNS** instead (how names turn into addresses; see [DNS](/courses/networking-for-developers/dns/)). It puts a **TXT record**, a record that holds text, at a special name, `_acme-challenge.` in front of the domain. Its value is a hash of the key authorisation:
+
+```text caption="What a DNS-01 TXT record looks like in the domain's DNS"
+_acme-challenge.learn-cafe.example.  300  IN  TXT  "<a hash of the token and the account key's fingerprint>"
+```
+
+The CA looks the record up. Only someone who can change the domain's DNS could have put it there.
+
+| | HTTP-01 | DNS-01 |
+| --- | --- | --- |
+| What the client sets up | A file at `/.well-known/acme-challenge/<token>` | A TXT record at `_acme-challenge.<domain>` |
+| Needs | Port 80 open to the internet, on this server | A way to change DNS, usually an API key for the DNS provider |
+| **Wildcard** certificates (`*.learn-cafe.example`) | No | Yes: the only challenge that can get them |
+| Servers inside a private network | No: the CA must reach them | Yes: the server itself is never contacted |
+| Easiest when | One web server for the domain | Many servers, wildcards, or no public web server |
+
+HTTP-01 is the usual choice for a single Nginx server, and it's what certbot's `--webroot` and `--nginx` options use. DNS-01 needs credentials that can change your DNS, so keep them as safe as a private key: whoever has them could get certificates for your domain.
+</Step>
+
+<Step id="certbot" title="certbot gets and installs the certificate">
+**certbot** is the most used ACME client, written by the Electronic Frontier Foundation (EFF). There are two common ways to use it with Nginx.
+
+**`certbot certonly --webroot`** only gets the certificate. `-w /var/www/acme` is the folder Nginx serves `/.well-known/acme-challenge/` from (the café's `root`), and each `-d` is a name to put on the certificate. certbot writes the token there, the CA fetches it through Nginx, and the certificate is saved under `/etc/letsencrypt/live/<name>/`. You then point Nginx at it yourself:
+
+```nginx caption="Nginx using the certificate certbot saved (on a real server, for learn-cafe.example)"
+    listen 443 ssl;
+    ssl_certificate /etc/letsencrypt/live/learn-cafe.example/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/learn-cafe.example/privkey.pem;
+```
+
+`fullchain.pem` is the certificate **and** the intermediate, so browsers can follow the chain to the root. Use it, not `cert.pem`, which is the certificate alone: some clients can't find the intermediate by themselves and refuse the connection. `privkey.pem` is the private key. The names under `live/` are links that certbot moves to each new certificate, so the config never has to change when it renews.
+
+**`certbot --nginx`** does it all: it reads your Nginx config, answers the challenge through Nginx, and then **edits your config**. It marks every line it adds with `# managed by Certbot`:
+
+```nginx caption="The lines certbot --nginx adds to the HTTPS server block (certbot's real format)"
+    listen 443 ssl; # managed by Certbot
+    ssl_certificate /etc/letsencrypt/live/learn-cafe.example/fullchain.pem; # managed by Certbot
+    ssl_certificate_key /etc/letsencrypt/live/learn-cafe.example/privkey.pem; # managed by Certbot
+    include /etc/letsencrypt/options-ssl-nginx.conf; # managed by Certbot
+    ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem; # managed by Certbot
+```
+
+It also adds the redirect to HTTPS, in a new plain HTTP server block. `options-ssl-nginx.conf` holds certbot's choice of TLS settings, such as `ssl_protocols` and the session cache, so don't set those again in the same block, or `nginx -t` reports a duplicate. Read what it changed with `git diff` if your config is in git (it should be), and always run `nginx -t` after.
+
+| | `certonly --webroot` | `--nginx` |
+| --- | --- | --- |
+| Gets the certificate | Yes | Yes |
+| Edits your Nginx config | No: you add `ssl_certificate` and `ssl_certificate_key` | Yes: the lines marked `# managed by Certbot` |
+| Reloads Nginx after renewing | Only with a `--deploy-hook` | Yes |
+| Good when | Your config is written by hand or kept in git, as the café's is | You want the quickest set-up on one server |
+
+In this Terminal Lab you'll run certbot on a pretend café server with a real domain. certbot can't run on your computer, because the CA must reach a public domain, so every output is what certbot really prints, in its exact format.
+
+<TerminalLab id="certbot-on-a-server" />
+
+<PreferenceBlock for="reading-writing" title="Spot the managed lines">
+
+Copy the end config's HTTPS `server` block into your notes. Mark the two lines `certbot --nginx` would change (`ssl_certificate` and `ssl_certificate_key`) and the two it would add (`include` and `ssl_dhparam`). Then mark the lines you'd remove so `nginx -t` doesn't complain about duplicates once certbot's `options-ssl-nginx.conf` is included.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="short-lived-certificates" title="Short lives, automatic renewal">
+Every certificate has a "not after" date. After it, every browser refuses the site. Let's Encrypt's certificates last **90 days**, and the rules all public CAs follow, set by the **CA/Browser Forum**, keep cutting the longest a certificate may last: 200 days from March 2026, 100 days from March 2027, and 47 days from March 2029. Let's Encrypt plans to go further, to 45 days by 2028.
+
+Why make them so short?
+
+- **A stolen key does less harm.** If someone copies your private key, they can pretend to be you until the certificate runs out. Short lives limit that.
+- **Cancelling doesn't work well.** A CA can **revoke** (cancel) a certificate, but many clients never check. Running out is the one thing every client checks.
+- **Details stay correct.** A certificate's names and the CA's rules are checked again at every renewal.
+- **It forces automation.** Nobody can renew every 45 days by hand reliably, so everyone automates, and automated renewal doesn't forget.
+
+So renewal must be **automatic**. When you install certbot as a package, it adds a **scheduled task** (a systemd timer or a cron job) that runs `certbot renew` twice a day. `certbot renew` renews only certificates that are close to running out (30 days before, for a 90-day certificate), then reloads Nginx if you set a `--deploy-hook` (or, with `--nginx`, by itself), so Nginx starts sending the new one. You saw `certbot renew --dry-run` in the Lab: run it after any change, to prove renewal will work before you need it.
+
+Automatic doesn't mean unwatched. Renewal can fail quietly: a firewall closes port 80, DNS moves, a config change breaks the token's `location`. So also check from the outside how long the certificate your server actually sends has left. `openssl x509 -noout -dates` prints the dates, and **`-checkend <seconds>`** answers "will it have run out by then?", with an exit code a monitoring script can use.
+
+In this Terminal Lab you'll check the lifetime of the café's own certificate, which you made to last 90 days, like a Let's Encrypt one.
+
+<TerminalLab id="check-the-lifetime" />
+</Step>
+
+<Step id="hsts" title="HSTS: HTTPS only, from the first request">
+The redirect to HTTPS has a gap. When someone types `learn-cafe.example`, the browser's first request goes out as plain HTTP, and only the redirect sends it to HTTPS. Someone on the café's Wi-Fi could catch that first request and answer it themselves, keeping the visitor on plain HTTP. This is called **SSL stripping**.
+
+**HSTS** (HTTP Strict Transport Security) closes the gap. The site sends one header over HTTPS:
+
+```text caption="The HSTS header the café's HTTPS server sends"
+Strict-Transport-Security: max-age=300
+```
+
+It means "for the next `max-age` seconds, only ever reach me over HTTPS". The browser remembers, and from then on turns every `http://` link and typed address for that site into `https://` before anything is sent. If the certificate is ever wrong, it shows an error with no "continue anyway" button.
+
+This Lesson's end config adds it to the HTTPS server:
+
+```nginx caption="HSTS in the HTTPS server block of the end config"
+    # HSTS: "only ever reach me over HTTPS, for the next max-age seconds". Start small and raise it (to a year,
+    # 31536000) only once HTTPS works everywhere. Browsers ignore it while they don't trust the certificate.
+    add_header Strict-Transport-Security "max-age=300" always;
+```
+
+`always` sends it on every answer, including errors such as `404`. It's only in the HTTPS server: browsers ignore HSTS that arrives over plain HTTP, because an attacker could have added it.
+
+HSTS is a promise the browser holds you to, so **turning it on too early is risky**:
+
+- If HTTPS breaks (a certificate runs out, a renewal fails), visitors who've seen the header **can't** get round the error to reach the site, for up to `max-age`. You can't take the promise back early.
+- **`includeSubDomains`** extends it to every subdomain, such as `till.learn-cafe.example`. Any one of them that doesn't have HTTPS yet stops working.
+- **`preload`**, plus a request to the browsers' preload list, builds the rule into the browsers themselves. Getting off that list takes months.
+
+So start with a small `max-age`, as the café does (300 seconds, five minutes). Once HTTPS has worked everywhere for a while, raise it step by step to a year (`max-age=31536000`), then think about `includeSubDomains`, and only then `preload`.
+
+On your computer, browsers ignore the café's HSTS header completely: they only accept it over a connection with a certificate they trust, and they don't trust your local CA. That's by design, so a site with a broken certificate can't lock visitors in. `curl` doesn't use HSTS unless you ask, but it shows you the header.
+
+In this Terminal Lab you'll see the header on an HTTPS answer, and see that the plain HTTP redirect doesn't send it.
+
+<TerminalLab id="see-hsts" />
+
+When you've finished, leave Nginx running for the next Lesson, Load Balancing & Health Checks, or stop everything with `docker compose -f compose.nginx.yaml down`.
+</Step>
+
+<KeyPoints>
+- ACME proves you control a domain before a public CA such as Let's Encrypt signs a certificate: HTTP-01 puts a token file at `http://<domain>/.well-known/acme-challenge/<token>` on port 80, and DNS-01 puts a TXT record at `_acme-challenge.<domain>`, the only way to get wildcards.
+- The café serves `/.well-known/acme-challenge/` over plain HTTP from `root /var/www/acme;`, and redirects everything else to HTTPS.
+- `certbot certonly --webroot -w /var/www/acme -d …` gets a certificate into `/etc/letsencrypt/live/<name>/` (use `fullchain.pem` and `privkey.pem`); `certbot --nginx` also edits the config, marking its lines `# managed by Certbot`.
+- Certificates are short-lived (90 days now, 47 days by 2029) so a stolen key does less harm, so renewal must be automatic: check it with `certbot renew --dry-run`, and check what's served with `openssl x509 -noout -dates` and `-checkend`.
+- HSTS (`Strict-Transport-Security: max-age=…`) makes browsers use only HTTPS; start with a small `max-age`, because while it lasts visitors can't get past a broken certificate, and add `includeSubDomains` or `preload` only once HTTPS works everywhere.
+</KeyPoints>

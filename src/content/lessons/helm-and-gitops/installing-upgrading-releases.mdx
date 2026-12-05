@@ -1,0 +1,242 @@
+---
+title: Installing & Upgrading Releases
+description: Install a public chart as a release, check on it, upgrade it to a new chart version and new values, read its history, and roll it back after a failed upgrade. Learn the values trap in helm upgrade, why you always name a revision when you roll back, and two flags that make upgrades safer.
+estimatedMinutes: 30
+recommendedLessons:
+  - helm-and-gitops/charts-releases-repositories
+  - kubernetes-fundamentals/deployments-and-replicasets
+  - kubernetes-fundamentals/scaling-and-self-healing
+  - helm-and-gitops/dependencies-hooks
+  - helm-and-gitops/rollbacks-drift
+relatedCheatsheets:
+  - helm-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Helm: '4.3.2'
+    podinfo chart: '6.16.0, 6.17.0'
+    kind: '0.33.0'
+    Kubernetes: '1.37.0'
+    kubectl: '1.36.1'
+---
+
+<Overview>
+In the last Lesson you learned Helm's four words: chart, repository, release and revision. This Lesson puts them to work. You'll run the five commands that look after a release for its whole life: `helm install` to make it, `helm list` to see it, `helm upgrade` to change it, `helm history` to read what happened to it, and `helm rollback` to put it back when a change goes wrong.
+
+These are the commands you'll use most, every week, on every team that runs Helm. They matter because most problems in production come from **changes**: a new version, a new setting, a typo. Helm keeps a numbered record of every change, so you can always answer "what's running, what changed, and when?", and go back to a version that worked in one command.
+
+You'll practise with podinfo again, playing the café's **menu board**. You'll install it with a message of the day, upgrade it to a new chart version, then change its settings, and meet the one trap that catches almost everybody: an upgrade that quietly forgets your earlier settings. Finally you'll break it on purpose with an image that doesn't exist, watch the upgrade fail, read the history, and roll back.
+
+In three Terminal Labs you'll install and check the menu board, upgrade it three times, then recover from a failed upgrade. The café's own chart comes in the next Lesson, when you write it yourself.
+</Overview>
+
+<Step id="install-a-release" title="Installing a release">
+`helm install` turns a chart into a release. You've seen its shape already: a **release name**, then a **chart**:
+
+```bash caption="Install podinfo as the café's menu board, with a message of the day"
+helm install menu-board podinfo/podinfo --version 6.16.0 \
+  -n podinfo --create-namespace \
+  --set ui.message='Soup of the day: tomato' \
+  --wait
+```
+
+Each part has one job:
+
+| Part                         | What it does                                                        |
+| ---------------------------- | ------------------------------------------------------------------- |
+| `menu-board`                 | The release's name. You'll use it in every later command            |
+| `podinfo/podinfo`            | The chart: repository name, a slash, chart name                     |
+| `--version 6.16.0`           | Which **chart** version. Leave it out and you get the newest        |
+| `-n podinfo`                 | The namespace the release lives in                                  |
+| `--create-namespace`         | Make the namespace if it isn't there yet                            |
+| `--set ui.message=...`       | Change one value. The dot means "`message`, inside `ui`"            |
+| `--wait`                     | Don't finish until the Pods are ready, so a broken install fails here |
+
+`--set` changes one value from the chart's `values.yaml`. podinfo's says:
+
+```yaml caption="Part of podinfo's values.yaml (helm show values podinfo/podinfo)"
+ui:
+  color: '#34577c'
+  message: ''
+```
+
+To change several values, you can repeat `--set`, or put them in a file and pass it with `-f` (short for `--values`). Files are easier to read, review and keep in Git, which is what the café does from Lesson 5 on.
+
+Without `--wait`, Helm sends the YAML to the cluster and finishes straight away, even if the Pods never start. With it, Helm watches the objects until they're ready, for up to 5 minutes (change that with `--timeout`), and reports a failure if they don't get there.
+</Step>
+
+<Step id="check-a-release" title="Checking on a release">
+Three commands tell you about a release without changing anything:
+
+| Command                          | Answers                                                         |
+| -------------------------------- | --------------------------------------------------------------- |
+| `helm list -n podinfo`           | Which releases are in this namespace, at which revision and chart version? `-A` lists every namespace |
+| `helm status menu-board -n podinfo` | Is it deployed? What objects does it own? What do its NOTES say? |
+| `helm get values menu-board -n podinfo` | Which values did **you** set?                            |
+
+`helm get values` shows only the **user-supplied** values: the ones you gave with `--set` or `-f`. Everything else comes from the chart's defaults. Add `--all` to see every value the release used, defaults included.
+
+The `STATUS` column matters. A healthy release is `deployed`. You'll also meet `failed` (the last change didn't work), `pending-install` or `pending-upgrade` (a change is still running, or was cut off half-way), and `superseded` in the history (an older revision).
+
+In this Terminal Lab you'll install the menu board and look at it from all three angles.
+
+<TerminalLab id="install-the-menu-board" />
+</Step>
+
+<Step id="upgrade-the-chart" title="Upgrading to a new chart version">
+`helm upgrade` changes a release that already exists. It takes the same shape as `install`: the release name, then the chart.
+
+```bash caption="Move the menu board to chart version 6.17.0"
+helm upgrade menu-board podinfo/podinfo --version 6.17.0 -n podinfo --wait
+```
+
+Helm works out what the new chart version would make, compares it with what's in the cluster, and changes only what's different. Here, that's the Deployment's image, so Kubernetes rolls out new Pods one at a time, just as if you'd edited the Deployment yourself. The release keeps its name and gets a new revision: 2.
+
+An upgrade needs **all** the same arguments as an install: the chart, its version, and the namespace. If you forget `--version`, Helm upgrades to the newest chart version, which may not be what you meant. Write the version every time.
+
+Helm 4 sends the changes to the cluster with **server-side apply**: the cluster itself merges them and records which tool owns which field. You don't have to do anything differently, but you'll see it mentioned in error messages when a field has been changed by someone else, such as with `kubectl edit`.
+</Step>
+
+<Step id="upgrade-values" title="Changing values: the trap in helm upgrade">
+An upgrade can change values as well as the chart version. This is where almost everybody gets caught once. Helm follows two rules:
+
+1. If you give **no** values (no `--set` and no `-f`), Helm reuses the values from the last revision.
+2. If you give **any** values, Helm starts again from the chart's defaults and adds **only** the ones you gave now. Values from earlier upgrades are dropped.
+
+So after the install with `ui.message`, this upgrade **loses the message**:
+
+```bash caption="This keeps replicaCount=2, but forgets ui.message"
+helm upgrade menu-board podinfo/podinfo --version 6.17.0 -n podinfo --set replicaCount=2
+```
+
+There are three ways to stay safe:
+
+| Way                         | How                                                                                      |
+| --------------------------- | ---------------------------------------------------------------------------------------- |
+| **Always pass every value** | Keep all your values in a file and pass `-f menu-board.yaml` on every install and upgrade |
+| `--reuse-values`            | Start from the last revision's values, then add the new ones                             |
+| `--reset-then-reuse-values` | Like `--reuse-values`, but take new defaults from the new chart version too              |
+
+The first is the best habit, and it's what the café does: every environment's values live in a file in Git, and every upgrade passes it. `--reuse-values` is handy for a quick change by hand, but it hides which values a release really has. Whichever you choose, run `helm get values` after an upgrade to check.
+
+In this Terminal Lab you'll upgrade the menu board three times, fall into the trap, and climb back out.
+
+<TerminalLab id="upgrade-the-menu-board" />
+</Step>
+
+<Step id="read-history" title="Reading a release's history">
+`helm history` lists every revision of a release, oldest first:
+
+```text caption="helm history menu-board -n podinfo, after the Lab's upgrades"
+REVISION  UPDATED                   STATUS      CHART           APP VERSION  DESCRIPTION
+1         Thu Dec  3 21:25:15 2026  superseded  podinfo-6.16.0  6.16.0       Install complete
+2         Thu Dec  3 21:25:27 2026  superseded  podinfo-6.17.0  6.17.0       Upgrade complete
+3         Thu Dec  3 21:25:39 2026  superseded  podinfo-6.17.0  6.17.0       Upgrade complete
+4         Thu Dec  3 21:25:51 2026  deployed    podinfo-6.17.0  6.17.0       Upgrade complete
+```
+
+Read it one column at a time:
+
+- **REVISION**: the number you use with `helm rollback` and `--revision`.
+- **STATUS**: only one revision is `deployed`. Older ones are `superseded`. A change that didn't work is `failed`.
+- **CHART** and **APP VERSION**: which chart version that revision used. Revisions 2 to 4 used the same chart, so something else changed in 3 and 4: the values.
+- **DESCRIPTION**: what kind of change it was, such as `Install complete`, `Upgrade complete` or `Rollback to 4`, or the error if it failed.
+
+To find out exactly what changed in a revision, ask for it by number:
+
+```bash caption="The values and the YAML of one revision"
+helm get values menu-board -n podinfo --revision 2
+helm get manifest menu-board -n podinfo --revision 2
+```
+
+Helm keeps the last **10** revisions of each release by default and deletes older ones; change it with `--history-max` on `helm upgrade`. That's 10 chances to go back, which is plenty for most teams.
+</Step>
+
+<Step id="roll-back" title="Rolling back after a failed upgrade">
+Sooner or later an upgrade goes wrong. Here, somebody sets an image tag that was never published:
+
+```bash caption="An upgrade that can't work: podinfo 6.99.0 doesn't exist"
+helm upgrade menu-board podinfo/podinfo --version 6.17.0 -n podinfo \
+  --reuse-values --set image.tag=6.99.0 --wait --timeout 60s
+```
+
+Kubernetes can't pull the image, so the new Pods never become ready. The Deployment's rolling update keeps the old Pods running meanwhile, so the menu board stays up, but it's stuck half-way. After 60 seconds, `--wait` gives up, Helm marks revision 5 as `failed`, and the command fails.
+
+`helm rollback` puts a release back to an earlier revision:
+
+```bash caption="Go back to revision 4, the last one that worked"
+helm rollback menu-board 4 -n podinfo --wait
+```
+
+A rollback doesn't delete anything. It takes revision 4's chart and values, applies them, and records the result as a **new** revision, 6, with the description `Rollback to 4`. The failed revision 5 stays in the history, so you can see what went wrong afterwards.
+
+**Always name the revision.** If you leave the number out, `helm rollback menu-board` goes back to the revision just before the newest one. Straight after a failed upgrade that's the one you want, but after any other change it may not be. Worse, if you've already rolled back once, "the one before" can be the failed revision itself. Read `helm history` first, pick the last revision that says `deployed` or `superseded` and worked, and type its number.
+
+In this Terminal Lab you'll break the menu board on purpose, read what happened, and roll it back.
+
+<TerminalLab id="roll-back-a-bad-upgrade" />
+</Step>
+
+<Step id="safer-upgrades" title="Two flags for safer upgrades">
+Two flags save typing and mistakes once you know install, upgrade and rollback.
+
+**`--rollback-on-failure`** makes a failed upgrade roll itself back. It turns on `--wait`, and if the release isn't ready in time, Helm rolls back to the last revision that worked before it returns:
+
+```text caption="helm upgrade ... --set image.tag=6.99.0 --rollback-on-failure --timeout 60s"
+Error: UPGRADE FAILED: release menu-board failed, and has been rolled back due to rollback-on-failure being set: resource Deployment/podinfo/menu-board-podinfo not ready. status: InProgress, message: Pending termination: 1
+context deadline exceeded
+```
+
+The history then shows the failed upgrade, followed by a `Rollback to` revision, without you typing anything. In Helm 3 this flag was called `--atomic`.
+
+**`helm upgrade --install`** upgrades a release if it exists and installs it if it doesn't. That's why scripts and pipelines use it: the same command works the first time and every time after.
+
+```bash caption="One command for the first install and every upgrade"
+helm upgrade --install till-screen podinfo/podinfo --version 6.17.0 -n podinfo --wait
+```
+
+The first run prints `Release "till-screen" does not exist. Installing it now.`; the second prints `Release "till-screen" has been upgraded.` and makes revision 2.
+
+When you're done with a release, `helm uninstall` removes it, every object it made, and its history.
+
+<PreferenceBlock for="hands-on" title="Try it in your own cluster">
+
+After the last Lab, install the menu board again and try `helm upgrade menu-board podinfo/podinfo --version 6.17.0 -n podinfo --reuse-values --set image.tag=6.99.0 --rollback-on-failure --timeout 60s`. Then read `helm history menu-board -n podinfo` and find the failed revision and the automatic rollback.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="how-it-fits" title="How the commands fit together">
+Here's the whole life of a release, with the command for each part:
+
+1. **Install** it: `helm install NAME CHART --version V -n NS`, with values from `--set` or `-f`. Revision 1.
+2. **Check** it: `helm list`, `helm status`, `helm get values`.
+3. **Upgrade** it, to a new chart version or new values: `helm upgrade`. Each upgrade adds a revision. Pass every value each time, or use `--reuse-values`.
+4. **Read** its history: `helm history`. Find the last revision that worked.
+5. **Roll back** when something breaks: `helm rollback NAME REVISION`. That adds a revision too.
+6. **Uninstall** it when it's no longer needed: `helm uninstall`.
+
+| Command          | Changes the cluster? | Adds a revision? |
+| ---------------- | -------------------- | ---------------- |
+| `helm install`   | Yes                  | Yes, revision 1  |
+| `helm upgrade`   | Yes                  | Yes              |
+| `helm rollback`  | Yes                  | Yes              |
+| `helm list`, `helm status`, `helm get`, `helm history` | No | No  |
+| `helm uninstall` | Yes, removes it      | Deletes them all |
+
+Later in this Course, Argo CD does steps 1, 3 and 5 for you whenever Git changes, and Git keeps the history instead of Helm. The ideas stay exactly the same: a numbered record of every change, and a way back to the last one that worked.
+
+<PreferenceBlock for="listening" title="Say the life of a release aloud">
+
+"**Install** makes revision 1. Every **upgrade** and every **rollback** adds one more. **History** lists them, and a rollback names the number to go back to." If you can say that without looking, you can look after any Helm release.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- `helm install NAME CHART --version V -n NS` makes a release; `--set` and `-f` change values, and `--wait` waits until it's ready.
+- `helm list`, `helm status` and `helm get values` show what's installed, its status, and the values you set, without changing anything.
+- `helm upgrade` adds a revision. Giving any values starts again from the chart's defaults, so pass every value each time or use `--reuse-values`.
+- `helm history` lists every revision with its status, chart version and description; only the newest is deployed.
+- `helm rollback NAME REVISION` applies an earlier revision as a new one. Always name the revision, and keep the failed one for later.
+</KeyPoints>

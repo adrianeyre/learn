@@ -1,0 +1,179 @@
+---
+title: Traces & Spans
+description: Follow one order through the Orders service as a trace, made of nested spans with attributes and a status, then add the spans yourself and read them back as a waterfall to find the slow step.
+estimatedMinutes: 25
+recommendedLessons:
+  - observability/what-to-measure
+  - observability/log-context-and-correlation-ids
+  - http-and-curl/methods-status-codes
+  - event-driven-architecture/observing-and-debugging-event-driven-systems
+relatedCheatsheets:
+  - logs-metrics-and-traces-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    OpenTelemetry SDK: '1.45.3'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+The metrics from the last two Lessons tell you **that** something is slow: oat-milk orders take about 450 ms, four times as long as the rest. They can't tell you **where** the time goes inside one order. Is it taking the payment? Talking to the Kitchen? Something in between? A **trace** answers that. It's the story of one request, broken into timed steps called **spans**, so you can see every step and how long it took.
+
+Traces matter because modern software is made of steps that call other steps, often in other programs. When a request is slow, guessing which step is to blame wastes hours. A trace draws it as a **waterfall**: one bar for each step, on one timeline, with the steps inside each step indented beneath it. The slow step is the longest bar, and you can see it at a glance.
+
+In this Lesson you'll learn what a trace and a span are, how spans nest as **parents** and **children**, what a span's **kind** says, and how **attributes** and a **status** record what happened. Then you'll give the café's Orders service three spans: `POST /orders` for the whole request, with `take payment` and `call kitchen` inside it.
+
+In the Terminal Labs you'll start Lesson 6, bring in the tests for the new spans, watch them fail and then pass, then run the café, read one span's raw JSON, list the traces with `python -m cafe trace`, find the slowest with `--slowest`, and draw one as a waterfall, with `--attributes` to see why it was slow.
+</Overview>
+
+<Step id="where-does-the-time-go" title="Metrics say what, not where">
+Here's what the café knows at `lesson-6-start`. The load script says order 1, a flat white with oat milk, took about 450 ms. The Kitchen's metrics say oat-milk drinks take nearly 400 ms to make. The Orders log has an `order placed` line with `"duration_ms"`. Every one of these says the order was slow. None of them says what happened during those 450 ms, step by step.
+
+You could add a log line at the start and end of every step and match them up by correlation id, as in Lesson 3. That works for one step, but it soon becomes a pile of lines to stitch together by hand, with no picture of which step was inside which.
+
+Tracing does that stitching for you. Each step records when it started, when it ended and which step it was part of. A tool can then draw the whole order as one picture, without you matching anything up.
+</Step>
+
+<Step id="traces-and-spans" title="A trace is made of spans">
+A **span** is one timed step of work. Every span has:
+
+- a **name**, such as `take payment`;
+- a **start time** and an **end time**, so you know how long it took;
+- a **span id**, a random number that's different for every span;
+- a **trace id**, shared by every span in the same request;
+- a **parent id**: the span id of the span it's part of, or nothing if it's the first.
+
+A **trace** is all the spans that share one trace id: everything that happened for one request. The first span, the one with no parent, is the **root span**. In the café, the root span is `POST /orders`, the whole request, from the moment Orders receives it to the moment it answers.
+
+A trace id is like the correlation id from Lesson 3, but it does more. A correlation id only says "these log lines belong together". A trace id plus the parent ids say **how** they fit together: which step was inside which, and when each one started and stopped.
+
+<PreferenceBlock for="visual" title="Draw one order as a waterfall">
+
+Draw a timeline from 0 to 450 ms across the page. Under it, draw a long bar from 0 to 450 and label it `POST /orders`. Under that, indented, draw a short bar from 0 to 10 for `take payment`, then a long bar from 10 to 450 for `call kitchen`. That's a waterfall: the indent shows the parent, and the long bar shows the slow step.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="parents-children-and-kinds" title="Parents, children and span kinds">
+Spans nest. When a span starts while another span is **current** (still running in the same piece of code), the new span becomes its **child**, and the current one is its **parent**. OpenTelemetry keeps track of the current span for you, using the same `contextvars` trick the café used for correlation ids.
+
+So the café's spans nest like this:
+
+```text caption="The three spans of one order in the Orders service, children indented under their parent"
+POST /orders          the whole request (the root span)
+  take payment        a child of POST /orders
+  call kitchen        a child of POST /orders
+```
+
+Every span also has a **kind**, which says what part it plays in talking to other programs:
+
+| Kind         | Meaning                                                  | In the café                |
+| ------------ | -------------------------------------------------------- | -------------------------- |
+| **SERVER**   | this service is answering a request from someone else    | `POST /orders`             |
+| **CLIENT**   | this service is making a request to another one          | `call kitchen`             |
+| **INTERNAL** | work inside this service, with no other program involved | `take payment` (the default) |
+
+There are two more, **PRODUCER** and **CONSUMER**, for sending and receiving messages through a queue. Tools use the kind to draw the arrows between services: a CLIENT span in one service should match a SERVER span in the next. In the next Lesson, the Kitchen's own SERVER span will join this trace under `call kitchen`.
+</Step>
+
+<Step id="attributes-and-status" title="Attributes and status">
+A span's name and timing say what happened and how long it took. **Attributes** say what it happened **to**. They're key-value pairs, like the attributes on a metric, but with one big difference: a span is one request, so its attributes can be as detailed as you like. `cafe.customer = C-1004` is fine on a span, though it's never allowed on a metric, because a span doesn't create a new time series.
+
+The café puts `cafe.order_id`, `cafe.item`, `cafe.customer` and `cafe.milk` on the request span, and `cafe.total_pence` on `take payment`. When you find a slow trace, the attributes tell you which order it was, and what made it different.
+
+A span also has a **status**, one of three:
+
+- **UNSET**: the default. Nothing went wrong that the code knows about.
+- **ERROR**: the work failed. Set it with `set_status`, and add a short description.
+- **OK**: someone has looked and said "this definitely worked", overriding anything else. Most code never sets it.
+
+The café sets `ERROR` on `call kitchen` when the Kitchen answers anything but `200`, and on `POST /orders` when it answers `500` or above. A `400` (an item that isn't on the menu) stays UNSET: that's the customer's mistake, not the service failing. When a trace has a span marked ERROR, the tools can take you straight to it.
+</Step>
+
+<Step id="add-the-spans" title="Add spans to the Orders service">
+Here's how the Orders service makes its spans at `lesson-6-done`. First, the root span. Everything that happens inside the `with` block, including any spans started there, is part of this request.
+
+```python caption="The request span, in OrdersHandler.do_POST in cafe/orders.py at lesson-6-done"
+# One span for the whole request. Spans started inside it, such as "call kitchen", become its children.
+with self.server.orders.tracer.start_as_current_span(
+    "POST /orders", kind=SpanKind.SERVER, attributes={"method": "POST", "path": "/orders"}
+) as span:
+    status, reply = self.server.orders.place(self.read_json())
+    span.set_attribute("status", status)
+    if status >= 500:
+        span.set_status(Status(StatusCode.ERROR, reply["error"]))
+    self.send_json(status, reply)
+```
+
+Then, inside `Orders._place`, the code adds what it now knows about the order to that span, and starts one child span for each step:
+
+```python caption="Attributes on the request span, and the two child spans, in Orders._place in cafe/orders.py at lesson-6-done"
+span = trace.get_current_span()  # the span for the whole request: add what we now know about the order
+span.set_attributes({"cafe.order_id": order_id, "cafe.item": item, "cafe.customer": request.get("customer", "")})
+if milk:
+    span.set_attribute("cafe.milk", milk)
+
+pence = menu.MENU[item].price
+with self.tracer.start_as_current_span("take payment") as payment:
+    payment.set_attribute("cafe.total_pence", pence)
+    take_payment(request.get("card"), pence)
+
+with self.tracer.start_as_current_span("call kitchen", kind=SpanKind.CLIENT) as call:
+    status, _ = web.post_json(
+        f"{self.kitchen_url}/tickets",
+        {"order": order_id, "item": item, "milk": milk},
+        headers={context.HEADER: context.correlation_id.get()},  # so the Kitchen logs the same id
+    )
+    call.set_attribute("status", status)
+    if status != 200:
+        call.set_status(Status(StatusCode.ERROR, f"the kitchen answered {status}"))
+```
+
+`start_as_current_span` starts a span, makes it the current one, and ends it when the `with` block finishes, even if the code inside raises an exception. As with metrics, the service only uses the OpenTelemetry **API** (`trace.get_tracer`). `cafe/telemetry.py` sets up the **SDK** to write each span, as soon as it ends, as one line of JSON in `telemetry/orders-traces.jsonl`.
+
+In this Terminal Lab you'll start Lesson 6, see that there are no traces yet, bring in the new tests and watch them fail, then bring in the new `cafe/orders.py` and `cafe/telemetry.py` and watch them pass.
+
+<TerminalLab id="add-the-spans" />
+</Step>
+
+<Step id="read-the-waterfall" title="Read the waterfall and find the slow step">
+Now run the café and look at what the spans recorded. You'll see it three ways.
+
+First, the **raw JSON**: one line in `telemetry/orders-traces.jsonl`, made readable with `python -m json.tool`. This is exactly what a real tracing backend, such as Jaeger or Honeycomb, would receive.
+
+Then the **trace list**, from `python -m cafe trace`: one line per trace, with how long it took, how many spans it has, and whether any span says ERROR. Add `--slowest` to sort the slowest first.
+
+Then the **waterfall**, from `python -m cafe trace <trace-id>`. Each span is a bar on one timeline, from 0 ms on the left to the end of the trace on the right, with children indented under their parent. The first few characters of a trace id are enough. Add `--attributes` to list each span's attributes under it.
+
+```text caption="Reading a waterfall: the parts of one line"
+orders    call kitchen   ███████████████████████████████████████   411 ms
+^service  ^span name     ^the bar: where it starts, and how long    ^how long it took
+```
+
+In the slowest trace, `call kitchen` is almost the whole bar, and `take payment` is a sliver. The attributes say why: `cafe.milk = oat`. The time is spent waiting for the Kitchen to make an oat-milk drink. The waterfall can't see inside the Kitchen yet, because only Orders is traced. That's the next Lesson.
+
+<TerminalLab id="find-the-slow-step" />
+</Step>
+
+<Step id="traces-metrics-and-logs" title="Traces, metrics and logs together">
+You now have all three kinds of telemetry, and each answers a different question:
+
+| Telemetry   | The question it answers                         | In the café                                        |
+| ----------- | ----------------------------------------------- | -------------------------------------------------- |
+| **Metrics** | Is something wrong, and how much?               | oat-milk tickets take nearly 400 ms               |
+| **Traces**  | Where, inside one request, does the time go?    | `call kitchen` is almost all of a 423 ms order    |
+| **Logs**    | What exactly happened, in words?                | `ticket failed` with `KeyError: 'blueberry muffin'` |
+
+A good habit when something is slow: start with the metrics to see **what** is slow, use `--slowest` to pick a slow trace, read its waterfall to see **where**, then read the logs for that request to see **why**.
+
+Two things to keep in mind. Traces cost more to keep than metrics, because there's one for every request, so busy systems often keep only a **sample** of them, such as 1 in 100 plus every one with an error. And a trace is only as good as its spans: if a slow step has no span of its own, its time hides inside its parent's bar.
+</Step>
+
+<KeyPoints>
+- A trace is the story of one request. It's made of spans: timed steps with a name, a start and end time, a span id, the trace id they share, and the id of their parent span.
+- Spans nest: one started while another is current becomes its child. The root span is the whole request, and a span's kind (SERVER, CLIENT, INTERNAL, PRODUCER or CONSUMER) says what part it plays.
+- Attributes say what a span was about, and can be as detailed as a customer id. Use `set_status` with ERROR when the work fails; the default, UNSET, means nothing went wrong.
+- A waterfall draws every span on one timeline, so the slow step is the longest bar: in the café, `call kitchen` for oat-milk orders.
+</KeyPoints>

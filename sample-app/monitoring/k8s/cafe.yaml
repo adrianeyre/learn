@@ -1,0 +1,198 @@
+# The café, its kitchen and steady traffic, in the cafe namespace (Monitoring with Prometheus & Grafana, Lesson 9).
+# The same image and settings as compose.monitoring.yaml, except logs go only to stdout: on Kubernetes the
+# OpenTelemetry Collector reads every container's output from the Node (/var/log/pods).
+#
+# The prometheus.io/scrape and prometheus.io/port annotations are how Prometheus finds the Pods to scrape
+# (see prometheus.yml's kubernetes-pods job). The app label becomes the job label.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cafe
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cafe
+  namespace: cafe
+  labels:
+    app: cafe
+spec:
+  # Two Pods, so Prometheus discovers two targets for one job.
+  replicas: 2
+  selector:
+    matchLabels:
+      app: cafe
+  template:
+    metadata:
+      labels:
+        app: cafe
+      annotations:
+        prometheus.io/scrape: 'true'
+        prometheus.io/port: '8000'
+    spec:
+      containers:
+        - name: cafe
+          image: learn-cafe:monitoring
+          imagePullPolicy: IfNotPresent
+          command:
+            - 'gunicorn'
+            - '--bind'
+            - '0.0.0.0:8000'
+            - '--workers'
+            - '1'
+            - '--threads'
+            - '8'
+            - '--no-control-socket'
+            - '--log-level'
+            - 'warning'
+            - 'app.main:app'
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - name: LOG_FORMAT
+              value: json
+            - name: OTEL_SERVICE_NAME
+              value: cafe
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.monitoring:4318
+            - name: KITCHEN_URL
+              value: http://kitchen:8000
+            - name: FAULTS_ENABLED
+              value: 'true'
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              memory: 192Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cafe
+  namespace: cafe
+spec:
+  selector:
+    app: cafe
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kitchen
+  namespace: cafe
+  labels:
+    app: kitchen
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kitchen
+  template:
+    metadata:
+      labels:
+        app: kitchen
+      annotations:
+        prometheus.io/scrape: 'true'
+        prometheus.io/port: '8000'
+    spec:
+      containers:
+        - name: kitchen
+          image: learn-cafe:monitoring
+          imagePullPolicy: IfNotPresent
+          command:
+            - 'gunicorn'
+            - '--bind'
+            - '0.0.0.0:8000'
+            - '--workers'
+            - '1'
+            - '--threads'
+            - '8'
+            - '--no-control-socket'
+            - '--log-level'
+            - 'warning'
+            - 'app.kitchen:app'
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - name: LOG_FORMAT
+              value: json
+            - name: OTEL_SERVICE_NAME
+              value: kitchen
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.monitoring:4318
+            - name: FAULTS_ENABLED
+              value: 'true'
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              memory: 192Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kitchen
+  namespace: cafe
+spec:
+  selector:
+    app: kitchen
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: traffic
+  namespace: cafe
+  labels:
+    app: traffic
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: traffic
+  template:
+    metadata:
+      labels:
+        app: traffic
+    spec:
+      containers:
+        - name: traffic
+          image: learn-cafe:monitoring
+          imagePullPolicy: IfNotPresent
+          command: ['python', '-m', 'app.traffic']
+          env:
+            - name: CAFE_URL
+              value: http://cafe:8000
+            - name: TRAFFIC_RATE
+              value: '2'
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 96Mi

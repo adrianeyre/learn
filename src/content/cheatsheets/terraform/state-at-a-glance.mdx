@@ -1,0 +1,119 @@
+---
+title: State at a Glance
+description: What Terraform's state holds and why it matters, keeping secrets out of it, sharing it in a remote backend with locking, and the state commands, import and moved blocks for fixing it when things drift or change.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Terraform: '1.17.3'
+    Docker provider: '4.7.0'
+    Docker Engine: '29.10'
+    PostgreSQL: '19.0'
+---
+
+## What state is
+
+The **state** is Terraform's record of what it made: for each resource in your code, the real thing's id and every attribute. Every `plan` compares three things: your code, the state, and the real world.
+
+![Three boxes from left to right. Your code, such as main.tf, says what you want: docker_container.menu. The state, terraform.tfstate or a remote backend, records what Terraform made: the address docker_container.menu and the real container's id, 44f275c6 and so on. The real world is what really exists: docker ps shows the cafe-menu container with that id. Step 1: terraform plan refreshes the state from the real world. Step 2: it compares the code with the state, and shows the difference. Step 3: terraform apply changes the real world to match the code, and saves the result in the state.](/cheatsheets/terraform/code-state-real-world.svg)
+
+| If… | Then Terraform… |
+| --- | --- |
+| Code has it, state doesn't | Plans to **create** it |
+| State has it, code doesn't | Plans to **destroy** it |
+| Both have it, but they differ | Plans to **update** it, or replace it |
+| The real thing was deleted by hand | Notices when it refreshes, and plans to create it again |
+| The real thing was changed by hand | Shows it as **drift**, and plans to put it back |
+
+Without the state, Terraform can't tell which container is "its" `cafe-menu`, so look after it.
+
+## What's in the file
+
+Local state is a JSON file, `terraform.tfstate`, next to your code. Terraform keeps the previous copy in `terraform.tfstate.backup`.
+
+```json caption="head -n 20 terraform.tfstate: the start of the café's state"
+{
+  "version": 4,
+  "terraform_version": "1.17.3",
+  "serial": 3,
+  "lineage": "21755717-8841-1474-26c5-47cfa8bc326d",
+  "outputs": {},
+  "resources": [
+    {
+      "mode": "managed",
+      "type": "docker_container",
+      "name": "menu",
+```
+
+`serial` goes up every time the state is written. `lineage` is the same for the whole life of this state, so Terraform can refuse to mix two different ones. **Never edit the file by hand, and never commit it**: the café's `.gitignore` leaves out `*.tfstate` and `*.tfstate.*`.
+
+## Secrets end up in state
+
+```bash caption="The orders password, passed in with TF_VAR_orders_password, is in the state in plain text"
+grep -n flat-white terraform.tfstate
+```
+
+`sensitive = true` only hides a value **on screen**. It is still saved in the state. To keep a secret out:
+
+- Give Terraform something that isn't the secret. The café's orders store reads its password from `secrets/orders.conf`, and Terraform only knows the file's path.
+- Use **ephemeral values** (Terraform 1.10 on) and **write-only arguments** (1.11 on), where the provider supports them, such as AWS. The Docker provider has none.
+- After moving to a remote backend, delete old local copies: `rm terraform.tfstate terraform.tfstate.backup`.
+- Let only the people and pipelines who need it read the remote state, and keep it encrypted.
+
+## Remote backends
+
+Local state breaks for a team: each person has their own copy, nobody knows about anyone else's changes, two people can apply at once, and a lost laptop loses the state. A **backend** says where the state lives. A **remote backend** keeps one copy everyone shares.
+
+```hcl caption="backend.tf: the café's state in PostgreSQL (the pg backend)"
+terraform {
+  backend "pg" {
+    conn_str = "postgres://terraform@localhost:15432/terraform_state?sslmode=disable"
+  }
+}
+```
+
+```hcl caption="aws/backend.tf: a team on AWS keeps state in S3, locked with a small file"
+terraform {
+  backend "s3" {
+    key          = "learn-cafe/aws.tfstate"
+    region       = "eu-west-2"
+    use_lockfile = true
+  }
+}
+```
+
+Run `terraform init -migrate-state -force-copy` to copy your local state into a new backend without asking. Give a setting that isn't in the code with `-backend-config`, such as `terraform init -backend-config="bucket=YOUR-STATE-BUCKET"`. The café's state database (started with `docker compose --file state-db/compose.yaml up --detach --wait`) has no password and listens only on your computer: fine for practice, never for a team.
+
+## Locking
+
+While one person runs `plan` or `apply`, the backend **locks** the state so nobody else can change it. An `apply` waiting at its `Enter a value:` question still holds the lock. Here Sam, a teammate, has left an apply waiting:
+
+```text caption="What terraform plan prints while Sam holds the lock"
+│ Error: Error acquiring the state lock
+│ 
+│ Error message: Workspace is already locked: default
+│ Lock Info:
+│   ID:        cc334a7b-24e0-0ff4-42f5-779a9f2bb507
+│   Path:      
+│   Operation: OperationTypePlan
+│   Who:       sam@sams-laptop
+│   Version:   1.17.3
+│   Created:   2026-12-03 18:08:55.152849631 +0000 UTC
+```
+
+Nothing was changed. Wait, or ask the person in `Who:` to finish, then run it again. `-lock-timeout=5m` makes Terraform wait up to 5 minutes for the lock. `-lock=false` turns locking off: Terraform itself says it's not recommended.
+
+## Workspaces have their own state
+
+Each **workspace** keeps a separate state in the same backend: `terraform workspace new dev` starts with an empty one, and `terraform workspace select default` goes back. Separate folders such as `envs/dev` and `envs/prod` each have their own backend settings, such as `schema_name = "cafe_dev"` in the `pg` backend.
+
+## Fix it
+
+| Situation | What to do |
+| --- | --- |
+| Changed by hand (drift) | `terraform plan -refresh-only` shows it; `apply` puts it back. Or change the code to match |
+| Made by hand | Write its resource block and an `import { }` block, then `plan` and `apply` |
+| Renamed in code | Add a `moved { }` block, so it moves instead of being replaced |
+| Forget it, but don't delete it | `terraform state rm docker_container.till` (the container keeps running), or a `removed` block |
+| What's in the state? | `terraform state list`, `terraform state show docker_container.till`, `terraform state pull` |
+
+`terraform plan -generate-config-out=generated.tf` drafts the resource block for an `import { }`, and `terraform import docker_container.till $(cat till.id)` is the command-line way, straight into the state. Always read the plan: the till's generated block planned to **replace** it (`Warning: this will destroy the imported resource`), while the tidy `till.tf`, with `ignore_changes = [env]`, imports it with 0 to destroy. Delete `import.tf` once it's applied.

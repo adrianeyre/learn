@@ -1,0 +1,320 @@
+---
+title: Docker Compose
+description: Describe the café and a database in one compose.yaml file, start them together with one command, and see them find each other by name on a shared network.
+estimatedMinutes: 18
+recommendedLessons:
+  - docker/container-networking
+  - docker/volumes-and-bind-mounts
+relatedCheatsheets:
+  - docker-compose
+  - docker-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    Docker Compose: '5.8'
+---
+
+<Overview>
+Real apps are rarely one container. The Learn Café might need a database, a cache and a worker, and each part needs its own image, ports, volumes, settings and network. Starting all that with `docker run` means a long list of commands, typed in the right order, every time. Miss one flag and the app half-works. **Docker Compose** replaces that list with one file that describes the whole app, and one command that starts it.
+
+Compose is everywhere in real work. Teams keep a `compose.yaml` in their project so anyone can start the full app on their laptop with `docker compose up`. It's used to run tests against a real database, to try out tools such as Kafka, and to run small apps on a single server. Because the file is checked in with the code, it doubles as clear, up-to-date notes on how the app fits together.
+
+Everything in this Lesson builds on the last three. Each service in a Compose file is a container, like those from Running Containers. Its data lives in a named volume, as in Volumes & Bind Mounts. And Compose puts the services on their own network so they find each other by name, just as you did by hand in Container Networking. In the next Lesson, Registries & Tags, you'll share the café image so a Compose file on any computer can pull it.
+
+You'll write a `compose.yaml` for the café and a PostgreSQL database, then work through two Terminal Labs. In the first, you start the project, look at what Compose made, and check the café can find the database by name. In the second, you change a setting, save an order, and see what survives `docker compose down`.
+</Overview>
+
+<Step id="why-compose" title="One file instead of many commands">
+Real apps are rarely one container. The Learn Café might need a database, and each part needs its own network, volume, ports and settings. That's a lot of `docker run` commands to type in the right order, every time.
+
+**Docker Compose** fixes this. You describe every part of your app in one file, called **`compose.yaml`**, and Compose starts the lot with one command. Compose comes with Docker Desktop, as the `docker compose` command.
+
+Each part of the app is a **service**: a container Compose runs from an image, with its settings. All the services in one `compose.yaml` make up a **project**. The project is named after its folder, unless you choose another name.
+
+Compose comes with Docker Desktop, so there's nothing extra to install. On Linux it's the `docker-compose-plugin` package. Type `docker compose version` to check: older guides write `docker-compose` with a hyphen, which was the old, separate tool.
+
+Start in your home folder (or anywhere outside the `learn` folder). Make a folder for the project, then save the database's password in a file called **`.env`**. Compose reads `.env` from the project folder by itself.
+
+<TryIt>
+
+```bash caption="Make a folder for the project and go into it"
+mkdir cafe-compose
+cd cafe-compose
+```
+
+```bash caption="Save the database password in a .env file"
+echo 'DB_PASSWORD=change-me' > .env
+```
+
+</TryIt>
+
+Keeping the password in `.env`, not in `compose.yaml`, means you can share the Compose file without sharing the password. Add `.env` to `.gitignore` in a real project, so it never ends up in Git.
+</Step>
+
+<Step id="write-compose-file" title="Write the Compose file">
+Open a text editor and save this as `compose.yaml` in the `cafe-compose` folder. It describes two services: `cafe`, the Learn Café image you built in the Images and Layers Lesson, and `db`, a **PostgreSQL** database (a popular, free database) from the official `postgres` image. If you no longer have `learn-cafe:1.0`, build it again in `learn/sample-app` with `docker build --tag learn-cafe:1.0 .` first.
+
+```yaml caption="compose.yaml: the café and a database"
+services:
+  cafe:
+    image: learn-cafe:1.0
+    ports:
+      - '8000:8000'
+    volumes:
+      - cafe-data:/data
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: postgres:19.0-alpine
+    environment:
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?put DB_PASSWORD in .env}
+    volumes:
+      - db-data:/var/lib/postgresql
+    healthcheck:
+      test: ['CMD', 'pg_isready', '--username', 'postgres']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  cafe-data:
+  db-data:
+```
+
+Indents matter in YAML, so use spaces, not tabs. Each key does one job:
+
+- `image`: the image to run. Pin an exact version, such as `19.0-alpine`, so everyone gets the same database.
+- `ports`: published ports, host port first, just like `--publish 8000:8000`.
+- `volumes`: mounts a **named volume** at a folder, just like `--volume cafe-data:/data`. The `volumes:` list at the bottom tells Compose to create them.
+- `environment`: settings for the container. `${DB_PASSWORD}` is filled in from `.env`, and `:?` stops Compose with a message if it's missing.
+- `healthcheck`: a command Docker runs every 5 seconds to check the service is ready. `pg_isready` succeeds once the database accepts connections.
+- `depends_on`: start `db` before `cafe`. With `condition: service_healthy`, Compose waits until `db` passes its health check.
+
+<PreferenceBlock for="reading-writing" title="image: or build:">
+
+`image:` runs an image that already exists. `build:` tells Compose to build the image from a Dockerfile first. `build: .` means "the Dockerfile in this folder". With both, Compose builds the image and gives it the `image:` name. The Sample App's own `sample-app/compose.yaml` does this for the café: `build: .` plus `image: learn-cafe:1.0`.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="compose-up" title="Start everything with one command">
+`docker compose up` creates and starts every service. `--detach` runs them in the background, like `docker run --detach`. `--wait` waits until every service is running and healthy before handing back your prompt.
+
+```bash caption="Start both services in the background and wait until they are healthy"
+docker compose up --detach --wait
+```
+
+```text caption="The output of docker compose up: db is healthy before cafe starts"
+ Network cafe-compose_default Created
+ Volume cafe-compose_db-data Created
+ Volume cafe-compose_cafe-data Created
+ Container cafe-compose-db-1 Created
+ Container cafe-compose-cafe-1 Created
+ Container cafe-compose-db-1 Started
+ Container cafe-compose-db-1 Healthy
+ Container cafe-compose-cafe-1 Started
+ Container cafe-compose-cafe-1 Healthy
+```
+
+Compose made a network, two volumes and two containers. It started `db` first and waited for it to be healthy before it started `cafe`. Without `--wait`, Compose hands your prompt back as soon as the containers start, and the café might not be ready to answer yet.
+
+`docker compose ps` lists the project's containers, and `curl` visits the café:
+
+```bash caption="List the project's containers, then visit the café"
+docker compose ps
+curl http://localhost:8000/
+```
+
+```text caption="docker compose ps shows both services up and healthy"
+NAME                  IMAGE                  COMMAND                  SERVICE   CREATED          STATUS                    PORTS
+cafe-compose-cafe-1   learn-cafe:1.0         "gunicorn --bind 0.0…"   cafe      11 seconds ago   Up 5 seconds (healthy)    0.0.0.0:8000->8000/tcp, [::]:8000->8000/tcp
+cafe-compose-db-1     postgres:19.0-alpine   "docker-entrypoint.s…"   db        11 seconds ago   Up 11 seconds (healthy)   5432/tcp
+```
+
+```json caption="The café's reply (your served_by will be different)"
+{"cafe":"Learn Caf\u00e9","menu":["coffee","tea","hot chocolate","cake","toast"],"message":"Welcome to the Learn Caf\u00e9!","served_by":"8853acd63b95"}
+```
+
+`\u00e9` is how JSON writes the letter é.
+
+Container names follow the pattern **project-service-number**, so the café is `cafe-compose-cafe-1`. `docker compose ps` only lists this project's containers, while `docker ps` lists every container on your computer.
+</Step>
+
+<Step id="shared-network" title="Services find each other by name">
+You didn't create a network, but Compose did. Every project gets its own **default network**, named **project_default**. Every service joins it, so the services can find each other by their service names, just like containers on `cafe-net` in the Container Networking Lesson.
+
+```bash caption="List the network Compose made for the project"
+docker network ls --filter name=cafe-compose
+```
+
+```text caption="Compose named the network cafe-compose_default"
+NETWORK ID     NAME                   DRIVER    SCOPE
+bdd9393d419e   cafe-compose_default   bridge    local
+```
+
+`docker compose exec` runs a command in a service's running container: you name the **service**, not the container. `getent hosts db` looks up the name `db` the same way the café's own code would:
+
+```bash caption="From inside the café container, look up db by name"
+docker compose exec cafe getent hosts db
+```
+
+```text caption="The café finds db's IP address (your address may differ)"
+172.20.0.2      db
+```
+
+The café found `db` by name, with no ports published for the database. To be honest, the café doesn't use the database: it still keeps its orders in `orders.json` in its volume. A real app would read an address such as `db:5432` from a setting, so the same image works anywhere the database is called `db`.
+
+The Lab walks you through all of this: start the project, list it, visit the café, find the network and look up `db`.
+
+<TerminalLab id="compose-up" />
+
+<PreferenceBlock for="hands-on" title="Talk to the database">
+
+The `postgres` image comes with `psql`, PostgreSQL's command-line tool. On your own computer, ask the database which version it is:
+
+```bash caption="Ask the database for its version with psql"
+docker compose exec db psql --username postgres --command 'SELECT version();'
+```
+
+</PreferenceBlock>
+</Step>
+
+<Step id="logs-and-config" title="Read logs and check the file">
+`docker compose logs` shows what every service has printed, with the service's name at the start of each line. Add a service name to see just one, and `--follow` to keep watching (press Ctrl+C to stop).
+
+<TryIt>
+
+```bash caption="Show the last 2 lines each service has printed"
+docker compose logs --tail 2
+```
+
+</TryIt>
+
+```text caption="The last 2 lines from each service (your times will differ)"
+db-1    | 2026-12-02 15:03:59.786 UTC [64] LOG:  database system was shut down at 2026-12-02 15:03:59 UTC
+db-1    | 2026-12-02 15:03:59.787 UTC [1] LOG:  database system is ready to accept connections
+cafe-1  | 127.0.0.1 - - [02/Dec/2026:15:04:09 +0000] "GET /healthz HTTP/1.1" 200 16 "-" "Python-urllib/3.15"
+cafe-1  | 192.168.65.1 - - [02/Dec/2026:15:04:10 +0000] "GET / HTTP/1.1" 200 153 "-" "curl/8.7.1"
+```
+
+The `GET /healthz` lines are the café's own health check, which runs every 10 seconds.
+
+`docker compose config` checks your file and prints it as Compose understands it, with every default and `.env` value filled in. It's the quickest way to find a typo.
+
+<TryIt>
+
+```bash caption="Show the Compose file with every value filled in"
+docker compose config
+```
+
+</TryIt>
+
+```yaml caption="Part of the output of docker compose config"
+name: cafe-compose
+services:
+  db:
+    environment:
+      POSTGRES_PASSWORD: change-me
+    image: postgres:19.0-alpine
+    networks:
+      default: null
+networks:
+  default:
+    name: cafe-compose_default
+volumes:
+  cafe-data:
+    name: cafe-compose_cafe-data
+  db-data:
+    name: cafe-compose_db-data
+```
+
+Look at the names at the bottom. Compose puts the project name, `cafe-compose`, in front of the network and volume names, so two projects never clash.
+
+Careful: `config` prints the real password from `.env`, so don't paste its output anywhere public.
+</Step>
+
+<Step id="change-and-update" title="Change a setting and run up again">
+To change a service, edit `compose.yaml` and run `docker compose up` again. Compose compares the file with what's running and replaces only the containers that changed.
+
+Give the café a new greeting. Add an `environment` section to the `cafe` service, just under its `image` line, so the service starts like this:
+
+```yaml caption="Add a GREETING setting to the cafe service"
+  cafe:
+    image: learn-cafe:1.0
+    environment:
+      GREETING: Welcome to the Compose Café!
+```
+
+```bash caption="Apply the change, then visit the café again"
+docker compose up --detach --wait
+curl http://localhost:8000/
+```
+
+```text caption="Some of the output: Compose replaces the café but leaves the database running"
+ Container cafe-compose-db-1 Running
+ Container cafe-compose-cafe-1 Recreate
+ Container cafe-compose-cafe-1 Recreated
+ Container cafe-compose-cafe-1 Started
+ Container cafe-compose-cafe-1 Healthy
+```
+
+```json caption="The café now has the new greeting, and a new served_by"
+{"cafe":"Learn Caf\u00e9","menu":["coffee","tea","hot chocolate","cake","toast"],"message":"Welcome to the Compose Caf\u00e9!","served_by":"4c317bae7bbd"}
+```
+
+Only `cafe` changed, so only `cafe` was **recreated**: removed and started again with the new settings. The database kept running the whole time.
+
+This is why you never "edit" a running container. A container's settings are fixed when it's created, so a change always means a new container. Compose just does the removing and recreating for you. Anything the old container kept in its writable layer is lost, which is one more reason to keep data in volumes.
+</Step>
+
+<Step id="down-and-volumes" title="Stop with down, and keep or remove the data">
+`docker compose down` stops and removes the project's containers and its network. It **keeps** the volumes, so your data is safe. Here's the proof: place an order, take everything down, then bring it back.
+
+```bash caption="Place an order, stop the project, then start it again and list the orders"
+curl --request POST http://localhost:8000/orders --header 'Content-Type: application/json' --data '{"item": "cake", "customer": "Priya"}'
+docker compose down
+docker volume ls --filter name=cafe-compose
+docker compose up --detach --wait
+curl http://localhost:8000/orders
+```
+
+```text caption="Some of the output: the volumes outlive docker compose down, and so does the order"
+DRIVER    VOLUME NAME
+local     cafe-compose_cafe-data
+local     cafe-compose_db-data
+{"orders":[{"customer":"Priya","id":1,"item":"cake","placed_at":"2026-12-02T15:04:16+00:00"}]}
+```
+
+Priya's cake survived, because it lives in the `cafe-compose_cafe-data` volume. When you want a clean start, `docker compose down --volumes` removes the named volumes too. Be careful with it on a real project: it deletes the database's data as well.
+
+There's also `docker compose stop`, which stops the containers but doesn't remove them, and `docker compose start` to start them again. Use `down` and `up` when you've changed the file; `stop` and `start` when you just want to pause.
+
+The Lab takes you through the whole cycle, from applying the greeting change to `down --volumes`.
+
+<TerminalLab id="change-and-restart" />
+
+If you followed along on your own computer, remove everything, including the volumes, then delete the folder:
+
+<TryIt>
+
+```bash caption="Remove everything, including the volumes, then delete the folder"
+docker compose down --volumes
+cd ..
+rm -rf cafe-compose
+```
+
+</TryIt>
+
+The Sample App has a bigger example: `sample-app/compose.yaml` runs the café with **Kafka**, a tool for passing messages between apps, plus two small apps that send and read orders. You'll use it in the Kafka Course.
+</Step>
+
+<KeyPoints>
+- A `compose.yaml` file describes every service in an app: its image, ports, volumes, settings and health check.
+- `docker compose up --detach --wait` starts the whole project, and `depends_on` with `service_healthy` controls the order.
+- Compose puts every service on the project's default network, so services reach each other by service name, such as `db`.
+- Edit the file and run `up` again to change things; Compose replaces only what changed.
+- `docker compose down` removes containers and the network but keeps volumes; add `--volumes` to delete the data too.
+</KeyPoints>

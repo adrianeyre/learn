@@ -1,0 +1,226 @@
+---
+title: Aspects & cdk-nag
+description: Check every construct in the café's app at once. Learn what an Aspect is and when it runs, write one that finds tables without point-in-time recovery, then run cdk-nag's AWS Solutions rules, fix a finding and acknowledge others with a written reason.
+estimatedMinutes: 25
+recommendedLessons:
+  - secure-coding/secure-by-default
+  - kubernetes-cloud/cloud-identity-and-access
+lastVerified:
+  date: 2026-12-05
+  tools:
+    aws-cdk-lib: '2.278.0'
+    AWS CDK CLI: '2.1149.0'
+    cdk-nag: '3.1.0'
+    Node.js: '26.14.0'
+    TypeScript: '7.0.2'
+    Jest: '30.5.2'
+    Git: '2.54'
+---
+
+<Overview>
+The café's app has grown. It now has two stacks, three tables, four Lambda functions, an API, a queue and a bucket: nearly fifty resources. Checking each one by hand, every time someone changes the code, doesn't work for long. Someone forgets a setting, and nobody notices until something goes wrong.
+
+This Lesson shows two ways to check the **whole app at once**. An **Aspect** is a small piece of code that the CDK runs on every construct in the app, just before it writes the templates. It can check a setting, or change one, everywhere. You've already used one without knowing: `Tags.of(this).add(…)`. **cdk-nag** is a free, open-source set of rules, written by AWS, that checks your templates against good practice, such as "every queue needs a dead-letter queue" and "say why your API has no sign-in". Any rule it finds broken stops the synth, until you fix it or **acknowledge** it with a written reason that everyone can read.
+
+You'll meet both in real work: many teams add cdk-nag on their first day with the CDK, and write their own Aspects for their company's rules, such as "every table must be backed up". It builds on Writing Your Own Constructs, where you made the café's `CafeService`, and the checks you add here run in every Lesson after it, including the tests and the CI/CD pipeline.
+
+There are three Terminal Labs. You'll see that tags really are added by an Aspect, then switch on the café's own Aspect and cdk-nag and read the findings they print. Finally you'll fix one finding properly, acknowledge the rest with reasons, and see the synth and the tests pass.
+</Overview>
+
+<Step id="what-is-an-aspect" title="An Aspect visits every construct">
+Remember the **construct tree**: the App at the top, stacks inside it, and constructs inside them, all the way down to L1 resources such as `CfnBucket`. An **Aspect** is an object with one method, `visit`. You attach it to a construct with `Aspects.of(scope).add(…)`, and the CDK calls `visit` once for **that construct and every construct below it**.
+
+When does it run? Not when you call `add`. Your code in `bin/` and `lib/` runs first, and makes the whole tree. Then, when the app is synthesised, the CDK goes through a **prepare** phase: it walks the tree and calls every Aspect on every construct. Only after that does it write the templates. So an Aspect sees the finished tree, including constructs that were added after it, and constructs that came from libraries you didn't write.
+
+You've already used an Aspect. In Props, Outputs & Cross-Stack References, the café's stack got this line:
+
+```ts caption="lib/cafe-stack.ts: tag everything in the stack"
+cdk.Tags.of(this).add('Cafe', props.cafeName);
+```
+
+`Tags.of(this).add` doesn't tag anything straight away. It adds an Aspect to the stack. At synth time that Aspect visits every construct in the stack, and adds the tag to each one that **can** be tagged. IAM policies, for example, can't, so it skips them.
+
+<TerminalLab id="tags-are-an-aspect" />
+
+<TryIt>
+
+```bash caption="Start Lesson 9, then count the resources the Tags Aspect tagged"
+git switch --create lesson-9 lesson-9-start
+grep -n "Tags.of" lib/cafe-stack.ts
+npx cdk synth --quiet '**'
+grep -c '"Key": "Cafe"' cdk.out/Cafe.template.json
+```
+
+</TryIt>
+</Step>
+
+<Step id="write-an-aspect" title="Write an Aspect that checks every table">
+The café keeps its orders in DynamoDB. If someone deletes the wrong orders by mistake, **point-in-time recovery** (PITR) can put the table back as it was at any second in the last 35 days. Ama, who runs the café, wants it on **every** table, including the ones made by `CafeService`. That's a rule for the whole app, so it's a job for an Aspect. Here is the one at `lesson-9-done`:
+
+```ts caption="lib/aspects.ts: an Aspect that reports any table without point-in-time recovery"
+import * as cdk from 'aws-cdk-lib/core';
+import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
+import { IConstruct } from 'constructs';
+
+export class TablesNeedPointInTimeRecovery implements cdk.IAspect {
+  public visit(node: IConstruct): void {
+    // Aspects see every construct, so act only on the ones you care about: here, TableV2's L1 resource.
+    if (!(node instanceof dynamodb.CfnGlobalTable)) {
+      return;
+    }
+    // TableV2 fills in its replicas late, so resolve them to plain values before reading them.
+    const replicas = cdk.Stack.of(node).resolve(
+      node.replicas,
+    ) as dynamodb.CfnGlobalTable.ReplicaSpecificationProperty[];
+    const covered = replicas.every((replica) => {
+      const pitr = replica.pointInTimeRecoverySpecification as
+        dynamodb.CfnGlobalTable.PointInTimeRecoverySpecificationProperty | undefined;
+      return pitr?.pointInTimeRecoveryEnabled === true;
+    });
+    if (!covered) {
+      cdk.Annotations.of(node).addError('Turn on point-in-time recovery: pointInTimeRecoverySpecification');
+    }
+  }
+}
+```
+
+Read it in three parts:
+
+- **Pick the constructs you care about.** `visit` is called for every construct: buckets, roles, functions and all. `instanceof dynamodb.CfnGlobalTable` keeps only the L1 resource that `TableV2` makes, and returns straight away for everything else. Checking the **L1** is the safe choice: whether a table came from your code, from `CafeService` or from a library, there's always a `CfnGlobalTable` underneath.
+- **Read the setting.** Each table has replicas (one per Region), and PITR is set on each one. `Stack.of(node).resolve(…)` turns the CDK's late-filled values into plain objects that you can read.
+- **Report the problem.** `Annotations.of(node).addError(…)` attaches an error to that construct. `addWarning` and `addInfo` attach gentler messages. Any **error** stops the synth, and names the construct and the line of code that made it.
+
+An Aspect can **change** things too, not only check them. `Tags.of` does exactly that. For example, an Aspect could turn on versioning for every bucket with `if (node instanceof s3.CfnBucket) { node.versioningConfiguration = { status: 'Enabled' }; }`. Use changing Aspects with care: someone reading `cafe-stack.ts` can't see that a setting comes from somewhere else. For rules like PITR, reporting an error is clearer: the fix then lives in the code, where everyone can see it.
+
+To use it, add it to the App, so it visits everything:
+
+```ts caption="bin/learn-cdk-practice.ts: check every table in the app"
+cdk.Aspects.of(app).add(new TablesNeedPointInTimeRecovery());
+```
+
+Why not just use a ready-made rule? cdk-nag, which you'll meet next, has a rule for PITR (DDB3), but it only looks at the older `Table` construct's `AWS::DynamoDB::Table`. `TableV2` makes an `AWS::DynamoDB::GlobalTable`, so DDB3 never sees the café's tables. Your own Aspect fills that gap.
+</Step>
+
+<Step id="meet-cdk-nag" title="Check the whole app with cdk-nag">
+**cdk-nag** is an open-source library from AWS that checks your app against **rule packs**: sets of rules written from security and good-practice guides. **AWS Solutions** is the general one, and there are packs for HIPAA, NIST 800-53 and PCI DSS too. Each rule has an id, such as `AwsSolutions-S1` ("the S3 bucket has server access logs disabled").
+
+The café uses **cdk-nag 3**. In version 3, cdk-nag is a **validation plugin**. A validation plugin runs at the very end of the synth, on the finished templates, and any error it reports stops the synth. You add it to the App like this:
+
+```ts caption="bin/learn-cdk-practice.ts: run the AWS Solutions rules on the finished templates"
+import { AwsSolutionsChecks } from 'cdk-nag';
+
+cdk.Validations.of(app).addPlugins(new AwsSolutionsChecks(app));
+```
+
+You may see older guides add cdk-nag as an Aspect, with `Aspects.of(app).add(new AwsSolutionsChecks())`. That was **cdk-nag 2**. Version 3 moved to the CDK's own `Validations` API, so it checks the templates exactly as they'll be deployed.
+
+The Aspect and cdk-nag run at different moments of the same synth:
+
+1. Your code makes the construct tree.
+2. **Prepare**: every Aspect visits every construct. Your PITR Aspect adds its errors here.
+3. **Synthesise**: the CDK writes each stack's template into `cdk.out`.
+4. **Validate**: cdk-nag (and the CDK's own CloudFormation checks) read the templates and report everything they find, together with the Aspect's errors.
+
+In the Lab, you bring both checks into `lesson-9-start`, where the café hasn't been fixed yet. `git checkout lesson-9-done -- <files>` copies just those files from the finished Lesson, so you can see what the checks find before anything is fixed.
+
+<TerminalLab id="run-the-checks" />
+
+<TryIt>
+
+```bash caption="Add the Aspect and cdk-nag to the unfixed café, then see what they find"
+git checkout lesson-9-done -- bin/learn-cdk-practice.ts lib/aspects.ts
+npx cdk synth --quiet CafeMessaging
+npx cdk synth --quiet '**'
+```
+
+</TryIt>
+</Step>
+
+<Step id="read-a-finding" title="Read a finding">
+Every finding has the same four parts. Here is the one for the café's queue:
+
+```text caption="One cdk-nag finding, from npx cdk synth --quiet CafeMessaging"
+lib/messaging-stack.ts:14:29
+ERROR The SQS queue is not used as a dead-letter queue (DLQ) and does not have a DLQ enabled. (AwsSolutions)
+   CafeMessaging/OrderPlacedQueue/Resource aws-cdk-lib.aws_sqs.CfnQueue
+   Acknowledge with 'AwsSolutions::AwsSolutions-SQS3'
+```
+
+- **Where in your code**: `lib/messaging-stack.ts:14:29`, the line that made the queue. Findings in constructs the CDK made for you, such as `BucketDeployment`'s role, have no line.
+- **What's wrong, and who says so**: `ERROR`, the problem, and `(AwsSolutions)`, the rule pack. Your own Aspect's errors say `(Annotation)` instead. A few rules are only a `WARNING`, which doesn't stop the synth.
+- **Which construct**: its path in the tree, and its L1 class. `/Resource` at the end means the L1 inside the L2 `Queue`.
+- **The rule's id**: `AwsSolutions-SQS3`. You use this id to acknowledge the finding.
+
+The whole app at `lesson-9-start` gets **29 errors and one warning**. They fall into a few groups: the queue has no dead-letter queue (SQS3), the menu bucket has no access logs (S1), the functions' roles use an AWS managed policy (IAM4), `BucketDeployment`'s role has wildcards (IAM5) and its function isn't on the latest runtime (L1), the API has no sign-in, access logs or request checks (APIG1, 2, 4, 6 and COG4), and all three tables are missing PITR (your Aspect). The last line, `Synthesis finished with errors`, means no templates were written. You can't deploy until every error is dealt with.
+
+For each finding, you have two choices: **fix** it, or **acknowledge** it with a reason. Fix it if the rule is right for the café. Acknowledge it if you've thought about it and have a good reason not to.
+</Step>
+
+<Step id="fix-a-finding" title="Fix a finding: give the queue a dead-letter queue">
+SQS3 is worth fixing. Every order sends an "order placed" message to the kitchen's queue. If a message is broken, the kitchen's code fails on it, it goes back on the queue, and it's tried again and again for ever. A **dead-letter queue** (DLQ) is a second queue where a message goes after it has failed a few times, so it can't block the rest, and someone can look at it later.
+
+```ts caption="lib/messaging-stack.ts at lesson-9-done: the fix for SQS3"
+// A message the kitchen fails to handle three times moves here, so it can't block the queue. (cdk-nag SQS3)
+const deadLetterQueue = new sqs.Queue(this, 'OrderPlacedDeadLetterQueue', {
+  enforceSSL: true,
+  retentionPeriod: cdk.Duration.days(14),
+});
+
+this.orderPlacedQueue = new sqs.Queue(this, 'OrderPlacedQueue', {
+  enforceSSL: true,
+  deadLetterQueue: { queue: deadLetterQueue, maxReceiveCount: 3 },
+});
+```
+
+`maxReceiveCount: 3` means a message moves to the DLQ after three failed tries. `retentionPeriod` keeps it there for 14 days, the longest SQS allows. The DLQ is a queue too, so it needs `enforceSSL` (cdk-nag's SQS4 rule) like the first one.
+
+Fixing the three tables is just as small: `pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true }` on the orders table, and on the table inside `CafeService`, which fixes Feedback and Specials at once. That's the point of a construct: fix it in one place and every use of it is fixed.
+
+The Lab continues in the next Step, where you fix the queue and then deal with the rest.
+</Step>
+
+<Step id="acknowledge-with-a-reason" title="Acknowledge a finding with a written reason">
+Some rules don't fit the café. AwsSolutions-APIG4 says "the API does not implement authorization", but anyone can order at a café counter, so the orders API is open on purpose. Turning the rule off for the whole app would hide the next API that really does need a sign-in. Instead, you **acknowledge** the finding on the one construct it's about, and write down why:
+
+```ts caption="lib/cafe-stack.ts at lesson-9-done, shortened: acknowledge two of the API's findings, each with its reason"
+cdk.Validations.of(api).acknowledge(
+  { id: 'AwsSolutions-APIG4', reason: 'Anyone can order at the café counter, so the API is open on purpose.' },
+  { id: 'AwsSolutions-COG4', reason: 'Anyone can order at the café counter, so there is no Cognito sign-in.' },
+);
+```
+
+- **`Validations.of(construct)`** picks where the acknowledgement applies: that construct and everything inside it. Acknowledging on the `api` covers all four routes' methods. Acknowledging on `this` (the stack) covers the whole stack, so use it only for findings that really apply everywhere.
+- **`id`** is the rule id from the finding. Some rules give one finding per problem, with details in square brackets, such as `AwsSolutions-IAM4[Policy::arn:<AWS::Partition>:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole]`. Use that full id to acknowledge only that one policy. The plain `AwsSolutions-IAM4` would accept **any** managed policy on that construct, including one added later by mistake.
+- **`reason`** is required. Write it for the person who reads your code next year: what you decided, and why. "The menu is public information, and access logs would cost more than they would tell us" is a reason. "Not needed" or "fix later" isn't.
+
+If you've used cdk-nag before, you'll know `NagSuppressions.addResourceSuppressions(construct, [{ id, reason }])`. That was the **cdk-nag 2** API, and version 3 removed it: use `Validations.of(construct).acknowledge({ id, reason })` instead. The idea is the same, and the reason is still required.
+
+Now finish the café: fix the queue, then move to `lesson-9-done`, which also fixes the tables and acknowledges the other findings, and run the checks and their tests.
+
+<TerminalLab id="fix-and-acknowledge" />
+
+<TryIt>
+
+```bash caption="Fix the queue, jump to the finished Lesson, then synthesise and test with every check on"
+git checkout lesson-9-done -- lib/messaging-stack.ts
+npx cdk synth --quiet CafeMessaging
+git switch --detach lesson-9-done
+npx cdk synth --quiet '**'
+npm test -- checks
+```
+
+</TryIt>
+
+<PreferenceBlock for="reading-writing" title="Write a reason you'd be happy to defend">
+
+Pick one finding the café acknowledges at `lesson-9-done`, such as APIG1 (no API access logs). Write two sentences in **Take notes**: why it's fine for the café today, and what would make you fix it instead (for example, "when the café takes payments"). That second sentence is what turns an acknowledgement into a decision.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- An Aspect is an object with a `visit` method. `Aspects.of(scope).add(…)` makes the CDK call it on every construct under that scope, in the prepare phase of the synth, after your code has made the whole tree. `Tags.of(…).add(…)` is one.
+- Write an Aspect to check or change every matching resource: test the construct with `instanceof` (an L1 such as `CfnGlobalTable` catches every table), then report with `Annotations.of(node).addError(…)`, which stops the synth.
+- cdk-nag 3 is a validation plugin: `Validations.of(app).addPlugins(new AwsSolutionsChecks(app))` checks the finished templates, and every finding stops the synth until it's fixed or acknowledged.
+- Fix a finding when the rule is right (the café's queue got a dead-letter queue for SQS3). Otherwise acknowledge it on the narrowest construct with `Validations.of(construct).acknowledge({ id, reason })` and a real reason; cdk-nag 2's `NagSuppressions` is gone.
+</KeyPoints>

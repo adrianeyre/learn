@@ -1,0 +1,153 @@
+---
+title: Chart Template Reference
+description: How a Helm chart is laid out, the built-in objects every template can read, the template functions you'll use most, and patterns that keep values easy to change, with the Learn Café's chart as the example.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Helm: '4.3.2'
+    Kubernetes: '1.37.0'
+    Redis chart: '0.42.1'
+---
+
+## Chart layout
+
+```text caption="The café's chart, charts/learn-cafe in your cafe-gitops repository"
+charts/learn-cafe/
+├── Chart.yaml          name, versions, dependencies
+├── Chart.lock          exact dependency versions
+├── values.yaml         defaults, each with a comment
+├── values-dev.yaml     only dev's changes; also -prod
+├── charts/             dependencies, as .tgz files
+└── templates/
+    ├── _helpers.tpl    named templates (no objects)
+    ├── deployment.yaml one per object: also service.yaml…
+    ├── smoke-test.yaml a hook: a Job after each upgrade
+    ├── NOTES.txt       printed after install
+    └── tests/          Pods that helm test runs
+```
+
+`.helmignore` lists files to leave out of the package; `values.schema.json` (optional) checks value types.
+
+```yaml caption="Chart.yaml"
+apiVersion: v2 # charts for Helm 3 and 4
+name: learn-cafe
+type: application # library: helpers only
+version: 0.3.0 # the chart: change it every time
+appVersion: '1.0' # the café: the default image tag
+dependencies:
+  - name: redis
+    version: 0.42.1
+    repository: oci://registry-1.docker.io/cloudpirates
+    condition: redis.enabled # only when true
+```
+
+## Template basics
+
+| Syntax                         | What it does                                       |
+| ------------------------------ | -------------------------------------------------- |
+| `{{ .Values.x \| quote }}`     | Print a value, piped into a function               |
+| `{{-` and `-}}`                | Remove spaces and new lines before, or after       |
+| `{{/* a note */}}`             | A comment that isn't in the output                 |
+| `.`                            | "Here": the top level, or the item in `range` or `with` |
+| `$`                            | Always the top level, even inside `range` and `with` |
+
+## Built-in objects
+
+| Object                                   | In the café's release                        |
+| ---------------------------------------- | -------------------------------------------- |
+| `.Values`                                | `values.yaml`, then `-f` files, then `--set` |
+| `.Release.Name`, `.Release.Namespace`    | `cafe`, `cafe-dev`                           |
+| `.Release.Revision`                      | `1`, then one more each upgrade or rollback  |
+| `.Chart.Name`, `.Version`, `.AppVersion` | `learn-cafe`, `0.3.0`, `1.0`                 |
+| `.Capabilities.KubeVersion`              | The cluster's version: `v1.37.0`             |
+| `.Capabilities.APIVersions.Has "autoscaling/v2"` | `true` if the cluster has that API   |
+| `.Template.BasePath`                     | `learn-cafe/templates`                       |
+| `.Files.Get "values-dev.yaml"`           | A file from the chart, as text               |
+
+## Dependencies and hooks
+
+| Command                                     | What it does                                      |
+| ------------------------------------------- | ------------------------------------------------- |
+| `helm dependency update charts/learn-cafe`  | Download them into `charts/`; write `Chart.lock`  |
+| `helm dependency build charts/learn-cafe`   | Download the versions in `Chart.lock`             |
+| `helm dependency list charts/learn-cafe`    | Each one, `ok` or `missing`                       |
+
+A **hook** is an object Helm makes at one moment in a release: here, a Job that checks the café's `/healthz` after every install and upgrade; if it fails, so does the release. Others: `pre-upgrade`, `pre-delete`, `test`. Argo CD runs it as `PostSync`.
+
+```yaml caption="templates/smoke-test.yaml"
+metadata:
+  name: {{ include "learn-cafe.fullname" . }}-smoke-test
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+```
+
+## Common functions
+
+| Example                                       | Gives                                     |
+| --------------------------------------------- | ----------------------------------------- |
+| `{{ .Values.image.tag \| default .Chart.AppVersion }}` | `1.0` when `tag` is empty        |
+| `{{ required "set apiKey" .Values.apiKey }}` | Stops with your message if empty; `fail "…"` always stops |
+| `{{ .Values.cafe.name \| quote }}`            | `"Learn Café"` (`squote` uses `'`)        |
+| `{{ "flat white" \| title }}`                 | `Flat White`; also `upper`, `lower`, `replace` |
+| `{{ printf "%s:%s" "learn-cafe" "1.1" }}`     | `learn-cafe:1.1`                          |
+| `{{ .Release.Name \| trunc 63 \| trimSuffix "-" }}` | At most 63 characters, Kubernetes' limit |
+| `{{- toYaml .Values.resources \| nindent 12 }}` | A block of YAML on a new line, 12 spaces in |
+| `{{ "practice" \| b64enc }}`                  | `cHJhY3RpY2U=`; also `b64dec`, `toJson`   |
+| `{{ include "learn-cafe.labels" . }}`         | A named template's output                 |
+| `{{ if eq .Values.service.type "ClusterIP" }}` | Also `ne`, `lt`, `gt`, `and`, `or`, `not` |
+
+## Values patterns
+
+| Pattern                         | How                                                          |
+| ------------------------------- | ------------------------------------------------------------ |
+| Empty means "use the default"   | `tag: ''`, then `default .Chart.AppVersion`                  |
+| Must be set when installing     | `apiKey: ''`, then `required "set apiKey"`           |
+| Turn a part on or off           | `enabled: false`, then `{{- if .Values.persistence.enabled }}` |
+| An optional setting             | `className: ''`, then `{{- with .Values.ingress.className }}` |
+| Settings as a map               | `cafe:` keys, then `range $key, $value`                      |
+| A dependency's values           | Under its name: `redis:` `auth:` `password: …`               |
+| One file per environment        | `values-prod.yaml` holds only what's different               |
+
+## Control structures and named templates
+
+```yaml caption="range, if and with: dev values with --set ingress.className=nginx"
+data:
+  {{- range $key, $value := .Values.cafe }}
+  {{ $key | upper }}: {{ $value | quote }}
+  {{- end }}
+  {{- if gt (int .Values.replicaCount) 1 }}
+  MODE: shared
+  {{- else }}
+  MODE: single
+  {{- end }}
+  {{- with .Values.ingress.className }}
+  INGRESS_CLASS: {{ . | quote }}
+  {{- end }}
+```
+
+Gives `GREETING`, `NAME` (one per key, in order), `MODE: single` and `INGRESS_CLASS: "nginx"`. `with` runs only if the value is set, and makes `.` that value.
+
+```yaml caption="Define it once in templates/_helpers.tpl, include it anywhere"
+{{- define "learn-cafe.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "learn-cafe.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+# then, in templates/service.yaml:
+  selector:
+    {{- include "learn-cafe.selectorLabels" . | nindent 4 }}
+```
+
+Use `include`, not `template`: only `include` can be piped into `nindent`. Pass `.` so it can see the values.
+
+## Good habits with values
+
+- **Maps merge, lists replace.** A file that sets only `resources.limits` keeps the default `requests`; a list replaces the whole list.
+- **Quote what looks like a number.** `tag: 1.10` is the number `1.1`; write `tag: '1.10'`. `--set-string` always gives text.
+- **Check types with a schema.** With a `values.schema.json` that says `"minimum": 1`, `--set replicaCount=0` stops with `minimum: got 0, want 1`.
+- **Restart Pods when settings change.** A ConfigMap change doesn't restart Pods, so the café adds its checksum to the Pod template:
+
+```yaml caption="In templates/deployment.yaml, under spec.template.metadata"
+annotations:
+  checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+```

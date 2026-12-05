@@ -1,0 +1,238 @@
+---
+title: Normalisation
+description: Load the Learn Café's old spreadsheet into one wide table and watch it go wrong when you change, add and delete rows. Then learn first, second and third normal form in plain English, split the sheet into tidy related tables in one transaction, and see when copying data on purpose is the right call.
+estimatedMinutes: 30
+recommendedLessons:
+  - databases-and-data-modelling/tables-rows-and-keys
+  - databases-and-data-modelling/why-databases
+  - databases-and-data-modelling/indexes
+  - sql-and-postgresql/tables-rows-types
+  - ddd/entities-and-value-objects
+  - databases-and-data-modelling/modelling-the-cafe
+  - databases-and-data-modelling/migrations
+relatedCheatsheets:
+  - sql-at-a-glance
+  - data-modelling-and-normal-forms
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    SQLite: '3.54.1'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+Before it had a database, the Learn Café kept every order in one spreadsheet: one row for each item ordered, with the customer's name and email, the item's category and price, and the time, all on the same row. It's easy to read and easy to add to. It's also full of copies. Priya's email is written down 9 times, and the Latte's price 9 times. Every copy is a chance for the facts to disagree.
+
+**Normalisation** is the habit of storing each fact **once**, in the one table where it belongs, and linking tables with keys. It's how the café's own tables were designed, and this Lesson shows you why. You'll see the three ways a table full of copies goes wrong, called **anomalies**: a change that misses a row, a fact you can't add, and a fact you lose by accident. Then you'll learn the three **normal forms**, three simple checks that find the copies, and use them to split the spreadsheet into customers, menu items, orders and order lines.
+
+This matters every time you design a table, whether it's for a side project or a bank. Most data bugs that "can't happen" come from the same fact kept in two places. It's also not a rule to follow blindly: the last Step shows when a copy, made on purpose, is the better choice.
+
+In four Terminal Labs you'll load the spreadsheet into a table called `order_sheet`, break it in each of the three ways, find what each column really depends on, and then bring in the café's `normalise` function and watch it split the sheet into four tidy tables, with tests to prove it.
+</Overview>
+
+<Step id="one-wide-table" title="The spreadsheet, as one wide table">
+In Why Databases? you met `files/orders.csv`, the café's old spreadsheet of the same 27 orders that are in `cafe.db`. Each row is **one item on one order**, so an order for a Latte and a Croissant takes two rows:
+
+| order_id | placed_at        | customer_name | customer_email    | item      | category | price_pence | quantity |
+| -------- | ---------------- | ------------- | ----------------- | --------- | -------- | ----------- | -------- |
+| 1        | 2026-04-13 08:05 | Priya Shah    | priya@example.com | Latte     | drink    | 280         | 1        |
+| 1        | 2026-04-13 08:05 | Priya Shah    | priya@example.com | Croissant | food     | 250         | 1        |
+| 2        | 2026-04-13 08:40 | Sam Lee       | sam@example.com   | Cappuccino | drink   | 280         | 2        |
+
+Look at what's written twice in just two rows: the order's time, Priya's name and her email. Across all 46 rows it gets worse. Every one of Priya's rows repeats her name and email, and every Latte row repeats that a Latte is a drink and costs 280 pence. A table like this, with everything in one place and lots of repeats, is called **denormalised**.
+
+The practice repository can load the spreadsheet into SQLite as one wide table, `order_sheet`, so you can query it like any other table. `python -m cafe.sheet` makes a separate database file, `sheet.db`, with `order_sheet` full and the café's own tables beside it, still empty. Your `cafe.db` isn't touched.
+
+In this Terminal Lab you'll start Lesson 5, load the spreadsheet, and count how many times each customer's email is written down.
+
+<TerminalLab id="load-the-sheet" />
+
+<PreferenceBlock for="visual" title="Picture the copies">
+
+Imagine printing the sheet and going over every copy of Priya's email with a yellow highlighter. Nine yellow stripes run down the page, scattered between other people's orders. Now picture the Latte's price in green: nine more stripes. Normalisation is moving each colour to its own small card, written once, and putting a number on each order that points at the card.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="anomalies" title="Three ways a wide table goes wrong">
+Copies cause trouble when the data **changes**. There are three kinds of trouble, called **anomalies**, one for each way of changing data:
+
+| Anomaly             | What goes wrong                                            | In the café's sheet                                                                                           |
+| ------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| **Update anomaly**  | One fact is stored in many rows, and a change misses some  | Priya changes her email. It's on 9 rows: update 8 and the sheet now has two emails for her, and no way to know which is right |
+| **Insert anomaly**  | You can't add one fact without inventing another           | A new drink, Peppermint Tea, can't be added until someone orders it; nor can a new customer, Zara, who hasn't ordered yet |
+| **Delete anomaly**  | Deleting one fact also deletes another you wanted to keep  | Remove Sam's 4 orders and his name and email vanish too: they were only ever written on his orders            |
+
+All three come from the same cause: **one row holds facts about more than one thing**. A sheet row is about an order, a customer, a menu item and a line, all at once. So you can't change, add or delete one of those things without touching the others.
+
+None of this needs a bug in the code. The update anomaly only needs someone to write `WHERE order_id = 1` when they meant "every one of Priya's rows". The database will happily do exactly what it's told, and nothing will warn anyone. (The spreadsheet's NOT NULL rules stop half-empty rows, which is why the insert anomaly shows up as an error rather than a row full of blanks.)
+
+In this Terminal Lab you'll cause all three anomalies in `sheet.db`, on purpose. It's a throwaway copy, rebuilt with one command.
+
+<TerminalLab id="break-the-sheet" />
+</Step>
+
+<Step id="first-normal-form" title="First normal form: one value per cell, and a key">
+Normalisation is done in steps called **normal forms**. Each is a check: if a table passes, it's free of one kind of copying. They build on each other, so a table in third normal form is also in second and first. The plain-English versions are short:
+
+| Normal form              | The check, in plain English                                                         |
+| ------------------------ | ----------------------------------------------------------------------------------- |
+| **First (1NF)**          | Every cell holds **one value**, there are no repeating columns, and rows have a **key** |
+| **Second (2NF)**         | Every column depends on the **whole** key, not just part of it                       |
+| **Third (3NF)**          | Every column depends on the key and **nothing but the key**                          |
+
+A famous way to remember all three: every column must depend on "the key, the whole key, and nothing but the key".
+
+**First normal form** is about the shape of each cell. Here's a version of the sheet that breaks it, with one row per order and the items crammed into one cell:
+
+| order_id | customer_name | items                       |
+| -------- | ------------- | --------------------------- |
+| 1        | Priya Shah    | Latte x1, Croissant x1      |
+| 2        | Sam Lee       | Cappuccino x2               |
+
+To count Lattes, you'd have to cut the text apart in every row. Adding columns `item_1`, `item_2`, `item_3` (a **repeating group**) is no better: what about a fourth item, and which column do you search? 1NF says one value per cell, so each item gets its own row, which is exactly what the café's sheet does.
+
+The last part of 1NF is a **key**: something that picks out each row. In the café's sheet no single column does: order 1 has two rows, and the Latte is on many orders. But the pair **(order_id, item)** is different on every row, because an order lists each item once. So the sheet is in 1NF, with the composite key (order_id, item). That key is what the next two normal forms check every column against.
+</Step>
+
+<Step id="second-normal-form" title="Second normal form: depend on the whole key">
+A column **depends on** another when knowing one tells you the other. Know the item, and you know its price: a Latte is always 280 pence. Know the order, and you know its time and its customer: order 1 was placed at 08:05 by Priya.
+
+**Second normal form** asks: does every column depend on the **whole** key, (order_id, item)? Go through the sheet's columns:
+
+| Column                     | Depends on                      | Whole key?                                   |
+| -------------------------- | ------------------------------- | -------------------------------------------- |
+| `quantity`                 | order_id **and** item           | Yes: "2 Cappuccinos on order 2" needs both     |
+| `placed_at`                | order_id only                   | No: every row of order 1 has the same time   |
+| `customer_name`, `customer_email` | order_id only            | No: the order says who the customer is       |
+| `category`, `price_pence`  | item only                       | No: a Latte is a drink at 280 on every order |
+
+A column that depends on just **part** of the key is a **partial dependency**, and it's always copied: once for every row that shares that part. The fix is to move it to a table whose key is that part:
+
+- `placed_at` and the customer move to an **orders** table, keyed by `order_id`, one row per order.
+- `category` and `price_pence` move to a **menu items** table, keyed by the item, one row per item.
+- Only `quantity` stays, in an **order lines** table keyed by (order_id, item).
+
+Each table now holds facts about **one** kind of thing. The 46 copies of the order's time become 27, one per order, and the 46 copies of an item's price become 11, one per item.
+
+In this Terminal Lab you'll rebuild a clean sheet, prove (order_id, item) is a key, and use `GROUP BY` to see that each item's facts and each order's facts repeat on every one of its rows.
+
+<TerminalLab id="find-the-dependencies" />
+</Step>
+
+<Step id="third-normal-form" title="Third normal form: nothing but the key">
+After 2NF, the café has an orders table like this, keyed by `order_id`:
+
+| order_id | placed_at        | customer_name | customer_email    |
+| -------- | ---------------- | ------------- | ----------------- |
+| 1        | 2026-04-13 08:05 | Priya Shah    | priya@example.com |
+| 6        | 2026-04-15 15:10 | Priya Shah    | priya@example.com |
+| 12       | 2026-04-20 08:02 | Priya Shah    | priya@example.com |
+
+Every column depends on the whole key now, because the key is one column. But Priya's name and email are still written once per order: five times. Why? Because `customer_name` doesn't really depend on the **order**. It depends on the **customer**, and the order only tells you which customer. That chain, order → customer → name, is called a **transitive dependency**: the name depends on the key only by way of something else.
+
+**Third normal form** says a column must depend on the key and **nothing but the key**, so no column may depend on another non-key column. The fix is the same move again: give the customer a table of their own, with a key, and leave just that key in orders:
+
+```text caption="The sheet, normalised into four tables (each arrow is a foreign key)"
+customers    (id, name, email)
+menu_items   (id, name, category, price_pence)
+orders       (id, customer_id → customers, placed_at)
+order_lines  (order_id → orders, menu_item_id → menu_items, quantity, price_pence)
+```
+
+That's exactly the shape of the café's real tables from Tables, Rows & Keys. The customer and the item got made-up `id`s as keys (surrogate keys), so the email and the name can change without breaking any links. Now each fact lives in one place:
+
+| Fact                          | Rows that hold it, before | After                   |
+| ----------------------------- | ------------------------- | ----------------------- |
+| Priya's email                 | 9                         | 1, in `customers`       |
+| A Latte's category and price  | 9                         | 1, in `menu_items`      |
+| Order 1's time                | 2                         | 1, in `orders`          |
+
+And the anomalies are gone. Changing Priya's email is one `UPDATE` to one row. Peppermint Tea goes into `menu_items` whether anyone has ordered it or not. Deleting Sam's orders leaves Sam in `customers`.
+
+Higher normal forms exist (Boyce–Codd, fourth and fifth), and they deal with rarer tangles. For most everyday tables, third normal form is the target.
+
+<PreferenceBlock for="reading-writing" title="Normalise a table yourself">
+
+The café's staff rota is one table: `shift_date, staff_name, staff_phone, role, role_hourly_pence, hours`, with the key (shift_date, staff_name). Find the partial dependencies and the transitive one, then write the tables you'd split it into. (One answer: `staff (id, name, phone, role_id → roles)`, `roles (id, name, hourly_pence)`, `shifts (shift_date, staff_id → staff, hours)`. The phone depends only on the person, a partial dependency; the hourly rate depends on the role, which depends on the person, a transitive one.)
+
+</PreferenceBlock>
+</Step>
+
+<Step id="normalise-in-one-transaction" title="Split the sheet, in one transaction">
+Knowing the target tables, the split is four `INSERT ... SELECT` statements: each reads `order_sheet` and writes one tidy table. `GROUP BY` squashes the copies down to one row each, and the joins swap names and emails for the new `id`s:
+
+```sql caption="The heart of normalise() at lesson-5-done, from cafe/sheet.py"
+-- One row per customer, numbered in the order they first appear on the sheet.
+INSERT INTO customers (name, email)
+SELECT customer_name, customer_email FROM order_sheet
+GROUP BY customer_name, customer_email ORDER BY min(rowid);
+
+-- One row per menu item. If the sheet had two prices for one item, UNIQUE (name) would stop it here.
+INSERT INTO menu_items (name, category, price_pence)
+SELECT item, category, price_pence FROM order_sheet
+GROUP BY item, category, price_pence ORDER BY min(rowid);
+
+-- One row per order, pointing at its customer by id instead of repeating their name and email.
+INSERT INTO orders (id, customer_id, placed_at)
+SELECT DISTINCT order_sheet.order_id, customers.id, order_sheet.placed_at
+FROM order_sheet JOIN customers ON customers.email = order_sheet.customer_email
+ORDER BY order_sheet.order_id;
+
+-- One row per item on an order, pointing at the menu item by id.
+INSERT INTO order_lines (order_id, menu_item_id, quantity, price_pence)
+SELECT order_sheet.order_id, menu_items.id, order_sheet.quantity, order_sheet.price_pence
+FROM order_sheet JOIN menu_items ON menu_items.name = order_sheet.item;
+```
+
+Two details make it safe. First, `normalise` runs all four between `BEGIN` and `COMMIT`, with `ROLLBACK` if anything fails, so a problem half-way leaves the tables empty rather than half full. (Lesson 7, Transactions & ACID, is all about this.) Second, the new tables' constraints check the sheet as it goes: if the sheet had a Latte at 280 on one row and 290 on another, `GROUP BY` would make two Latte rows and `UNIQUE (name)` would refuse the second. Normalising often finds copies that already disagree.
+
+Notice what doesn't come out: **Zara Khan** and **Peppermint Tea**. They're in `cafe.db` but not in the spreadsheet, because the sheet only had room for things that had been ordered. That's the insert anomaly again, seen from the other side: the facts were never recorded anywhere.
+
+<TryIt>
+
+Write `normalise` yourself in `cafe/sheet.py` from the SQL above, or bring in the finished file with `git checkout lesson-5-done -- cafe/sheet.py`. Then run `python -m pytest -q`.
+
+</TryIt>
+
+In this Terminal Lab you'll bring in the tests, watch them fail, bring in `normalise`, split the sheet, and then try each anomaly again on the tidy tables.
+
+<TerminalLab id="normalise-the-sheet" />
+</Step>
+
+<Step id="when-to-denormalise" title="When a copy is the right choice">
+Normalisation isn't a law. It's the safe **starting point**, and sometimes a copy made **on purpose**, with a reason written down, is the better design. That's called **denormalisation**.
+
+First, look again at the café's own `order_lines`: it has a `price_pence` column, though `menu_items` has the price too. Is that a copy? No. It's a **different fact**: the price the item was **sold at**, on that day. When the Latte goes up to 300 pence next month, last week's orders must still add up to what customers paid. Keeping a value as it was at a moment in time (a snapshot) is good design, not a copy. Before calling something a duplicate, ask: "if one changes, must the other change too?" If not, it's two facts.
+
+Real, deliberate denormalisation looks like this:
+
+| Reason                                 | Example in the café                                                                 | The cost                                         |
+| -------------------------------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------ |
+| A slow query runs very often           | Keep a `total_pence` on each order, so the till's order list doesn't add up lines every time | Every change to a line must update the total too |
+| Reports read millions of rows          | A nightly reporting table of takings per day, built from the real tables             | It's out of date until the next rebuild          |
+| A copy must travel without the database | An order sent as one JSON document to the kitchen screen (Lesson 10)               | The copy can go stale                            |
+
+The rules for doing it well:
+
+1. **Normalise first.** Start with every fact in one place. Only copy when you've **measured** a real problem, often after trying an index first (the next Lesson).
+2. **Keep one source of truth.** The normalised tables stay the real data; the copy is always rebuilt from them, never edited by hand.
+3. **Keep the copy in step.** Update it in the same transaction as the real data, or rebuild it on a schedule and say how stale it may be.
+4. **Write down why.** A comment or a decision record stops the next developer "fixing" it, or copying more.
+
+<PreferenceBlock for="listening" title="Say it out loud">
+
+Read a table's columns aloud, one by one, and after each say "depends on..." and finish the sentence. "Price depends on the item." "Email depends on the customer." "Quantity depends on the order and the item." Whenever the answer isn't the table's own key, you've found a column that belongs somewhere else.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A denormalised table stores the same fact on many rows, so it suffers three anomalies: an update that misses a copy (Priya with two emails), a fact you can't insert alone (Peppermint Tea before anyone orders it), and a fact lost when you delete another (Sam's email with his orders).
+- First normal form: one value per cell, no repeating columns, and a key. The café's sheet passes, with the composite key (order_id, item).
+- Second normal form: every column depends on the whole key, not part of it. Third normal form: on nothing but the key, not on another column. Each fix moves the columns into a table of their own, linked by a foreign key.
+- Normalising the sheet gives customers, menu items, orders and order lines, done in one transaction; each fact is then stored once, and changing an email is one update to one row.
+- Denormalise only on purpose: after measuring a real need, with the normalised tables as the one source of truth and the copy kept in step. A value kept as it was at the time, like the price on an order line, is a different fact, not a copy.
+</KeyPoints>

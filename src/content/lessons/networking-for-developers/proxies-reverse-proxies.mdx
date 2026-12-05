@@ -1,0 +1,259 @@
+---
+title: Proxies & Reverse Proxies
+description: Tell a forward proxy from a reverse proxy, route the Learn Café's orders service through its nginx reverse proxy, and read the Host and X-Forwarded-For headers the proxy passes on.
+estimatedMinutes: 30
+recommendedLessons:
+  - docker/container-networking
+  - kubernetes-fundamentals/ingress
+  - networking-for-developers/http-over-the-wire
+  - networking-for-developers/tls-https
+  - networking-for-developers/dns
+lastVerified:
+  date: 2026-12-05
+  tools:
+    nginx: '1.30.8'
+    curl: '8.23.0'
+    Docker Engine: '29.10.1'
+    Docker Compose: '5.8.0'
+    GNU sed: '4.9'
+relatedCheatsheets:
+  - network-debugging-commands
+  - ports-and-protocols
+---
+
+<Overview>
+A **proxy** is a computer that sits in the middle of a conversation. Instead of your request going straight to a server, it goes to the proxy, and the proxy sends it on. Almost every request you make on the web passes through at least one: your company's network might send your browser's requests through one, and nearly every big website has one at its front door. They're so common that you often don't notice them until something goes wrong, such as a `404` that your app never sent, or an app that logs every visitor as the same address.
+
+There are two kinds, and they do opposite jobs. A **forward proxy** works for the people asking, such as everyone in an office. A **reverse proxy** works for the servers answering, such as the Learn Café's services. Knowing which one you're looking at tells you who set it up, who can change it and why it's there.
+
+The Learn Café has a reverse proxy: nginx, the only part of the café your computer can reach. It sends `/menu/` requests to two copies of the menu service. But the café's orders service has no route yet, so `/orders/` gets a `404`. In this Lesson you'll read the proxy's settings, add the missing route yourself, and then look at the request exactly as a service receives it, to see the headers the proxy adds, such as **`Host`** and **`X-Forwarded-For`**.
+
+There are three Terminal Labs: meet the café's front door, route `/orders/` through it, and see what the services see. Start from a fresh café at this Lesson's starting point: from the folder above `learn-networking-practice`, run `bash learn/src/practice/networking-practice/setup.sh --force --lesson 7`.
+</Overview>
+
+<Step id="the-middle-of-the-conversation" title="A proxy sits in the middle">
+Think about ordering at a busy café. You don't walk into the kitchen and ask the cook. You tell the person at the counter, they pass the order to the kitchen, and they bring back your food. You never need to know who the cook is, how many cooks there are or where the kitchen is.
+
+A proxy does the same job for network requests. Without one, your computer opens a connection straight to the server. With one, there are **two separate connections**:
+
+1. your computer to the proxy;
+2. the proxy to the server.
+
+The proxy reads your request, decides where it should go, sends its own request on the second connection, and passes the answer back to you on the first. The server is talking to the proxy, not to you.
+
+That's why a proxy is so useful: because it sees every request, it's a good place to make decisions, such as which server should answer, whether the request is allowed, or whether there's a saved copy of the answer already. It's also why proxies cause confusing problems. A server behind a proxy only sees the proxy, so unless the proxy passes on who really asked, the server can't know.
+
+In the Learn Café, the proxy is the container called `proxy`, running **nginx** (said "engine-x"), one of the most popular web servers and proxies. Every request from your computer goes through it.
+</Step>
+
+<Step id="forward-and-reverse" title="Forward proxies and reverse proxies">
+Both kinds sit in the middle. The difference is **whose side they're on**.
+
+| Question | Forward proxy | Reverse proxy |
+| --- | --- | --- |
+| Works for | the clients (the people asking) | the servers (the people answering) |
+| Set up by | your company, school or you | the website's team |
+| Does the client know it's there? | Yes: the client is set up to use it | No: it looks just like the website |
+| Common jobs | filter or log web use, reach the internet from a closed network, cache downloads | spread requests over servers, route paths to services, handle HTTPS, hide the servers |
+| Examples | an office web proxy, Squid | nginx, HAProxy, Traefik, a cloud load balancer |
+
+A **forward proxy** stands in front of the clients. An office might send every employee's web requests through one, to block some sites or keep a log. Your computer has to be told about it, for example in your browser's network settings or with the `HTTPS_PROXY` environment variable that `curl`, `git`, `pip` and many other tools read. When you hear "I can't reach the internet from the build server unless I set the proxy", that's a forward proxy.
+
+A **reverse proxy** stands in front of the servers. You type the website's address and have no idea it's there: as far as you can tell, the proxy _is_ the website. Behind it there might be one server or a hundred.
+
+You can see the difference in the request itself. When `curl` is told to use a forward proxy with `-x`, it sends the **whole address** in the request line, `GET http://learn-cafe.test/menu/`, so the proxy knows which website to fetch. This run is from the café's toolbox, using the café's nginx as if it were a forward proxy:
+
+```text caption="curl -v -x http://proxy:80 http://learn-cafe.test/menu/, in the toolbox"
+toolbox:~# curl -v -x http://proxy:80 http://learn-cafe.test/menu/
+* Host proxy:80 was resolved.
+* IPv6: (none)
+* IPv4: 172.30.80.10
+*   Trying 172.30.80.10:80...
+* Established connection to proxy (172.30.80.10 port 80) from 172.30.80.100 port 39654
+* using HTTP/1.x
+> GET http://learn-cafe.test/menu/ HTTP/1.1
+> Host: learn-cafe.test
+> User-Agent: curl/8.23.0
+> Accept: */*
+> Proxy-Connection: Keep-Alive
+>
+* Request completely sent off
+< HTTP/1.1 200 OK
+< Server: nginx/1.30.8
+< Date: Thu, 03 Dec 2026 17:43:54 GMT
+< Content-Type: text/plain; charset=utf-8
+< Content-Length: 141
+< Connection: keep-alive
+< X-Served-By: menu-1
+<
+Learn Café menu (from menu-1)
+  Latte        £3.20
+  Flat white   £3.10
+  Tea          £2.00
+  Croissant    £2.60
+  Scone        £2.40
+* Connection #0 to host proxy:80 left intact
+```
+
+curl connected to the proxy, not to `learn-cafe.test`, and asked it for a full address. (The café's nginx answers only because `learn-cafe.test` is one of its own names; a real forward proxy, such as Squid, would fetch any website for you.) When you talk to a reverse proxy, the request line is just the path, `GET /menu/`, exactly as if the proxy were the website. That's the rest of this Lesson.
+
+<PreferenceBlock for="visual" title="Picture whose side it's on">
+
+Draw three boxes in a row: clients on the left, the internet in the middle, servers on the right. A forward proxy is a gate just to the right of the clients, guarding their way out. A reverse proxy is a gate just to the left of the servers, guarding their way in.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="the-cafes-front-door" title="The café's front door">
+Here's how the Learn Café is wired. Only the proxy has a port **published** on your computer (8080 for HTTP, 8443 for HTTPS). The menu and orders services are on the café's private network, `172.30.80.0/24`, with no published ports, so the proxy is the only way in from your computer.
+
+```text caption="The café's front door: one proxy in front of three services"
+your computer ── localhost:8080 ──▶ proxy (nginx, 172.30.80.10)
+                                     ├── /menu/   ──▶ menu-1:8001, menu-2:8001
+                                     └── /orders/ ──▶ orders:8002   (not yet: you'll add it)
+```
+
+nginx reads its settings from `proxy/conf.d/cafe.conf`. These are the parts that matter in this Lesson:
+
+```nginx caption="The important parts of proxy/conf.d/cafe.conf at the start of this Lesson"
+upstream menu {
+    zone menu 64k;
+    server menu-1:8001;
+    server menu-2:8001;
+}
+
+server {
+    listen 80;
+    server_name learn-cafe.test www.learn-cafe.test localhost;
+
+    location /menu/ {
+        proxy_pass http://menu/;
+    }
+}
+```
+
+Read it like this:
+
+- An **`upstream`** block names a group of servers. `menu` is the two copies of the menu service, each on port 8001. (Sharing work between them is the next Lesson, Load Balancers.)
+- A **`server`** block is one website. It **listens** on port 80 (and 443 for HTTPS, in the full file) and answers for the names in **`server_name`**.
+- A **`location`** block matches the start of the path. Any request whose path starts with `/menu/` goes here.
+- **`proxy_pass`** says where to send it: to the `menu` group.
+
+The services add a header of their own, **`X-Served-By`**, saying which one answered, so you can always see where a request went.
+
+<TerminalLab id="meet-the-front-door" />
+</Step>
+
+<Step id="route-by-path" title="Route a path to a service">
+The orders service is running, but the proxy has no `location` for it, so nginx answers `/orders/` itself, with `404 Not Found`. A `404` from a proxy is a classic puzzle: the app never saw the request at all. The `Server: nginx/1.30.8` header and the plain HTML page are the clue that nginx, not your app, said no.
+
+The fix is one more `location` block, inside the `server` block:
+
+```nginx caption="The orders route, added to the server block"
+location /orders/ {
+    proxy_pass http://orders:8002/;
+}
+```
+
+nginx doesn't mind whether a block is spread over three lines or written on one, so the Lab adds it as `location /orders/ { proxy_pass http://orders:8002/; }`.
+
+**The slash at the end of `proxy_pass` matters.** When `proxy_pass` has a path after the address, even just `/`, nginx swaps the part of the path that matched the `location` for it. So `/orders/request` reaches the orders service as `/request`, which is what the service expects. Without that last `/`, nginx would pass the whole path, `/orders/request`, and the orders service would say there's nothing there.
+
+After changing nginx's settings, always do two things:
+
+| Command | What it does |
+| --- | --- |
+| `docker compose exec proxy nginx -t` | **Tests** the settings for mistakes, without changing anything. |
+| `docker compose exec proxy nginx -s reload` | **Reloads** them: nginx starts workers with the new settings and lets the old ones finish their requests, so nobody's request is dropped. |
+
+`docker compose exec proxy` runs the command inside the `proxy` container, where nginx is. If `nginx -t` finds a mistake, it names the file and line, and you can fix it before anything changes. Reloading without testing first is how a typo takes a website down.
+
+<TerminalLab id="route-the-orders" />
+
+On a Mac, `sed -i` needs an empty pair of quotes after it, and the `$i\` trick works differently. It's easier to open `proxy/conf.d/cafe.conf` in an editor, paste the three-line block above after the `/menu/` block (inside the last `}`), save, then test and reload in the same way.
+</Step>
+
+<Step id="the-host-header" title="The Host header">
+One proxy, and one IP address, can serve many websites. How does it know which one you wanted? Every HTTP/1.1 request carries a **`Host`** header with the name you typed. Type `http://www.learn-cafe.test/menu/` and the request says `Host: www.learn-cafe.test`.
+
+nginx uses `Host` to choose a `server` block: the one whose `server_name` matches. If none matches, the **default server** for that port answers. The café has only one `server` block, so it's the default and answers every name, even one it has never heard of:
+
+```text caption="A made-up Host still reaches the café's only server block"
+toolbox:~# curl -H "Host: shop.example" http://172.30.80.10/menu/request
+menu-2 received this request from 172.30.80.10:
+
+GET /request HTTP/1.1
+Host: shop.example
+X-Real-IP: 172.30.80.100
+X-Forwarded-For: 172.30.80.100
+X-Forwarded-Proto: http
+User-Agent: curl/8.23.0
+Accept: */*
+```
+
+(`-H` adds or replaces a header. The menu service's `/request` page prints the request exactly as the service received it, so you can see what the proxy sent on.)
+
+Then there's the request nginx sends on to the service. By default nginx would say `Host: menu`, the name of the upstream group, and the service would have no idea which website you asked for. That breaks apps that build links or check the name. So the café's proxy passes your `Host` on:
+
+```nginx caption="Pass on the Host the client asked for"
+proxy_set_header Host $host;
+```
+
+`$host` is the name from your request, without the port. From your laptop you ask for `localhost:8080`, so the service sees `Host: localhost`.
+</Step>
+
+<Step id="x-forwarded-for" title="Who really asked: X-Forwarded-For">
+Because the proxy opens its own connection to the service, the service sees the **proxy's** address as the client. Every visitor looks like `172.30.80.10`. That's bad for logs, for blocking a misbehaving visitor and for anything that depends on where a request came from.
+
+So proxies add headers saying who really asked. The café's proxy sets three:
+
+```nginx caption="The headers the café's proxy adds to every request it passes on"
+proxy_set_header X-Real-IP         $remote_addr;
+proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+```
+
+| Header | What it says | In the café, from the toolbox |
+| --- | --- | --- |
+| `X-Forwarded-For` | the chain of addresses the request came through, the original client first | `172.30.80.100` |
+| `X-Real-IP` | just the address nginx's connection came from (`$remote_addr`) | `172.30.80.100` |
+| `X-Forwarded-Proto` | whether the client used `http` or `https` | `http` |
+
+`X-Forwarded-For` is a list. If a request passes through two proxies, each one adds the address it got the request from to the end: `client, first-proxy`. `$proxy_add_x_forwarded_for` means "whatever list arrived, plus the address I see". There's also a newer standard header, `Forwarded`, that holds the same facts in one place, but `X-Forwarded-For` is still the one you'll meet most.
+
+**Never trust it blindly.** Anyone can send their own `X-Forwarded-For` header, and the proxy just adds to it. Only the addresses your own proxies added are true, which here is the **last** one. In the Lab you'll fake one and see exactly that.
+
+<TerminalLab id="what-the-services-see" />
+
+<PreferenceBlock for="reading-writing" title="Note it for your own app">
+
+Write down, for an app you know: is there a reverse proxy in front of it, and which header does the app read for the visitor's address? Web frameworks have a setting for this, often called "trusted proxies", which tells the framework how many addresses at the end of `X-Forwarded-For` it can believe.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="what-else-it-does" title="What else a reverse proxy does">
+Routing paths and passing on headers is only the start. Because every request goes through it, a reverse proxy is the natural place for jobs every service would otherwise have to do itself:
+
+- **HTTPS.** The café's proxy holds the certificate and does the TLS work (this is called **TLS termination**). You saw it in the Lab: you asked over HTTPS with HTTP/2, the menu service got plain `HTTP/1.1` on the private network, and `X-Forwarded-Proto: https` told it how you'd really asked.
+- **One front door.** Only the proxy is published, so the services stay hidden and can move, restart or be replaced without your computer noticing.
+- **Sharing the work** between copies of a service, and noticing when one stops answering. That's the next Lesson, Load Balancers.
+- **Saving time:** keeping copies of answers (caching), squeezing them smaller (compression) and keeping connections to the services open for reuse.
+- **Protecting the services:** limiting how many requests one visitor can make, blocking paths, and giving up on a slow service. The café's proxy gives up on a service that doesn't accept a connection within 2 seconds (`proxy_connect_timeout 2s`).
+
+The flip side is that the proxy has its own errors, and they look like your app's. A **`502 Bad Gateway`** means the proxy couldn't get a proper answer from the service, for example because the connection was refused; a **`504 Gateway Timeout`** means the service didn't answer in time. Stop the orders service with `docker compose stop orders` and `/orders/` gives a `504`, because nothing answers at its address within the 2 seconds. In both cases your app may have logged nothing at all. When you see either, look at the proxy's log first: `docker compose logs proxy`. You'll track one down step by step in the Debugging Connections Lesson.
+
+<PreferenceBlock for="hands-on" title="Watch the proxy's log">
+
+In a second terminal, run `docker compose logs --follow proxy`, then make some requests: `/menu/`, `/orders/`, a path that doesn't exist. Each request is one line, with the client's address, the request line and the status code. Press Ctrl+C to stop following.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A proxy sits in the middle of a request, with one connection to the client and another to the server.
+- A forward proxy works for the clients, who are set up to use it; a reverse proxy works for the servers, and clients don't know it's there.
+- nginx routes by path with `location` and `proxy_pass`; test with `nginx -t`, then `nginx -s reload`.
+- `Host` says which website the client asked for; `proxy_set_header Host $host` passes it on to the service.
+- `X-Forwarded-For` lists who really asked, original client first, but anyone can fake the start of it, so trust only what your own proxies added.
+</KeyPoints>

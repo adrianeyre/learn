@@ -1,0 +1,231 @@
+---
+title: Processes & the GIL
+description: Learn why threads don't speed up CPU-bound Python, what the Global Interpreter Lock (GIL) is and why Python has one, and how separate processes get round it. Add up the café's tills on threads and then in processes, measure the difference, and see where free-threaded Python is heading.
+estimatedMinutes: 30
+recommendedLessons:
+  - concurrency-and-async/threads
+  - concurrency-and-async/executors-with-concurrent-futures
+  - command-line/processes-jobs
+  - data-structures-and-algorithms/big-o-in-plain-english
+  - concurrency-and-async/race-conditions
+  - concurrency-and-async/locks-and-deadlocks
+  - concurrency-and-async/choosing-a-concurrency-model
+relatedCheatsheets:
+  - threads-vs-processes-vs-async
+  - concurrency-bugs-and-their-fixes
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+Threads made the morning rush six times faster, because brewing is waiting and waits overlap. So what happens if you give threads a job that never waits? At the end of each day the café adds up a year of sales on each of its four tills: millions of sums, pure arithmetic. You'd expect four threads on four cores to do it in a quarter of the time. In the standard build of Python, they don't: four threads take about as long as one.
+
+The reason is the **Global Interpreter Lock**, or **GIL**: a single lock inside Python that a thread must hold to run Python code. Only one thread can hold it at a time, so only one thread can calculate at a time, however many cores your computer has. Threads still help with waiting, because a thread lets go of the GIL while it waits. They don't help with working.
+
+The classic way round the GIL is to use **processes** instead of threads. A process is a separate running copy of Python, with its own memory and its own GIL, so four processes really can calculate on four cores at once. The price is that they share nothing: every piece of data has to be copied in and every result copied back. Python is also changing: a **free-threaded** build without the GIL has been available since Python 3.13, and this Lesson explains what that means for you, even though you don't need it.
+
+In three Terminal Labs you'll add up the tills one after another and on threads and compare the two clocks, ask your own Python whether it has a GIL, and then add up the tills in four processes with `multiprocessing` and measure the speed-up.
+</Overview>
+
+<Step id="threads-dont-help-cpu" title="Threads don't speed up the tills">
+In Lesson 1 you ran `python -m kitchen.sales`, which adds up three million sales on each of the four tills. The two clocks agreed: every moment on the wall clock was the CPU working. That's a **CPU-bound** job.
+
+At `lesson-6-start`, `sales.py` has a new option, `--threads`, which adds up each till on its own thread, the same way Lesson 2 gave each order its own barista:
+
+```python caption="kitchen/sales.py: a thread for each till, each filling in its own slot"
+def with_threads(sales: int = SALES_PER_TILL) -> list[int]:
+    totals = [0] * len(TILLS)  # shared by every thread: each fills in its own slot
+
+    def add_up(slot: int, till: int) -> None:
+        totals[slot] = till_total(till, sales)
+
+    threads = [threading.Thread(target=add_up, args=(slot, till)) for slot, till in enumerate(TILLS)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    return totals
+```
+
+It's correct (every thread writes its own slot, so the totals come out right) and it looks as if it should be four times faster. Make a prediction before you run it: one after another takes about a second, so how long will four threads take?
+
+In this Terminal Lab you'll start Lesson 6 and time the tills both ways.
+
+<TerminalLab id="tills-on-threads" />
+</Step>
+
+<Step id="the-gil" title="The GIL: one key to the kitchen">
+Picture the café with one rule: to do any work at the counter, a barista must hold **the key**. There's only one key. Four baristas can be in the kitchen, but only the one holding the key can work; the others stand and wait for it. That key is the **Global Interpreter Lock**.
+
+In the standard build of Python, a thread must hold the GIL to run Python code. The rules for passing it on are simple:
+
+- **A thread that starts to wait lets go of the key.** `time.sleep`, reading a file, waiting for the network or a database: all of these release the GIL, so another thread can run while this one waits. That's why the threaded morning rush was fast.
+- **A thread that keeps calculating is asked to hand it over** every so often, so the others get a turn. Python checks every few milliseconds; `sys.getswitchinterval()` tells you how often.
+
+```python caption="Ask Python how often a busy thread is asked to hand over the GIL"
+import sys
+
+print(sys.getswitchinterval())  # 0.005: every 5 milliseconds
+```
+
+So four threads adding up the tills take turns with the key, 5 milliseconds at a time. They're **concurrent** (all four make progress) but not **parallel** (only one is working at any instant), and the total work is the same, so the total time is the same. The handing over even costs a little, which is why the threaded run can be slightly slower.
+
+`kitchen/gil.py` asks your Python about itself: its version, whether it's a free-threaded build, whether the GIL is on, and how many CPU cores the computer has. In this Terminal Lab you'll run it, and check the switch interval.
+
+<TerminalLab id="ask-about-the-gil" />
+
+<PreferenceBlock for="visual" title="Draw the key">
+
+Draw four baristas side by side and a single key. Draw a timeline under each one, shading the moments it holds the key. For the tills (pure work), the shading hops from one barista to the next and never overlaps. Now draw the morning rush, where each barista spends most of its time waiting: the waits overlap freely, and only the short moments of real work need the key.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="why-python-has-a-gil" title="Why Python has a GIL">
+If the GIL stops threads using more than one core, why does Python have it at all? Because it made Python simple and fast for the common case, one thread, for over thirty years.
+
+Python keeps track of every object with a **reference count**: a number saying how many variables, lists and other objects point to it. When the count drops to zero, Python frees the object's memory straight away. Those counts change all the time, on almost every line of code. If two threads changed the same count at the same moment, an update could be lost (exactly the milk-count race from Lesson 2) and Python could free an object that's still in use, and crash.
+
+One lock around the whole interpreter solves that cheaply: only one thread runs Python code at a time, so the counts and Python's other internals are always safe. It also made it easy to write **C extensions**, the fast libraries written in C that much of Python's ecosystem is built on.
+
+The GIL protects **Python's own internals**, not **your** data. Look back at Lesson 2: the threads made the milk count come out wrong even with the GIL, because a thread can be switched out between reading the count and writing it back, and here it let go of the GIL to pour. Your shared data still needs the locks from Lesson 4.
+
+| The GIL does                                                  | The GIL does not                                     |
+| ------------------------------------------------------------- | ---------------------------------------------------- |
+| Keep Python's reference counts and internals safe             | Make your own read-change-write steps safe           |
+| Let a waiting thread hand over, so I/O-bound threads overlap  | Let two threads calculate in Python at the same time |
+| Keep single-threaded Python simple and fast                   | Affect separate processes, which each have their own |
+</Step>
+
+<Step id="processes" title="Processes: a kitchen each">
+If one key per kitchen is the problem, open more kitchens. A **process** is a whole running program: its own copy of Python, its own memory and its own GIL. The operating system runs separate processes on separate cores at the same time, so four processes adding up four tills really do work in **parallel**.
+
+| Café                                          | Python                                                           |
+| --------------------------------------------- | ---------------------------------------------------------------- |
+| Four baristas, one key, one kitchen           | Four threads in one process, sharing one GIL                     |
+| Four kitchens, each with its own key          | Four processes, each with its own memory and its own GIL         |
+| Phoning another kitchen to pass an order on   | Copying data between processes (Python **pickles** it: turns it into bytes and back) |
+
+Processes have costs that threads don't:
+
+- **Starting one is slow.** A new process has to start Python and import your modules: tens of milliseconds, against a fraction of a millisecond for a thread. It's only worth it for jobs much bigger than that.
+- **Nothing is shared.** A process can't see the other processes' variables. Everything a process needs is copied in, and everything it produces is copied back out, so a job that passes huge amounts of data can lose more time copying than it saves.
+- **More memory.** Each process holds a full copy of Python and of your data.
+
+That "nothing is shared" is also a strength: if processes share nothing, they can't race on anything. A CPU-bound job that splits into independent pieces, such as four tills, each added up on its own, is the perfect fit.
+
+<PreferenceBlock for="reading-writing" title="List what crosses the wall">
+
+For the four tills, write down what has to be sent into each process and what has to come back. (In: the till number and how many sales to add up. Out: one total.) Then think of a job where processes would be a bad idea because too much would have to cross, such as four workers editing one big shared list.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="multiprocessing-pool" title="Add up the tills with multiprocessing">
+The standard library's `multiprocessing` module starts and manages processes for you. Its **`Pool`** starts a set of worker processes, hands each one jobs, and collects the results. At `lesson-6-done`, `sales.py` has a third way to add up the tills:
+
+```python caption="kitchen/sales.py at lesson-6-done: one process per till"
+def with_processes(sales: int = SALES_PER_TILL) -> list[int]:
+    # Each process is a separate Python, with its own memory and its own GIL, so they can all work at once.
+    # Nothing is shared: Pool sends each process its till number and sends back the total.
+    with multiprocessing.Pool(processes=len(TILLS)) as pool:
+        return pool.starmap(till_total, [(till, sales) for till in TILLS])
+```
+
+Line by line:
+
+1. `multiprocessing.Pool(processes=4)` starts four worker processes. The `with` block shuts them down when it ends.
+2. `pool.starmap(till_total, [...])` calls `till_total` once for each tuple of arguments, `(1, 3000000)`, `(2, 3000000)` and so on, spread over the workers. It waits for all of them and returns the results **in the same order** as the arguments. (`pool.map` is the same for a function that takes one argument.)
+3. There's no shared `totals` list this time. Each result is copied back to the main process, which builds the list.
+
+Two rules come with processes:
+
+- **The function must be importable.** Each worker is a fresh Python that imports your module to find `till_total`, so the function has to be defined at the top level of a module, not inside another function and not a `lambda`.
+- **Guard the starting code.** On macOS and Windows, and on Linux from Python 3.14, a new worker starts a fresh Python that imports your main module. Code that starts the pool must sit behind `if __name__ == "__main__":`, as every kitchen program does, or each worker would try to start a pool of its own.
+
+In this Terminal Lab you'll bring in `lesson-6-done`, read the change, add up the tills in processes, and run the tests.
+
+<TerminalLab id="tills-in-processes" />
+</Step>
+
+<Step id="measure-it" title="Measure the speed-up">
+Here are the three runs side by side. CPU timings depend on your computer and on what else it's doing, so treat these as an illustration and compare your own:
+
+| Run                                     | On the clock | Working (this process) |
+| --------------------------------------- | ------------ | ---------------------- |
+| `python -m kitchen.sales`               | 1.1s         | 1.1s                   |
+| `python -m kitchen.sales --threads`     | 1.2s         | 1.2s                   |
+| `python -m kitchen.sales --processes`   | 0.4s         | 0.0s                   |
+
+Three things to read from it:
+
+- **Threads: no faster.** Same work, one GIL, so the same time, plus a little for the handovers.
+- **Processes: about three times faster, not four.** Each till takes about 0.3 seconds on its own, so four tills in parallel can't take less than that. The extra 0.1 seconds is the cost of starting four Pythons and copying the results back. On a computer with fewer than four cores, the processes queue for cores and the gain is smaller.
+- **"0.0s of it working" is not magic.** `time.process_time()` only counts the CPU time of **this** process. The working happened in four other processes, which is why `sales.py` prints a note saying so.
+
+The best you can ever do is limited by the biggest single piece of work. Splitting a job into four pieces can make it at most four times faster, and only if the pieces are about the same size and the copying is cheap.
+
+<PreferenceBlock for="hands-on" title="Change the number of workers">
+
+On your `lesson-6` branch, change `processes=len(TILLS)` to `processes=2` in `with_processes`, predict the time, and run `python -m kitchen.sales --processes`. (Two workers each add up two tills, one after the other, so expect about twice one till's time.) Try `processes=1` too, then put it back with `git restore kitchen/sales.py`.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="free-threaded-python" title="Free-threaded Python: where Python is heading">
+Python is slowly removing the GIL. Since **Python 3.13** there has been a second build of Python, the **free-threaded** build, which runs without the GIL, so threads can calculate on several cores at once. It started as an experiment, and from Python 3.14 it is officially supported. It's a separate build that you install on purpose, usually with a `t` on the end of its name, such as `python3.14t`. The normal `python3` you've been using still has the GIL, and nothing in this Course needs the free-threaded build.
+
+How do you know which one you have? That's what `kitchen/gil.py` checks:
+
+```python caption="kitchen/gil.py: two questions to ask any Python"
+free_threaded_build = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+# sys._is_gil_enabled() only exists from Python 3.13. Before that, every Python had a GIL.
+gil_enabled = sys._is_gil_enabled() if hasattr(sys, "_is_gil_enabled") else True
+```
+
+On the standard build you saw `Free-threaded build: no` and `GIL enabled: yes`. On a free-threaded build, `Py_GIL_DISABLED` is set, so it says `yes`, and the GIL is normally off, so it says `GIL enabled: no`. Normally, because a free-threaded Python can still turn the GIL back on: if you import a C extension that hasn't been marked as safe without it, Python switches the GIL on and warns you, and you can force it on or off with the `PYTHON_GIL` environment variable.
+
+What it means for you:
+
+- **CPU-bound threads can speed up**, and `sales --threads` would behave like `--processes`, without the cost of starting processes or copying data.
+- **Race conditions get more likely, not less.** Without the GIL, two threads really do run at the same instant, so every rule about shared data from Lessons 3 to 5 matters even more. Locks are still your job.
+- **Single-threaded code is a little slower** on the free-threaded build, because Python's internals need finer-grained protection of their own.
+- **Libraries need to catch up.** Packages with C extensions have to be rebuilt and checked for it.
+
+So, for now: use threads (or `asyncio`) for waiting, and processes for working. Keep an eye on free-threaded Python, and if you try it, run your tests on it, because code that was accidentally safe under the GIL may not be.
+</Step>
+
+<Step id="threads-or-processes" title="Threads or processes?">
+You now have two ways to run work at the same time, and they suit opposite jobs:
+
+| Question                          | Threads                                       | Processes                                       |
+| --------------------------------- | --------------------------------------------- | ----------------------------------------------- |
+| Good for                          | I/O-bound work: waiting on network, disk, machines | CPU-bound work: calculating                |
+| Use more than one core for Python code? | No, in the standard build (one GIL)      | Yes: each has its own GIL                       |
+| Memory                            | Shared: easy to use, easy to race on          | Separate: data is copied in and out             |
+| Cost to start                     | Tiny                                          | Tens of milliseconds each                       |
+| Main risk                         | Race conditions on shared data                | Copying too much data; slow start-up            |
+| Python modules                    | `threading`                                   | `multiprocessing`                               |
+
+Some libraries do their heavy work in C and let go of the GIL while they do it, so threads can help them even when the job is CPU-bound. Check a library's documentation before you assume, and measure either way.
+
+Starting threads and processes by hand, and joining them, and collecting their results, gets repetitive. The next Lesson's `concurrent.futures` gives both the same simple interface, so switching between them is a one-line change.
+
+<PreferenceBlock for="listening" title="Explain the tills">
+
+Explain out loud, using only café words, why four baristas sharing one key take as long as one barista to add up the tills, and why four kitchens don't. Then explain why the morning rush was fast on threads even with one key.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- In the standard build of Python, a thread must hold the Global Interpreter Lock (GIL) to run Python code, so only one thread calculates at a time: threads don't speed up CPU-bound work, such as adding up the tills.
+- A thread lets go of the GIL while it waits, which is why threads still speed up I/O-bound work. The GIL protects Python's internals, not your data, so shared data still needs locks.
+- A process is a separate Python with its own memory and its own GIL, so processes run CPU-bound work in parallel on several cores: `multiprocessing.Pool` adds up the four tills about three times faster.
+- Processes share nothing: arguments and results are copied between them, starting one is slow, and the function they run must be importable, with the starting code behind `if __name__ == "__main__":`.
+- Free-threaded Python (3.13 and later, officially supported from 3.14) runs without the GIL. It's where Python is heading but not required, and it makes careful locking matter more, not less.
+</KeyPoints>

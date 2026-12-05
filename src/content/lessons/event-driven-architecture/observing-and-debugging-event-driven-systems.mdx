@@ -1,0 +1,127 @@
+---
+title: Observing & Debugging Event-Driven Systems
+description: Follow one café order through every part with correlation and causation ids, keep failed deliveries as dead letters instead of losing them, then trace and retry them.
+estimatedMinutes: 20
+recommendedLessons:
+  - event-driven-architecture/idempotency-ordering-and-delivery
+  - event-driven-architecture/event-sourcing
+  - event-driven-architecture/eda-on-a-real-broker
+relatedCheatsheets:
+  - reliability-checklist
+  - eda-patterns-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+When the till calls the kitchen directly and the kitchen breaks, you get an error straight away, with a stack trace that shows every step. In an event-driven system there is no such chain. The till announces "order placed" and moves on. If the kitchen then fails, nobody is waiting for an answer, so the failure can happen quietly, and the customer just waits for a drink that never comes.
+
+This Lesson is about seeing what's going on. You'll give every event a **correlation id**, shared by every event in one order, and a **causation id**, naming the event that caused it, so you can follow one order through the whole café. You'll keep every failed delivery as a **dead letter** instead of losing it, look at it, and try it again once the problem is fixed. These are the everyday tools of anyone who runs event-driven systems for real, whatever broker they use.
+
+It builds on Event Sourcing, which gave the café an event store, and on Idempotency, Ordering & Delivery, which made trying an event again safe. The next Lesson moves the café onto Kafka, where these tools matter even more.
+
+In the first Terminal Lab you'll break the kitchen and see the failure vanish. In the second you'll do the same after the refactoring, then trace the order, find the dead letter and retry it.
+</Overview>
+
+<Step id="a-failure-that-vanishes" title="A failure that vanishes">
+At `lesson-10-start`, the bus already copes with a part that breaks: it prints a message and carries on delivering to everyone else. That keeps the café open. But look at what's left afterwards:
+
+```python caption="MessageBus.deliver at lesson-10-start, in cafe/bus.py"
+    def deliver(self, event):
+        for name, handler in self.subscribers.get(type(event), []):
+            self.delivered[type(event).__name__, name] += 1
+            try:
+                handler(event)
+            except Exception as error:
+                # One part failing doesn't stop the others, or the part that published.
+                print(f"✗ {name} failed on {type(event).__name__}: {error}")
+```
+
+The failure is printed once, and then it's gone. The event store still has the `OrderPlaced` event, but nothing says the kitchen never made the order. The screen says "preparing" forever. In a real system that message would scroll past in a log among thousands of others, and the first anyone hears of it is an angry customer.
+
+In this Terminal Lab you'll break the kitchen, then look for any sign of what happened.
+
+<TerminalLab id="a-failure-that-vanishes" />
+</Step>
+
+<Step id="correlation-and-causation" title="Correlation ids and causation ids">
+To follow an order, every event needs two extra labels.
+
+- The **correlation id** is shared by every event in one flow. The first event in an order starts a new one (it uses its own id), and every event that follows from it copies it. Find every event with the same correlation id and you have the whole story of one order.
+- The **causation id** names the one event that directly caused this one. The kitchen publishes `OrderReady` while it handles `OrderPlaced`, so `OrderReady`'s causation id is `OrderPlaced`'s id. Causation ids turn the story into a tree: what caused what.
+
+The bus knows which event is being handled right now, so it can fill both in without the kitchen or the till doing anything:
+
+```python caption="EventStore.append at lesson-10-done, in cafe/store.py"
+    def append(self, event, cause=None):
+        """Saves the event and gives it the next id, such as evt-0007. cause is the event being handled, if any."""
+        event_id = f"evt-{len(self.records) + 1:04d}"
+        if cause is None:
+            stamp(event, event_id, event_id, None)  # the first event in a flow starts a new correlation
+        else:
+            stamp(event, event_id, cause.correlation_id, cause.id)
+```
+
+Both ids are saved with every event in `cafe-events.jsonl`. They aren't part of what happened, so they're kept beside the event's data, not inside it. Real systems do the same: Kafka puts them in message **headers**, and tracing tools such as OpenTelemetry call them a **trace id** and a **parent span**.
+</Step>
+
+<Step id="dead-letters" title="Keep failures as dead letters">
+A **dead letter** is a delivery that failed, kept to one side so it isn't lost. The name comes from the post office, where a letter that can't be delivered goes to a dead letter office instead of the bin. Message brokers have the same thing, usually called a **dead-letter queue** (DLQ).
+
+At `lesson-10-done`, the bus saves every failed delivery: which event, which part failed, and why.
+
+```python caption="MessageBus.deliver at lesson-10-done, in cafe/bus.py"
+    def deliver(self, event):
+        for name, handler in self.subscribers.get(type(event), []):
+            self.delivered[type(event).__name__, name] += 1
+            try:
+                self.call(handler, event)
+            except Exception as error:
+                # One part failing doesn't stop the others, or the part that published. The failed delivery is
+                # kept as a dead letter, so it isn't lost.
+                print(f"✗ {name} failed on {event.id} {type(event).__name__}: {error}. Saved as a dead letter.")
+                if self.dead_letters is not None:
+                    self.dead_letters.add(event, name, error)
+```
+
+Notice that the dead letter remembers the part, not just the event. The screen, stock room and loyalty scheme all handled `evt-0001` fine, so only the kitchen needs to try again. Once the kitchen is fixed, `python -m cafe retry` delivers each dead letter again to the part that failed, and removes it when it works. That's safe because the café's parts are idempotent consumers, from Lesson 8: handling an event a second time does no harm.
+
+A message that fails every time, however often you retry, is called a **poison message**. Dead letters stop one poison message from blocking everything behind it, and give a person the chance to look at it.
+</Step>
+
+<Step id="trace-and-retry" title="Trace an order and retry it">
+With correlation ids and dead letters in place, `python -m cafe trace 1` can tell the whole story of order 1: every event, in a tree of what caused what, with any failed deliveries shown where they happened.
+
+In this Terminal Lab you'll break the kitchen again, find the dead letter, retry it and watch the order's story fill in.
+
+<TerminalLab id="trace-and-retry" />
+
+<PreferenceBlock for="hands-on" title="Trace a bigger order">
+
+Place a few more orders on your `lesson-10-traced` branch, one with `--break loyalty` and one with `--break stock`. Run `python -m cafe dead-letters` to see both, then `python -m cafe trace` for each order. Retry them all at once with `python -m cafe retry`.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="observing-for-real" title="Observing a real system">
+The café keeps everything in a few files, so a trace is one command. Real event-driven systems spread across many programs and computers, but the same ideas scale up:
+
+- **Structured logs**: every log line includes the event id and correlation id, so one search finds an order's whole story across every service.
+- **Distributed tracing**: tools such as OpenTelemetry, Jaeger and Zipkin pass the trace id along with every message and draw the tree for you.
+- **Metrics and alerts**: watch how many dead letters there are, and how far behind each consumer is (its **lag**). A growing number is the first sign that something is wrong, long before a customer complains.
+- **Replay**: because every event is kept, you can rebuild what happened, or rerun it against fixed code.
+
+Two habits help the most. Make every failure land somewhere a person will see it, and never let it disappear into a log. And give every event an id from the start: adding them later, when you're trying to find a problem, is much harder.
+</Step>
+
+<KeyPoints>
+- In an event-driven system, nobody waits for an answer, so a failure can vanish unless you catch it on purpose.
+- A correlation id is shared by every event in one flow; a causation id names the event that caused this one.
+- A dead letter keeps a failed delivery, with the part that failed and why, instead of losing it.
+- Retrying dead letters is safe because the parts are idempotent consumers.
+- Watch dead letters and consumer lag, and make sure every log line carries the event's ids.
+</KeyPoints>

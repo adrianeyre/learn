@@ -1,0 +1,161 @@
+---
+title: Python Special Methods & Dataclasses
+description: The special methods Python calls for you and when, the options of the dataclass decorator and field(), a property that guards a value, and the difference between identity and equality.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+---
+
+## Special methods
+
+A **special method** ("dunder" method, for its double underscores) is one you write and Python calls for you.
+
+| You write | Python calls it when |
+| --- | --- |
+| `__init__` | You make an object: `Drink("latte", 320)` |
+| `__repr__` | `repr(x)`, the REPL, inside a list. For developers |
+| `__str__` | `print(x)`, `str(x)`, `f"{x}"`. For people; falls back to `__repr__` |
+| `__eq__` | `a == b` and `a != b`. Without it, `==` means `is` |
+| `__hash__` | `x` is a dict key or in a set. Writing `__eq__` alone sets it to `None` |
+| `__lt__` | `a < b`, `sorted()`, `min()`, `max()` |
+| `__len__` | `len(x)` |
+| `__iter__` | `for item in x`, `list(x)` |
+| `__contains__` | `item in x`. Falls back to `__iter__` |
+| `__bool__` | `if x:`. Falls back to `len(x) != 0`, then `True` |
+| `__getitem__` | `x[key]` |
+| `__add__` | `a + b` (and `__sub__`, `__mul__` for `-`, `*`) |
+| `__call__` | `x(...)`: an object called like a function |
+| `__enter__`, `__exit__` | `with x:` |
+
+## A class that acts like a container
+
+```python caption="An Order that works with len, for, in and if"
+from collections.abc import Iterator
+
+class Order:
+    def __init__(self) -> None:
+        self._lines: dict[str, int] = {}
+
+    def add(self, name: str, count: int = 1) -> None:
+        self._lines[name] = count
+
+    def __len__(self) -> int:
+        return sum(self._lines.values())
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._lines)
+
+    def __contains__(self, name: object) -> bool:
+        return name in self._lines
+
+    def __bool__(self) -> bool:
+        return bool(self._lines)
+
+order = Order()
+print(bool(order))  # False
+order.add("latte", 2)
+print(len(order), "latte" in order, list(order))
+# 2 True ['latte']
+```
+
+## Properties
+
+A **property** is read like an attribute but runs a method. Its setter can guard an **invariant** (a rule that must always hold). Otherwise use a plain attribute: you can swap in a property later without changing callers.
+
+```python caption="The setter refuses a negative price"
+class MenuItem:
+    def __init__(self, price: int) -> None:
+        self.price = price  # checked by the setter
+
+    @property
+    def price(self) -> int:  # item.price
+        return self._price
+
+    @price.setter
+    def price(self, pence: int) -> None:
+        if pence < 0:  # item.price = -50
+            raise ValueError("negative price")
+        self._price = pence
+```
+
+## Dataclass options
+
+`@dataclass` writes `__init__`, `__repr__` and `__eq__` from the type-hinted fields. A name with no type hint is a class attribute, not a field.
+
+| Option | What it does |
+| --- | --- |
+| `frozen=True` | Fields can't change (`FrozenInstanceError`); adds `__hash__` |
+| `order=True` | Adds `<`, `<=`, `>`, `>=`, comparing fields in order, like tuples |
+| `eq=False` | No `__eq__`, so `==` means `is` again |
+| `slots=True` | Uses `__slots__`: less memory, no new attributes by mistake |
+| `kw_only=True` | Fields must be named: `Drink(name="tea", price=220)` |
+| `field(default_factory=list)` | A new list for each object (`= []` raises `ValueError`) |
+| `field(compare=False)` | Left out of `==`, `<` and the hash |
+| `field(repr=False)` | Left out of `repr()` |
+| `field(init=False)` | Not an `__init__` argument; set in `__post_init__` |
+| `__post_init__` | Runs after `__init__`: check values, work out fields |
+| `replace(x, price=300)` | A copy with some fields changed |
+
+## Identity and equality
+
+| Question | `is` (identity) | `==` (equality) |
+| --- | --- | --- |
+| Asks | The very same object? | The same value? |
+| Decided by | Python (`id(a) == id(b)`) | Your `__eq__` (default: `is`) |
+| Use for | `None`: `if milk is None:` | Everything else |
+
+```python caption="Two equal frozen Milks are different objects but find the same entry"
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Milk:
+    name: str
+    price: int
+
+first, second = Milk("oat", 40), Milk("oat", 40)
+print(first == second, first is second)
+# True False
+print({first: "on the board"}[second])
+# on the board
+{["oat"]: 40}  # raises TypeError: unhashable list
+```
+
+**Hashing rules:** a dict or set finds a key by its hash, then checks it with `==`. So equal objects must have equal hashes, and a key's hash must never change. A mutable key could change once it's in, and then never be found, so lists, dicts and plain (not frozen) dataclasses are unhashable. Use a frozen dataclass or a tuple as a key.
+
+## A dataclass in use
+
+```python caption="Milk is frozen and ordered; Drink uses field() and __post_init__"
+from dataclasses import dataclass, field, replace
+
+@dataclass(frozen=True, order=True)
+class Milk:
+    price: int  # compared first
+    name: str
+
+@dataclass(kw_only=True, slots=True)
+class Drink:
+    name: str
+    price: int
+    milk: Milk | None = None
+    extras: list[str] = field(
+        default_factory=list, compare=False)
+    label: str = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.price < 0:
+            raise ValueError("negative price")
+        self.label = self.name.capitalize()
+
+tea = Drink(name="tea", price=220)
+print(replace(tea, milk=Milk(40, "oat")))
+print(tea == Drink(name="tea", price=220,
+                   extras=["syrup"]))
+print(sorted([Milk(40, "soya"), Milk(0, "whole")]))
+```
+
+```text caption="What it prints"
+Drink(name='tea', price=220, milk=Milk(price=40, name='oat'), extras=[])
+True
+[Milk(price=0, name='whole'), Milk(price=40, name='soya')]
+```

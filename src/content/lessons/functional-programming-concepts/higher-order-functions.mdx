@@ -1,0 +1,255 @@
+---
+title: Higher-Order Functions
+description: Learn what a higher-order function is, and use the three most famous ones, map, filter and functools.reduce, on the café's orders. Work out the day's totals without a running total that changes, so the report gives the same answer every time it runs, then compare map and filter with list comprehensions and learn when each reads better.
+estimatedMinutes: 30
+recommendedLessons:
+  - functional-programming-concepts/functions-as-values
+  - functional-programming-concepts/immutability
+  - functional-programming-concepts/pure-functions
+  - clean-code/small-focused-functions
+  - functional-programming-concepts/comprehensions-and-generators
+  - functional-programming-concepts/composition-and-pipelines
+  - functional-programming-concepts/closures-and-partial-application
+relatedCheatsheets:
+  - functional-python-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    hypothesis: '6.170.27'
+    Git: '2.54'
+---
+
+<Overview>
+A **higher-order function** is a function that takes another function as an argument, returns one, or both. You met some in Lesson 4: `sorted` and `max` take a key function. This Lesson is about the three most famous higher-order functions in all of programming: **`map`**, which applies a function to every item; **`filter`**, which keeps only the items a function says yes to; and **`reduce`**, which combines all the items into one value.
+
+Together they replace the most common kind of loop: one that walks through a list, changing a running total or appending to a result as it goes. That loop works, but its answer lives in a variable that keeps changing, and if that variable lives outside the function, it keeps its value between calls. That's exactly the café's last big bug: the day's totals are module-level variables, so running the report a second time in the same program adds the day on top of the first run and prints £185.72 instead of £92.86.
+
+In this Lesson you'll learn what makes a function higher-order, then use `map`, `filter` and `reduce` on the café's sales, one at a time. You'll replace the report's module-level totals with values worked out by those three, so nothing is changed in place, and the report prints the same total however many times it runs. Finally you'll compare them with **list comprehensions**, Python's other way of doing the same job, and learn when each reads better.
+
+In three Terminal Labs you'll watch the second report double the takings, try `map`, `filter` and `reduce` on the day's real sales, then copy in the new report, run it twice, run the tests and commit.
+</Overview>
+
+<Step id="what-is-a-higher-order-function" title="What is a higher-order function?">
+An ordinary function takes values and returns a value. A **higher-order function** works on **functions**: it takes one as an argument, returns one, or both. Because Python functions are values (Lesson 4), any function can be higher-order.
+
+| Higher-order function   | What it takes               | What it does with it                                   |
+| ----------------------- | --------------------------- | ------------------------------------------------------ |
+| `sorted(items, key=f)`  | A key function              | Calls `f` on each item to decide the order             |
+| `max(items, key=f)`     | A key function              | Calls `f` on each item to find the biggest             |
+| `map(f, items)`         | A function of one item      | Calls `f` on every item and gives back the answers     |
+| `filter(f, items)`      | A yes-or-no function        | Keeps the items where `f` says yes                     |
+| `reduce(f, items, start)` | A function of two values  | Combines the items one at a time into a single value   |
+
+The point of a higher-order function is to separate **what to do with each item** from **how to walk through them all**. The walking is written once, in `map` or `filter`, and tested by Python's own developers. You only write the small part that's different each time: what to do with one item.
+
+<PreferenceBlock for="visual" title="Picture a conveyor belt">
+
+Picture the café's orders on a conveyor belt. `map` is a station that changes every order that passes, say by working out its price. `filter` is a gate that lets only some orders through, say the discounted ones. `reduce` is the till at the end that adds them all into one total. You choose what each station does by handing it a small function.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="the-running-total-bug" title="The running total bug">
+At `lesson-5-start`, the report keeps the day's totals in three module-level variables, and `record_sale` adds to them:
+
+```python caption="cafe/report.py at lesson-5-start: running totals that live outside every function"
+# The day's running totals. The functions below all change them.
+sold = {}  # item -> how many were sold
+takings = {}  # item -> pence taken
+grand_total = 0
+
+
+def record_sale(item, quantity, discount, cost):
+    """Add a priced line of a receipt to the day's totals, and to the audit log."""
+    global grand_total
+    sold[item] = sold.get(item, 0) + quantity
+    takings[item] = takings.get(item, 0) + cost
+    grand_total = grand_total + cost
+    with open("audit.log", "a") as log:
+        log.write(f"{item},{quantity},{discount},{cost}\n")
+```
+
+A module-level variable is made once, when the module is first imported, and lives until the program stops. Run the report once and the totals hold the day. Run it again in the same program, as a till that printed the report every hour would, and they still hold the first run's numbers. The second run adds the same sales again, and prints twice the takings.
+
+The report's tests know about this. Every one of them calls `reset_the_day()` first, to empty the totals by hand. That's a sign of a design problem: if tests have to tidy up after a function, so does every other caller.
+
+In this Terminal Lab you'll start Lesson 5, run the report twice and watch the total double, then find the totals and the loop that changes them.
+
+<TerminalLab id="the-total-doubles" />
+</Step>
+
+<Step id="map" title="map: do the same thing to every item">
+**`map(function, items)`** calls the function on every item and gives back the answers, in the same order:
+
+```python caption="map calls the function once for each item"
+list(map(str.upper, ["tea", "latte"]))
+# ['TEA', 'LATTE']
+
+list(map(lambda sale: sale.quantity, sales))
+# [1, 1, 2, 1, 1, 2, 1, 3, 1, 6, 2, 2, 1, 3, 2, 1, 1, 1, 2]
+```
+
+Two things about `map` surprise people:
+
+1. **It's lazy.** `map` doesn't do any work when you call it. It returns a **map object**, an iterator that works out each answer only when something asks for it. `list(...)` or `tuple(...)` asks for them all.
+2. **You can only use it once.** Once an iterator has given out its answers, it's empty. Loop over it a second time and you get nothing at all, with no error.
+
+```python caption="A map object is used up after one pass"
+quantities = map(len, ["tea", "latte"])
+print(list(quantities), list(quantities))
+# [3, 5] []
+```
+
+That's why the café's new report keeps the costs in a tuple: `costs = tuple(map(...))`. It needs the costs three times, for the audit log, the takings and the total, and a bare `map` would be empty after the first.
+
+`map` can also take more than one list. `map(f, sales, costs)` calls `f(sale, cost)` on the first sale and first cost, then the second and second, and so on.
+</Step>
+
+<Step id="filter" title="filter: keep the items you want">
+**`filter(function, items)`** keeps only the items for which the function returns something **truthy** (anything Python treats as true), and drops the rest. Like `map`, it's lazy, and it never changes the items it keeps:
+
+```python caption="filter keeps the discounted sales"
+discounted = tuple(filter(lambda sale: sale.discount, sales))
+len(discounted)
+# 9
+```
+
+A sale with no discount has `discount == ""`, and an empty string is falsy, so `lambda sale: sale.discount` says yes to every sale with a code and no to the rest. 9 of the day's 19 lines had a discount.
+
+`filter` replaces a loop that counts or collects as it goes:
+
+```python caption="Before: a counter that changes on every matching sale"
+discounted = 0
+for sale in sales:
+    if sale.discount:
+        discounted = discounted + 1
+```
+
+The loop's answer is a variable that changes nine times. The `filter` version has no variable that changes at all: it describes **which** sales you want, and `len` counts them.
+</Step>
+
+<Step id="reduce" title="reduce: combine everything into one value">
+**`functools.reduce(function, items, start)`** combines a whole sequence into a single value. It starts with `start`, then calls the function with the answer so far and the next item, again and again, until there are no items left:
+
+```python caption="reduce adds up four quantities, one at a time"
+from functools import reduce
+
+reduce(lambda total, n: total + n, [1, 1, 2, 1], 0)
+# 0 + 1 = 1, then 1 + 1 = 2, then 2 + 2 = 4, then 4 + 1 = 5
+# 5
+```
+
+The function always takes two arguments: the **answer so far** and **the next item**. It returns the new answer so far. Nothing is changed in place: each step makes a new number from the last one.
+
+Python's `operator` module has the arithmetic operators as ready-made functions, so you don't need a lambda for adding: `reduce(add, costs, 0)`. For adding up numbers, the built-in `sum` is a ready-made `reduce`, and reads better; `reduce` earns its place when you're combining into something that isn't a plain number.
+
+Always give `reduce` a starting value. Without one, it uses the first item as the start, and an empty list raises an error: `TypeError: reduce() of empty iterable with no initial value`. A day with no sales should total 0, not crash.
+
+The café needs a total **for each item**, a dictionary, not one number. `reduce` can build that too, as long as each step returns a **new** dictionary instead of changing the old one, as Lesson 3 taught:
+
+```python caption="cafe/report.py at lesson-5-done: totals by item, without changing a dictionary"
+def add_to(totals, item, amount):
+    """A new dictionary like totals, with amount added to item's total."""
+    return {**totals, item: totals.get(item, 0) + amount}
+
+
+def total_by_item(pairs):
+    """Add up (item, amount) pairs into one total for each item."""
+    return reduce(lambda totals, pair: add_to(totals, *pair), pairs, {})
+```
+
+`{**totals, item: ...}` makes a new dictionary with everything from `totals` and a new value for `item`. `add_to` never changes the `totals` it was given, so it's pure, and so is `total_by_item`.
+
+In this Terminal Lab you'll try `map`, `filter` and `reduce` on the café's real sales, see that `map` is lazy and can be used only once, and add up the day's quantities with `reduce`.
+
+<TerminalLab id="map-filter-reduce" />
+
+<PreferenceBlock for="listening" title="Say reduce as a sentence">
+
+Read `reduce(add, costs, 0)` as "start at nought, then add each cost to the answer so far". Every `reduce` fits that sentence: "start at **this**, then **combine** each item with the answer so far". If you can't say what the starting value is, the code probably needs one.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="totals-without-an-accumulator" title="The day's totals without a running total">
+Put the three together and the report needs no module-level totals at all. Every total is worked out from the sales, as a new value, each time `daily_report` runs:
+
+```python caption="daily_report at lesson-5-done: every total is a value worked out from the sales"
+def daily_report(path):
+    """Print the daily sales report for a sales file."""
+    prices = menu.load_prices()
+    sales = load_sales(path)
+    costs = tuple(map(lambda sale: sale_price(prices, sale), sales))
+    write_audit(sales, costs)
+    sold = total_by_item(map(lambda sale: (sale.item, sale.quantity), sales))
+    takings = total_by_item(map(lambda sale, cost: (sale.item, cost), sales, costs))
+    total = reduce(add, costs, 0)
+    discounted = len(tuple(filter(lambda sale: sale.discount, sales)))
+```
+
+Line by line:
+
+| Line                 | Higher-order function | What it works out                                         |
+| -------------------- | --------------------- | --------------------------------------------------------- |
+| `costs = ...`        | `map`                 | The price of every line, in pence                         |
+| `sold = ...`         | `map`, then `reduce`  | Pairs of (item, quantity), added up by item               |
+| `takings = ...`      | `map` on two lists, then `reduce` | Pairs of (item, cost), added up by item        |
+| `total = ...`        | `reduce`              | Every cost added together                                 |
+| `discounted = ...`   | `filter`              | How many lines had a discount                             |
+
+`sold`, `takings` and `total` are now **local** variables, made fresh each time and gone when `daily_report` returns. `record_sale` is gone; writing the audit log, the one side effect left, has its own honestly named function, `write_audit`. `best_seller` and `item_lines` take `sold` and `takings` as arguments instead of reading globals, so they're pure too. And `reset_the_day()` is gone from the tests, because there's nothing left to reset.
+
+In this Terminal Lab you'll copy the new report into your branch, read it, try `add_to` and `total_by_item`, run the report twice and see the same total both times, run the tests and commit.
+
+<TerminalLab id="totals-without-a-running-total" />
+
+<PreferenceBlock for="hands-on" title="Write it yourself first">
+
+Before you run the Lab's `git restore`, try it yourself: delete `sold`, `takings`, `grand_total` and `record_sale`, then work each total out in `daily_report` with `map`, `filter` and `reduce`. Give `best_seller` and `item_lines` parameters. Run `python -m pytest -q` as you go, then compare yours with `git diff lesson-5-done`.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="map-or-comprehension" title="map and filter, or a comprehension?">
+Python has a second way to do what `map` and `filter` do: a **list comprehension**. It's written in square brackets, with the expression first, then a `for`, then an optional `if`:
+
+```python caption="The same discounted quantities, two ways"
+[sale.quantity for sale in sales if sale.discount]
+
+list(map(lambda sale: sale.quantity, filter(lambda sale: sale.discount, sales)))
+# Both give [2, 2, 1, 3, 2, 1, 3, 1, 1]
+```
+
+The comprehension reads almost like English: "the quantity of each sale in sales, if it has a discount". The `map`/`filter` version needs two lambdas and reads inside out. Most Python programmers would write the comprehension.
+
+So when does each read better?
+
+| `map` / `filter` read better when…                                  | A comprehension reads better when…                     |
+| -------------------------------------------------------------------- | ------------------------------------------------------ |
+| You already have a named function: `map(str.upper, names)`          | You'd need a `lambda` to use `map` or `filter`         |
+| You're passing the function in from somewhere else                  | You need both a transformation and a condition         |
+| You want a lazy iterator, not a finished list                       | You want a finished list, set or dictionary            |
+| You're combining with `reduce`, `sorted` and friends in a pipeline  | Someone new to Python will read it                     |
+
+`map(str.upper, names)` is as clear as `[name.upper() for name in names]`, and shorter. But `map(lambda sale: sale.quantity, sales)` isn't as clear as `[sale.quantity for sale in sales]`.
+
+For `reduce`, there's no comprehension; the alternatives are a loop or a built-in. Use `sum`, `max`, `min`, `any`, `all` or `"".join` when one fits, because each says exactly what it does: `sum(sale.quantity for sale in sales)` is 34, and reads better than any `reduce`. Keep `reduce` for combining into something with no built-in, such as the café's totals by item.
+
+The ideas are what matter. Whichever you write, you're describing **what** you want from each item, with no running total that changes. Lesson 6 turns the report's remaining loops into comprehensions and generators.
+
+<PreferenceBlock for="reading-writing" title="Rewrite a loop three ways">
+
+Find a loop in your own code that builds a list or a total. Rewrite it once with `map`, `filter` or `reduce`, and once with a comprehension or `sum`. Write a sentence about which you'd rather read in six months' time, and why.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A higher-order function takes a function as an argument or returns one; `sorted`, `max`, `map`, `filter` and `reduce` are all higher-order.
+- `map` calls a function on every item, and `filter` keeps the items a function says yes to; both are lazy and can be used only once, so wrap them in `tuple(...)` if you need the answers twice.
+- `functools.reduce` combines items into one value from a starting value; always give it one, and build new values at each step instead of changing old ones.
+- Working totals out from the data each time, instead of keeping module-level running totals, means the report gives the same answer however many times it runs.
+- Use a comprehension when you'd need a lambda, `map` or `filter` when you already have a named function, and `sum`, `max` or `any` instead of `reduce` when one fits.
+</KeyPoints>

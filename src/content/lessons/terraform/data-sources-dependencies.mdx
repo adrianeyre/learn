@@ -1,0 +1,159 @@
+---
+title: Data Sources & Dependencies
+description: Read the nginx image's digest from Docker Hub with a data source, see how Terraform works out what to make first from references, add an explicit dependency with depends_on, and print the dependency graph.
+estimatedMinutes: 20
+recommendedLessons:
+  - terraform/variables-outputs-locals
+  - docker/container-networking
+  - docker/registries-and-tags
+relatedCheatsheets:
+  - hcl-reference
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Terraform: '1.17.3'
+    Docker provider: '4.7.0'
+    Docker Engine: '29.10'
+    Git: '2.54'
+---
+
+<Overview>
+The café's Terraform code describes six things: two images, two containers, a network and a volume. You've never told Terraform which to make first, yet it always gets the order right: the network before the container that joins it, the image before the container that runs it. This Lesson shows how. Terraform follows the **references** in your code, the places where one thing uses another's value, and builds a **dependency graph** from them. It makes everything in that order, and in parallel wherever it can.
+
+Sometimes one thing needs another and the code doesn't show it. The café's menu will look for the orders store by name, but that name is only text, so Terraform can't see the link. For that you add an **explicit dependency** with `depends_on`. You'll also meet **data sources**, which read something that already exists, such as an image's fingerprint on Docker Hub, without making or changing it. Real projects use them all the time, to look up an existing network, a machine image or an account's settings.
+
+In the Terminal Labs you'll make the café and watch the order Terraform chooses. Then you'll add a data source and an explicit dependency, read the plan, and apply it. Finally, you'll print the dependency graph and watch `terraform destroy` take everything down in reverse order.
+</Overview>
+
+<Step id="terraform-chooses-the-order" title="Terraform works out the order">
+A Terraform file is a list of **what** you want, not a list of steps. The order of the blocks in your files doesn't matter at all: you could put the menu container at the top and its image at the bottom, and nothing would change. So how does Terraform know the image has to exist before the container can run it?
+
+It reads the code. The menu container says `image = docker_image.nginx.image_id`. That's a **reference**: it uses a value from another resource, written as the resource's type, its name and the attribute you want. To fill it in, Terraform needs the image's id, so it has to make the image first.
+
+Terraform finds every reference like this, and from them builds a **dependency graph**: a map of what depends on what. Then it works through the graph:
+
+- Anything that depends on nothing can be made straight away, **all at the same time**. Terraform makes up to 10 things at once by default.
+- Anything else waits until everything it depends on is done.
+- When destroying, it works **backwards**: it removes things before the things they depend on.
+
+Watch it happen with the café as Variables, Outputs & Locals left it.
+
+<TerminalLab id="watch-the-order" />
+
+Nobody told Terraform that the orders container needs the network, or that the menu container doesn't. It worked all of that out, and made the menu while it was still waiting for the network.
+</Step>
+
+<Step id="implicit-dependencies" title="Implicit dependencies come from references">
+A dependency that Terraform finds from a reference is called an **implicit dependency**. You didn't write "make the network first"; it's implied by the code using the network's name. Here are the orders store's:
+
+```hcl caption="The orders container's references, in orders.tf at lesson-5-start"
+resource "docker_container" "orders" {
+  name  = "${local.prefix}-orders"
+  image = docker_image.redis.image_id
+
+  networks_advanced {
+    name = docker_network.cafe.name
+  }
+
+  volumes {
+    volume_name    = docker_volume.orders.name
+    container_path = "/data"
+  }
+}
+```
+
+Three references, so three implicit dependencies: the Redis image, the network and the volume. This Lesson adds one more to the menu, so it joins the café's network too:
+
+```hcl caption="The menu joins the network by its name, in main.tf at lesson-5-done"
+  networks_advanced {
+    name = docker_network.cafe.name
+  }
+```
+
+You could have written `name = "cafe-net"`. It would make exactly the same network setting. But then it's just text: Terraform can't see that it's the network's name, so it might start the menu before the network exists, and the apply would fail. Always refer to another resource's attribute rather than typing its value. You get the right order for free, and if the network is ever renamed, the menu follows.
+</Step>
+
+<Step id="data-sources" title="Read what already exists with a data source">
+A `resource` block tells Terraform to **make and manage** something. A **data source** only **reads** something that already exists, somewhere Terraform doesn't manage it, and makes its details available to the rest of your code. It never makes, changes or destroys anything. Data sources use a `data` block.
+
+The café's nginx image is `nginx:1.30.8-alpine`. A **tag** like `1.30.8-alpine` is a name that can be moved: the people who publish nginx sometimes rebuild an image with security fixes and give it the same tag. Each build has a **digest**, a fingerprint made from its contents, which changes whenever anything in the image changes. The Docker provider's `docker_registry_image` data source asks the registry, Docker Hub, for the tag's current digest:
+
+```hcl caption="Read the image's digest, and pull it again when it changes, in main.tf at lesson-5-done"
+# A data source reads something that already exists, without making or changing it.
+# This one asks Docker Hub for the image's digest: a fingerprint that changes if the image is rebuilt.
+data "docker_registry_image" "nginx" {
+  name = "nginx:1.30.8-alpine"
+}
+
+resource "docker_image" "nginx" {
+  name         = data.docker_registry_image.nginx.name
+  keep_locally = true
+  # Pull the image again if its digest ever changes.
+  pull_triggers = [data.docker_registry_image.nginx.sha256_digest]
+}
+```
+
+You refer to a data source with `data.`, its type, its name and the attribute, such as `data.docker_registry_image.nginx.sha256_digest`. That's a reference too, so the image now depends on the data source. **`pull_triggers`** is a list of values that make Terraform pull the image again whenever one of them changes. Here, it's the digest: if nginx is rebuilt, the next plan reads a new digest, and Terraform pulls the new image.
+
+Terraform reads every data source at the start of each plan, so the values are always fresh. That also means a data source needs whatever it reads to be there: this one needs your computer to reach Docker Hub.
+
+Other providers have data sources for all sorts of things: an existing network in a cloud account, the newest machine image, the account you're signed in to. Anything someone else manages, you read with a data source.
+</Step>
+
+<Step id="explicit-dependencies" title="Explicit dependencies with depends_on">
+Sometimes one thing needs another, but no reference shows it. The café's menu will look for the orders store on the network by its name, `cafe-orders`. The code passes that name to the menu in an **environment variable**, a named setting a program reads when it starts:
+
+```hcl caption="The menu's hidden need, and depends_on, in main.tf at lesson-5-done"
+  # The menu finds the orders store by its name on the network. That's only text here, so Terraform can't see
+  # the link: depends_on is an explicit dependency, telling it to start the orders store first.
+  env        = ["ORDERS_HOST=${local.prefix}-orders"]
+  depends_on = [docker_container.orders]
+```
+
+`"${local.prefix}-orders"` uses a local, not the orders container itself, so it makes no dependency on it. Without help, Terraform could start the menu first, and the menu would look for an orders store that isn't there yet. **`depends_on`** is an **explicit dependency**: a list of things this one must wait for, written down by you. Now Terraform always makes the orders store before the menu, and destroys the menu before the orders store.
+
+Use `depends_on` only when you must. A reference is better whenever there is one, because it says **why** one thing needs another, and it can't go out of date. Too many `depends_on` lines slow Terraform down, because fewer things can be made at the same time, and they make the code harder to follow. When you do use one, add a comment saying why, as the café's code does.
+
+<TerminalLab id="add-a-data-source" />
+</Step>
+
+<Step id="dependency-graph" title="See the dependency graph">
+`terraform graph` prints the graph Terraform builds, so you can check the order it will use. It prints it in **DOT**, a text format for graphs:
+
+```text caption="The café's dependencies, from terraform graph at lesson-5-done"
+"docker_container.menu" -> "docker_container.orders";
+"docker_container.menu" -> "docker_image.nginx";
+"docker_container.orders" -> "docker_image.redis";
+"docker_container.orders" -> "docker_network.cafe";
+"docker_container.orders" -> "docker_volume.orders";
+"docker_image.nginx" -> "data.docker_registry_image.nginx";
+```
+
+Each arrow points from a thing to something it needs. Follow the arrows and you'll find the order: the data source first, then the images, the network and the volume, then the orders store, then the menu last.
+
+One arrow you might expect is missing: the menu uses the network, but there's no arrow from the menu to `docker_network.cafe`. That's because the menu already waits for the orders store, which waits for the network. Terraform leaves out arrows that are already covered by a longer path, to keep the graph tidy. The order is the same.
+
+<TerminalLab id="see-the-graph" />
+
+<PreferenceBlock for="visual" title="Draw the graph as a picture">
+
+DOT text is easier to read as a picture. If you install **Graphviz**, a free tool that draws graphs, one command turns Terraform's graph into an image you can open in a web browser. The boxes are the café's resources and data source, and the arrows are its dependencies. There are also websites that draw DOT you paste in, but don't paste in code from a real project.
+
+<TryIt>
+
+```bash caption="Draw the café's dependency graph as a picture with Graphviz"
+terraform graph | dot -Tsvg > graph.svg
+```
+
+</TryIt>
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A data source, written as a `data` block, reads something that already exists, such as an image's digest on Docker Hub, without making or changing it, and is used as `data.type.name.attribute`.
+- An implicit dependency comes from a reference, such as `docker_network.cafe.name`, so always refer to another resource's attribute instead of typing its value.
+- An explicit dependency, written with `depends_on`, is for a need Terraform can't see from a reference; use it only when you must, with a comment saying why.
+- Terraform makes things in dependency order, in parallel where it can, and destroys them in reverse order.
+- `terraform graph` prints the dependency graph as DOT text, which tools such as Graphviz can draw.
+</KeyPoints>

@@ -1,0 +1,515 @@
+# Terminal Labs for Debugging & Troubleshooting › Bugs That Hide.
+# Every output was captured from a real run of src/practice/debug-practice/setup.sh in the python:3.15.2-slim-trixie image
+# (Python 3.15.2, pytest 9.2.0, Git 2.47.3), as a user called `you`, with the repository at ~/learn-debug-practice.
+# The "laptop in London" is the container with TZ=Europe/London set; `TZ=UTC` in front of a command is the server.
+labs:
+  - id: see-it-hide
+    title: Start Lesson 8 and watch a bug hide
+    intro: You've built the practice repository, its virtual environment is active, and you have no uncommitted changes. Your laptop is in London, like the café. Start Lesson 8, print order 1008's receipt on your laptop and on a pretend server in UTC, then run the tests in both places.
+    prompt: '(.venv) you@laptop:~/learn-debug-practice (main)$'
+    points: 30
+    steps:
+      - guide: '`lesson-8-start` is the café after a commit that "tidied up happy hour". Make a branch from it, as in earlier Lessons.'
+        task: Type `git switch --create lesson-8 lesson-8-start` and press Enter.
+        hint: '`-c` is the short form of `--create`. The branch name comes first, then the tag.'
+        accept:
+          - git switch --create lesson-8 lesson-8-start
+          - git switch -c lesson-8 lesson-8-start
+          - git checkout -b lesson-8 lesson-8-start
+        output: |
+          Switched to a new branch 'lesson-8'
+        prompt: '(.venv) you@laptop:~/learn-debug-practice (lesson-8)$'
+        explain: You're on the `lesson-8` branch. If Git refuses because of uncommitted changes, run `git restore --staged --worktree .` to throw them away, then try again. If you made `check_points.py` in Lesson 7, you can leave it; it doesn't matter here.
+
+      - guide: Order 1008 is one latte, £3.30, ordered at 14:30 UTC, which is 15:30 in the café. That's happy hour (3pm to 5pm), so it should be 30% off.
+        task: Type `python -m cafe receipt data/orders/1008.json` and press Enter.
+        hint: '`-m cafe`, then `receipt`, then the path to order 1008.'
+        accept:
+          - python -m cafe receipt data/orders/1008.json
+          - python3 -m cafe receipt data/orders/1008.json
+        output: |
+          Learn Café              Order 1008
+          2026-05-01 15:30
+          ----------------------------------
+          1 x Latte                    £3.30
+          ----------------------------------
+          Subtotal                     £3.30
+          Discounts                   -£1.00
+          Total                        £2.30
+          Happy hour: 30% off drinks
+        explain: On your laptop in London, happy hour applies. Look closely, though. 30% of £3.30 is 99p, but £1.00 came off. Keep that in mind for later.
+
+      - guide: Now pretend to be a server. `TZ=UTC` in front of a command sets the time zone for that one command, as most servers are set up.
+        task: Type `TZ=UTC python -m cafe receipt data/orders/1008.json` and press Enter.
+        hint: '`TZ=UTC`, a space, then the same command as before.'
+        accept:
+          - TZ=UTC python -m cafe receipt data/orders/1008.json
+          - TZ=UTC python3 -m cafe receipt data/orders/1008.json
+        output: |
+          Learn Café              Order 1008
+          2026-05-01 15:30
+          ----------------------------------
+          1 x Latte                    £3.30
+          ----------------------------------
+          Subtotal                     £3.30
+          Discounts                    £0.00
+          Total                        £3.30
+        explain: The same code and the same order, and no happy hour. The receipt still says 15:30, so the receipt knows the café's time, but whatever decides the discount doesn't. The time zone is a hidden input.
+
+      - guide: Run the tests on your laptop.
+        task: Type `python -m pytest -q` and press Enter.
+        hint: '`-q` for the short report.'
+        accept:
+          - python -m pytest -q
+          - python -m pytest --quiet
+          - pytest -q
+        output: |
+          ..........................                                               [100%]
+          26 passed in 0.03s
+        explain: 'All 26 pass. This is how the bug got in: the developer ran the tests on a laptop in London, and they passed.'
+
+      - guide: Run the same tests on the "server".
+        task: Type `TZ=UTC python -m pytest -q` and press Enter.
+        hint: '`TZ=UTC` in front of the test command.'
+        accept:
+          - TZ=UTC python -m pytest -q
+          - TZ=UTC python -m pytest --quiet
+          - TZ=UTC pytest -q
+        output: |
+          ...........F...........F..                                               [100%]
+          =================================== FAILURES ===================================
+          ______________________ test_happy_hour_receipt_has_a_note ______________________
+
+              def test_happy_hour_receipt_has_a_note():
+                  text = receipt("2026-05-01T14:30:00+00:00")
+          >       assert text.splitlines()[-1] == "Happy hour: 30% off drinks"
+          E       AssertionError: assert 'Total       ...        £3.20' == 'Happy hour: 30% off drinks'
+          E
+          E         - Happy hour: 30% off drinks
+          E         + Total                        £3.20
+
+          tests/test_receipts.py:28: AssertionError
+          _________________ test_happy_hour_takes_30_percent_off_drinks __________________
+
+              def test_happy_hour_takes_30_percent_off_drinks():
+                  bill = checkout(order("Flat White", "Brownie", at="2026-05-01T14:30:00+00:00"))  # 15:30 café time
+          >       assert bill.happy_hour == 96
+          E       assert 0 == 96
+          E        +  where 0 = Bill(subtotal=610, meal_deal=0, happy_hour=0, voucher=0).happy_hour
+
+          tests/test_till.py:31: AssertionError
+          =========================== short test summary info ============================
+          FAILED tests/test_receipts.py::test_happy_hour_receipt_has_a_note - Assertion...
+          FAILED tests/test_till.py::test_happy_hour_takes_30_percent_off_drinks - asse...
+          2 failed, 24 passed in 0.03s
+        explain: 'Two tests fail in UTC: both happy-hour tests get no discount (`happy_hour=0`). "Passes on my laptop, fails on the build server" is exactly what a hiding bug looks like. Same commit, different environment.'
+
+  - id: compare-environments
+    title: Compare the two environments
+    intro: You're on your `lesson-8` branch. Order 1008 gets happy hour on your laptop but not with `TZ=UTC`. Compare the two receipts line by line, then look at your environment the way you'd compare it with another computer's.
+    prompt: '(.venv) you@laptop:~/learn-debug-practice (lesson-8)$'
+    points: 30
+    steps:
+      - guide: '`diff` prints only the lines that differ. Each `<(…)` runs a command and hands its output to `diff` as if it were a file. Lines from the first start with `<`, lines from the second with `>`.'
+        task: Type `diff <(python -m cafe receipt data/orders/1008.json) <(TZ=UTC python -m cafe receipt data/orders/1008.json)` and press Enter.
+        hint: '`diff`, then each command inside `<(` and `)`, with a space between them.'
+        accept:
+          - diff <(python -m cafe receipt data/orders/1008.json) <(TZ=UTC python -m cafe receipt data/orders/1008.json)
+          - diff <(python3 -m cafe receipt data/orders/1008.json) <(TZ=UTC python3 -m cafe receipt data/orders/1008.json)
+        output: |
+          7,9c7,8
+          < Discounts                   -£1.00
+          < Total                        £2.30
+          < Happy hour: 30% off drinks
+          ---
+          > Discounts                    £0.00
+          > Total                        £3.30
+        explain: "`7,9c7,8` means lines 7 to 9 of the first output were changed into lines 7 and 8 of the second. Only the discount, the total and the note differ. The time line, line 2, is the same, so the café's clock is read correctly somewhere and wrongly somewhere else."
+
+      - guide: Now compare environments. If your colleague's server gives a different answer, the first things to check are the versions. Start with Python's.
+        task: Type `python --version` and press Enter.
+        hint: Two dashes before `version`.
+        accept:
+          - python --version
+          - python -V
+          - python3 --version
+        output: |
+          Python 3.15.2
+        explain: Python 3.15.2. On the other computer, run the same command and compare. A different version is worth knowing about, though here both "computers" are the same Python.
+
+      - guide: '`pip freeze` lists every package installed in the virtual environment, with its exact version.'
+        task: Type `pip freeze` and press Enter.
+        hint: '`pip`, then `freeze`.'
+        accept:
+          - pip freeze
+          - python -m pip freeze
+        output: |
+          iniconfig==2.3.1
+          packaging==26.4
+          pluggy==1.7.0
+          Pygments==2.21.0
+          pytest==9.2.0
+        explain: "Five packages, the exact versions in the café's `requirements.txt`. Save this with `pip freeze > mine.txt` on each computer and `diff` the two files: any line that differs is a lead."
+
+      - guide: Environment variables are settings every program can read. `env` lists them all; `grep -E` keeps only the lines that start with the names you list.
+        task: "Type `env | grep -E '^(TZ|LANG|VIRTUAL_ENV)='` and press Enter."
+        hint: Single quotes around the pattern, which starts with `^` and ends with `=`.
+        accept:
+          - "env | grep -E '^(TZ|LANG|VIRTUAL_ENV)='"
+          - "printenv | grep -E '^(TZ|LANG|VIRTUAL_ENV)='"
+        output: |
+          TZ=Europe/London
+          LANG=C.UTF-8
+          VIRTUAL_ENV=/home/you/learn-debug-practice/.venv
+        explain: "`TZ` says this computer is in London. On a server it's usually `UTC`, or not set at all, which also means UTC. On your own laptop `TZ` may not be set either, because the time zone comes from the system settings. `LANG` sets the language and number format, and `VIRTUAL_ENV` shows which virtual environment is active."
+
+      - guide: Ask Python which time zone it thinks the computer is in. `time.tzname` gives the zone's names in winter and summer.
+        task: 'Type `python -c "import time; print(time.tzname)"` and press Enter.'
+        hint: Double quotes around the Python.
+        accept:
+          - 'python -c "import time; print(time.tzname)"'
+          - 'python3 -c "import time; print(time.tzname)"'
+        output: |
+          ('GMT', 'BST')
+        explain: GMT in winter and BST, British Summer Time, in summer. That's London.
+
+      - guide: Now ask the "server".
+        task: 'Type `TZ=UTC python -c "import time; print(time.tzname)"` and press Enter.'
+        hint: '`TZ=UTC` in front of the same command.'
+        accept:
+          - 'TZ=UTC python -c "import time; print(time.tzname)"'
+          - 'TZ=UTC python3 -c "import time; print(time.tzname)"'
+        output: |
+          ('UTC', 'UTC')
+        explain: "The one difference that matters: the time zone. Change only that, and the discount changes. That's a tested hypothesis: the happy-hour code reads the computer's time zone."
+
+  - id: find-the-clock
+    title: Find the line that asks the computer for its time zone
+    intro: You're on your `lesson-8` branch. The receipt prints café time on every computer, but the discount changes with the computer's time zone. Find the code that converts times, and ask Python to convert one time on three different "computers".
+    prompt: '(.venv) you@laptop:~/learn-debug-practice (lesson-8)$'
+    points: 30
+    steps:
+      - guide: '`astimezone` is the method that converts a time to another time zone. `grep -n` finds every line that uses it, with line numbers.'
+        task: Type `grep -n "astimezone" cafe/till.py cafe/receipts.py` and press Enter.
+        hint: '`grep -n`, the word in quotes, then both files.'
+        accept:
+          - grep -n "astimezone" cafe/till.py cafe/receipts.py
+          - grep -n astimezone cafe/till.py cafe/receipts.py
+          - grep -rn "astimezone" cafe
+          - grep -rn astimezone cafe
+        output: |
+          cafe/till.py:49:    return placed_at.astimezone().hour in HAPPY_HOUR
+          cafe/receipts.py:22:        order.placed_at.astimezone(CAFE_TIME).strftime("%Y-%m-%d %H:%M"),
+        explain: 'The receipt converts to `CAFE_TIME`, London, which is why it always says 15:30. `is_happy_hour` in `till.py` calls `astimezone()` with nothing in the brackets, which means "the computer''s time zone".'
+
+      - guide: Test what `astimezone()` with no zone does with order 1008's time, on your laptop.
+        task: 'Type `python -c "from datetime import datetime; t = datetime.fromisoformat(''2026-05-01T14:30:00+00:00''); print(t.astimezone())"` and press Enter.'
+        hint: Double quotes around the Python; single quotes around the time.
+        accept:
+          - 'python -c "from datetime import datetime; t = datetime.fromisoformat(''2026-05-01T14:30:00+00:00''); print(t.astimezone())"'
+          - 'python3 -c "from datetime import datetime; t = datetime.fromisoformat(''2026-05-01T14:30:00+00:00''); print(t.astimezone())"'
+        output: |
+          2026-05-01 15:30:00+01:00
+        explain: 15:30, an hour ahead of UTC (`+01:00`). The hour is 15, inside happy hour. But only because your laptop happens to be in London.
+
+      - guide: The same line on the "server".
+        task: 'Type `TZ=UTC python -c "from datetime import datetime; t = datetime.fromisoformat(''2026-05-01T14:30:00+00:00''); print(t.astimezone())"` and press Enter.'
+        hint: '`TZ=UTC` in front of the same command.'
+        accept:
+          - 'TZ=UTC python -c "from datetime import datetime; t = datetime.fromisoformat(''2026-05-01T14:30:00+00:00''); print(t.astimezone())"'
+          - 'TZ=UTC python3 -c "from datetime import datetime; t = datetime.fromisoformat(''2026-05-01T14:30:00+00:00''); print(t.astimezone())"'
+        output: |
+          2026-05-01 14:30:00+00:00
+        explain: 14:30. The hour is 14, so no happy hour. That's the server's missing discount, reproduced in one line.
+
+      - guide: And on a developer's laptop in Tokyo.
+        task: 'Type `TZ=Asia/Tokyo python -c "from datetime import datetime; t = datetime.fromisoformat(''2026-05-01T14:30:00+00:00''); print(t.astimezone())"` and press Enter.'
+        hint: '`TZ=Asia/Tokyo`, with a capital A and T.'
+        accept:
+          - 'TZ=Asia/Tokyo python -c "from datetime import datetime; t = datetime.fromisoformat(''2026-05-01T14:30:00+00:00''); print(t.astimezone())"'
+          - 'TZ=Asia/Tokyo python3 -c "from datetime import datetime; t = datetime.fromisoformat(''2026-05-01T14:30:00+00:00''); print(t.astimezone())"'
+        output: |
+          2026-05-01 23:30:00+09:00
+        explain: Half past eleven at night. Three computers, three answers, from one line of code that never mentions a time zone.
+
+      - guide: Now test the fix idea in Tokyo, the furthest from London. `ZoneInfo('Europe/London')` is the café's zone; give it to `astimezone`.
+        task: 'Type `TZ=Asia/Tokyo python -c "from datetime import datetime; from zoneinfo import ZoneInfo; t = datetime.fromisoformat(''2026-05-01T14:30:00+00:00''); print(t.astimezone(ZoneInfo(''Europe/London'')))"` and press Enter.'
+        hint: The same as before, with `ZoneInfo('Europe/London')` inside `astimezone`'s brackets.
+        accept:
+          - 'TZ=Asia/Tokyo python -c "from datetime import datetime; from zoneinfo import ZoneInfo; t = datetime.fromisoformat(''2026-05-01T14:30:00+00:00''); print(t.astimezone(ZoneInfo(''Europe/London'')))"'
+          - 'TZ=Asia/Tokyo python3 -c "from datetime import datetime; from zoneinfo import ZoneInfo; t = datetime.fromisoformat(''2026-05-01T14:30:00+00:00''); print(t.astimezone(ZoneInfo(''Europe/London'')))"'
+        output: |
+          2026-05-01 15:30:00+01:00
+        explain: '15:30 in the café, even on a computer in Tokyo. Saying which zone you mean takes the hidden input away. The till already has the zone as `CAFE_TIME`, so the fix is `astimezone(CAFE_TIME)`.'
+
+  - id: a-penny-out
+    title: Watch a float lose a penny
+    intro: You're on your `lesson-8` branch. On your laptop, order 1008 got £1.00 off a £3.30 latte, though 30% is 99p. The till works out `drinks - int(drinks * 0.7)`. Try that sum, a flat white's, and two ways to get it right.
+    prompt: '(.venv) you@laptop:~/learn-debug-practice (lesson-8)$'
+    points: 30
+    steps:
+      - guide: Work out 70% of a latte's 330p the way the till does, and print it before and after `int()`.
+        task: 'Type `python -c "print(330 * 0.7, int(330 * 0.7))"` and press Enter.'
+        hint: Two values inside one `print`, separated by a comma.
+        accept:
+          - 'python -c "print(330 * 0.7, int(330 * 0.7))"'
+          - 'python3 -c "print(330 * 0.7, int(330 * 0.7))"'
+        output: |
+          230.99999999999997 230
+        explain: "0.7 can't be stored exactly as a float, so 330 × 0.7 comes out a hair under 231. `int()` doesn't round: it chops off everything after the point, giving 230. 330 − 230 is 100p off, a penny too much."
+
+      - guide: Now a flat white, 320p, the drink the tests used.
+        task: 'Type `python -c "print(320 * 0.7, int(320 * 0.7))"` and press Enter.'
+        hint: The same command with 320.
+        accept:
+          - 'python -c "print(320 * 0.7, int(320 * 0.7))"'
+          - 'python3 -c "print(320 * 0.7, int(320 * 0.7))"'
+        output: |
+          224.0 224
+        explain: "Exactly 224, so 96p off, which is right. The error only shows for some prices, and the tests happened to pick one where it doesn't. That's how a float bug hides."
+
+      - guide: The classic example. Is 0.1 + 0.2 equal to 0.3?
+        task: 'Type `python -c "print(0.1 + 0.2, 0.1 + 0.2 == 0.3)"` and press Enter.'
+        hint: Print the sum, then the comparison.
+        accept:
+          - 'python -c "print(0.1 + 0.2, 0.1 + 0.2 == 0.3)"'
+          - 'python3 -c "print(0.1 + 0.2, 0.1 + 0.2 == 0.3)"'
+        output: |
+          0.30000000000000004 False
+        explain: 'Not quite, so `==` says `False`. Never compare floats with `==`, and never keep money in them.'
+
+      - guide: The fix in whole pence. Multiply by 30 first, then divide by 100 with `//`, which rounds down. Every step is a whole number, so nothing is lost.
+        task: 'Type `python -c "print(330 * 30 // 100, 320 * 30 // 100)"` and press Enter.'
+        hint: '`* 30 // 100` for each price.'
+        accept:
+          - 'python -c "print(330 * 30 // 100, 320 * 30 // 100)"'
+          - 'python3 -c "print(330 * 30 // 100, 320 * 30 // 100)"'
+        output: |
+          99 96
+        explain: 99p off the latte and 96p off the flat white, both right. That's the fix `lesson-8-done` uses.
+
+      - guide: "`Decimal` stores decimal numbers exactly, as long as you make them from text, in quotes. It's the right choice when money has to have decimal places."
+        task: 'Type `python -c "from decimal import Decimal; print(Decimal(''3.30'') * Decimal(''0.7''))"` and press Enter.'
+        hint: Quotes around `'3.30'` and `'0.7'`.
+        accept:
+          - 'python -c "from decimal import Decimal; print(Decimal(''3.30'') * Decimal(''0.7''))"'
+          - 'python3 -c "from decimal import Decimal; print(Decimal(''3.30'') * Decimal(''0.7''))"'
+        output: |
+          2.310
+        explain: Exactly £2.31, with no hidden error.
+
+      - guide: Now make a `Decimal` from the float `0.7`, without quotes, to see what the float really holds.
+        task: 'Type `python -c "from decimal import Decimal; print(Decimal(0.7))"` and press Enter.'
+        hint: No quotes around `0.7` this time.
+        accept:
+          - 'python -c "from decimal import Decimal; print(Decimal(0.7))"'
+          - 'python3 -c "from decimal import Decimal; print(Decimal(0.7))"'
+        output: |
+          0.6999999999999999555910790149937383830547332763671875
+        explain: That's the float 0.7, written out exactly. It's a tiny bit less than 0.7, which is why 330 × 0.7 fell just short of 231. Make a `Decimal` from text, never from a float.
+
+  - id: flaky-order
+    title: Make the flaky test fail on purpose
+    intro: You're on your `lesson-8` branch. The two receipt tests pass in the order they're written. Run them the other way round, look inside the function's shared default list, and see the note pile up on a whole day of receipts.
+    prompt: '(.venv) you@laptop:~/learn-debug-practice (lesson-8)$'
+    points: 30
+    steps:
+      - guide: '`-v` (verbose) lists each test as it runs, so you can see the order.'
+        task: Type `python -m pytest -v tests/test_receipts.py` and press Enter.
+        hint: '`-v`, then the test file.'
+        accept:
+          - python -m pytest -v tests/test_receipts.py
+          - python -m pytest --verbose tests/test_receipts.py
+          - pytest -v tests/test_receipts.py
+        output: |
+          ============================= test session starts ==============================
+          platform linux -- Python 3.15.2, pytest-9.2.0, pluggy-1.7.0 -- /home/you/learn-debug-practice/.venv/bin/python
+          cachedir: .pytest_cache
+          rootdir: /home/you/learn-debug-practice
+          configfile: pytest.ini
+          collecting ... collected 2 items
+
+          tests/test_receipts.py::test_receipt_without_happy_hour_has_no_note PASSED [ 50%]
+          tests/test_receipts.py::test_happy_hour_receipt_has_a_note PASSED        [100%]
+
+          ============================== 2 passed in 0.05s ===============================
+        explain: The receipt without happy hour runs first, then the one with it. Both pass, in this order.
+
+      - guide: "To choose the order yourself, name each test on the command line: the file, `::`, then the test's name. pytest runs them in the order you give."
+        task: Type `python -m pytest -q tests/test_receipts.py::test_happy_hour_receipt_has_a_note tests/test_receipts.py::test_receipt_without_happy_hour_has_no_note` and press Enter.
+        hint: The happy-hour test first this time. Copy the names from the last output.
+        accept:
+          - python -m pytest -q tests/test_receipts.py::test_happy_hour_receipt_has_a_note tests/test_receipts.py::test_receipt_without_happy_hour_has_no_note
+          - pytest -q tests/test_receipts.py::test_happy_hour_receipt_has_a_note tests/test_receipts.py::test_receipt_without_happy_hour_has_no_note
+        output: |
+          .F                                                                       [100%]
+          =================================== FAILURES ===================================
+          _________________ test_receipt_without_happy_hour_has_no_note __________________
+
+              def test_receipt_without_happy_hour_has_no_note():
+                  text = receipt("2026-05-01T10:00:00+00:00", card="LC-0042")
+          >       assert text.splitlines() == [
+                      "Learn Café                 Order 7",
+                      "2026-05-01 11:00",
+                      "----------------------------------",
+                      "1 x Flat White               £3.20",
+                      "----------------------------------",
+                      "Subtotal                     £3.20",
+                      "Discounts                    £0.00",
+                      "Total                        £3.20",
+                      "Points for LC-0042               3",
+                  ]
+          E       AssertionError: assert ['Learn Café ...  £3.20', ...] == ['Learn Café ...  £3.20', ...]
+          E
+          E         Left contains one more item: 'Happy hour: 30% off drinks'
+          E         Use -v to get more diff
+
+          tests/test_receipts.py:13: AssertionError
+          =========================== short test summary info ============================
+          FAILED tests/test_receipts.py::test_receipt_without_happy_hour_has_no_note - ...
+          1 failed, 1 passed in 0.02s
+        explain: "Reversed, the receipt with no happy hour fails: its receipt has one line too many, `Happy hour: 30% off drinks`, left over from the test before it. Same code, same tests, different order, different result. You've made the flaky test fail on demand, which is the first step to fixing it."
+
+      - guide: "`format_receipt.__defaults__` shows a function's default values. This prints them, makes one happy-hour receipt for order 1008, then prints them again."
+        task: 'Type `python -c "from cafe.orders import load_orders; from cafe.till import checkout; from cafe.receipts import format_receipt; order = load_orders(''data/orders/1008.json'')[0]; print(format_receipt.__defaults__); format_receipt(order, checkout(order)); print(format_receipt.__defaults__)"` and press Enter.'
+        hint: It's long; use Show me if you'd rather not type it all.
+        accept:
+          - 'python -c "from cafe.orders import load_orders; from cafe.till import checkout; from cafe.receipts import format_receipt; order = load_orders(''data/orders/1008.json'')[0]; print(format_receipt.__defaults__); format_receipt(order, checkout(order)); print(format_receipt.__defaults__)"'
+          - 'python3 -c "from cafe.orders import load_orders; from cafe.till import checkout; from cafe.receipts import format_receipt; order = load_orders(''data/orders/1008.json'')[0]; print(format_receipt.__defaults__); format_receipt(order, checkout(order)); print(format_receipt.__defaults__)"'
+        output: |
+          ([],)
+          (['Happy hour: 30% off drinks'],)
+        explain: "Before: the default for `notes` is an empty list. After one receipt, the **default itself** holds the note. Every later call that doesn't pass `notes` starts with this list, not an empty one."
+
+      - guide: Print a receipt for every order on Friday 1 May and count the "Happy hour" lines. `grep -c` counts matching lines.
+        task: Type `python -m cafe receipt data/days/2026-05-01.jsonl | grep -c "Happy hour"` and press Enter.
+        hint: The day's file ends `.jsonl`; pipe it into `grep -c`.
+        accept:
+          - python -m cafe receipt data/days/2026-05-01.jsonl | grep -c "Happy hour"
+          - python -m cafe receipt data/days/2026-05-01.jsonl | grep -c 'Happy hour'
+          - python3 -m cafe receipt data/days/2026-05-01.jsonl | grep -c "Happy hour"
+        output: |
+          39
+        explain: '39 happy-hour notes, from 24 orders. Once the first happy-hour order adds its note, every receipt after it carries all the notes so far, and they pile up. The last receipt of the day, an americano at 17:46 with no discount, ends with six of them.'
+
+  - id: prove-the-fix
+    title: Bring in the fixes and prove them everywhere
+    intro: You're on your `lesson-8` branch. Bring in all three fixes and their regression tests from `lesson-8-done`, then prove them on a "server" in UTC, in Tokyo, and in the order that used to fail.
+    prompt: '(.venv) you@laptop:~/learn-debug-practice (lesson-8)$'
+    points: 30
+    steps:
+      - guide: Bring in the café's code and tests from `lesson-8-done`. Naming the folders `cafe` and `tests` brings in every file in them.
+        task: Type `git checkout lesson-8-done -- cafe tests` and press Enter.
+        hint: The tag, two dashes, then both folders.
+        accept:
+          - git checkout lesson-8-done -- cafe tests
+          - git restore --source lesson-8-done --staged --worktree cafe tests
+          - git restore --source=lesson-8-done --staged --worktree cafe tests
+        output: ''
+        explain: The fixed `till.py` and `receipts.py` are copied in and staged, with three new regression tests.
+
+      - guide: See what changed in the till.
+        task: Type `git diff --staged cafe/till.py` and press Enter.
+        hint: '`git diff --staged`, then the file.'
+        accept:
+          - git diff --staged cafe/till.py
+          - git diff --cached cafe/till.py
+        output: |
+          diff --git a/cafe/till.py b/cafe/till.py
+          index 17fa1d3..d228621 100644
+          --- a/cafe/till.py
+          +++ b/cafe/till.py
+          @@ -46,7 +46,7 @@ def meal_deal(lines: tuple[Line, ...]) -> int:
+
+
+           def is_happy_hour(placed_at: datetime) -> bool:
+          -    return placed_at.astimezone().hour in HAPPY_HOUR
+          +    return placed_at.astimezone(CAFE_TIME).hour in HAPPY_HOUR
+
+
+           def happy_hour(order: Order) -> int:
+          @@ -54,7 +54,7 @@ def happy_hour(order: Order) -> int:
+               if not is_happy_hour(order.placed_at):
+                   return 0
+               drinks = sum(line_total(line) for line in order.lines if find(line.item).section in DRINKS)
+          -    return drinks - int(drinks * 0.7)
+          +    return drinks * 30 // 100
+
+
+           def voucher_discount(code: str | None, amount: int) -> int:
+        explain: 'Two one-line changes: happy hour in café time, and the discount in whole pence. `receipts.py` changes too, to `notes=None` with a new list for every receipt.'
+
+      - guide: Print order 1008's receipt on the "server", where it had no happy hour.
+        task: Type `TZ=UTC python -m cafe receipt data/orders/1008.json` and press Enter.
+        hint: '`TZ=UTC` in front of the receipt command.'
+        accept:
+          - TZ=UTC python -m cafe receipt data/orders/1008.json
+          - TZ=UTC python3 -m cafe receipt data/orders/1008.json
+        output: |
+          Learn Café              Order 1008
+          2026-05-01 15:30
+          ----------------------------------
+          1 x Latte                    £3.30
+          ----------------------------------
+          Subtotal                     £3.30
+          Discounts                   -£0.99
+          Total                        £2.31
+          Happy hour: 30% off drinks
+        explain: Happy hour in UTC, and 99p off, not £1.00. On your laptop, without `TZ=UTC`, the receipt is now exactly the same.
+
+      - guide: Prove the tests pass on the "server".
+        task: Type `TZ=UTC python -m pytest -q` and press Enter.
+        hint: '`TZ=UTC` in front of the test command.'
+        accept:
+          - TZ=UTC python -m pytest -q
+          - TZ=UTC python -m pytest --quiet
+          - TZ=UTC pytest -q
+        output: |
+          ................................                                         [100%]
+          32 passed in 0.04s
+        explain: All 32 pass in UTC, including the six new ones (four time zones, the penny and the leaking note).
+
+      - guide: And on a computer in Tokyo, nine hours ahead of UTC.
+        task: Type `TZ=Asia/Tokyo python -m pytest -q` and press Enter.
+        hint: '`TZ=Asia/Tokyo` in front of the test command.'
+        accept:
+          - TZ=Asia/Tokyo python -m pytest -q
+          - TZ=Asia/Tokyo python -m pytest --quiet
+          - TZ=Asia/Tokyo pytest -q
+        output: |
+          ................................                                         [100%]
+          32 passed in 0.03s
+        explain: The same 32 pass. The time zone isn't a hidden input any more.
+
+      - guide: Run the receipt tests in the order that failed.
+        task: Type `python -m pytest -q tests/test_receipts.py::test_happy_hour_receipt_has_a_note tests/test_receipts.py::test_receipt_without_happy_hour_has_no_note` and press Enter.
+        hint: The happy-hour test first, as before.
+        accept:
+          - python -m pytest -q tests/test_receipts.py::test_happy_hour_receipt_has_a_note tests/test_receipts.py::test_receipt_without_happy_hour_has_no_note
+          - pytest -q tests/test_receipts.py::test_happy_hour_receipt_has_a_note tests/test_receipts.py::test_receipt_without_happy_hour_has_no_note
+        output: |
+          ..                                                                       [100%]
+          2 passed in 0.01s
+        explain: Both pass in the order that failed before. Every receipt starts with its own empty list, so nothing is left behind.
+
+      - guide: '`-k` runs only the tests whose names contain a word. `wherever` picks the new time-zone test, and `-v` shows each of its four runs.'
+        task: Type `python -m pytest -v tests/test_till.py -k wherever` and press Enter.
+        hint: '`-v`, the file, then `-k wherever`.'
+        accept:
+          - python -m pytest -v tests/test_till.py -k wherever
+          - pytest -v tests/test_till.py -k wherever
+        output: |
+          ============================= test session starts ==============================
+          platform linux -- Python 3.15.2, pytest-9.2.0, pluggy-1.7.0 -- /home/you/learn-debug-practice/.venv/bin/python
+          cachedir: .pytest_cache
+          rootdir: /home/you/learn-debug-practice
+          configfile: pytest.ini
+          collecting ... collected 12 items / 8 deselected / 4 selected
+
+          tests/test_till.py::test_happy_hour_is_in_cafe_time_wherever_the_computer_is[UTC] PASSED [ 25%]
+          tests/test_till.py::test_happy_hour_is_in_cafe_time_wherever_the_computer_is[Europe/London] PASSED [ 50%]
+          tests/test_till.py::test_happy_hour_is_in_cafe_time_wherever_the_computer_is[America/New_York] PASSED [ 75%]
+          tests/test_till.py::test_happy_hour_is_in_cafe_time_wherever_the_computer_is[Asia/Tokyo] PASSED [100%]
+
+          ======================= 4 passed, 8 deselected in 0.06s ========================
+        explain: "One test, run in four time zones, each set inside the test with `monkeypatch` and `time.tzset()`. The build server checks every zone on every run, wherever it is, so this bug can't hide again."

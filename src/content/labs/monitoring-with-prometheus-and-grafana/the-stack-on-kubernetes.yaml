@@ -1,0 +1,375 @@
+labs:
+  - id: start-the-cluster
+    title: Start the stack on a kind cluster
+    intro: You're in the Sample App's `sample-app` folder, with Docker, kind and kubectl installed. You'll create a one-Node cluster, give it the café's image and start the café and the whole monitoring stack.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 30
+    steps:
+      - guide: '`kind create cluster` makes a Kubernetes cluster whose Nodes are Docker containers. `--name` names it, and `--config` reads `monitoring/k8s/kind.yaml`, which asks for a single Node to keep the cluster small. kind also points `kubectl` at the new cluster.'
+        task: Type `kind create cluster --name learn-monitoring --config monitoring/k8s/kind.yaml`.
+        hint: The config file is in `monitoring/k8s/`.
+        accept:
+          - kind create cluster --name learn-monitoring --config monitoring/k8s/kind.yaml
+          - kind create cluster --config monitoring/k8s/kind.yaml --name learn-monitoring
+        output: |
+          Creating cluster "learn-monitoring" ...
+           ✓ Ensuring node image (kindest/node:v1.37.0) 🖼
+           ✓ Preparing nodes 📦
+           ✓ Writing configuration 📜
+           ✓ Starting control-plane 🕹️
+           ✓ Installing CNI 🔌
+           ✓ Installing StorageClass 💾
+          Set kubectl context to "kind-learn-monitoring"
+          You can now use your cluster with:
+
+          kubectl cluster-info --context kind-learn-monitoring
+        explain: The cluster is up, running Kubernetes 1.37 in one container called `learn-monitoring-control-plane`. kind set kubectl's **context** to `kind-learn-monitoring`, so every `kubectl` command from now on talks to this cluster.
+
+      - guide: The café's image, `learn-cafe:monitoring`, is built from the `Dockerfile` in this folder. It's the same image Compose uses. `--quiet` prints only the new image's id instead of every build step.
+        task: Type `docker build --quiet --tag learn-cafe:monitoring .`.
+        hint: Don't miss the full stop at the end. It means "build from this folder".
+        accept:
+          - docker build --quiet --tag learn-cafe:monitoring .
+          - docker build -q -t learn-cafe:monitoring .
+          - docker build --tag learn-cafe:monitoring --quiet .
+        output: |
+          sha256:c2575d860fb63ffebd637cc949d1f3cb885dcb2c0f42498063c3bac9c7373952
+        explain: The image is built, but only on your computer. The cluster's Node is a separate container with its own image store, so it can't see it yet.
+
+      - guide: '`kind load docker-image` copies an image from your computer into every Node of a kind cluster. The other images, such as Prometheus and Grafana, are public, so the Node downloads them from Docker Hub itself.'
+        task: Type `kind load docker-image learn-cafe:monitoring --name learn-monitoring`.
+        hint: Without `--name`, kind looks for a cluster called `kind`.
+        accept:
+          - kind load docker-image learn-cafe:monitoring --name learn-monitoring
+          - kind load docker-image --name learn-monitoring learn-cafe:monitoring
+        output: |
+          Image: "learn-cafe:monitoring" with ID "sha256:c2575d860fb63ffebd637cc949d1f3cb885dcb2c0f42498063c3bac9c7373952" not yet present on node "learn-monitoring-control-plane", loading...
+        explain: "The Node now has the café's image. The manifests say `imagePullPolicy: IfNotPresent`, so Kubernetes uses this copy instead of trying to download it."
+
+      - guide: '`kubectl apply -k monitoring` builds the kustomization in `monitoring/kustomization.yaml`, then creates every object in it. That file lists the manifests in `monitoring/k8s/` and turns the Compose config files into ConfigMaps.'
+        task: Type `kubectl apply -k monitoring`.
+        hint: '`-k` takes a folder with a `kustomization.yaml` in it.'
+        accept:
+          - kubectl apply -k monitoring
+          - kubectl apply -k monitoring/
+          - kubectl apply --kustomize monitoring
+        output: |
+          namespace/cafe created
+          namespace/monitoring created
+          serviceaccount/kube-state-metrics created
+          serviceaccount/otel-collector created
+          serviceaccount/prometheus created
+          clusterrole.rbac.authorization.k8s.io/learn-monitoring-kube-state-metrics created
+          clusterrole.rbac.authorization.k8s.io/learn-monitoring-otel-collector created
+          clusterrole.rbac.authorization.k8s.io/learn-monitoring-prometheus created
+          clusterrolebinding.rbac.authorization.k8s.io/learn-monitoring-kube-state-metrics created
+          clusterrolebinding.rbac.authorization.k8s.io/learn-monitoring-otel-collector created
+          clusterrolebinding.rbac.authorization.k8s.io/learn-monitoring-prometheus created
+          configmap/alertmanager-config-82h59d746f created
+          configmap/grafana-dashboard-provider-8f4hh92t7b created
+          configmap/grafana-dashboards-44mgfdddfc created
+          configmap/grafana-datasources-6k4fcm7f7b created
+          configmap/loki-config-mhgcbc6fh6 created
+          configmap/otel-collector-config-kftct2c774 created
+          configmap/prometheus-config-h62bhm8dc4 created
+          configmap/prometheus-rules-42fftcbg6c created
+          configmap/tempo-config-9t2b2t5c5k created
+          service/cafe created
+          service/kitchen created
+          service/alertmanager created
+          service/grafana created
+          service/kube-state-metrics created
+          service/loki created
+          service/otel-collector created
+          service/pager created
+          service/prometheus created
+          service/tempo created
+          deployment.apps/cafe created
+          deployment.apps/kitchen created
+          deployment.apps/traffic created
+          deployment.apps/alertmanager created
+          deployment.apps/grafana created
+          deployment.apps/kube-state-metrics created
+          deployment.apps/loki created
+          deployment.apps/pager created
+          deployment.apps/prometheus created
+          deployment.apps/tempo created
+          daemonset.apps/otel-collector created
+        explain: Two namespaces; ServiceAccounts and read-only ClusterRoles for the three parts that read the Kubernetes API; a ConfigMap for each config file; and a Service and Deployment for each part, plus the Collector's DaemonSet. Each ConfigMap's name ends in a hash of its contents, so changing a file makes a new ConfigMap and restarts the Pods that use it.
+
+      - guide: The Pods take a minute or two to start, while the Node downloads the images. `kubectl rollout status` waits until each Deployment in a namespace has all its Pods ready. `--timeout=5m` stops it waiting forever if something's wrong.
+        task: Type `kubectl -n monitoring rollout status deployment --timeout=5m`.
+        hint: '`-n monitoring` picks the namespace. No Deployment name means all of them.'
+        accept:
+          - kubectl -n monitoring rollout status deployment --timeout=5m
+          - kubectl rollout status deployment -n monitoring --timeout=5m
+          - kubectl -n monitoring rollout status deployment
+          - kubectl rollout status deployment -n monitoring
+        output: |
+          Waiting for deployment "alertmanager" rollout to finish: 0 of 1 updated replicas are available...
+          deployment "alertmanager" successfully rolled out
+          Waiting for deployment "grafana" rollout to finish: 0 of 1 updated replicas are available...
+          deployment "grafana" successfully rolled out
+          deployment "kube-state-metrics" successfully rolled out
+          Waiting for deployment "loki" rollout to finish: 0 of 1 updated replicas are available...
+          deployment "loki" successfully rolled out
+          deployment "pager" successfully rolled out
+          deployment "prometheus" successfully rolled out
+          deployment "tempo" successfully rolled out
+        explain: Every Deployment in the `monitoring` namespace is ready. The script `scripts/monitoring-lesson.sh 9` runs the same wait for the `cafe` namespace and the Collector's DaemonSet too.
+
+      - guide: "`kubectl get pods` lists the Pods in a namespace. Look at the café's first."
+        task: Type `kubectl get pods -n cafe`.
+        hint: '`-n cafe` can go before or after `get pods`.'
+        accept:
+          - kubectl get pods -n cafe
+          - kubectl -n cafe get pods
+          - kubectl get pods --namespace cafe
+          - kubectl get po -n cafe
+        output: |
+          NAME                       READY   STATUS    RESTARTS   AGE
+          cafe-55d5c687d-2rg4w       1/1     Running   0          102s
+          cafe-55d5c687d-kp6fs       1/1     Running   0          102s
+          kitchen-75f697649c-dcfsp   1/1     Running   0          102s
+          traffic-fc4485674-kwp44    1/1     Running   0          102s
+        explain: Two café Pods, one kitchen and the pretend customers. Each Pod's name is its Deployment's name, a hash of its template and a random ending. Those names change every time a Pod is replaced, which is why Prometheus can't list them by hand.
+
+      - guide: Now the stack's namespace.
+        task: Type `kubectl get pods -n monitoring`.
+        hint: The same command, with the other namespace.
+        accept:
+          - kubectl get pods -n monitoring
+          - kubectl -n monitoring get pods
+          - kubectl get pods --namespace monitoring
+          - kubectl get po -n monitoring
+        output: |
+          NAME                                  READY   STATUS    RESTARTS   AGE
+          alertmanager-6bd78bfd5c-nhz4t         1/1     Running   0          101s
+          grafana-6c4f9f45db-gjhn2              1/1     Running   0          101s
+          kube-state-metrics-6bc6b7cc85-q2gbx   1/1     Running   0          101s
+          loki-6969579b89-r4752                 1/1     Running   0          101s
+          otel-collector-48kmm                  1/1     Running   0          95s
+          pager-854c64748d-2ttsh                1/1     Running   0          101s
+          prometheus-574d468544-wgzpb           1/1     Running   0          101s
+          tempo-8df4d58f8-j9p7w                 1/1     Running   0          101s
+        explain: The whole stack, plus kube-state-metrics. The Collector's Pod has a shorter name, `otel-collector-48kmm`, because it belongs to a DaemonSet rather than a Deployment; on a cluster with three Nodes there would be three of them.
+
+    extras:
+      - accept: [kubectl get nodes]
+        output: |
+          NAME                             STATUS   ROLES           AGE    VERSION
+          learn-monitoring-control-plane   Ready    control-plane   118s   v1.37.0
+      - accept:
+          [
+            kubectl -n monitoring get daemonset,
+            kubectl get daemonset -n monitoring,
+            kubectl -n monitoring get ds,
+            kubectl get ds -n monitoring,
+          ]
+        output: |
+          NAME             DESIRED   CURRENT   READY   UP-TO-DATE   AVAILABLE   NODE SELECTOR   AGE
+          otel-collector   1         1         1       1            1           <none>          6m51s
+
+  - id: discover-and-scrape
+    title: Watch Prometheus discover a new Pod
+    intro: The stack is running on the `learn-monitoring` cluster. You'll check which Pods asked to be scraped, ask Prometheus which café targets it found, then scale the café up and watch the new Pod appear.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: A Pod asks to be scraped with two annotations on its template. `-o jsonpath` prints just one field of the café's Deployment, its Pod template's annotations.
+        task: "Type `kubectl -n cafe get deployment cafe -o jsonpath='{.spec.template.metadata.annotations}'`."
+        hint: Keep the single quotes around the curly brackets.
+        accept:
+          - "kubectl -n cafe get deployment cafe -o jsonpath='{.spec.template.metadata.annotations}'"
+          - "kubectl get deployment cafe -n cafe -o jsonpath='{.spec.template.metadata.annotations}'"
+          - "kubectl -n cafe get deploy cafe -o jsonpath='{.spec.template.metadata.annotations}'"
+        output: |
+          {"prometheus.io/port":"8000","prometheus.io/scrape":"true"}
+        explain: 'Every café Pod is made from this template, so every one says "scrape me on port 8000". The `traffic` Deployment has no such annotations, so Prometheus drops its Pod at the first relabelling rule.'
+
+      - guide: The Prometheus image includes `promtool`, which can run a PromQL query against a Prometheus server. `kubectl exec deploy/prometheus` runs it inside the Prometheus Pod, so it can reach Prometheus at `localhost:9090` without any port-forwarding. `up` is 1 for every target Prometheus scraped successfully.
+        task: 'Type `kubectl -n monitoring exec deploy/prometheus -- promtool query instant http://localhost:9090 ''up{job=~"cafe|kitchen"}''`.'
+        hint: Everything after `--` is the command to run in the Pod. The query goes in single quotes.
+        accept:
+          - 'kubectl -n monitoring exec deploy/prometheus -- promtool query instant http://localhost:9090 ''up{job=~"cafe|kitchen"}'''
+          - 'kubectl exec -n monitoring deploy/prometheus -- promtool query instant http://localhost:9090 ''up{job=~"cafe|kitchen"}'''
+        output: |
+          up{instance="10.244.0.2:8000", job="kitchen", namespace="cafe", pod="kitchen-75f697649c-dcfsp"} => 1 @[1796331391.337]
+          up{instance="10.244.0.8:8000", job="cafe", namespace="cafe", pod="cafe-55d5c687d-kp6fs"} => 1 @[1796331391.337]
+          up{instance="10.244.0.15:8000", job="cafe", namespace="cafe", pod="cafe-55d5c687d-2rg4w"} => 1 @[1796331391.337]
+        explain: Three targets, all up, and nobody listed them. Relabelling gave each one a `job` from its `app` label and added `namespace` and `pod`. The `instance` is the Pod's own IP address and the port from its annotation.
+
+      - guide: '`kubectl scale` changes how many replicas a Deployment wants. The Deployment makes a new Pod straight away.'
+        task: Type `kubectl -n cafe scale deployment cafe --replicas=3`.
+        hint: Two hyphens before `replicas`, and no spaces around `=`.
+        accept:
+          - kubectl -n cafe scale deployment cafe --replicas=3
+          - kubectl scale deployment cafe --replicas=3 -n cafe
+          - kubectl -n cafe scale deployment/cafe --replicas=3
+          - kubectl -n cafe scale deploy cafe --replicas=3
+        output: |
+          deployment.apps/cafe scaled
+        explain: The Deployment now wants three Pods, so Kubernetes is starting a third.
+
+      - guide: Wait for the new Pod to be ready.
+        task: Type `kubectl -n cafe rollout status deployment cafe`.
+        hint: This time give the Deployment's name, `cafe`.
+        accept:
+          - kubectl -n cafe rollout status deployment cafe
+          - kubectl -n cafe rollout status deployment/cafe
+          - kubectl rollout status deployment cafe -n cafe
+          - kubectl rollout status deployment/cafe -n cafe
+        output: |
+          Waiting for deployment "cafe" rollout to finish: 2 of 3 updated replicas are available...
+          deployment "cafe" successfully rolled out
+        explain: Three café Pods are ready, and the `cafe` Service sends customers to all three.
+
+      - guide: Prometheus watches the Kubernetes API, so it should already know about the new Pod. Run the same `up` query again.
+        task: 'Type `kubectl -n monitoring exec deploy/prometheus -- promtool query instant http://localhost:9090 ''up{job=~"cafe|kitchen"}''` again.'
+        hint: Press the up arrow to find the command you ran before.
+        accept:
+          - 'kubectl -n monitoring exec deploy/prometheus -- promtool query instant http://localhost:9090 ''up{job=~"cafe|kitchen"}'''
+          - 'kubectl exec -n monitoring deploy/prometheus -- promtool query instant http://localhost:9090 ''up{job=~"cafe|kitchen"}'''
+        output: |
+          up{instance="10.244.0.2:8000", job="kitchen", namespace="cafe", pod="kitchen-75f697649c-dcfsp"} => 1 @[1796331413.979]
+          up{instance="10.244.0.8:8000", job="cafe", namespace="cafe", pod="cafe-55d5c687d-kp6fs"} => 1 @[1796331413.979]
+          up{instance="10.244.0.15:8000", job="cafe", namespace="cafe", pod="cafe-55d5c687d-2rg4w"} => 1 @[1796331413.979]
+          up{instance="10.244.0.19:8000", job="cafe", namespace="cafe", pod="cafe-55d5c687d-ndffl"} => 1 @[1796331413.979]
+        explain: The new Pod, `cafe-55d5c687d-ndffl`, is already a target and already scraped, about 20 seconds after you scaled up. No config changed and Prometheus didn't restart.
+
+      - guide: With a `pod` label, you can see how the work is shared. `sum by (pod)` adds up the café's request rate for each Pod over the last minute.
+        task: 'Type `kubectl -n monitoring exec deploy/prometheus -- promtool query instant http://localhost:9090 ''sum by (pod) (rate(http_requests_total{job="cafe"}[1m]))''`.'
+        hint: '`rate` goes inside `sum by (pod) (…)`, and the range `[1m]` goes after the selector.'
+        accept:
+          - 'kubectl -n monitoring exec deploy/prometheus -- promtool query instant http://localhost:9090 ''sum by (pod) (rate(http_requests_total{job="cafe"}[1m]))'''
+          - 'kubectl exec -n monitoring deploy/prometheus -- promtool query instant http://localhost:9090 ''sum by (pod) (rate(http_requests_total{job="cafe"}[1m]))'''
+        output: |
+          {pod="cafe-55d5c687d-kp6fs"} => 0.72 @[1796331448.414]
+          {pod="cafe-55d5c687d-2rg4w"} => 0.84 @[1796331448.414]
+          {pod="cafe-55d5c687d-ndffl"} => 0.36956500000000003 @[1796331448.414]
+        explain: The three Pods share about 2 requests a second. The new Pod has less so far, because it has only been running for part of the last minute. Without `by (pod)`, `sum` would give the café's total, just as on Compose.
+
+      - guide: Put the café back to two replicas, as in the manifest.
+        task: Type `kubectl -n cafe scale deployment cafe --replicas=2`.
+        hint: The same as before, with 2.
+        accept:
+          - kubectl -n cafe scale deployment cafe --replicas=2
+          - kubectl scale deployment cafe --replicas=2 -n cafe
+          - kubectl -n cafe scale deployment/cafe --replicas=2
+          - kubectl -n cafe scale deploy cafe --replicas=2
+        output: |
+          deployment.apps/cafe scaled
+        explain: Kubernetes stops one Pod, and Prometheus drops it from its targets just as quickly as it added it. Its old series stay in Prometheus's storage, with their `pod` label, until they age out.
+
+  - id: debug-a-restarting-kitchen
+    title: Find out why the kitchen keeps restarting
+    intro: The stack is running on the `learn-monitoring` cluster, with two café Pods. A teammate is about to "save memory" on the kitchen. You'll find what went wrong with Kubernetes metrics and events, then put it right.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 50
+    steps:
+      - guide: "`kubectl set resources` changes a Deployment's CPU and memory settings, which starts a rollout of new Pods. This is your teammate's change: a memory request and limit of 32 MiB for the kitchen, which needs about 60 MiB. (Never change a cluster like this for real; change the files and apply them.)"
+        task: Type `kubectl -n cafe set resources deployment kitchen --requests=memory=32Mi --limits=memory=32Mi`.
+        hint: "`Mi` is a mebibyte. The request can't be bigger than the limit, so both change."
+        accept:
+          - kubectl -n cafe set resources deployment kitchen --requests=memory=32Mi --limits=memory=32Mi
+          - kubectl -n cafe set resources deployment kitchen --limits=memory=32Mi --requests=memory=32Mi
+          - kubectl set resources deployment kitchen -n cafe --requests=memory=32Mi --limits=memory=32Mi
+        output: |
+          deployment.apps/kitchen resource requirements updated
+        explain: The Deployment has a new Pod template, so it starts a new kitchen Pod. The old one keeps running until the new one is ready.
+
+      - guide: Give it a minute or two, then look at the café's Pods.
+        task: Type `kubectl get pods -n cafe`.
+        hint: '`-n cafe` picks the namespace.'
+        accept:
+          - kubectl get pods -n cafe
+          - kubectl -n cafe get pods
+          - kubectl get po -n cafe
+        output: |
+          NAME                       READY   STATUS      RESTARTS      AGE
+          cafe-55d5c687d-2rg4w       1/1     Running     0             5m28s
+          cafe-55d5c687d-kp6fs       1/1     Running     0             5m28s
+          kitchen-55769676df-gr7wk   0/1     OOMKilled   4 (65s ago)   2m
+          kitchen-75f697649c-dcfsp   1/1     Running     0             5m28s
+          traffic-fc4485674-kwp44    1/1     Running     0             5m28s
+        explain: 'The new kitchen Pod has restarted 4 times in 2 minutes and is not ready (`0/1`). Its status is **OOMKilled**: it went over its memory limit and was killed. The old kitchen Pod is still running and serving every ticket.'
+
+      - guide: In a real incident you'd often start from a dashboard rather than `kubectl`. kube-state-metrics says which Deployments are short of ready Pods. `> 0` keeps only the ones that are.
+        task: 'Type `kubectl -n monitoring exec deploy/prometheus -- promtool query instant http://localhost:9090 ''kube_deployment_status_replicas_unavailable{namespace="cafe"} > 0''`.'
+        hint: The query goes in single quotes after the Prometheus address.
+        accept:
+          - 'kubectl -n monitoring exec deploy/prometheus -- promtool query instant http://localhost:9090 ''kube_deployment_status_replicas_unavailable{namespace="cafe"} > 0'''
+          - 'kubectl exec -n monitoring deploy/prometheus -- promtool query instant http://localhost:9090 ''kube_deployment_status_replicas_unavailable{namespace="cafe"} > 0'''
+        output: |
+          kube_deployment_status_replicas_unavailable{deployment="kitchen", instance="kube-state-metrics:8080", job="kube-state-metrics", namespace="cafe"} => 1 @[1796331601.714]
+        explain: The kitchen Deployment has one Pod it can't get ready. That's a fact from the Kubernetes API, not from the kitchen, which is why kube-state-metrics can report it even when the kitchen can't.
+
+      - guide: Are customers affected? Check the café's own request rate by status code over the last 2 minutes.
+        task: 'Type `kubectl -n monitoring exec deploy/prometheus -- promtool query instant http://localhost:9090 ''sum by (status) (rate(http_requests_total{job="cafe"}[2m]))''`.'
+        hint: '`sum by (status)` gives one line for each status code.'
+        accept:
+          - 'kubectl -n monitoring exec deploy/prometheus -- promtool query instant http://localhost:9090 ''sum by (status) (rate(http_requests_total{job="cafe"}[2m]))'''
+          - 'kubectl exec -n monitoring deploy/prometheus -- promtool query instant http://localhost:9090 ''sum by (status) (rate(http_requests_total{job="cafe"}[2m]))'''
+        output: |
+          {status="200"} => 1.0454400828662624 @[1796331601.833]
+          {status="201"} => 0.8636247935612293 @[1796331601.833]
+          {status="404"} => 0 @[1796331601.833]
+          {status="204"} => 0 @[1796331601.833]
+        explain: No 5xx at all. Orders (`201`) still succeed, because the old kitchen Pod is doing all the work. The café's alerts stay quiet. Only Kubernetes metrics show something's wrong, and if the old Pod were ever replaced, the kitchen would be down.
+
+      - guide: How often has each café Pod restarted? `kube_pod_container_status_restarts_total` is a counter for each container. `max by (pod)` keeps only the Pod's name, and `> 0` keeps only Pods that have restarted.
+        task: 'Type `kubectl -n monitoring exec deploy/prometheus -- promtool query instant http://localhost:9090 ''max by (pod) (kube_pod_container_status_restarts_total{namespace="cafe"}) > 0''`.'
+        hint: The selector goes inside `max by (pod) (…)`, and `> 0` goes after it.
+        accept:
+          - 'kubectl -n monitoring exec deploy/prometheus -- promtool query instant http://localhost:9090 ''max by (pod) (kube_pod_container_status_restarts_total{namespace="cafe"}) > 0'''
+          - 'kubectl exec -n monitoring deploy/prometheus -- promtool query instant http://localhost:9090 ''max by (pod) (kube_pod_container_status_restarts_total{namespace="cafe"}) > 0'''
+        output: |
+          {pod="kitchen-55769676df-gr7wk"} => 4 @[1796331597.098]
+        explain: One Pod, 4 restarts. On a dashboard you'd graph `increase(…[15m])` of this counter, and alert when a container keeps restarting.
+
+      - guide: Why did it stop? `kube_pod_container_status_last_terminated_reason` has a `reason` label saying why each container last stopped. Its value is 1 for the reason that applies.
+        task: 'Type `kubectl -n monitoring exec deploy/prometheus -- promtool query instant http://localhost:9090 ''max by (pod, reason) (kube_pod_container_status_last_terminated_reason{namespace="cafe"})''`.'
+        hint: This time keep two labels, `pod` and `reason`.
+        accept:
+          - 'kubectl -n monitoring exec deploy/prometheus -- promtool query instant http://localhost:9090 ''max by (pod, reason) (kube_pod_container_status_last_terminated_reason{namespace="cafe"})'''
+          - 'kubectl exec -n monitoring deploy/prometheus -- promtool query instant http://localhost:9090 ''max by (pod, reason) (kube_pod_container_status_last_terminated_reason{namespace="cafe"})'''
+        output: |
+          {pod="kitchen-55769676df-gr7wk", reason="OOMKilled"} => 1 @[1796331597.205]
+        explain: '**OOMKilled**: the container went over its memory limit. The next question is "what is its limit?", and `kube_pod_container_resource_limits` would show 33554432 bytes (32 MiB) for this Pod, against 201326592 (192 MiB) for the old one.'
+
+      - guide: The cluster's events tell the story step by step, and the Collector has sent them all to Loki. `kubectl run --rm --attach` starts a one-off `logcli` Pod in the `monitoring` namespace and deletes it afterwards. The LogQL query parses each event's JSON, keeps events about the kitchen, and prints the reason and the message.
+        task: 'Type `kubectl -n monitoring run logcli --rm --attach --quiet --restart=Never --image=grafana/logcli:3.7.11 --env=LOKI_ADDR=http://loki:3100 -- query --quiet --since=10m --limit=4 --output=raw ''{service_name="kubernetes-events"} | json | object_regarding_name=~"kitchen.*" | line_format "{{.object_reason}}: {{.object_note}}"''`.'
+        hint: It's long, so copy it carefully. Everything after `--` is passed to logcli.
+        accept:
+          - 'kubectl -n monitoring run logcli --rm --attach --quiet --restart=Never --image=grafana/logcli:3.7.11 --env=LOKI_ADDR=http://loki:3100 -- query --quiet --since=10m --limit=4 --output=raw ''{service_name="kubernetes-events"} | json | object_regarding_name=~"kitchen.*" | line_format "{{.object_reason}}: {{.object_note}}"'''
+        output: |
+          BackOff: Back-off restarting failed container kitchen in pod kitchen-55769676df-gr7wk_cafe(0b0fe0d5-b85f-44ef-862a-f88e012a6832)
+          Unhealthy: Readiness probe failed: Get "http://10.244.0.20:8000/healthz": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+          Unhealthy: Readiness probe failed: Get "http://10.244.0.20:8000/healthz": dial tcp 10.244.0.20:8000: connect: connection refused
+          Started: Container started
+        explain: 'Newest first: the container started, its readiness probe failed while it was being killed, and Kubernetes is now backing off before each restart. `kubectl get events` shows the same, but only for about an hour. Loki keeps them for as long as it keeps logs, so you can still read them tomorrow.'
+
+      - guide: The fix is to put the Deployment back to what's in Git. `kubectl apply -k monitoring` compares every object with the files and changes only what's different. `grep -v unchanged` hides the lines for objects that already matched.
+        task: Type `kubectl apply -k monitoring | grep -v unchanged`.
+        hint: '`-v` makes grep print the lines that do not match.'
+        accept:
+          - kubectl apply -k monitoring | grep -v unchanged
+          - kubectl apply -k monitoring/ | grep -v unchanged
+        output: |
+          deployment.apps/kitchen configured
+        explain: Only the kitchen was different, so only the kitchen changed. Its memory is back to 64 MiB requested and 192 MiB allowed, and the Deployment rolls out a Pod with those settings.
+
+      - guide: Check the café's Pods once more.
+        task: Type `kubectl get pods -n cafe`.
+        hint: The same as before.
+        accept:
+          - kubectl get pods -n cafe
+          - kubectl -n cafe get pods
+          - kubectl get po -n cafe
+        output: |
+          NAME                       READY   STATUS    RESTARTS   AGE
+          cafe-55d5c687d-2rg4w       1/1     Running   0          6m51s
+          cafe-55d5c687d-kp6fs       1/1     Running   0          6m51s
+          kitchen-75f697649c-dcfsp   1/1     Running   0          6m51s
+          traffic-fc4485674-kwp44    1/1     Running   0          6m51s
+        explain: The crashing Pod is gone, and the old kitchen Pod carries on, because its template matches the files again. Customers never noticed, and the events in Loki still record what happened.

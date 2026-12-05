@@ -1,0 +1,179 @@
+---
+title: Outside-In TDD
+description: Start from what the barista sees on the till screen, keep an acceptance test red while you test-drive each layer inwards with mocks, and finish when it goes green.
+estimatedMinutes: 22
+recommendedLessons:
+  - tdd/test-doubles-stubs-mocks-and-fakes
+  - tdd/when-tdd-is-hard-and-what-to-do
+relatedCheatsheets:
+  - test-doubles-compared
+  - the-tdd-cycle-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+So far you've built the loyalty card from the inside: first the rules for stamps and free drinks, then the service that uses them at the till. Each new piece sat on top of pieces that already worked. That's one good way to test-drive. This Lesson shows the other way round: start from the outside, with what a person actually sees, and work inwards.
+
+The café wants the till screen to show the barista how many stamps a card has, how many free drinks it holds, and a cheer when a customer has just earned one. In **outside-in TDD** you begin with a failing test for that whole screen, then test-drive each layer under it in turn. Each layer tells you what it needs from the layer below. You meet this in real work whenever a feature starts from a screen, a web page or an API that someone will use.
+
+This Lesson builds on Test Doubles, because the outer layers lean on mocks while the inner ones aren't ready. It comes after Test-Driving a Bug Fix, and the last Lesson, When TDD Is Hard, looks at code that was never test-driven at all.
+
+In three Terminal Labs you'll run an acceptance test that can't even find the till yet, look at the till built against a mock service while the acceptance test stays red, then see the service change that turns everything green and sell some drinks on a till in your own terminal.
+</Overview>
+
+<Step id="inside-out-or-outside-in" title="Inside-out or outside-in">
+Think of the café's till as an onion with three layers:
+
+- the **till screen** on the outside, which the barista sees;
+- the **loyalty service** in the middle, which reads the card, saves it and sends texts;
+- the **loyalty card rules** in the centre: a stamp per drink and a free drink for every 8 stamps.
+
+Every Lesson so far has worked **inside-out**. You test-drove the rules first, then built the service on top of rules you trusted. This is often called the **classic** or **Chicago school** of TDD. It's simple and safe: every layer you build uses real, tested code underneath, so you rarely need mocks. The risk is that you build rules nobody ends up needing, or in a shape the outer layers find awkward.
+
+**Outside-in** TDD starts at the other end. It's sometimes called the **London school**, and the book _Growing Object-Oriented Software, Guided by Tests_ by Steve Freeman and Nat Pryce made it famous. You begin with what the user should see, and let that decide what the layers underneath must do.
+
+Outside-in works in two loops, one inside the other, so it's also called **double-loop TDD**:
+
+1. The **outer loop** is one **acceptance test**: a test of a whole feature, from the outside, the way a user would see it. You write it first, watch it fail, and it stays red for a while.
+2. The **inner loop** is the red, green, refactor you already know, done once for each layer as you work inwards.
+
+When the last inner loop is done, the acceptance test goes green, and the feature is finished.
+</Step>
+
+<Step id="start-with-an-acceptance-test" title="Start with a failing acceptance test">
+The feature is: "when a customer's eighth stamp earns a free drink, the till screen says so". Here is the acceptance test for it. It builds the whole till with real code, and only swaps the devices (the card reader and text messages) and the card store for doubles, because those can't run on your laptop.
+
+```python caption="The acceptance test, in tests/test_till_acceptance.py at lesson-9-acceptance"
+def test_the_eighth_stamp_shows_a_free_drink_on_the_till_screen():
+    reader = Mock(spec=CardReader)
+    reader.read_card_id.return_value = "card-42"
+    store = InMemoryCardStore()
+    store.save("card-42", LoyaltyCard(stamps=7))
+    till = Till(LoyaltyService(reader, store, Mock(spec=TextMessages)))
+
+    screen = till.sell(drinks=1)
+
+    assert screen == ["Stamps: 0 of 8", "Free drinks: 1", "Free drink earned!"]
+```
+
+Read the last line first. It says, in the language of the café, what the barista should see: no stamps left over, one free drink, and a cheer. It doesn't care how the till works inside, only what comes out.
+
+Notice that `Till` doesn't exist yet. The test was written first, so it uses the class the way you _wish_ it worked: `Till(service).sell(drinks)` hands back the lines to show on the screen. Writing the test first lets you design the outside before you write any of the inside.
+
+In this Terminal Lab you'll start the Lesson, step to the acceptance test and watch it fail.
+
+<TerminalLab id="the-acceptance-test" />
+</Step>
+
+<Step id="test-drive-the-till-with-a-mock" title="Test-drive the till with a mock service">
+The acceptance test is red, and it will stay red for a while. That's fine: it's your outer loop, reminding you what "finished" means. Now start the first inner loop, for the outermost layer, the till screen.
+
+The till needs something from the service: the stamps, the free drinks, and whether a free drink was just earned. But the service doesn't hand those back yet. Rather than stop and change the service now, you test the till on its own, with a **mock** standing in for the service. You tell the mock what to return, so you can decide what the till _wants_ to be given.
+
+```python caption="The till's own tests, in tests/test_till.py at lesson-9-till"
+def make_till(purchase):
+    service = Mock(spec=LoyaltyService)  # the layer below, not built yet: a mock stands in
+    service.record_purchase.return_value = purchase
+    return Till(service), service
+
+
+def test_the_screen_celebrates_a_new_free_drink():
+    till, _ = make_till(Purchase(stamps=0, free_drinks=1, earned_free_drink=True))
+
+    screen = till.sell(drinks=1)
+
+    assert screen[-1] == "Free drink earned!"
+```
+
+Writing these tests made the till **discover** the shape it needs from the service: a small **`Purchase`** with `stamps`, `free_drinks` and `earned_free_drink`. Nobody designed `Purchase` up front. The outer layer asked for it, so it was added to `loyalty/service.py`. That's the heart of outside-in: each layer finds out the **interface** (the methods and values) it needs from the layer below.
+
+```python caption="The Purchase the till asked for, and the Till, at lesson-9-till"
+@dataclass(frozen=True)
+class Purchase:
+    """What the till screen shows after a purchase."""
+
+    stamps: int
+    free_drinks: int
+    earned_free_drink: bool
+
+
+class Till:
+    def __init__(self, service):
+        self.service = service
+
+    def sell(self, drinks):
+        """Record the drinks on the tapped card, and return the lines to show on the screen."""
+        purchase = self.service.record_purchase(drinks)
+        screen = [f"Stamps: {purchase.stamps} of {STAMPS_PER_FREE_DRINK}", f"Free drinks: {purchase.free_drinks}"]
+        if purchase.earned_free_drink:
+            screen.append("Free drink earned!")
+        return screen
+```
+
+`Mock(spec=LoyaltyService)` is the same safety you met in Test Doubles: the mock only allows methods the real `LoyaltyService` has, so a typo such as `record_purchse` fails straight away.
+
+In this Terminal Lab you'll see the till's tests pass against the mock while the acceptance test is still red, and read exactly why.
+
+<TerminalLab id="the-till-against-a-mock" />
+</Step>
+
+<Step id="work-inwards-to-green" title="Work inwards until the acceptance test is green">
+The acceptance test told you what's left: the real service still returns the whole `LoyaltyCard`, but the till now expects a `Purchase`. So the next inner loop is one layer in. First a new failing test for the service, which says what it must return:
+
+```python caption="The new service test, in tests/test_service.py at lesson-9-done"
+def test_a_purchase_reports_what_the_till_should_show():
+    service, store, _ = make_service("card-42")
+    store.save("card-42", card_with_stamps(7))
+
+    purchase = service.record_purchase(drinks=2)
+
+    assert purchase == Purchase(stamps=1, free_drinks=1, earned_free_drink=True)
+```
+
+Then the smallest change that passes it: one line at the end of `record_purchase`.
+
+```python caption="The end of LoyaltyService.record_purchase, in loyalty/service.py at lesson-9-done"
+        if card.rewards > rewards_before:
+            self.messages.send(card_id, FREE_DRINK_MESSAGE)
+        return Purchase(card.stamps, card.rewards, earned_free_drink=card.rewards > rewards_before)
+```
+
+The centre of the onion, the card rules, didn't need to change at all: they already did everything the till asked for. When the service test passes, run everything. The acceptance test goes green for the first time, and that's how you know the feature is done.
+
+The commit also adds `loyalty/__main__.py`, so you can run the till in your terminal. You type a card id instead of tapping a card, cards are saved in `cards.json`, and texts are printed instead of sent.
+
+In this Terminal Lab you'll see the one-line change, watch every test pass and sell drinks on the till.
+
+<TerminalLab id="the-acceptance-test-goes-green" />
+
+<PreferenceBlock for="hands-on" title="Add a new line to the screen, outside-in">
+
+On your own branch from `lesson-9-done`, make the till show "2 stamps to your next free drink". Start by changing the expected screen in `tests/test_till_acceptance.py` and watch it fail. Then add a test to `tests/test_till.py` with a mock service, and make it pass in `loyalty/till.py`. Does the service need to change this time, or does `Purchase` already hold enough? Finish when `python -m pytest -q` is green.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="which-school" title="Which way should you work?">
+Both schools are useful, and most people mix them.
+
+Outside-in is good when you know what the user should see but not yet how the inside should look. You never build code nobody asked for, because every piece is pulled in by a test from the layer above. The acceptance test also gives you a clear finish line.
+
+It has costs, too. Tests that use mocks know _how_ a layer talks to the one below: `test_the_till_records_the_drinks_sold` checks that `record_purchase` is called with `2`. If you later change that conversation, those tests break even though the screen still works. Too many mocks can **couple** your tests to your design, so they get in the way of refactoring. Mock the layers you own and are still designing; once a layer is real and fast, it's often better to use it.
+
+Inside-out is good when the rules are the hard part, as they were for the stamps and free drinks. Building them first, with no mocks, gives you solid pieces to build on. Its risk is building a piece in a shape the outside finds awkward, and only finding out at the end.
+
+A good habit: start each feature with an acceptance test, whichever way you go next. It keeps you honest about what "done" means.
+</Step>
+
+<KeyPoints>
+- Inside-out (classic or Chicago school) builds the rules first and works outwards, with few mocks.
+- Outside-in (London school, double-loop TDD) starts with a failing acceptance test for what the user sees, and it stays red while you test-drive each layer inwards.
+- Mocks stand in for the layer below, so the outer layer discovers the interface it needs, such as `Purchase`.
+- The feature is done when the acceptance test goes green.
+- Too many mocks couple tests to the design; mock what you're still designing, and use both schools where they fit.
+</KeyPoints>

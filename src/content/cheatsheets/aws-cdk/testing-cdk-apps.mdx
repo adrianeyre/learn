@@ -1,0 +1,143 @@
+---
+title: Testing CDK Apps
+description: Test a CDK app's synthesised templates with Jest and aws-cdk-lib/assertions. Template.fromStack, hasResourceProperties, resourceCountIs, the Match helpers and Capture, snapshot tests, and running cdk-nag in a test.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    aws-cdk-lib: '2.278.0'
+    AWS CDK CLI: '2.1149.0'
+    Node.js: '26.14.0'
+    TypeScript: '7.0.2'
+    Jest: '30.5.2'
+    cdk-nag: '3.1.0'
+---
+
+## Run the tests
+
+| Command                                 | What it does                                              |
+| --------------------------------------- | --------------------------------------------------------- |
+| `npm test`                              | Runs every `*.test.ts` file in `test/` with Jest          |
+| `npx jest test/cafe-stack.test.ts`      | Runs one file                                             |
+| `npx jest --verbose`                    | Lists every test by name                                  |
+| `npx jest -t 'logical ID'`              | Runs only the tests whose names match                     |
+| `npm test -- -u`                        | Updates failing snapshots: only after reading the difference |
+
+Tests synthesise in memory. They never deploy, and need no AWS account.
+
+## Build the app for a test
+
+```ts caption="test/app.ts: build the stacks the way cdk synth does"
+import { readFileSync } from 'node:fs';
+import * as cdk from 'aws-cdk-lib/core';
+
+// Jest doesn't run through the CDK CLI, so pass cdk.json's context (the feature flags) in yourself.
+const { context } = JSON.parse(readFileSync('cdk.json', 'utf8'));
+
+export function buildCafe() {
+  const app = new cdk.App({ context });
+  const messaging = new MessagingStack(app, 'CafeMessaging');
+  const cafe = new CafeStack(app, 'Cafe', { cafeName: 'Learn Café', orderPlacedQueue: messaging.orderPlacedQueue });
+  return { app, cafe, messaging };
+}
+```
+
+```ts caption="Get a stack's template"
+import { Capture, Match, Template } from 'aws-cdk-lib/assertions';
+
+const template = Template.fromStack(buildCafe().cafe);
+```
+
+To test your own construct on its own, put it in an empty `new cdk.Stack()` with only what it needs.
+
+## Fine-grained assertions
+
+| Method                                          | Passes when…                                                    |
+| ----------------------------------------------- | --------------------------------------------------------------- |
+| `hasResourceProperties(type, props)`            | At least one resource of that type has these `Properties`       |
+| `hasResource(type, props)`                      | One matches the whole resource, e.g. `DeletionPolicy`           |
+| `resourceCountIs(type, n)`                      | There are exactly `n` of that type                              |
+| `resourcePropertiesCountIs(type, props, n)`     | Exactly `n` of that type have these `Properties`                |
+| `hasOutput(id, props)`                          | The template has that output                                    |
+| `findResources(type, props?)`                   | Never fails; returns the matches by logical ID                  |
+
+```ts caption="Check what matters, and nothing else"
+template.hasResourceProperties('AWS::DynamoDB::GlobalTable', {
+  KeySchema: [{ AttributeName: 'orderId', KeyType: 'HASH' }],
+});
+template.hasResource('AWS::S3::Bucket', { DeletionPolicy: 'Delete' });
+template.resourceCountIs('AWS::ApiGateway::Method', 4);
+// Guard a logical ID, so a rename can't replace the table.
+expect(Object.keys(template.findResources('AWS::DynamoDB::GlobalTable'))).toContain('OrdersTable315BB997');
+```
+
+Objects match loosely (extra keys are fine), but arrays match exactly unless you use `Match`.
+
+## Match helpers
+
+| Helper                                  | Matches                                                   |
+| --------------------------------------- | --------------------------------------------------------- |
+| `Match.objectLike({ … })`               | An object with at least these keys                        |
+| `Match.objectEquals({ … })`             | An object with exactly these keys                         |
+| `Match.arrayWith([ … ])`                | An array containing these items, in order, among others   |
+| `Match.exact(value)`                    | Exactly this value, with no extras at any depth           |
+| `Match.stringLikeRegexp('^ListOrders')` | A string matching the regular expression                  |
+| `Match.anyValue()`                      | Anything, as long as the key is there                     |
+| `Match.absent()`                        | The key must not be there                                 |
+| `Match.not(pattern)`                    | Anything that doesn't match the pattern                   |
+
+```ts caption="Match helpers and a Capture, on the café's IAM policies"
+template.hasResourceProperties('AWS::Lambda::Function', {
+  Runtime: 'nodejs26.x',
+  ReservedConcurrentExecutions: Match.absent(),
+  Environment: { Variables: { TABLE_NAME: Match.anyValue() } },
+});
+
+const actions = new Capture();
+template.hasResourceProperties('AWS::IAM::Policy', {
+  PolicyName: Match.stringLikeRegexp('PlaceOrderFunction'),
+  PolicyDocument: { Statement: Match.arrayWith([Match.objectLike({ Action: actions })]) },
+});
+expect(actions.asArray()).toContain('dynamodb:PutItem');
+expect(actions.asArray()).not.toContain('dynamodb:Scan');
+```
+
+A `Capture` goes where a value would go; read it with `asArray()`, `asObject()`, `asString()` or `asNumber()`.
+
+## Snapshot tests
+
+```ts caption="Compare the whole template with the saved copy in test/__snapshots__"
+test('the café stack matches its snapshot', () => {
+  expect(Template.fromStack(buildCafe().cafe).toJSON()).toMatchSnapshot();
+});
+```
+
+- Fails on **any** change, such as a new asset hash or a CDK upgrade. Read the difference, then `npm test -- -u` and commit the `.snap` file.
+- The wrong tool on its own for anything critical: `-u` accepts a dangerous change as happily as a safe one. Pair it with fine-grained tests, such as a logical ID guard.
+
+## cdk-nag in a test
+
+cdk-nag 3 is a **validation plugin**: findings stop `app.synth()` with a `ValidationFailed` error.
+
+```ts caption="The whole app passes the AWS Solutions checks"
+import { AwsSolutionsChecks } from 'cdk-nag';
+
+test('the café passes the AWS Solutions checks', () => {
+  const { app } = buildCafe();
+  cdk.Validations.of(app).addPlugins(new AwsSolutionsChecks(app));
+  expect(() => app.synth()).not.toThrow();
+});
+```
+
+```ts caption="A rule really fires, and an acknowledgement silences it"
+test('cdk-nag stops a bucket without access logs', () => {
+  const app = new cdk.App();
+  const stack = new cdk.Stack(app, 'Careless');
+  const bucket = new s3.Bucket(stack, 'Bucket', { enforceSSL: true });
+  cdk.Validations.of(app).addPlugins(new AwsSolutionsChecks(app));
+  expect(() => app.synth()).toThrow(/AwsSolutions-S1'/);
+  // To accept a finding instead, with a reason everyone can see:
+  // cdk.Validations.of(bucket).acknowledge({ id: 'AwsSolutions-S1', reason: 'The menu is public.' });
+});
+```
+
+For your own Aspects, which add errors as annotations, use `Annotations.fromStack(stack).hasError(path, message)` or `.hasNoError('*', Match.anyValue())`.

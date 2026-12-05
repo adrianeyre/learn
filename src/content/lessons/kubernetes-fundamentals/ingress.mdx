@@ -1,0 +1,200 @@
+---
+title: Ingress
+description: Open one front door into the cluster with an Ingress controller, then send visitors to the right Service by host name and by path, choose a controller with an IngressClass and try HTTPS.
+estimatedMinutes: 20
+recommendedLessons:
+  - kubernetes-fundamentals/services-and-networking
+  - kubernetes-fundamentals/configmaps-and-secrets
+  - docker/container-networking
+  - kubernetes-fundamentals/storage
+relatedCheatsheets:
+  - core-objects
+  - troubleshooting
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    kind: '0.33'
+    Kubernetes: '1.37'
+    kubectl: '1.36'
+    Traefik: '3.8'
+    traefik/whoami: '1.12.0'
+    curl: '8.7.1'
+---
+
+<Overview>
+So far the café has only been reachable from inside the cluster, through its ClusterIP Service, or through a private `kubectl port-forward` tunnel. Real customers arrive from the internet, typing a web address such as `cafe.example.com`. Something has to stand at the edge of the cluster, take those requests and pass each one to the right Service.
+
+An **Ingress** does that job. It's one front door for many Services, and it reads each web request to decide where it goes: `shop.example.com` to the shop, `example.com/blog` to the blog. It's also where HTTPS certificates usually live. In real work, almost every website on Kubernetes reaches its users through an Ingress or its newer successor, the Gateway API, and "the site returns 404" is often a question of Ingress rules.
+
+This Lesson builds on Services & Networking: an Ingress sends traffic to Services, never straight to Pods. It also uses the café exactly as you left it after ConfigMaps & Secrets and Storage. The next and last Lesson, Scaling & Self-healing, keeps the café healthy behind this front door.
+
+In the first Terminal Lab you install the Traefik Ingress controller, start the café, add its Ingress and call it by host name with `curl`. In the second you add a second app on the path `/kitchen` with `kubectl create ingress`, and see how an IngressClass decides which controller follows a rule.
+</Overview>
+
+<Step id="one-front-door" title="One front door for many Services">
+In Services & Networking you met three kinds of Service. A **LoadBalancer** Service is the one people outside the cluster can reach. But each one asks the cloud provider for its own load balancer, with its own address, and you pay for every one. A website with a shop, a blog and a help page would need three. A LoadBalancer Service also only passes connections along: it never looks at the web address the visitor typed.
+
+An **Ingress** fixes this. It's **one front door** for many Services. It reads each web request and sends it to the right Service using two parts of the address:
+
+- the **host**: the name, such as `cafe.localtest.me`;
+- the **path**: the part after the name, such as `/kitchen`.
+
+```text caption="One front door, two Services, chosen by host and path"
+ visitor ──► Ingress controller (Traefik) ──┬── cafe.localtest.me/kitchen ──► Service kitchen ──► kitchen Pod
+                                            │
+                                            └── cafe.localtest.me/        ──► Service cafe    ──► café Pods
+```
+
+An Ingress comes in two halves. The **Ingress resource** is a Kubernetes object that holds the rules: "send this host and path to that Service". The **Ingress controller** is a program running in the cluster that reads those rules and does the work. Kubernetes doesn't come with a controller, so you install one. A common surprise is an Ingress that's accepted without error but does nothing: usually there's no controller to follow it.
+
+This Lesson uses the `learn` cluster from Lesson 2. Its file, `kind-cluster.yaml`, gave the control-plane Node the label `ingress-ready=true` and joined two of its ports to your computer: port **8080** on your computer leads to port 80 on the Node, and **8443** leads to 443. If you deleted the cluster, run `kind create cluster --name learn --config kind-cluster.yaml` and `kind load docker-image learn-cafe:1.0 --name learn` from `learn/sample-app` first.
+</Step>
+
+<Step id="install-controller" title="Install an Ingress controller">
+There are many Ingress controllers, such as Traefik, HAProxy and NGINX. One well-known controller, the community's **ingress-nginx**, was retired in March 2026 and gets no more fixes, so this Lesson uses **Traefik**.
+
+The Sample App's `traefik.yaml` installs it. It runs one Traefik Pod on the control-plane Node, using the `ingress-ready` label to find it. A **hostPort** opens a port on the Node itself, so Traefik answers on the Node's ports 80 and 443, which kind joins to 8080 and 8443 on your computer:
+
+```yaml caption="The part of traefik.yaml that puts Traefik on the right Node and opens its ports"
+nodeSelector:
+  ingress-ready: 'true'
+ports:
+  - name: web
+    containerPort: 8000
+    hostPort: 80
+  - name: websecure
+    containerPort: 8443
+    hostPort: 443
+```
+
+Traefik runs in its own **namespace**, `traefik`, so commands about it need `--namespace traefik`. Once it's running, `curl http://localhost:8080/` gets the answer `404 page not found`. That comes from Traefik itself: it heard you, but it has no rules yet, so it has nowhere to send you.
+
+On a real cluster you'd usually install Traefik with **Helm**, a package manager for Kubernetes; the plain file keeps this Lesson simple. On a cloud cluster the controller would sit behind one LoadBalancer Service, instead of hostPorts: one load balancer for every website in the cluster.
+</Step>
+
+<Step id="host-routing" title="Send visitors by host name">
+The Sample App's `k8s/ingress.yaml` holds one **rule**: requests for the host `cafe.localtest.me`, on any path starting with `/`, go to the `cafe` Service's `http` port:
+
+```yaml caption="The rule in k8s/ingress.yaml"
+rules:
+  - host: cafe.localtest.me
+    http:
+      paths:
+        - path: /
+          pathType: Prefix
+          backend:
+            service:
+              name: cafe
+              port:
+                name: http
+```
+
+Every name ending in `.localtest.me` is a real web address that points back to your own computer (`127.0.0.1`), which makes it handy for practice. So `http://cafe.localtest.me:8080/` and `http://localhost:8080/` reach the same front door. Only the first names `cafe.localtest.me`, so only the first matches the rule and reaches the café; the second still gets `404 page not found`. That's **host-based routing**.
+
+How does Traefik know which name you typed? Every web request carries a **`Host` header** with it. That's how one front door, on one address, can serve hundreds of websites. In the Lab, install Traefik, start the café, add its Ingress and try both names.
+
+<TerminalLab id="front-door" />
+</Step>
+
+<Step id="path-routing" title="Send a path to a second Service">
+Now add a second Service behind the same door: a pretend **kitchen**. It runs `traefik/whoami`, a tiny web server that replies with details of the request it got. You can make all of it from the command line:
+
+```bash caption="Create the kitchen's Deployment, Service and Ingress"
+kubectl create deployment kitchen --image=traefik/whoami:v1.12.0 --port=80
+kubectl expose deployment kitchen --port=80
+kubectl create ingress kitchen --rule="cafe.localtest.me/kitchen*=kitchen:80"
+```
+
+In `--rule`, the part before `=` is the host and path, and the part after is the Service and its port. The `*` at the end means "any path that starts with `/kitchen`".
+
+Now two Ingresses use the same host. A request for `/kitchen` goes to the kitchen Pod, while `/orders` still goes to the café. That's **path-based routing**. When more than one rule matches, the **longest** matching path wins, so `/kitchen` beats `/`.
+
+A rule's **pathType** says how to match. **Prefix** matches the path and anything under it, like `/kitchen/menu`. **Exact** matches only that path. One common mistake: Prefix matches whole parts of the path, so `/kitchen` matches `/kitchen/menu` but not `/kitchenette`.
+</Step>
+
+<Step id="ingress-class" title="Pick a controller with an IngressClass">
+A cluster can run more than one Ingress controller, for example one for public websites and one for internal tools. An **IngressClass** names one of them, and each Ingress says which class it wants in its `ingressClassName` field. `traefik.yaml` made a class called `traefik` and marked it as the **default**:
+
+```text caption="Output of kubectl get ingressclass"
+NAME                CONTROLLER                      PARAMETERS   AGE
+traefik (default)   traefik.io/ingress-controller   <none>       4m12s
+```
+
+`k8s/ingress.yaml` doesn't name a class, so Kubernetes filled in the default when you created it. Each controller only follows Ingresses of its own class. An Ingress that asks for a class nobody runs is stored, but ignored: its `ADDRESS` stays empty, and visitors get a 404.
+
+```text caption="Output of kubectl get ingress, with one Ingress asking for the class nobody"
+NAME      CLASS     HOSTS                ADDRESS     PORTS   AGE
+cafe      traefik   cafe.localtest.me    localhost   80      5m
+cakes     nobody    cakes.localtest.me               80      3s
+kitchen   traefik   cafe.localtest.me    localhost   80      2m
+```
+
+An empty `ADDRESS` is a quick sign that no controller has taken an Ingress on. In the Lab, add the kitchen, then make that `cakes` Ingress and fix its class.
+
+<TerminalLab id="paths-and-classes" />
+</Step>
+
+<Step id="https-and-next" title="Add HTTPS, and meet the Gateway API">
+**HTTPS** keeps web traffic private. It uses **TLS**, which needs a **certificate**: a file that proves a site is who it says it is. The Ingress controller usually handles TLS, so the Pods behind it don't have to. Traefik listens for HTTPS on port 443, which kind joined to 8443 on your computer. On your own machine, try it:
+
+<TryIt>
+
+```bash caption="Call the café over HTTPS, then again without checking the certificate"
+curl https://cafe.localtest.me:8443/
+curl --insecure https://cafe.localtest.me:8443/healthz
+```
+
+</TryIt>
+
+The first request fails with an error such as `SSL certificate problem`. Traefik had no certificate for `cafe.localtest.me`, so it used its own practice one, called `TRAEFIK DEFAULT CERT`, which nobody trusts. `--insecure` tells curl to skip the check, so the second request gets `{"status":"ok"}`. Never use `--insecure` for real sites.
+
+On a real site you put a trusted certificate and its key in a Secret of type `kubernetes.io/tls`, and name it in a `tls` section of the Ingress. A tool called **cert-manager** can fetch free certificates and renew them for you.
+
+```yaml caption="An Ingress tls section that uses the certificate in the Secret cafe-tls (not used in this Lesson)"
+tls:
+  - hosts:
+      - cafe.example.com
+    secretName: cafe-tls
+```
+
+The Ingress API is stable, but Kubernetes adds no new features to it. Its successor is the **Gateway API**. It splits the job up: a **Gateway** is the front door, run by the cluster's owners, and an **HTTPRoute** holds one app's rules, written by that app's team. Traefik, Envoy Gateway and NGINX Gateway Fabric all support it. Ingress is still everywhere, so it's well worth knowing.
+
+<PreferenceBlock for="reading-writing" title="Ingress and the Gateway API side by side">
+
+| Job                           | Ingress                          | Gateway API                    |
+| ----------------------------- | -------------------------------- | ------------------------------ |
+| Pick the controller           | IngressClass                     | GatewayClass                   |
+| The front door itself         | set up by the controller         | Gateway                        |
+| Host and path rules           | Ingress `rules`                  | HTTPRoute                      |
+| HTTPS certificate             | Ingress `tls` with a Secret      | Gateway listener with a Secret |
+| Extra features, like rewrites | the controller's own annotations | built into the API             |
+
+</PreferenceBlock>
+</Step>
+
+<Step id="tidy-up" title="Tidy up">
+Delete the extra Ingresses and the kitchen, then the café's objects, then Traefik itself. Deleting `traefik.yaml` removes its namespace, Pod and IngressClass:
+
+<TryIt>
+
+```bash caption="Delete the kitchen, the cakes Ingress, the café and Traefik, then check what's left"
+kubectl delete ingress kitchen cakes
+kubectl delete service,deployment kitchen
+kubectl delete -f k8s/ingress.yaml -f k8s/service.yaml -f k8s/deployment.yaml -f k8s/pvc.yaml -f k8s/secret.yaml -f k8s/configmap.yaml
+kubectl delete -f traefik.yaml
+kubectl get all,ingress,ingressclass
+```
+
+</TryIt>
+
+Deleting the `traefik` namespace can take a few seconds. After that, `kubectl get all,ingress,ingressclass` lists only the built-in `service/kubernetes`. The `learn` cluster keeps running, ready for the next Lesson.
+</Step>
+
+<KeyPoints>
+- An Ingress is one front door for many Services: it sends each web request to a Service by its host name and path.
+- The Ingress resource holds the rules, and an Ingress controller such as Traefik follows them; Kubernetes doesn't include a controller, so you install one.
+- Path rules have a pathType (Prefix or Exact), and the longest matching path wins.
+- An IngressClass says which controller handles an Ingress; the default class is used when `ingressClassName` is left out.
+- The controller usually handles HTTPS with a certificate from a TLS Secret, and the Gateway API is the newer successor to Ingress.
+</KeyPoints>

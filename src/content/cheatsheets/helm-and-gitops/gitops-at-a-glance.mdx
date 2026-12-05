@@ -1,0 +1,139 @@
+---
+title: GitOps at a Glance
+description: How GitOps keeps a cluster matching what's in Git, with Argo CD. The loop, Argo CD's words and commands, ways to lay out the repository, and how a change moves from dev to prod, and back again.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Argo CD: '3.6.4'
+    Helm: '4.3.2'
+    kind: '0.33.0'
+    Kubernetes: '1.37.0'
+    kubectl: '1.36.1'
+    Git: '2.54'
+---
+
+## The GitOps loop
+
+In **GitOps**, a Git repository holds the **desired state**: the files that say what should run. A controller in the cluster pulls from Git and keeps the **live state** matching it. A pull request is the change request, merging it is the deploy, `git revert` is the rollback and `git log` records who changed what.
+
+![You change a file and merge a pull request into the Git repository, which holds the desired state. Argo CD pulls from Git, compares it with the cluster's live state and syncs the difference. It keeps watching: drift shows as OutOfSync, and self-heal puts it back. To change the cluster, change Git. To roll back, git revert. Nobody runs kubectl apply by hand.](/cheatsheets/helm-and-gitops/gitops-loop.svg)
+
+When a CI pipeline **pushes** with `helm upgrade`, the cluster runs whatever ran last, and the pipeline needs the keys to the cluster. With GitOps, Argo CD **pulls** from inside the cluster, so the cluster runs what's in Git now, and a change made by hand shows up as drift.
+
+## Argo CD's words
+
+| Word               | What it means                                                                      |
+| ------------------ | ---------------------------------------------------------------------------------- |
+| **Application**    | One thing to deploy: a **source** (repo, path, revision) and a **destination** (cluster, namespace) |
+| **Project**        | Limits which repos and namespaces its Applications may use; `default` allows all   |
+| **Sync status**    | `Synced` when the live state matches Git; `OutOfSync` when it has **drifted**      |
+| **Health**         | `Healthy`, `Progressing`, `Degraded` or `Missing`                                   |
+| **Sync**           | Apply what's in Git to the cluster                                                 |
+| **Refresh**        | Read Git again now; it also checks every few minutes                               |
+| **Prune**          | Delete objects that were removed from Git                                          |
+| **Self-heal**      | Undo changes made to the cluster by hand                                           |
+
+Argo CD fills in Helm charts itself, so `helm list` shows no release: the history is in Argo CD and Git.
+
+## An Application
+
+```yaml caption="apps/cafe-prod.yaml: the café's prod environment"
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: cafe-prod
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/your-user/cafe-gitops.git
+    targetRevision: main
+    path: charts/learn-cafe
+    helm:
+      releaseName: cafe
+      valueFiles: [values-prod.yaml]
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: cafe-prod
+  syncPolicy:
+    automated: { prune: true, selfHeal: false }
+    syncOptions: [CreateNamespace=true]
+```
+
+`https://kubernetes.default.svc` is the cluster Argo CD runs in. `cafe-dev` is the same with `values-dev.yaml` and `selfHeal: true`. Without `automated`, you sync by hand.
+
+## Rollbacks and drift
+
+| What happened                         | What to do                                                       |
+| ------------------------------------- | ---------------------------------------------------------------- |
+| A release is bad                      | `git revert HEAD --no-edit`, `git push origin main`: Git and the cluster go back together |
+| The revert won't sync: an old sync is still running | `argocd app terminate-op cafe-dev`; auto-sync then deploys the revert |
+| It must go back now, synced by hand   | `argocd app rollback cafe-prod 0`, then revert in Git, or the next sync undoes it |
+| It must go back now, synced by itself | Revert in Git: `rollback cannot be initiated when auto-sync is enabled` |
+| Someone changed the cluster by hand   | Self-heal (dev) puts it back; without it (prod), `app diff`, then `app sync` |
+| A file was removed from Git           | Prune deletes its objects; without it, they stay              |
+
+```text caption="argocd app diff cafe-prod after kubectl scale deployment cafe -n cafe-prod --replicas=5"
+===== apps/Deployment cafe-prod/cafe ======
+207c207
+<   replicas: 5
+---
+>   replicas: 3
+```
+
+## argocd commands
+
+| Command                                                     | What it does                                    |
+| ----------------------------------------------------------- | ----------------------------------------------- |
+| `kubectl port-forward svc/argocd-server -n argocd 8443:443` | Reach Argo CD on port 8443 (leave it running)   |
+| `argocd admin initial-password -n argocd`                   | Print the first password for `admin`            |
+| `argocd login localhost:8443 --username admin --insecure`   | Log in; `--insecure` trusts the practice certificate |
+| `argocd repo add REPO`                                      | Let Argo CD read your Git repository            |
+| `argocd app list`                                           | Every Application, with its sync and health     |
+| `argocd app get cafe-dev --refresh`                         | Read Git, then show each object's status        |
+| `argocd app diff cafe-dev`                                  | What a sync would change                        |
+| `argocd app sync cafe-dev`                                  | Sync now (`--prune` also deletes)               |
+| `argocd app history cafe-dev`                               | Each sync, with its Git commit                  |
+| `argocd app set cafe-dev --sync-policy automated --self-heal --auto-prune` | Sync by itself from now on       |
+| `argocd app delete cafe-dev`                                | Delete the Application and its objects          |
+| `argocd app terminate-op cafe-dev`                          | Stop a sync that's stuck, so a new one can start |
+
+
+## Repository layouts
+
+```text caption="The café's GitOps repository: one branch, a file per environment"
+cafe-gitops/
+├── apps/              Argo CD Applications, applied with kubectl
+│   ├── cafe-dev.yaml
+│   └── cafe-prod.yaml
+└── charts/learn-cafe/
+    ├── templates/
+    ├── values.yaml       shared by every environment
+    ├── values-dev.yaml   only dev's differences
+    └── values-prod.yaml  only prod's differences
+```
+
+| Layout                                    | Verdict                                                     |
+| ----------------------------------------- | ----------------------------------------------------------- |
+| A folder or file per environment          | Best: see every environment at once; promote with a pull request |
+| A branch per environment                  | Avoid: merges carry changes you didn't mean, and branches drift apart |
+| App code and deploy files in separate repos | Common: CI commits a new image tag without starting a build |
+| Everything in the app's repo              | Simple to start, but every deploy commit runs CI again      |
+
+## Promoting between environments
+
+1. CI builds the café and pushes the image `learn-cafe:1.1`.
+2. A pull request sets `image.tag: '1.1'` in `values-dev.yaml`. Review it, merge it.
+3. Argo CD syncs `cafe-dev`. Check it with `argocd app get cafe-dev --refresh`: `Synced` **and** `Healthy`.
+4. A second pull request makes the same change in `values-prod.yaml`.
+5. Argo CD syncs `cafe-prod`.
+
+Promote the **same image** that passed in dev: never rebuild it for prod.
+
+```bash caption="Step 4: promote 1.1 to prod"
+git switch -c promote-1.1-prod
+# set image.tag: '1.1' in charts/learn-cafe/values-prod.yaml
+git commit -am "prod: learn-cafe 1.1"
+git push -u origin promote-1.1-prod
+gh pr create --title "prod: learn-cafe 1.1" --body "..."
+```

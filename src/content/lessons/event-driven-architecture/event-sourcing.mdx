@@ -1,0 +1,131 @@
+---
+title: Event Sourcing
+description: Learn to keep every event in an append-only event store and work out the current state by replaying it, by giving the forgetful café a memory for loyalty points.
+estimatedMinutes: 20
+recommendedLessons:
+  - event-driven-architecture/choreography-vs-orchestration
+  - event-driven-architecture/cqrs
+  - event-driven-architecture/event-schemas-and-versioning
+  - kafka/topics-partitions-and-offsets
+relatedCheatsheets:
+  - eda-patterns-at-a-glance
+  - reliability-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+The Learn Café has a problem: it forgets. Every time you run it, order numbers start again at 1 and Ali's loyalty points go back to nothing. The loyalty scheme keeps a running total in memory, and when the program stops, the total is gone.
+
+The usual fix is to save the current total somewhere, such as a database row that says "Ali: 16 points", and overwrite it after each order. **Event sourcing** does something different: it saves every event that happened, in order, and never changes or deletes them. Ali's points aren't stored anywhere. They're worked out, whenever you need them, by reading (**replaying**) Ali's events.
+
+It's the way a bank statement works. The bank doesn't just keep your balance; it keeps every payment in and out, and the balance is what they add up to. You'll meet event sourcing in banking, shopping carts, booking systems and anywhere people ask "how did we get here?".
+
+This Lesson follows Choreography vs Orchestration, whose parts already talk in events. Here you keep those events for good. The next Lesson, CQRS, builds a fast, separate view on top of them. In the two Terminal Labs you'll watch the café forget, then give it an event store, work out Ali's points from it, and fix a mistake by adding an event rather than editing one.
+</Overview>
+
+<Step id="a-forgetful-cafe" title="The café forgets everything">
+At the start of this Lesson, the loyalty scheme keeps a dictionary of points in memory, and adds to it after each order:
+
+```python caption="The loyalty scheme at lesson-6-start, in cafe/loyalty.py"
+    def on_order_placed(self, event):
+        if self.down:
+            raise RuntimeError("loyalty is down")
+        if event.customer is None:
+            return
+        self.points[event.customer] = self.points.get(event.customer, 0) + event.total // 50
+        print(f"loyalty: {event.customer} has {self.points[event.customer]} points")
+```
+
+That works while the program runs. But each `python -m cafe` command is a new run, so the dictionary starts empty every time. In this Terminal Lab you'll see the café forget, then bring in the change that gives it a memory.
+
+<TerminalLab id="a-cafe-that-forgets" />
+</Step>
+
+<Step id="keep-every-event" title="Keep every event, in order">
+At `lesson-6-done`, the bus saves every event in an **event store** before it delivers it:
+
+```python caption="MessageBus.publish at lesson-6-done, in cafe/bus.py"
+    def publish(self, event):
+        self.store.append(event)  # saved first, so the store has every event, in order
+```
+
+The event store is a file, `cafe-events.jsonl`, with one event per line, written as JSON. Appending gives each event the next id, such as `evt-0001`, and adds a line to the end of the file:
+
+```python caption="EventStore.append, in cafe/store.py"
+    def append(self, event):
+        """Saves the event and gives it the next id, such as evt-0007."""
+        event_id = f"evt-{len(self.records) + 1:04d}"
+        object.__setattr__(event, "id", event_id)
+        record = to_record(event_id, event)
+        self.records.append(record)
+        if self.path:
+            with open(self.path, "a", encoding="utf-8") as file:
+                file.write(json.dumps(record) + "\n")
+        return event_id
+```
+
+The store is **append-only**: events are only ever added to the end. Nothing is overwritten or deleted, because each event is a fact about the past, and the past doesn't change. Opening the file with `"a"` (append) instead of `"w"` (write) is what keeps that promise.
+
+Because the store remembers every `OrderPlaced`, the till can carry on numbering: the next order id is simply one more than the number of orders in the store.
+</Step>
+
+<Step id="replay" title="Work out the state by replaying">
+With every event saved, the loyalty scheme no longer keeps points at all. When someone asks, it replays the events and adds them up:
+
+```python caption="Loyalty.points at lesson-6-done, in cafe/loyalty.py"
+    def points(self, customer):
+        """Replays every event to work out a customer's points now."""
+        total = 0
+        for event in self.bus.store.events(OrderPlaced, GoodwillPointsGiven):
+            if event.customer != customer:
+                continue
+            total += points_for(event) if isinstance(event, OrderPlaced) else event.points
+        return total
+```
+
+That's the heart of event sourcing: **state is a result of events**. The events are the source of truth, and any state, such as a points total, can be rebuilt from them at any time. If you find a bug in how points are counted, you fix the code and replay: every customer's total is corrected, from the very first order.
+
+In this Terminal Lab you'll work out Ali's points from the store, look inside it, and fix a mistake.
+
+<TerminalLab id="points-from-the-event-store" />
+</Step>
+
+<Step id="corrections" title="Fix mistakes with new events">
+What if Ali's latte was cold and the café wants to say sorry with 10 points? In a normal database you might just change Ali's total. With event sourcing you never edit the past. Instead you record a new fact: `GoodwillPointsGiven`, with who, how many and why.
+
+This is called a **correcting event**, and it's how accountants have always worked: you don't rub out a wrong entry in the ledger, you add a new one that puts it right. It has real benefits:
+
+- **A full audit trail.** You can always see what happened, when, and why the total is what it is.
+- **Time travel.** Replay only the events up to last Tuesday, and you know exactly what Ali had then.
+- **New questions, old data.** Months later, someone asks "how many lattes did we sell on rainy Mondays?". The events are all still there to answer it.
+
+<PreferenceBlock for="hands-on" title="Replay to a point in time">
+
+On the `lesson-6-done` tag, place a few orders for Ali and give some goodwill points. Then open `cafe/loyalty.py` and copy `points` into a new method, `points_before(self, customer, event_id)`, that stops replaying once it reaches the given id. Call it from a Python shell (`python`, then `from cafe.app import build_cafe`) to see Ali's points at any moment in the past.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="when-to-use-it" title="When event sourcing is worth it">
+Event sourcing is powerful, but it's not free:
+
+- **Replaying gets slower** as the store grows. Real systems save a **snapshot** now and then, such as "Ali had 120 points at event 50,000", and replay only what came after. The next Lesson, CQRS, keeps a ready-made view instead.
+- **Old events stay forever**, so their shape is hard to change. Code years from now still has to read today's events. The Lesson Event Schemas & Versioning shows how.
+- **Personal data can't just be deleted.** If a customer asks you to forget them, you need a plan, such as keeping their details outside the events, or encrypting them with a key you can throw away.
+- **It's a different way of thinking**, and most of your code doesn't need it.
+
+Use it where the history matters as much as the current state: money, points, bookings, stock, or anything you might be asked to explain later. For a list of menu items that changes twice a year, a normal table is fine.
+</Step>
+
+<KeyPoints>
+- Event sourcing keeps every event, in order, in an append-only event store, and never changes or deletes them.
+- The current state, such as a loyalty total, is worked out by replaying the events: state is a result of events.
+- Mistakes are fixed with new correcting events, never by editing old ones, which gives a full audit trail.
+- You can replay to any moment in the past, or fix a bug and replay to correct every total.
+- It has costs: slower replays (helped by snapshots), events whose shape is hard to change, and personal data that can't simply be deleted.
+</KeyPoints>

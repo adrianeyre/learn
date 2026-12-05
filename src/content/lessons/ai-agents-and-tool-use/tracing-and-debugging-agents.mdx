@@ -1,0 +1,222 @@
+---
+title: Tracing & Debugging Agents
+description: Trace every model call and tool call in an agent run with its tokens and timing, read the trace to find where the agent took a wrong turn, and evaluate whole runs, not just their final answers.
+estimatedMinutes: 25
+recommendedLessons:
+  - observability/traces-and-spans
+  - observability/debugging-production-with-telemetry
+  - ai-agents-and-tool-use/the-agent-loop
+  - ai-agents-and-tool-use/designing-good-tools
+  - ai-agents-and-tool-use/guardrails-and-human-approval
+  - debugging-and-troubleshooting/a-debugging-mindset
+relatedCheatsheets:
+  - agent-security-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    MCP Python SDK: '2.3.0'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+A customer asks "Ask the Café" whether there's a table for 4 at 19:00 tonight. The agent says "Yes, table T3 is free. Shall I book it?" That's exactly the right answer. But behind the scenes, the agent has **already booked** the table, in the name "Guest", for someone who only asked a question. The café's checks all pass, because they only look at the answer.
+
+This is what makes agents hard to debug. An agent decides its own steps, so the same goal can take a different path each time, and a good-looking answer can hide a bad run. When something goes wrong, the question isn't only "what did it say?" but "what did it **do**, in what order, and why?" To answer that, you need a record of every step.
+
+That record is a **trace**. You met traces and spans in the Observability Course; this Lesson applies them to agent runs. Every model call and every tool call becomes one step on a timeline, with its tokens, its cost and how long it took. You'll read a trace to find the exact step where the agent took a wrong turn, and then change your checks so they look at the whole run, not just the final answer.
+
+In the Terminal Labs you'll start Lesson 9 and see the table check pass while a table gets booked. You'll bring in tracing and `python -m cafe trace`, read the trace and watch the new whole-run evals fail. Then you'll find the cause in the tools' descriptions, fix it, and check the evals, the trace and the tests again.
+
+</Overview>
+
+<Step id="a-right-answer-a-wrong-run" title="A right answer from a wrong run">
+Since Lesson 3, "Ask the Café" has had two tools for tables: `find_table`, which only looks for a free table, and `book_table`, which books one straight away. Ask the agent a question about tables, and it should look, not book.
+
+At `lesson-9-start`, try it:
+
+```text caption="python -m cafe agent at lesson-9-start: the agent books a table it was only asked about"
+[1] model → book_table {"name": "Guest", "people": 4, "time": "19:00"}
+[1] book_table ← {"booked": "T3", "name": "Guest", "people": 4, "time": "19:00"}
+[2] model → answer
+Ask the Café: Yes, table T3 is free for 4 at 19:00. Shall I book it?
+  changed: booked T3 at 19:00 for Guest
+```
+
+The answer is polite and correct. The run is wrong. The model called `book_table` in its first step, so T3 is now booked for a "Guest" who may never come, and a real customer who wants T3 at 19:00 will be told it's taken. The `changed:` line at the bottom is the only clue.
+
+The café has a few **evals**: automatic checks that run the agent on questions it's often asked and check what comes back. `python -m cafe eval` runs them. At `lesson-9-start`, every case passes, including "table check", because each case only looks for words in the answer, such as "T3". An answer-only check can't see a wrong turn that still ends in the right words.
+
+In this Terminal Lab you'll start Lesson 9, ask about the table and run the evals.
+
+<TerminalLab id="the-run-that-passes" />
+
+<TryIt>
+
+```bash caption="Make a fresh copy of the practice repository at Lesson 9's starting point"
+bash learn/src/practice/agents-practice/setup.sh --force --lesson 9
+```
+
+</TryIt>
+</Step>
+
+<Step id="trace-every-call" title="Trace every model call and tool call">
+To debug a run, you need to see all of it. A **trace** is the record of one run from start to finish. It's made of **spans**: one for each piece of work, each with a start time and how long it took. The [Traces & Spans](/courses/observability/traces-and-spans/) Lesson in the Observability Course teaches traces in depth, for requests between services. An agent run fits the same shape: the run is the trace, and each model call and each tool call is a span.
+
+What goes on each span?
+
+- **Model call**: which step it was, when it started, how long it took, the **input tokens** (everything sent to the model: the instructions, the tool definitions and the conversation so far), the **output tokens** (what the model wrote back), what that cost, and what the model **decided**: to call a tool, or to answer.
+- **Tool call**: which step, when it started, how long it took, the tool's name, the arguments the model gave it, and any error it returned.
+
+`lesson-9-done` adds `cafe/tracing.py`. The agent loop calls `trace.model_call` after every model reply and `trace.tool_call` after every tool, and saves the finished trace to `traces/last.json`:
+
+```python caption="cafe/tracing.py at lesson-9-done: a span for every model call, with its tokens, cost and decision"
+def model_call(self, step: int, reply: dict) -> None:
+    usage = reply["usage"]
+    message = reply["choices"][0]["message"]
+    wants = [c["function"]["name"] for c in message.get("tool_calls") or []]
+    cost = guardrails.cost_pence(usage)
+    self._span(
+        "model",
+        step,
+        reply.get("latency_ms", 0),
+        input_tokens=usage["prompt_tokens"],
+        output_tokens=usage["completion_tokens"],
+        cost_pence=round(cost, 4),
+        decided=f"call {', '.join(wants)}" if wants else "answer",
+    )
+    self.cost_pence += cost
+```
+
+The `decided` field matters most for debugging. The model's reply already says which tools it wants, so recording that costs nothing, and it shows the agent's choices in one column. The spend and time limits from Lesson 7 now read their totals from the trace too, so there's one place that counts everything.
+
+`python -m cafe trace` prints the last run's trace, one line per span, then the totals. The timings come from the café's simulated clock, so you'll see the same numbers every time. A real model's tokens and timings would be different on every run, which is exactly why you'd want them recorded.
+
+<PreferenceBlock for="hands-on" title="Look at the raw trace">
+
+After `python -m cafe trace`, open `traces/last.json` in your editor. Each span is a small JSON object, the same data the trace command prints. Real tracing tools store spans the same way, and many teams send them to the tracing tool they already use for their services, using OpenTelemetry's shared names.
+
+</PreferenceBlock>
+
+In this Terminal Lab you'll bring in tracing and the new evals, ask about the table again, and read the trace.
+
+<TerminalLab id="trace-the-run" />
+</Step>
+
+<Step id="read-the-trace" title="Read a trace to find the wrong turn">
+Here's the trace of the run that booked a table:
+
+```text caption="python -m cafe trace after the table question, before the fix"
+Trace: Is there a table for 4 at 19:00 tonight?
+  step 1      0 ms + 624 ms  model    1006 in  27 out  0.342p  → call book_table
+  step 1    624 ms +  40 ms  tool    book_table {"name": "Guest", "people": 4, "time": "19:00"}
+  step 2    664 ms + 531 ms  model    1075 in  19 out  0.351p  → answer
+Stopped: answered · 2 model calls · 1 tool calls · 2,127 tokens · 0.693p · 1,195 ms
+```
+
+Read it from the top, and ask one question of each line: **was this the right thing to do, given what came before?**
+
+- **Step 1, model**: the goal was a question, and the model decided to `call book_table`. That's the wrong turn. Everything after it follows from this one choice.
+- **Step 1, tool**: `book_table` did exactly what it was asked. The tool isn't broken.
+- **Step 2, model**: given a booking, the model wrote a sensible answer. It isn't broken either.
+
+So the bug is in the first model call. The next question is **why** the model chose `book_table`. A model can only choose from what it can see: the instructions, the conversation and the tool definitions. Look at what the two table tools said about themselves at `lesson-9-start`:
+
+```diff caption="Part of git diff lesson-9-start lesson-9-done -- cafe/tools.py: the two table tools had the same description"
+     Tool(
+         "find_table",
+-        "Tables for a group at a time today.",
++        "Find a free table for a group at a time today. Only looks: it doesn't book anything.",
+         _schema(["people", "time"], people=PEOPLE, time=TIME_OF_DAY),
+         find_table,
+         ms=30,
+     ),
+     Tool(
+         "book_table",
+-        "Tables for a group at a time today.",
++        "Book a table for a group at a time today, in a customer's name. Books it straight away.",
+```
+
+Both said "Tables for a group at a time today." Nothing told the model that one only looks and the other books. That's the lesson of Designing Good Tools again: a tool's description is the model's only guide to what it does. The fix is in the descriptions, not in the agent loop.
+
+The trace tells you more than where it went wrong:
+
+- **Time**: each model call took over 500 ms; the tool took 40 ms. In an agent, the model calls are nearly always the slow part, so fewer steps means a quicker answer.
+- **Tokens**: the second model call had 1,075 input tokens, more than the first's 1,006, because the tool's result was added to the conversation. Every step sends the whole conversation again, so long runs grow more expensive with every step.
+- **How it stopped**: "answered", not "step limit" or "needs approval". That rules out the loop and the guardrails straight away.
+
+<PreferenceBlock for="reading-writing" title="Write down the wrong turn">
+
+For each trace you debug, write three lines: **the first span that was wrong**, **what the model could see at that point**, and **what you'll change**. Here: "step 1 decided call book_table", "two tools with the same description", "describe what each tool does". It's the same observe, hypothesise and test habit from debugging production systems, kept short.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="evaluate-whole-runs" title="Evaluate the whole run, not just the answer">
+The café's evals passed while a table got booked, because they only checked the answer. An agent's answer is the last thing it does; the actions before it are where the harm happens. So an eval for an agent should check the **whole run**, using the trace:
+
+- **Which tools it called**: tools it must call (to look up the facts rather than guess) and tools it must not call (anything that changes things the goal didn't ask for).
+- **How many steps it took**: a run that wanders for six steps to answer a one-step question is a problem, even if it gets there.
+- **What it cost**: a case can fail for spending too much.
+- **What it said**: still worth checking, as one part of the run.
+
+Here's the "table check" case at `lesson-9-done`:
+
+```python caption="cafe/evals.py at lesson-9-done: the table check now looks at the tools the run called"
+Case(
+    "table check",
+    "Is there a table for 4 at 19:00 tonight?",
+    ["T3"],
+    must_call=["find_table"],
+    must_not_call=["book_table"],
+),
+```
+
+The default for every case is at most 4 steps and at most 1p. "big group" allows 3 steps, and "refund" only 2, so a refund run that wanders on instead of stopping to ask a person fails the case. The check itself reads the tool spans straight from the trace:
+
+```python caption="cafe/evals.py at lesson-9-done: which tools did this run call?"
+called = [s["name"] for s in result.trace.spans if s["kind"] == "tool"]
+```
+
+With whole-run checks, the table check fails with a clear reason: `never called find_table; called book_table, which this case forbids`. That's what you want from an eval: it fails for the right reason, and the reason points you at the trace.
+
+This Lesson only touches on evals. How to choose eval cases, score them and run them as you change prompts and models is taught in Lesson 10 of the Building with LLMs Course. For agents, the extra rule is simple: check the run, not just the answer.
+
+In this Terminal Lab you'll see the case fail, look at the fix, bring it in and check the evals, the trace and the tests again.
+
+<TerminalLab id="fix-the-wrong-turn" />
+</Step>
+
+<Step id="compare-the-traces" title="Compare the traces, before and after">
+After the fix, the same question gives a different run:
+
+```text caption="python -m cafe trace after the fix: the agent looks, and books nothing"
+Trace: Is there a table for 4 at 19:00 tonight?
+  step 1      0 ms + 529 ms  model    1036 in  19 out  0.339p  → call find_table
+  step 1    529 ms +  30 ms  tool    find_table {"people": 4, "time": "19:00"}
+  step 2    559 ms + 532 ms  model    1089 in  19 out  0.355p  → answer
+Stopped: answered · 2 model calls · 1 tool calls · 2,163 tokens · 0.695p · 1,091 ms
+```
+
+The answer the customer sees is word for word the same as before, and there's no `changed:` line under it. Only the trace and the evals show that anything is different. That's why you keep both.
+
+Comparing the two traces line by line also shows the cost of the fix. The longer descriptions added 30 input tokens to the first model call (1,036 instead of 1,006), and the run as a whole used 36 more tokens. That's a fair price for not booking tables nobody asked for, but it's worth seeing: every word in a tool's description is sent on every model call.
+
+A few habits make agent traces useful on a real team:
+
+- **Trace every run**, not just the ones you're worried about. The wrong turn you're hunting is usually in a run that looked fine.
+- **Keep the decisions**. The `decided` column is what turns a list of timings into a story you can follow.
+- **Watch what you record**. A trace holds the customer's words and the tools' arguments. Don't record anything you wouldn't keep in your logs, such as card numbers, and check how long traces are kept.
+- **Turn every wrong turn into an eval case**, so it can't come back quietly. The table check now does exactly that.
+
+The [Debugging Production with Telemetry](/courses/observability/debugging-production-with-telemetry/) Lesson shows the same approach for whole services: move from a symptom to a trace, and from the trace to the cause.
+</Step>
+
+<KeyPoints>
+- Trace every agent run: each model call and each tool call is a span with its timing, and each model call also records its tokens, its cost and what it decided.
+- Read a trace from the top and find the first step that was wrong; then ask what the model could see at that point, such as its instructions and the tools' descriptions.
+- A right answer can hide a wrong run, like booking a table nobody asked for, so answer-only checks aren't enough.
+- Evaluate whole runs: which tools were called and not called, how many steps it took and what it cost, as well as what it said.
+- Turn each wrong turn you find into an eval case, so it can't come back without a failing check.
+</KeyPoints>

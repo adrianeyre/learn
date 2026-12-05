@@ -1,0 +1,210 @@
+---
+title: Deployments & ReplicaSets
+description: Run several copies of the café with a Deployment, watch its ReplicaSet replace a lost Pod, scale it up and down, then roll out a change and roll it back.
+estimatedMinutes: 20
+recommendedLessons:
+  - kubernetes-fundamentals/pods
+  - kubernetes-fundamentals/what-is-kubernetes
+relatedCheatsheets:
+  - kubectl-essentials
+  - core-objects
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    kind: '0.33'
+    Kubernetes: '1.37'
+    kubectl: '1.36'
+---
+
+<Overview>
+A **Deployment** is how you run an app on Kubernetes for real. You give it a Pod template and a number of copies, and it keeps exactly that many running, replacing any that disappear. When you ship a new version, it swaps the Pods over a few at a time, so the app never goes down, and it remembers old versions so you can go back if something breaks.
+
+In the last Lesson you saw the problem: a bare Pod that is deleted stays gone. A real café needs more than one copy for busy times, needs copies on more than one Node in case a machine breaks, and needs to change without closing. Deployments do all three. They're the object you'll write most often in Kubernetes, and the `cafe` Deployment in the Sample App's `k8s` folder is the heart of everything that follows in this Course.
+
+A Deployment doesn't make Pods itself. It makes a **ReplicaSet**, which makes the Pods. Understanding this chain of three explains what you see in `kubectl get` and how rolling updates and rollbacks really work. In the next Lesson, Services & Networking, you give these Pods one steady address to share.
+
+There are two Terminal Labs. In the first you create the café Deployment from a file, look at its three layers, delete a Pod to watch it come back, and scale up and down. In the second you roll out a new greeting, follow the rollout, list the revisions, roll back, and tidy up.
+</Overview>
+
+<Step id="why-deployments" title="Why not just run Pods?">
+A Pod on its own is fragile. If it crashes, or the Node it runs on breaks, it's gone, and nothing brings it back. One Pod can also only serve so many customers.
+
+A **Deployment** fixes both problems. You tell it what Pod you want and how many copies, called **replicas**. It then keeps that many running for you, and changes them safely when you ship a new version.
+
+This Lesson uses the `learn` practice cluster. If you deleted it, make it again from the `learn/sample-app` folder and load the café image into it:
+
+<TryIt>
+
+```bash caption="Re-create the learn cluster and load the café image (only if you deleted it)"
+kind create cluster --name learn --config kind-cluster.yaml
+kind load docker-image learn-cafe:1.0 --name learn
+```
+
+</TryIt>
+
+Here's a Deployment that runs three copies of the café. Save it as `cafe-deployment.yaml` in your `learn/sample-app` folder:
+
+```yaml caption="cafe-deployment.yaml: a Deployment with three café replicas"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cafe
+  labels:
+    app.kubernetes.io/name: learn-cafe
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: learn-cafe
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: learn-cafe
+    spec:
+      containers:
+        - name: cafe
+          image: learn-cafe:1.0
+          ports:
+            - name: http
+              containerPort: 8000
+```
+
+The part under `template` is a Pod, just like `cafe-pod.yaml` from the last Lesson, minus the name: the Deployment names each copy for you. The **selector** says which Pods belong to this Deployment: any with the label `app.kubernetes.io/name: learn-cafe`. The selector and the template's labels must match, or Kubernetes refuses the Deployment. The `strategy` part comes back later in the Lesson.
+</Step>
+
+<Step id="three-layers" title="A Deployment, a ReplicaSet and Pods">
+A Deployment doesn't make Pods itself. It makes a **ReplicaSet**, whose only job is to keep the right number of matching Pods running. `kubectl get deploy,rs,pods` asks for all three kinds of object at once:
+
+```text caption="Output of kubectl get deploy,rs,pods"
+NAME                   READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/cafe   3/3     3            3           8s
+
+NAME                              DESIRED   CURRENT   READY   AGE
+replicaset.apps/cafe-595577488c   3         3         3       8s
+
+NAME                        READY   STATUS    RESTARTS   AGE
+pod/cafe-595577488c-ccjhz   1/1     Running   0          8s
+pod/cafe-595577488c-cplqt   1/1     Running   0          8s
+pod/cafe-595577488c-vn825   1/1     Running   0          8s
+```
+
+Look at the names. The ReplicaSet is the Deployment's name plus a code made from its Pod template. Each Pod adds five random characters on the end. Your codes will be different.
+
+`DESIRED` is how many Pods the ReplicaSet wants. `CURRENT` is how many exist, and `READY` is how many are ready for work.
+
+Why two layers above the Pods? A ReplicaSet only knows one Pod template. When you change the template, the Deployment makes a new ReplicaSet for the new version and moves Pods across from the old one. Keeping each version in its own ReplicaSet is what makes safe updates and rollbacks possible.
+
+<PreferenceBlock for="visual" title="Picture it as a chain of managers">
+
+Think of three layers. The Deployment is the manager who decides what the café should look like. The ReplicaSet is the shift supervisor who counts staff. The Pods are the staff.
+
+```text caption="The chain from Deployment to Pods"
+Deployment: cafe                 "3 cafe Pods, version 1"
+    |
+    v
+ReplicaSet: cafe-595577488c      keeps exactly 3 matching Pods
+    |
+    +--> Pod: cafe-595577488c-ccjhz
+    +--> Pod: cafe-595577488c-cplqt
+    +--> Pod: cafe-595577488c-vn825
+```
+
+</PreferenceBlock>
+</Step>
+
+<Step id="self-healing" title="Delete a Pod and watch it come back">
+Kubernetes works by comparing what you asked for, the **desired state**, with what is really running, the **actual state**. When they differ, it fixes things. This is called **self-healing**, and with a Deployment it's the ReplicaSet that does it.
+
+Delete one of the café Pods and the ReplicaSet counts only two. Within a second it makes a new one, with a new name:
+
+```text caption="Output of kubectl get pods straight after deleting cafe-595577488c-ccjhz"
+NAME                    READY   STATUS    RESTARTS   AGE
+cafe-595577488c-cplqt   1/1     Running   0          24s
+cafe-595577488c-l87fp   1/1     Running   0          1s
+cafe-595577488c-vn825   1/1     Running   0          24s
+```
+
+This is why you should never manage a Deployment's Pods by hand. Deleting one doesn't stop the café; it just gets replaced. To really stop the café, you change the Deployment, by scaling it to 0 or deleting it.
+
+A common surprise: if you make a bare Pod by hand with the label `app.kubernetes.io/name=learn-cafe`, the ReplicaSet counts it as one of its own and may delete one of its Pods to get back to three. Labels decide what belongs to what.
+</Step>
+
+<Step id="scale" title="Scale up and down">
+Busy lunchtime? Ask for more replicas with `kubectl scale`:
+
+```bash caption="Scale the café to five replicas"
+kubectl scale deployment cafe --replicas=5
+```
+
+The ReplicaSet starts two more Pods, and the scheduler spreads them over both worker Nodes. Scale back down to three and the ReplicaSet removes two, choosing Pods so the rest stay spread out.
+
+`kubectl scale` is handy for a quick change. But notice that `cafe-deployment.yaml` still says `replicas: 3`. In real projects people usually edit `replicas:` in the file and run `kubectl apply` again, so the file stays the truth. Otherwise the next person to apply the file quietly undoes your change.
+
+Now do it all yourself: create the Deployment, see its three layers, delete a Pod, and scale up and down:
+
+<TerminalLab id="run-and-scale" />
+</Step>
+
+<Step id="rolling-update" title="Roll out a change">
+Now ship a change. Any edit to the Pod template, such as a new image or a new setting, starts a **rollout**. For example, this gives the café a new greeting with an environment variable:
+
+```bash caption="Change the café's greeting, then follow the rollout"
+kubectl set env deployment/cafe GREETING="Now serving oat milk!"
+kubectl rollout status deployment/cafe
+```
+
+This is a **rolling update**. The Deployment makes a second ReplicaSet for the new template and moves Pods across a few at a time, so the café never closes. Two settings in `strategy` control the pace:
+
+- **maxSurge: 1** means at most one extra Pod above the 3 you asked for, so 4 at most during the change.
+- **maxUnavailable: 0** means never fewer than 3 working Pods. An old Pod only goes once a new one is up.
+
+```text caption="Output of kubectl rollout status (some repeated lines left out)"
+Waiting for deployment "cafe" rollout to finish: 1 out of 3 new replicas have been updated...
+Waiting for deployment "cafe" rollout to finish: 2 out of 3 new replicas have been updated...
+Waiting for deployment "cafe" rollout to finish: 1 old replicas are pending termination...
+deployment "cafe" successfully rolled out
+```
+
+Afterwards there are two ReplicaSets. The old one is kept, scaled to 0, ready in case you need to go back. A new image works the same way: `kubectl set image deployment/cafe cafe=learn-cafe:1.1` swaps the image of the container called `cafe`.
+
+<PreferenceBlock for="hands-on" title="See the new greeting">
+
+On your own cluster, run `kubectl port-forward deployment/cafe 8000:8000` in a second terminal. It links port 8000 on your computer to one caf\u00e9 Pod. Back in the first terminal, `curl http://localhost:8000/` now shows `"message":"Now serving oat milk!"`. Press Ctrl+C in the second terminal to stop the port-forward.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="roll-back" title="Look back and roll back">
+Every rollout is saved as a **revision**. `kubectl rollout history deployment/cafe` lists them, and if a change goes wrong, `kubectl rollout undo deployment/cafe` takes you back to the one before:
+
+```text caption="Output of kubectl rollout history before the undo"
+deployment.apps/cafe
+REVISION  CHANGE-CAUSE
+1         <none>
+2         <none>
+```
+
+Rolling back is just another rolling update. The old ReplicaSet scales back up to 3, and the new one drops to 0. Afterwards, revision 1 becomes revision 3, because the old template is now the newest one. `CHANGE-CAUSE` stays `<none>` unless you add a note to the Deployment.
+
+`rollout undo` is the quick fix in an emergency. In a real project, follow it up by putting the previous version back in your file too, so the file and the cluster agree.
+
+In the Lab, ship the new greeting, follow it, roll it back, then delete the Deployment. Deleting the Deployment deletes its ReplicaSets, and they delete their Pods, so one command removes the lot:
+
+<TerminalLab id="roll-out-and-back" />
+
+The `learn` cluster keeps running, ready for the next Lesson.
+</Step>
+
+<KeyPoints>
+- A Deployment keeps a set number of identical Pods, called replicas, running from one Pod template.
+- The Deployment makes a ReplicaSet, and the ReplicaSet makes the Pods; if a Pod disappears, it makes another.
+- `kubectl scale deployment cafe --replicas=5` changes how many Pods run.
+- Changing the Pod template starts a rolling update to a new ReplicaSet; `maxSurge` and `maxUnavailable` set the pace.
+- `kubectl rollout status`, `rollout history` and `rollout undo` follow a rollout and take you back to the last version.
+</KeyPoints>

@@ -1,0 +1,156 @@
+---
+title: Data Ownership & Splitting a Database
+description: Learn why each service should own its data, and what goes wrong when services share a database. Watch a column rename in Ordering break Loyalty without any import noticing, then move Loyalty's tables into a database of its own and keep its copy of the menu in step with events.
+estimatedMinutes: 26
+recommendedLessons:
+  - software-architecture-styles/how-services-talk
+  - software-architecture-styles/evolving-an-architecture
+  - software-architecture-styles/the-modular-monolith
+  - event-driven-architecture/event-notification-vs-event-carried-state-transfer
+  - event-driven-architecture/publish-subscribe-vs-queues
+  - ddd/bounded-contexts-and-context-maps
+relatedCheatsheets:
+  - architecture-styles-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+    import-linter: '2.17'
+    curl: '8.7'
+---
+
+<Overview>
+The café's Loyalty service runs in a process of its own, with its own port and its own code. But look underneath, and it still keeps its data in the same database file as Ordering and Supplies. Splitting the code was the easy half. This Lesson is about the harder half: splitting the data.
+
+The rule most teams end up with is simple: **each service owns its data**. Only the owner reads and writes its tables. Anyone else who needs that data asks the owner, through its API, or keeps a copy that the owner helps to keep up to date. A **shared database**, where several services read and write the same tables, quietly undoes the split. The services look separate, but a change to one table can break a service its authors never thought about.
+
+It matters because hidden links like this are what turn a set of services into a **distributed monolith**: all the costs of separate services, such as the network and the extra moving parts, with none of the freedom to change one without the others.
+
+In the Terminal Labs you'll find the one line where Loyalty reads Ordering's `menu` table, then try a branch where Ordering renames a column: seven tests fail, but the import contracts from the Modular Monolith Lesson all pass. Then you'll bring in the change that moves Loyalty's tables into its own database, `data/loyalty.db`, list the tables with `python -m cafe db`, and keep Loyalty's copy of the menu in step by changing tea from a drink to food.
+</Overview>
+
+<Step id="who-owns-the-data" title="Who owns the data?">
+Every piece of data in a system should have exactly one **owner**: the one service that's allowed to change it, and that decides what shape it's kept in. In the café:
+
+| Data | Owner |
+| --- | --- |
+| The menu, and the orders customers place | Ordering |
+| Customers' stamps and free drinks | Loyalty |
+| The stockroom, recipes and what to reorder | Supplies |
+
+Owning the data means more than writing to it. The owner can rename a column, split a table or move to a different kind of database, and nobody else has to change, because nobody else can see inside. Its tables are part of its private insides, just like its code. What it offers the rest of the system is a public interface: its HTTP API, and the events it publishes.
+
+This is the same idea as a module's public interface in the Modular Monolith Lesson, applied to data. In Domain-Driven Design terms, each service is usually a **bounded context**: an area of the business with its own words and rules. Loyalty's idea of a "drink" is "something that earns a stamp", which isn't quite the same as Ordering's idea of a menu item, so it's no surprise they'd want to store it differently.
+
+<PreferenceBlock for="visual" title="Colour in the tables">
+
+Draw one big box for the café's database, with the seven table names inside it: `menu`, `orders`, `pending_stamps`, `loyalty_cards`, `stamped_orders`, `recipes`, `stock`. Colour each table by its owner: orange for Ordering, teal for Loyalty, yellow for Supplies. Then draw an arrow from each service to every table it reads. Any arrow that crosses into another colour is a hidden link.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="a-shared-database" title="The trouble with a shared database">
+At `lesson-8-start`, Loyalty runs as its own service, but both services open the same file, `data/cafe.db`. And to work out which items earn a stamp, Loyalty reads Ordering's `menu` table directly:
+
+```python caption="count_drinks in cafe/loyalty/store.py at lesson-8-start"
+    def count_drinks(self, item_ids):
+        """Only drinks earn stamps, so look up which items are drinks."""
+        kinds = {row["id"]: row["kind"] for row in self.db.execute("SELECT id, kind FROM menu")}
+        return sum(1 for item in item_ids if kinds.get(item) == "drink")
+```
+
+It works, it's quick, and it's tempting: why call Ordering's API when the data is right there? But a shared database causes problems that get worse as a system grows:
+
+- **Hidden coupling.** **Coupling** is how much one part depends on another. Loyalty depends on the name and meaning of Ordering's `kind` column, and nothing records that. No import, no API, no contract.
+- **Changes need everyone.** To change its own table safely, Ordering would have to find and update every service that reads it, often owned by other teams, and deploy them all at once.
+- **No one is in charge of the rules.** If two services write the same table, each can break rules the other relies on, such as a stamp count that must never go below zero.
+- **One database for everything.** Every service has to use the same kind of database, and the busiest service slows the others down.
+
+In this Terminal Lab you'll find Loyalty's hidden read, then try the `rename-kind` branch, where the Ordering team renames `kind` to `category`.
+
+<TerminalLab id="rename-a-shared-column" />
+
+The tests caught it this time, because the whole café lives in one repository. `lint-imports` didn't, because there was no import to catch. The only thing linking the two services was a string of SQL and a shared file.
+</Step>
+
+<Step id="give-loyalty-its-own-store" title="Give Loyalty a store of its own">
+The fix is to give Loyalty a **database of its own**, `data/loyalty.db`, that no other service opens. That means three things.
+
+**Move its tables.** Loyalty's tables, `loyalty_cards` and `stamped_orders`, move out of `cafe.db` into `loyalty.db`. A change to a database's shape and data like this is called a **migration**. In the café it runs each time the café starts, which keeps the practice repository simple. A real system would run it once, carefully, with a backup.
+
+```python caption="Moving Loyalty's data, in cafe/migrations.py at lesson-8-done (part)"
+    db.execute("ATTACH DATABASE ? AS cafe", (str(Path(data_dir) / "cafe.db"),))
+    db.execute("INSERT INTO loyalty_cards SELECT * FROM cafe.loyalty_cards")
+    db.execute("INSERT INTO stamped_orders SELECT * FROM cafe.stamped_orders")
+    db.execute("INSERT INTO drinks SELECT id FROM cafe.menu WHERE kind = 'drink'")
+```
+
+**Keep its own copy of what it needs.** Loyalty still needs to know which items are drinks. Rather than read Ordering's table, it keeps its own small table, `drinks`, filled in once by the migration. Loyalty only stores what Loyalty cares about: an item's id, and the fact that it earns a stamp. Not the name, not the price.
+
+```python caption="count_drinks in cafe/loyalty/store.py at lesson-8-done"
+    def count_drinks(self, item_ids):
+        """Only drinks earn stamps. Loyalty keeps its own copy of which items are drinks."""
+        drinks = {row["item"] for row in self.db.execute("SELECT item FROM drinks")}
+        return sum(1 for item in item_ids if item in drinks)
+```
+
+**Point Loyalty at its own file.** In `cafe/app.py`, the Loyalty service now connects to `loyalty.db`, and only to that.
+
+In this Terminal Lab you'll bring in the change, run the tests, start the café and list where each table lives now.
+
+<TerminalLab id="move-loyaltys-tables" />
+</Step>
+
+<Step id="keep-a-copy-in-step" title="Keep the copy in step with events">
+A copy is only useful if it stays right. When the café adds a new drink to the menu, Loyalty's `drinks` table has to hear about it. So whenever the menu changes, Ordering **publishes** an **event**, a short message saying that something has happened, to anyone who has asked to hear about it. Loyalty listens at `POST /events`, and updates its copy.
+
+```python caption="change_menu_item in cafe/ordering/service.py at lesson-8-done"
+    def change_menu_item(self, item_id, name, price, kind):
+        with Transaction(self.db):
+            self.menu.save(item_id, name, pence(price), kind)
+        self.events.publish("menu-item-changed", {"id": item_id, "kind": kind})
+        return self.menu.get(item_id)
+```
+
+Notice what Ordering doesn't know. It doesn't know Loyalty exists, or that Loyalty keeps a `drinks` table, or what Loyalty will do with the event. It just says what happened. If Ordering renames `kind` in its own table now, Loyalty doesn't notice, as long as the event still carries the same fields. The event is the contract between them, and it's small and written down.
+
+This kind of event, which carries the data the receiver needs to keep its copy up to date, is called **event-carried state transfer**. The Event-Driven Architecture Course's Lesson, Event Notification vs Event-Carried State Transfer, compares it with events that only say "something changed, come and ask".
+
+In this Terminal Lab you'll add tea to the menu as a drink, order one, then change tea to food and order again.
+
+<TerminalLab id="keep-the-drinks-in-step" />
+</Step>
+
+<Step id="the-cost-of-splitting" title="What splitting the data costs">
+A database per service buys freedom, but it isn't free:
+
+- **No more joins.** A **join** is a database query that combines rows from two tables. You can't join a table in `cafe.db` with one in `loyalty.db`. A question that spans services, such as "which customers bought a latte and have a free drink waiting?", needs both services' APIs, or a copy of the data built for that question.
+- **No more shared transactions.** Saving an order and its stamps together, all or nothing, is no longer possible. You saw that in How Services Talk, and the pending-stamps fallback was the answer.
+- **Copies can fall behind.** The café sends each event once, and gives up if Loyalty can't be reached. Start the café with `--down loyalty` and change the menu, and the first terminal shows the event being lost:
+
+```text caption="What the first terminal printed for PUT /menu/tea with Loyalty down, at lesson-8-done"
+cafe     couldn't send menu-item-changed to http://127.0.0.1:8002
+cafe     PUT /menu/tea 200
+router   PUT /menu/tea -> cafe 200
+```
+
+Loyalty's copy is now wrong, and nothing will put it right. Real systems avoid this by saving each event in an **outbox**, a table in the sender's own database written in the same transaction as the change, and sending from there until each event is delivered. The receiver must then cope with duplicates and events that arrive out of order. The Event-Driven Architecture Course covers all of this, starting with Publish/Subscribe vs Queues and Idempotency, Ordering & Delivery, so this Course won't repeat it.
+
+So don't split a database just because you split the code. Inside a modular monolith, a shared database with clear table ownership, checked by review, is often fine. Split the data when a service needs to change, scale or be owned on its own. When you do, move one service's tables at a time, as the café just did for Loyalty, and keep everything working at each step. The next Lesson, Evolving an Architecture, uses the same step-by-step approach to replace a whole part of the café.
+
+<PreferenceBlock for="reading-writing" title="Write the event contract">
+
+Write down the `menu-item-changed` event as a short contract: its name, each field (`id`, `kind`), what each one means and who publishes it. Then write one sentence for each service that listens to it, saying what it does with the event. Now imagine Ordering wants to rename `kind` in the event too. Who would you need to tell, and how could you change it without breaking them?
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Each service should own its data: only the owner reads and writes its tables, and everyone else uses its API or the events it publishes.
+- A shared database is a hidden dependency: in `rename-kind`, renaming one of Ordering's columns broke Loyalty, and no import contract could see it.
+- To split a database, move one service's tables into its own store with a migration, and keep a small copy of any data it needs from others.
+- Keep copies in step with events, such as `menu-item-changed`, so the owner can change its tables without breaking anyone.
+- Splitting data costs joins, shared transactions and instant consistency; delivering events reliably needs patterns like the outbox, covered in the Event-Driven Architecture Course.
+</KeyPoints>

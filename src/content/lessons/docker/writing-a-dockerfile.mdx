@@ -1,0 +1,182 @@
+---
+title: Writing a Dockerfile
+description: Write a Dockerfile for the Learn Café step by step, see each instruction add a layer, and order it so rebuilds reuse the cache.
+estimatedMinutes: 20
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    Python: '3.15'
+recommendedLessons:
+  - docker/images-and-layers
+relatedCheatsheets:
+  - docker-cli-essentials
+  - dockerfile-reference
+---
+
+<Overview>
+A **Dockerfile** is the recipe for an image. In Images & Layers you built the Learn Café from a Dockerfile someone had already written. In this Lesson you write one yourself, one instruction at a time, and see how each instruction becomes a layer or a setting in the finished image.
+
+Writing a good Dockerfile is one of the most useful Docker skills there is. Nearly every project that runs in containers has one at the top of its repository, and the way it's written decides how big the image is, how safe it is, and whether a rebuild takes one second or two minutes. When a build pipeline is slow, or a container runs as the all-powerful root user, the fix is usually a few lines in the Dockerfile.
+
+You'll build the café's simple, single-stage Dockerfile: choose a base image, install the libraries, add a safe user and the code, then set the start command. Along the way you'll learn why the order of the lines matters so much. In the next Lesson, Running Containers, you'll run the image you build here in many different ways. Later, Multi-stage Builds & Image Size makes the same Dockerfile smaller.
+
+There are two Terminal Labs. In the first you'll read `Dockerfile.simple`, build it, look at its layers, run the café and check who it runs as. In the second you'll edit files and rebuild, to see exactly which layers Docker reuses from its cache and which it has to build again.
+</Overview>
+
+<Step id="what-is-a-dockerfile" title="What a Dockerfile is">
+A **Dockerfile** is a text file of instructions for building an image. Think of it as a recipe. Docker reads it from top to bottom and follows each line in turn.
+
+Each line starts with an **instruction**: a word in capitals that tells Docker what to do. Most instructions add one new layer to the image.
+
+Here are the first two lines of a Dockerfile for the Learn Café, the Sample App you downloaded in the Images and Layers Lesson:
+
+```dockerfile caption="Start from a Python base image and choose a working folder"
+FROM python:3.15.2-slim
+WORKDIR /app
+```
+
+- `FROM` picks the **base image**: the image you build on top of. This one has Python 3.15 on a small ("slim") version of Linux. Use an exact version, so every build starts from the same place.
+- `WORKDIR` sets the **working folder** inside the image. The instructions after it work in `/app`, and Docker makes the folder if it isn't there.
+
+Why `slim`? The full `python:3.15.2` image is about 1.65 GB, because it includes tools for building software from source. The slim one is about 210 MB and has everything the café needs. A smaller base image downloads faster and has fewer parts that could have security holes.
+
+A Dockerfile is usually called just `Dockerfile`, with a capital D and no file extension, and lives at the top of the project's folder. The Sample App keeps this simple version as `Dockerfile.simple`, so it can sit alongside the improved one you'll meet later.
+</Step>
+
+<Step id="install-dependencies" title="Install the libraries first">
+Next, the café needs its libraries, Flask and gunicorn. They are listed in a file called `requirements.txt`.
+
+```dockerfile caption="Copy the list of libraries into the image, then install them"
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+```
+
+- `COPY` copies files from your computer into the image. The `.` means "here", which is the working folder, `/app`.
+- `RUN` runs a command while the image is being built, and saves what it changed as a new layer. Here, `pip` installs the libraries. `--no-cache-dir` stops pip keeping its downloads, which keeps the image smaller.
+
+Why copy only `requirements.txt`, and not all the code at once? Installing libraries is the slow part. Your list of libraries rarely changes, but your code changes all the time. Keeping them apart lets Docker reuse the slow layer. You'll see this for real in the last Step.
+</Step>
+
+<Step id="copy-the-code" title="Add a safe user and the code">
+Unless you say otherwise, a container runs as **root**: the all-powerful admin user. If someone broke into the app, they could do anything inside the container. It's safer to make a **non-root user** with no special rights, and run the app as that user.
+
+```dockerfile caption="Create the cafe user and its data folder, then copy the app's code"
+RUN useradd --uid 10001 --create-home cafe && mkdir /data && chown cafe /data
+COPY app/ app/
+```
+
+- `useradd` makes a user called `cafe`, with the user number 10001.
+- `&&` joins commands together, so all three run in one `RUN` and make just one layer.
+- `mkdir /data` makes the folder where the café saves its orders, and `chown` gives it to `cafe`, so the app can write there.
+
+The code is copied last, because it's the part that changes most often.
+</Step>
+
+<Step id="settings-and-start" title="Settings and the start command">
+The last four lines don't add any files. They save **settings** with the image, which say how to run it.
+
+```dockerfile caption="Set a setting, note the port, choose the user and set the start command"
+ENV DATA_DIR=/data
+EXPOSE 8000
+USER cafe
+CMD ["gunicorn", "--bind", "0.0.0.0:8000", "app.main:app"]
+```
+
+- `ENV` sets an **environment variable**: a named setting the app can read. The café reads `DATA_DIR` to know where to save orders.
+- `EXPOSE` notes which port the app listens on. It's a label for people and tools. It doesn't open the port: you do that when you run a container, as the next Lesson shows.
+- `USER` says who runs the container: our `cafe` user, not root.
+- `CMD` is the command that starts the app when a container runs. Here, gunicorn serves the café on port 8000.
+
+There's a cousin of `CMD` called `ENTRYPOINT`. `CMD` is only a default: if you type a command after the image name in `docker run`, it replaces `CMD`. An `ENTRYPOINT` always runs, and anything you type is added on to it instead. For most apps, `CMD` is all you need.
+</Step>
+
+<Step id="build-the-image" title="Build the image">
+Put together, here is the whole Dockerfile. The Sample App has it as `Dockerfile.simple`:
+
+```dockerfile caption="The complete single-stage Dockerfile for the Learn Café"
+# Start from a slim, pinned Python base image.
+FROM python:3.15.2-slim
+
+# Work in /app inside the image.
+WORKDIR /app
+
+# Copy only the list of libraries first, then install them, so this layer is
+# cached until requirements.txt changes.
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Create a user with no special rights, and a folder for the orders.
+RUN useradd --uid 10001 --create-home cafe && mkdir /data && chown cafe /data
+
+# Copy the app's code last, because it changes most often.
+COPY app/ app/
+
+# Settings, the port the app listens on, and who runs it.
+ENV DATA_DIR=/data
+EXPOSE 8000
+USER cafe
+
+# The command that starts the app when a container runs.
+CMD ["gunicorn", "--bind", "0.0.0.0:8000", "app.main:app"]
+```
+
+Lines starting with `#` are comments. Docker skips them.
+
+To build it, you run `docker build`. The `.` at the end is the **build context**: the folder whose files `COPY` can use. Docker sends that folder to the builder, so a file called `.dockerignore` lists what to leave out, such as secrets, the `.git` folder and caches. The Sample App's `.dockerignore` starts with `*` to leave out everything, then each `!` line lets back in only what the images need:
+
+```text caption="The Sample App's .dockerignore file"
+*
+!requirements.txt
+!app/
+!events/requirements.txt
+!events/*.py
+**/__pycache__/
+```
+
+Build it from the `learn/sample-app` folder. `--file` names the Dockerfile to use, and `--tag` names the image:
+
+```bash caption="Build the image from Dockerfile.simple and name it learn-cafe:simple"
+docker build --file Dockerfile.simple --tag learn-cafe:simple .
+```
+
+Docker prints one line per instruction, numbered `[1/6]` to `[6/6]`, with the time each took. The first build takes about 15 seconds, most of it spent by `pip install` downloading the libraries.
+
+A common mistake is to forget the `.` at the end. Docker then stops with an error saying it `requires 1 argument`, because it doesn't know which folder to build from.
+
+In the Lab you'll build the image, check its layers, run it and make sure the app isn't running as root.
+
+<TerminalLab id="build-from-your-dockerfile" />
+
+Without `--file`, Docker uses the file called `Dockerfile`. The Sample App's own `Dockerfile` goes further, with a multi-stage build that you'll meet in the Multi-stage Builds & Image Size Lesson.
+</Step>
+
+<Step id="rebuild-with-the-cache" title="Rebuild in a flash">
+Docker keeps every layer it builds in its **build cache**. When you build again, it checks each instruction and the files it copies. If nothing has changed, it reuses the layer it already has and prints `CACHED`.
+
+Build the same image again without changing anything, and it takes well under a second:
+
+```text caption="Part of the output when you rebuild without changing anything"
+ => CACHED [2/6] WORKDIR /app
+ => CACHED [3/6] COPY requirements.txt .
+ => CACHED [4/6] RUN pip install --no-cache-dir -r requirements.txt
+ => CACHED [5/6] RUN useradd --uid 10001 --create-home cafe && mkdir /dat
+ => CACHED [6/6] COPY app/ app/
+```
+
+Here's the rule to remember: once one layer changes, every layer after it is built again. So put the things that change least at the top. If you edit the café's code, only the last `COPY` is rebuilt, and the slow `pip install` is reused. If you'd copied all the code before installing, every small edit would install all the libraries again.
+
+Docker decides whether a `COPY` has changed by looking at the files' contents, not their dates or what they mean. Even adding a comment to `requirements.txt` counts as a change, and sends `pip install` round again.
+
+In the Lab you'll make two small edits, one to the code and one to the list of libraries, and watch how much of the image each one rebuilds.
+
+<TerminalLab id="watch-the-cache" />
+</Step>
+
+<KeyPoints>
+- A Dockerfile is a list of instructions that Docker follows, top to bottom, to build an image.
+- `FROM`, `WORKDIR`, `COPY` and `RUN` add layers; `ENV`, `EXPOSE`, `USER` and `CMD` save settings without adding files.
+- Copy `requirements.txt` and install the libraries before copying your code, so rebuilds reuse the slow layer from the cache.
+- `docker build --tag name:tag .` builds an image from a folder, and `.dockerignore` keeps unwanted files out of it.
+- Create a non-root user and switch to it with `USER`, so the app doesn't run as root.
+</KeyPoints>

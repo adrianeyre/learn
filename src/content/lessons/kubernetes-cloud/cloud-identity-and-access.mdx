@@ -1,0 +1,278 @@
+---
+title: Cloud Identity & Access
+description: Let a Pod use cloud services without storing a single key. Map a Kubernetes ServiceAccount to a cloud identity on GKE, and compare it with EKS Pod Identity and Microsoft Entra Workload ID.
+estimatedMinutes: 25
+recommendedLessons:
+  - kubernetes-cloud/container-registries
+  - kubernetes-fundamentals/configmaps-and-secrets
+  - kubernetes-fundamentals/pods
+  - kubernetes-cloud/deploying-to-gke
+relatedCheatsheets:
+  - gke
+  - eks
+  - aks
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Google Cloud CLI: '594.0'
+    kubectl: '1.36'
+    Kubernetes: '1.37'
+    AWS CLI: '2.39'
+    eksctl: '0.225'
+    Azure CLI: '2.94'
+cloud: true
+---
+
+<CostCallout>
+
+The hands-on part uses **one** provider, Google Cloud, so you only pay for one cluster. It creates a small GKE Autopilot cluster and a storage bucket holding one tiny file. Expect about **10p for each hour** they exist:
+
+- **The cluster:** GKE charges about 8p an hour for each cluster. The GKE free tier gives every billing account enough credit each month to cover this for one Autopilot cluster, so you may pay nothing for it.
+- **The test Pod:** Autopilot charges for the CPU and memory a Pod asks for. This one asks for a quarter of a CPU and 512 MB of memory, which is about 2p an hour.
+- **The bucket:** a few bytes of storage, which rounds to nothing.
+
+The cluster takes about 5–10 minutes to create, so set aside about half an hour. Prices are approximate (converted from US dollars), so check the [GKE](https://cloud.google.com/kubernetes-engine/pricing) and [Cloud Storage](https://cloud.google.com/storage/pricing) pricing pages. The EKS and AKS parts of this Lesson are for reading, and create nothing.
+
+</CostCallout>
+
+<Overview>
+Apps in a cluster rarely work alone. The café might read files from cloud storage, send messages to a queue or look up a database password in a vault. Each of those cloud services is private, so the Pod has to prove who it is first. This Lesson is about **cloud identity**: how a Pod gets permission to use cloud services, and how to do it without storing a single password or key in the cluster.
+
+This matters because leaked cloud keys are one of the most common ways companies get hacked. A key copied into a Kubernetes Secret can be read by anyone who can read that Secret, it often works for years, and it can end up in Git, logs or laptops. **Workload identity** removes the key altogether: the cloud learns to trust your cluster's own short-lived tokens. It's what platform teams set up on every production cluster, and the first thing a security review checks.
+
+The previous Lesson, Cloud Load Balancers & Ingress, was about who can reach your app. This one is the other direction: what your app is allowed to reach. It builds on ServiceAccounts and Secrets from Kubernetes Fundamentals, and on the GKE cluster from Lesson 3. The last Lesson, Comparing GKE, EKS & AKS, puts this side by side with everything else that differs between the providers.
+
+You'll do it hands-on with GKE, then read how EKS and AKS do the same thing. There are two Terminal Labs. In the first you make an Autopilot cluster and a private bucket, run a Pod with only a ServiceAccount, and watch it be refused with `403`. In the second you grant that ServiceAccount read access in IAM with one `gcloud` command, and watch the very same Pod succeed, with no Secret anywhere. The Labs are free; to do it for real, run the same commands in your own Google Cloud project and finish with the Clean-up Step.
+</Overview>
+
+<Step id="trouble-with-keys" title="The trouble with keys">
+The café wants to show today's specials. They live in a small file in **cloud storage**: a cloud service that keeps files, called **objects**, in containers called **buckets**. The bucket is private, so the café's Pod has to prove who it is before the cloud lets it read the file.
+
+The old way was to make a **key**: a file holding a long-lived password for a cloud account. You'd put it in a Kubernetes Secret and mount it in the Pod. It works, but it's risky:
+
+- A Secret is only base64-encoded, so anyone who can read the Secret can copy the key.
+- A key often lasts for years. If it leaks into Git, a log or a laptop, it keeps working for whoever finds it.
+- Every key has to be **rotated** (swapped for a new one) by hand, in every cluster that uses it.
+
+In this Lesson you'll let a Pod read the specials with **no key stored anywhere in the cluster**.
+</Step>
+
+<Step id="swap-tokens" title="Swap tokens, not keys">
+Kubernetes already gives every Pod an identity: its **ServiceAccount**. Each Pod runs as one, and gets the one called `default` if you don't choose. Kubernetes also hands each Pod a **token**: a short message, signed by the cluster, that says "I am ServiceAccount `specials-reader` in namespace `default`". It runs out after about an hour and is replaced automatically.
+
+**Workload identity** puts that token to work. You tell the cloud's IAM to trust tokens signed by your cluster. The Pod shows its token to the cloud, and the cloud swaps it for **short-lived cloud credentials**. Swapping one kind of token for another like this is called **federation**. Then IAM checks what that identity is allowed to do, as it would for a person.
+
+Each provider has its own version:
+
+- **GKE:** Workload Identity Federation for GKE;
+- **EKS:** EKS Pod Identity;
+- **AKS:** Microsoft Entra Workload ID.
+
+They differ in the details, but the idea is the same: **one ServiceAccount maps to one cloud identity**, and nothing secret is stored in the cluster. You'll try the GKE version, because it's switched on in every Autopilot cluster and needs no extra identity to be created. Step 7 shows the other two.
+</Step>
+
+<Step id="create-cluster-and-bucket" title="Create a cluster and a bucket">
+First, save your project ID and a bucket name. Bucket names must be unique in the whole world, so this one starts with your project ID. Turn on the GKE service (that's free), then create an **Autopilot** cluster called `learn` in London, where Google looks after the Nodes for you:
+
+```bash caption="Save your project ID and a bucket name, turn on GKE and create an Autopilot cluster"
+PROJECT_ID=$(gcloud config get-value project)
+BUCKET=$PROJECT_ID-learn-specials
+gcloud services enable container.googleapis.com
+gcloud container clusters create-auto learn --region europe-west2
+```
+
+Creating the cluster takes about 5–10 minutes. When it's done, `gcloud` prints the cluster's details and sets up `kubectl` to talk to it. (`kubectl` needs a small add-on, the `gke-gcloud-auth-plugin`, to sign in to GKE. If it says it's missing, install it with `gcloud components install gke-gcloud-auth-plugin`.)
+
+While you wait, open a second terminal and make the bucket. **Uniform bucket-level access** means the bucket's permissions are set only through IAM, which workload identity needs. Then write the specials into a file and copy it up:
+
+```bash caption="In a second terminal: create the bucket and upload today's specials"
+PROJECT_ID=$(gcloud config get-value project)
+BUCKET=$PROJECT_ID-learn-specials
+gcloud storage buckets create gs://$BUCKET --location=europe-west2 --uniform-bucket-level-access
+echo "Today's specials: cheese scones and hot chocolate" > specials.txt
+gcloud storage cp specials.txt gs://$BUCKET/specials.txt
+```
+
+`gs://` is how Google Cloud writes the address of a bucket. You can close the second terminal once the copy has finished.
+</Step>
+
+<Step id="no-access-yet" title="A Pod with no access yet">
+Back in the first terminal, once the cluster is ready, make a ServiceAccount and a Pod that uses it. Save this as `specials-reader.yaml`. The Pod runs Google's own command-line tool, `gcloud`, and just waits, so you can run commands inside it:
+
+```yaml caption="specials-reader.yaml: a ServiceAccount and a Pod that runs as it"
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: specials-reader
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: specials-reader
+spec:
+  serviceAccountName: specials-reader
+  containers:
+    - name: gcloud
+      image: gcr.io/google.com/cloudsdktool/google-cloud-cli:594.0.1-slim
+      command: ["sleep", "infinity"]
+      resources:
+        requests:
+          cpu: 250m
+          memory: 512Mi
+```
+
+Notice what's **not** there: no key, no Secret and no password. **`serviceAccountName`** is the only link to an identity. The `resources` ask for a quarter of a CPU and 512 MB of memory, which is what Autopilot charges for.
+
+```bash caption="Create the ServiceAccount and the Pod, wait for it, then try to read the specials"
+kubectl apply -f specials-reader.yaml
+kubectl wait --for=condition=Ready pod/specials-reader --timeout=5m
+kubectl exec specials-reader -- gcloud storage cat gs://$BUCKET/specials.txt
+```
+
+The first time, Autopilot may need a minute or two to add a Node for the Pod. Then the read **fails** with a `403` error, saying the identity doesn't have `storage.objects.get` access. That's good news: the Pod *does* have an identity (its ServiceAccount, recognised by Google Cloud), but nobody has allowed that identity to read the bucket yet.
+
+Build it all and see the `403` for yourself in the Terminal Lab. Each Step explains the command first, then you type it.
+
+<TerminalLab id="pod-without-access" />
+</Step>
+
+<Step id="grant-access" title="Let the ServiceAccount read the bucket">
+In Google Cloud IAM, a Kubernetes ServiceAccount is a **principal** (someone who can be given permission) with a long name. It's built from your **project number** (different from the project ID), your project's **workload identity pool**, `PROJECT_ID.svc.id.goog`, and the ServiceAccount's namespace and name. Build it in a variable, then give it the **Storage Object Viewer** role on this bucket only:
+
+```bash caption="Build the ServiceAccount's principal name and let it read objects in the bucket"
+PROJECT_NUMBER=$(gcloud projects describe $PROJECT_ID --format="value(projectNumber)")
+MEMBER=principal://iam.googleapis.com/projects/$PROJECT_NUMBER/locations/global/workloadIdentityPools/$PROJECT_ID.svc.id.goog/subject/ns/default/sa/specials-reader
+gcloud storage buckets add-iam-policy-binding gs://$BUCKET --member=$MEMBER --role=roles/storage.objectViewer --condition=None
+```
+
+The command prints the bucket's updated **IAM policy**: its list of who may do what. A **role binding** in it now joins your principal to `roles/storage.objectViewer`. `--condition=None` means the permission applies all the time, with no extra conditions.
+
+This follows the rule of **least privilege**: give each identity only what it needs. The ServiceAccount can read objects in this one bucket. It can't change them, and it can't see any other bucket.
+
+<PreferenceBlock for="reading-writing" title="The principal name, piece by piece">
+
+| Piece | What it means |
+| --- | --- |
+| `principal://iam.googleapis.com/` | A single identity known to Google Cloud IAM |
+| `projects/PROJECT_NUMBER/locations/global/` | Your project, by its number |
+| `workloadIdentityPools/PROJECT_ID.svc.id.goog/` | The pool that holds your clusters' ServiceAccounts |
+| `subject/ns/default/sa/specials-reader` | Namespace `default`, ServiceAccount `specials-reader` |
+
+Any cluster in the project with a ServiceAccount of the same namespace and name gets the same access, so choose names with care.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="read-the-specials" title="Read the specials, with no key">
+Run exactly the same command as before, in the same Pod:
+
+```bash caption="Try to read the specials again from the same Pod"
+kubectl exec specials-reader -- gcloud storage cat gs://$BUCKET/specials.txt
+```
+
+This time it prints `Today's specials: cheese scones and hot chocolate`. If you still see `403`, wait a minute and try again: new IAM permissions can take a little while to reach every part of Google Cloud.
+
+Nothing changed in the cluster: same Pod, same ServiceAccount, no key. Only IAM changed. Behind the scenes, `gcloud` asked the **GKE metadata server** (a helper on every Node) for credentials. It took the Pod's ServiceAccount token, swapped it with Google Cloud for an access token that lasts about an hour, and handed that back. When it runs out, a new one is fetched automatically.
+
+Grant the access and read the specials in the Terminal Lab, then check for yourself that the cluster holds no key.
+
+<TerminalLab id="grant-and-read" />
+</Step>
+
+<Step id="eks-and-aks" title="The same idea on EKS and AKS">
+You don't need to run this Step: it shows how the same thing works on the other two providers, so you can compare them. In each, a ServiceAccount called `specials-reader` maps to a cloud identity that can read storage.
+
+**EKS Pod Identity.** On AWS, the cloud identity is an IAM **role**. A small helper called the **EKS Pod Identity Agent** runs on every Node and hands out credentials. You add it once per cluster, then make a **pod identity association** that joins a ServiceAccount to a role. `eksctl` can create the role for you, with a policy that allows reading from S3, AWS's storage service:
+
+```bash caption="EKS: add the Pod Identity Agent, then link the ServiceAccount to a new IAM role"
+eksctl create addon --cluster learn --region eu-west-2 --name eks-pod-identity-agent
+eksctl create podidentityassociation --cluster learn --region eu-west-2 --namespace default --service-account-name specials-reader --role-name learn-specials-reader --permission-policy-arns arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess
+```
+
+The ServiceAccount itself needs nothing extra, just like on GKE. `AmazonS3ReadOnlyAccess` can read every bucket in the account, which keeps the example short. For a real app, follow least privilege and write a policy for just the one bucket.
+
+**Microsoft Entra Workload ID.** On Azure, the cloud identity is a **managed identity**. You turn the feature on for the cluster, create the identity, and add a **federated credential**: a rule that says "trust tokens from this cluster for this ServiceAccount":
+
+```bash caption="AKS: turn on Workload ID, create a managed identity and trust the ServiceAccount"
+az aks update --resource-group learn-rg --name learn --enable-oidc-issuer --enable-workload-identity
+AKS_OIDC_ISSUER=$(az aks show --resource-group learn-rg --name learn --query oidcIssuerProfile.issuerUrl --output tsv)
+az identity create --resource-group learn-rg --name specials-reader
+az identity federated-credential create --name specials-reader --identity-name specials-reader --resource-group learn-rg --issuer $AKS_OIDC_ISSUER --subject system:serviceaccount:default:specials-reader --audience api://AzureADTokenExchange
+```
+
+Then you give the identity a role on the storage, such as **Storage Blob Data Reader**. On AKS the Kubernetes side needs two extra lines: an **annotation** on the ServiceAccount naming the identity's client ID, and a **label** on the Pod that switches Workload ID on:
+
+```yaml caption="AKS: the ServiceAccount annotation and the Pod label for Workload ID"
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: specials-reader
+  annotations:
+    azure.workload.identity/client-id: CLIENT_ID
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: specials-reader
+  labels:
+    azure.workload.identity/use: "true"
+spec:
+  serviceAccountName: specials-reader
+  containers:
+    - name: az
+      image: mcr.microsoft.com/azure-cli:2.94.0
+      command: ["sleep", "infinity"]
+```
+
+<PreferenceBlock for="reading-writing" title="GKE, EKS and AKS compared">
+
+| | GKE | EKS | AKS |
+| --- | --- | --- | --- |
+| Feature name | Workload Identity Federation for GKE | EKS Pod Identity | Microsoft Entra Workload ID |
+| Switched on by | Always on in Autopilot | Adding the Pod Identity Agent | `--enable-oidc-issuer --enable-workload-identity` |
+| Cloud identity | The ServiceAccount itself, as a principal | An IAM role | A managed identity |
+| How they're joined | An IAM role binding naming the principal | A pod identity association | A federated credential |
+| Extra Kubernetes setup | None | None | ServiceAccount annotation and Pod label |
+
+Each provider has an older way too. On GKE you can annotate a ServiceAccount with `iam.gke.io/gcp-service-account` to act as a separate Google service account. On EKS, **IAM Roles for Service Accounts** (IRSA) uses an `eks.amazonaws.com/role-arn` annotation. Both still work, and both still avoid keys.
+
+</PreferenceBlock>
+</Step>
+
+<CleanUpStep id="clean-up" title="Clean up">
+If you only did the Terminal Labs, nothing was created and there's nothing to delete. If you ran the commands for real, do this Step now.
+
+Delete the Pod and ServiceAccount, then the cluster, then the bucket. Deleting the bucket with `--recursive` also deletes the file in it, and the IAM role binding with it, because that binding belongs to the bucket. Deleting the cluster takes a few minutes:
+
+<TryIt>
+
+```bash caption="Delete the Pod and ServiceAccount, the cluster, the bucket and the local files"
+kubectl delete -f specials-reader.yaml
+gcloud container clusters delete learn --region europe-west2 --quiet
+gcloud storage rm --recursive gs://$BUCKET
+rm specials-reader.yaml specials.txt
+```
+
+</TryIt>
+
+Then check that nothing is left:
+
+<TryIt>
+
+```bash caption="List your GKE clusters and buckets"
+gcloud container clusters list
+gcloud storage ls
+```
+
+</TryIt>
+
+Neither list should include `learn` or your `learn-specials` bucket. You didn't create any Google service accounts or keys, so there are none to delete. The GKE service you turned on costs nothing by itself, so you can leave it on. If you tried the EKS or AKS commands on clusters of your own, delete the role with `eksctl delete podidentityassociation`, or the `learn-rg` resource group with `az group delete`, along with those clusters.
+</CleanUpStep>
+
+<KeyPoints>
+- Don't put cloud keys in a cluster: a Secret can be copied and a key can last for years.
+- Workload identity maps a Kubernetes ServiceAccount to a cloud identity, and swaps the Pod's short-lived token for short-lived cloud credentials.
+- GKE uses Workload Identity Federation for GKE, EKS uses EKS Pod Identity and AKS uses Microsoft Entra Workload ID.
+- Give each ServiceAccount only the access it needs, such as reading one bucket (least privilege).
+- Permission lives in the cloud's IAM, so you can grant or remove it without changing the Pod.
+</KeyPoints>

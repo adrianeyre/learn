@@ -1,0 +1,208 @@
+---
+title: Microservices
+description: Split a module out into a service of its own, with its own process, and learn what that buys and what it costs. Run the café as three processes with python -m cafe up, call each one with curl, and see what Docker Compose and Kubernetes would add.
+estimatedMinutes: 25
+recommendedLessons:
+  - software-architecture-styles/the-modular-monolith
+  - software-architecture-styles/how-services-talk
+  - software-architecture-styles/data-ownership-and-splitting-a-database
+  - docker/docker-compose
+  - kubernetes-fundamentals/what-is-kubernetes
+  - ddd/bounded-contexts-and-context-maps
+relatedCheatsheets:
+  - architecture-styles-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+    import-linter: '2.17'
+    curl: '8.7'
+---
+
+<Overview>
+In the last Lesson, The Modular Monolith, the café was split into three modules, Ordering, Loyalty and Supplies, with a tool checking that they only meet through their public interfaces. It was still one program, run as one process. This Lesson takes the next step that many companies take, and that many regret taking too early: it moves one module out into a **service** of its own.
+
+**Microservices** is an architecture style where a system is made of small services. Each one is a separate program, runs in its own process, can be changed and deployed on its own, and talks to the others over the network. Done well, it lets many teams work and release independently, and lets each part of the system grow on its own. Done too soon, it turns simple function calls into network calls that can be slow or fail, and turns one thing to run and watch into many.
+
+It matters because microservices are one of the most talked-about styles in software, and one of the most expensive to get wrong. Knowing what they really cost lets you choose them for good reasons, such as several teams needing to release on their own, rather than because they're fashionable.
+
+In the Terminal Labs you'll bring in the change that runs Loyalty as its own service, behind a **router** that sends each request to the right place. Then you'll start all three processes with `python -m cafe up` and call each one with `curl`, watching every request hop between processes. Last, you'll see what Docker Compose and Kubernetes would add for running services like these for real.
+</Overview>
+
+<Step id="what-a-microservice-is" title="What a microservice is">
+A **service** is a program that does one job for other programs, and answers them over the network, usually with HTTP. In a **microservices** architecture, a system is made of many small services, and each one:
+
+- **runs in its own process.** A **process** is one running program, with its own memory. If one service crashes, the others keep running.
+- **can be deployed on its own.** **Deploying** means putting a new version live. The Loyalty team can release a new rule without the Ordering team doing anything.
+- **owns its data.** Ideally, only the service itself reads and writes its tables. Others ask it.
+- **looks after one part of the business**, often one bounded context, such as Loyalty.
+
+Compare that with the modular monolith. Its modules have the same boundaries, but they share one process, so calling another module is an ordinary function call: fast, and it can't get lost on the way. Between services, every call is a message sent over the network.
+
+In the café, only Loyalty moves out at first. Ordering and Supplies stay together in one service called `cafe`. That's normal: a system often has a few services and one larger one, and there's no rule that says everything must be split.
+</Step>
+
+<Step id="why-teams-split" title="What microservices buy you">
+Teams don't split a system for fun. These are the real benefits:
+
+- **Independent deployment.** Each service can be released on its own, as often as its team likes. In a monolith, every change waits for the next release of the whole program, and one broken feature can hold back everybody else's.
+- **Independent scaling.** **Scaling** means handling more work. If loyalty lookups get busy during a promotion, you can run more copies of the Loyalty service alone, instead of copying the whole app.
+- **Team ownership.** One team can own one service: its code, its data, its releases and its pager when it breaks. Teams agree on the interface between services and otherwise work alone. This is often the strongest reason, and it's why microservices suit large organisations best.
+- **Fault isolation.** A crash in one process doesn't take the others with it, as long as they're built to cope (the next Lesson shows how).
+- **Freedom of tools.** Each service could use a different language or database if it really needs to. Most companies keep this to a minimum, because every extra tool is something more to learn and look after.
+
+Notice what's missing: microservices don't make code simpler, and they don't make a small team faster. Most of these benefits come from having many teams.
+</Step>
+
+<Step id="split-out-loyalty" title="Split Loyalty out into a service">
+Because Ordering only ever used Loyalty through its public interface, splitting it out was mostly new code around the edges. The change on `lesson-6-done` adds two important pieces.
+
+The first is `LoyaltyClient`. It has the same methods as `Loyalty`, but each one sends an HTTP request to the Loyalty service instead of running the code itself:
+
+```python caption="cafe/loyalty/client.py at lesson-6-done"
+class LoyaltyClient:
+    def __init__(self, url):
+        self.url = url
+
+    def card(self, customer):
+        return self.call("GET", f"/loyalty/{customer}")
+
+    def add_stamps(self, customer, order_id, item_ids):
+        return self.call("POST", f"/loyalty/{customer}/stamps", {"order_id": order_id, "items": item_ids})
+```
+
+When the café starts, Ordering is handed a `LoyaltyClient` instead of a `Loyalty`. Ordering can't tell the difference, so its code barely changed. This is the option the modular monolith kept open.
+
+The second is a **router**: a small program in front of the services that every till and app calls. It looks at each request and sends it on to the service that handles it, using a short table:
+
+```python caption="The ROUTES table in cafe/router.py at lesson-6-done"
+# (method, path prefix, service). The first match wins. "*" matches any method.
+ROUTES = [
+    ("GET", "/loyalty/", "loyalty"),
+    ("*", "/", "cafe"),
+]
+```
+
+So `GET /loyalty/C42` goes to the Loyalty service, and everything else goes to `cafe`. The tills still call one address, port 8000, and never need to know which service answers. Bigger systems use the same idea, often called an **API gateway**.
+
+In this Terminal Lab you'll start your `lesson-6` branch, bring in the split, and check the tests and contracts.
+
+<TerminalLab id="split-out-loyalty" />
+</Step>
+
+<Step id="run-the-services" title="Run the services and call them">
+`python -m cafe up` now starts three processes, one after another, each on its own **port** (a numbered door on your computer that a program listens on):
+
+| Process   | Port | Runs                                     |
+| --------- | ---- | ---------------------------------------- |
+| `loyalty` | 8002 | Loyalty                                  |
+| `cafe`    | 8001 | Ordering and Supplies                    |
+| `router`  | 8000 | The front door: sends each request on    |
+
+Loyalty starts first, because `cafe` calls it. Each process prints a line for every request it handles, all into the same terminal, so you can follow one request as it hops from process to process.
+
+In this Terminal Lab you'll start the café, then use a second terminal to call it through the router, and call the Loyalty service directly on its own port.
+
+<TerminalLab id="call-the-services" />
+
+Here's what the first terminal printed while you worked, one line per request each process handled. Requests for `/health` aren't printed, so the services' check-ups don't fill the screen:
+
+```text caption="The first terminal, running python -m cafe up at lesson-6-done"
+cafe     GET /menu 200
+router   GET /menu -> cafe 200
+loyalty  POST /loyalty/C42/stamps 200
+cafe     POST /orders 201
+router   POST /orders -> cafe 201
+loyalty  GET /loyalty/C42 200
+router   GET /loyalty/C42 -> loyalty 200
+loyalty  GET /loyalty/C42 200
+cafe     POST /loyalty/C42/stamps 404
+router   POST /loyalty/C42/stamps -> cafe 404
+```
+
+Look at the order you placed. It took three lines from three processes: the router passed it to `cafe`, `cafe` called `loyalty` to add a stamp, then `cafe` answered `201` and the router passed that back. A line only appears once that process has answered, so the innermost call is printed first.
+
+<PreferenceBlock for="hands-on" title="Watch the hops side by side">
+
+Put your two terminals side by side, and place another order in the second. Count the lines that appear in the first: one from each process the order passed through. Then try `curl http://127.0.0.1:8001/menu`, which skips the router and asks the `cafe` service directly. Only one line appears.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="what-it-costs" title="What microservices cost">
+Splitting Loyalty out took one module and turned it into a network call. That brings real costs, and every one of them grows with each new service:
+
+- **Network failures.** A function call always arrives. A network call can be slow, get lost, or find the other service down. In the café, if Loyalty isn't running, placing an order answers `{"error": "loyalty is unavailable"}` with status `502`, even though the order _was_ saved. The next Lesson, How Services Talk, shows this happening and how timeouts, retries and fallbacks help.
+- **Distributed data.** In the modular monolith, the order, its stamps and the stock were saved in one transaction: all or nothing. Now Loyalty runs in another process, so it can't be part of that transaction. The order and stock are saved first, then Loyalty is called. If that call fails, the two can disagree. The services also still share one database file, which is a hidden link between them; Lesson 8, Data Ownership & Splitting a Database, gives Loyalty its own.
+- **Operations.** There are now three things to start, stop, deploy, upgrade and keep healthy, instead of one. Each needs its own port, settings and monitoring, and they must start in the right order.
+- **Observability.** **Observability** is how well you can tell what a running system is doing from what it reports. One order now leaves log lines in three processes. With dozens of services, finding why one request failed means following it across all of them, which is why real systems add **request ids** that travel with each request, and **tracing** tools that draw its whole journey.
+- **Testing.** The café's tests now start every service on its own port and call it over the network, so there's more to set up and more that can go wrong.
+
+That's why a common piece of advice is **monolith first**, from the Lesson The Monolith: start with a well-modularised monolith, and split out a service only when a real need, such as a separate team, separate releases or very different scaling, outweighs these costs.
+</Step>
+
+<Step id="containers-and-compose" title="What Docker Compose and Kubernetes would add">
+The café's services are ordinary Python processes started by `python -m cafe up`, which is fine on your own computer. Real teams usually package each service as a **container**: a box holding the program and everything it needs to run, so it runs the same on every machine. You can learn containers in the [Docker Course](/courses/docker/).
+
+**Docker Compose** is a tool that starts several containers together from one file, `compose.yaml`. Here's a sketch of what the café's might look like. It isn't part of the practice repository, and you don't need to run it:
+
+```yaml caption="A sketch of a compose.yaml for the café's three services (not in the practice repository)"
+services:
+  loyalty:
+    build: .
+    command: python -m cafe serve loyalty --port 8002
+    environment:
+      CAFE_URLS: loyalty=http://loyalty:8002,cafe=http://cafe:8001,router=http://router:8000
+    volumes:
+      - cafe-data:/app/data
+
+  cafe:
+    build: .
+    command: python -m cafe serve cafe --port 8001
+    environment:
+      CAFE_URLS: loyalty=http://loyalty:8002,cafe=http://cafe:8001,router=http://router:8000
+    volumes:
+      - cafe-data:/app/data
+    depends_on:
+      - loyalty
+
+  router:
+    build: .
+    command: python -m cafe serve router --port 8000
+    environment:
+      CAFE_URLS: loyalty=http://loyalty:8002,cafe=http://cafe:8001,router=http://router:8000
+    ports:
+      - '8000:8000'
+    depends_on:
+      - cafe
+      - loyalty
+
+volumes:
+  cafe-data:
+```
+
+Compare it with what `python -m cafe up` does for you, and you can see what Compose adds:
+
+- **Each service in its own container**, built from the same image (`build: .` needs a `Dockerfile` next to it). `command` runs one service, the same `python -m cafe serve` that `up` runs for you.
+- **Names instead of ports.** Each service reaches the others by name, such as `http://loyalty:8002`, on a private network Compose creates. Only the router's port is published to your computer (`ports`), so the outside world can't call Loyalty directly.
+- **Start order.** `depends_on` starts Loyalty before `cafe`, and both before the router.
+- **Shared storage.** The shared database lives on a **volume**, `cafe-data`, that both services mount. That shared volume is the hidden link Lesson 8 removes. A real set-up would also need a step that creates the database, as `up` does.
+
+The [Docker Compose](/courses/docker/docker-compose/) Lesson shows how to write and run a file like this. When you have many services on many machines, a **container orchestrator** such as Kubernetes takes over: it restarts crashed services, runs more copies when they're busy, and rolls out new versions one copy at a time. The [Kubernetes Fundamentals](/courses/kubernetes-fundamentals/) Course covers it.
+
+<PreferenceBlock for="visual" title="Draw the café's processes">
+
+Draw three boxes in a row: router (8000), cafe (8001) and loyalty (8002). Draw a till on the left with an arrow into the router only. Draw arrows from the router to `cafe` and to `loyalty`, and one from `cafe` to `loyalty` for adding stamps. Under `cafe` and `loyalty`, draw one database with lines up to both. Now circle every arrow: each one is a network call that can be slow or fail.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A microservice is a separate program, in its own process, that can be deployed on its own, owns its data and talks to others over the network.
+- The main benefits are independent deployment, independent scaling and team ownership; they matter most when several teams work on one system.
+- The costs are real: network failures, data that can't share one transaction, more to run and operate, and requests that are harder to follow across processes.
+- A clean modular monolith makes splitting easy: the café swapped `Loyalty` for a `LoyaltyClient` with the same methods, and put a router in front so tills still call one address.
+- Start with a monolith and split out a service only for a real need. Tools such as Docker Compose and Kubernetes help run many services, but they don't remove the costs.
+</KeyPoints>

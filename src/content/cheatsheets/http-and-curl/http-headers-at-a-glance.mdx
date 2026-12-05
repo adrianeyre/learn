@@ -1,0 +1,114 @@
+---
+title: HTTP Headers at a Glance
+description: The HTTP headers you'll meet most, grouped by job (content, caching, cookies, CORS and authentication), with what each one says, who sends it and how to see it with curl, from the Learn Café's API.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    curl: '8.23.0'
+    Docker Compose: '5.8.1'
+---
+
+## Everyday and content headers
+
+A header is one line, `Name: value`. `curl -i` shows the answer's headers, `curl -v` the ones you sent too, and `-H 'Name: value'` sends one. Examples are from the Learn Café's API.
+
+| Request header   | What it says                                                        |
+| ---------------- | ------------------------------------------------------------------- |
+| `Host`           | Which website on this server; the one header HTTP/1.1 requires      |
+| `User-Agent`     | Which program is asking (`curl/8.23.0`)                             |
+| `Accept`         | Formats it would like back (`*/*`, `application/json`); `406` if none fit |
+| `Content-Type`   | Both ways: what the body is (`application/json`, `text/plain; charset=utf-8`, a form); `415` if the server can't read it |
+| `Content-Length` | Both ways: how many bytes the body is                               |
+
+| Response header   | What it says                                                    |
+| ----------------- | --------------------------------------------------------------- |
+| `Date`, `Server`  | When it was sent, and the software that answered                |
+| `Location`        | Where a `3xx` points, or the new thing after `201 Created`      |
+| `Retry-After`     | Seconds to wait, with `503` or `429`                            |
+| `Vary`            | Request headers that changed the answer (`Accept, Origin`)      |
+
+## Caching and conditional requests
+
+| Header              | From   | What it says                                                  |
+| ------------------- | ------ | ------------------------------------------------------------- |
+| `Cache-Control`     | Server | Who may keep a copy, and for how long                         |
+| `Expires`           | Server | An older clock-time deadline; `max-age` wins over it          |
+| `ETag`              | Server | A fingerprint of this exact body                              |
+| `Last-Modified`     | Server | When the thing last changed                                   |
+| `If-None-Match`     | Client | Only send it if the ETag isn't this one, else `304`           |
+| `If-Modified-Since` | Client | Only send it if it changed after this date, else `304`        |
+
+| `Cache-Control`      | Means                                                       |
+| -------------------- | ----------------------------------------------------------- |
+| `max-age=300`        | Fresh for 300 seconds (`s-maxage`: for shared caches only)  |
+| `public` / `private` | Any cache may keep it / only the user's own browser         |
+| `no-cache`           | Keep it, but check with the server before every use         |
+| `no-store`           | Never keep it anywhere                                      |
+| `must-revalidate`    | Once stale, never use it without checking                   |
+
+```text caption="The menu's caching headers (curl -s -o /dev/null -D - http://localhost:8000/api/menu)"
+Cache-Control: public, max-age=300
+Last-Modified: Tue, 01 Dec 2026 09:00:00 GMT
+ETag: "682f40b31d37f9fb"
+```
+
+Send `-H 'If-None-Match: "682f40b31d37f9fb"'` and the café answers `304 Not Modified`, with no body.
+
+## Cookies
+
+The server sends one **`Set-Cookie`** per cookie; the client sends the matching ones back in one **`Cookie: a=1; b=2`** header (`curl -c jar` saves them, `-b jar` sends them).
+
+```text caption="The café's session cookie, from the sign-in answer"
+Set-Cookie: cafe_session=5647b9d1efb6ef3631d90a3234ac71a6; Expires=Thu, 03 Dec 2026 19:54:49 GMT; Max-Age=3600; Secure; HttpOnly; Path=/api; SameSite=Lax
+```
+
+| Attribute      | Tells the client                                                      |
+| -------------- | --------------------------------------------------------------------- |
+| `Max-Age=3600` | Throw it away after 3600 seconds (wins over `Expires`); neither: when the browser closes |
+| `Path=/api`    | Only send it to paths starting `/api`                                 |
+| `Domain`       | Also send it to sub-domains; left out, this host only                 |
+| `Secure`       | Only over HTTPS (or to `localhost`)                                   |
+| `HttpOnly`     | Page scripts can't read it                                            |
+| `SameSite=Lax` | Not on requests other sites start, except link clicks (`Strict`: never; `None`: always, needs `Secure`) |
+
+## CORS
+
+A browser lets a page on one **origin** (scheme, host and port) read another's answers only if the server says so. `curl` ignores CORS: add `-H 'Origin: …'` to see what a browser would get.
+
+| Header                             | From    | What it says                                       |
+| ---------------------------------- | ------- | -------------------------------------------------- |
+| `Origin`                           | Browser | The origin of the page asking                      |
+| `Access-Control-Allow-Origin`      | Server  | This origin (or `*`, any) may read the answer      |
+| `Access-Control-Allow-Credentials` | Server  | …even with cookies (never with `*`)                |
+| `Access-Control-Expose-Headers`    | Server  | Extra headers the script may read, such as `ETag`  |
+| `Access-Control-Allow-Methods`, `-Headers`  | Server  | The methods and headers that are fine       |
+| `Access-Control-Max-Age`           | Server  | Seconds to remember the preflight's answer         |
+
+A **preflight** is an `OPTIONS` the browser sends first, naming what it wants in `Access-Control-Request-Method` and `-Headers`, for `PUT`, `PATCH`, `DELETE`, a JSON body, or headers such as `Authorization` and `If-None-Match`.
+
+```text caption="The café's answer to a preflight (curl -X OPTIONS) for a PATCH with content-type from http://localhost:3000"
+HTTP/1.1 204 NO CONTENT
+...
+Access-Control-Allow-Origin: http://localhost:3000
+Access-Control-Allow-Credentials: true
+Access-Control-Allow-Methods: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS
+Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key, If-None-Match
+Access-Control-Max-Age: 600
+```
+
+## Authentication
+
+| Header                    | From   | What it says                                                  |
+| ------------------------- | ------ | ------------------------------------------------------------- |
+| `Authorization: Basic …`  | Client | Base64 of `user:password`, not hidden: HTTPS only (`curl -u`) |
+| `Authorization: Bearer …` | Client | A token; whoever holds it gets in (`--oauth2-bearer`)         |
+| `X-API-Key: …`            | Client | An API key in a custom header, never in the URL               |
+| `WWW-Authenticate`        | Server | With `401`: the challenge, saying how to prove who you are    |
+
+`401` means "I don't know who you are"; `403` means "I know you, but you're not allowed"; `429` means "too many calls", with `Retry-After` (`X-RateLimit-Remaining` counts down to it).
+
+```text caption="The café's three 401 challenges: staff, kitchen and partners"
+WWW-Authenticate: Basic realm="Learn Cafe staff", charset="UTF-8"
+WWW-Authenticate: Bearer realm="Learn Cafe kitchen", error="invalid_token"
+WWW-Authenticate: ApiKey realm="Learn Cafe partners", header="X-API-Key"
+```

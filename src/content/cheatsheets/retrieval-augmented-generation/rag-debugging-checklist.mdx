@@ -1,0 +1,97 @@
+---
+title: RAG Debugging Checklist
+description: What to check, in order, when a RAG assistant gives a wrong answer, from Lessons 2, 3, 5 and 7 to 10. Chunking, retrieval and recall@k, hybrid search and re-ranking, the prompt, faithfulness and freshness, each with the command that shows it in Ask the Café.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.54.0'
+---
+
+## How to use it
+
+A wrong answer from a RAG assistant is a symptom. Work down the checks **in this order**: each one assumes the ones above it are fine, and most wrong answers are retrieval problems, not model problems. Start by finding where it went wrong, with `python -m cafe ask --show-steps "…"`, then `python -m cafe search "…"` and `python -m cafe prompt "…"`. The commands are from `main` in the practice repository, `learn-rag-practice`.
+
+| The answer… | Look first at |
+| --- | --- |
+| is wrong, and the right chunk wasn't retrieved | 1 Chunking, 2 Retrieval, 3 Hybrid and re-ranking |
+| is wrong, but the right chunk was in the prompt | 4 The prompt |
+| says something no chunk says | 5 Faithfulness |
+| was right last week | 6 Freshness |
+
+## 1. Chunking
+
+| ✓ | Check | How to see it |
+| --- | --- | --- |
+| ☐ | The fact is in **one** chunk, not cut in two at a boundary | `python -m cafe chunks docs/allergens.md` |
+| ☐ | Each chunk keeps its heading, so it says what it's about | "Chocolate brownie" is in the same chunk as "hazelnuts" |
+| ☐ | Chunks follow the document's structure where it has one | `--strategy headings`, not `fixed` |
+| ☐ | Chunks aren't so big they bury the fact or fill the prompt | Up to 80 tokens, 15 overlap |
+| ☐ | You compared strategies by measuring, not by eye | `python -m cafe evals retrieval --chunking fixed --size 40`: recall@3 0.67, against 1.00 by headings |
+
+## 2. Retrieval: is the right chunk found?
+
+| ✓ | Check | How to see it |
+| --- | --- | --- |
+| ☐ | You have labelled questions, each with the words the right chunk must hold | `evals/retrieval.jsonl`: 12 questions, some from real customers |
+| ☐ | **recall@k**: what share of the right chunks are in the top k | `python -m cafe evals retrieval`: recall@3 1.00 |
+| ☐ | **precision@k**: what share of the top k are right | precision@3 0.36: two of every three chunks are noise |
+| ☐ | **MRR**: how near the top the first right chunk is (1 is first) | MRR 0.90 |
+| ☐ | The question and the chunks use the **same** embedding model | The index records it and refuses another one |
+| ☐ | k is big enough to find it, small enough to keep the noise down | `-k 3` |
+| ☐ | A test fails if retrieval gets worse | `tests/test_evals.py`: recall@3 at least 0.9, MRR at least 0.8 |
+
+Look at the questions that fail, not just the average: the `first` column shows where the first right chunk came (`-` is not at all).
+
+## 3. Hybrid search and re-ranking
+
+| ✓ | Check | How to see it |
+| --- | --- | --- |
+| ☐ | Exact words (allergens, product names, codes) are found by **keyword search** | `python -m cafe search --mode keyword "Does anything contain lupin?"` |
+| ☐ | Questions in other words are found by **vector search** | `--mode vector` |
+| ☐ | Hybrid combines both rankings, for example by **reciprocal rank fusion** | `--mode hybrid` (k = 60), the default |
+| ☐ | A **re-ranker** looks again at the top results with the question | `--rerank` re-scores the top 10 |
+| ☐ | Each change is measured, not assumed | Below |
+
+| Search | recall@3 | MRR |
+| --- | --- | --- |
+| `--mode vector --no-rerank` | 0.71 | 0.66 |
+| `--mode hybrid --no-rerank` | 0.92 | 0.84 |
+| `--mode hybrid --rerank` (the default) | 1.00 | 0.90 |
+
+## 4. The prompt: the chunk was there, but the answer is wrong
+
+| ✓ | Check | How to see it |
+| --- | --- | --- |
+| ☐ | The right chunk actually reached the prompt, within the token budget | `python -m cafe prompt "…"`; `--show-steps` shows "145 of 400 context tokens" |
+| ☐ | It says to answer **only from the context** | The system message |
+| ☐ | It gives exact words for "I don't know" | "I don't know. Please ask a member of staff." |
+| ☐ | Chunks are marked off from the instructions and from each other | `<context>` and `<chunk id="…">`, not `---` |
+| ☐ | It asks for citations by chunk id, and code checks them | A failed check holds the answer back |
+| ☐ | The most useful chunks come first or last, not lost in the middle | Search order |
+
+## 5. Faithfulness: is every fact in the answer from the context?
+
+| ✓ | Check | How to see it |
+| --- | --- | --- |
+| ☐ | **Faithful**: every claim in the answer is supported by the retrieved chunks | `python -m cafe evals judge --question "…" --answer "…"` |
+| ☐ | **Relevant**: the answer answers the question that was asked | `"relevant": true` |
+| ☐ | Citations point at chunks that really say it | `Citation check failed:` lists the problems |
+| ☐ | You've checked the judge against answers you graded yourself | This judge misses negation: it passes "Yes, the brownie is nut-free." |
+| ☐ | A regression set fails the build if a known answer goes wrong | `python -m cafe evals answers`: 8 of 8 passed |
+| ☐ | It refuses when it should | `"refuse": true` questions must get "I don't know" |
+
+Evals in general (golden sets, judges and tracking scores over time) are in Building with LLMs; these checks are the RAG-specific part.
+
+## 6. Freshness: was it right last week?
+
+| ✓ | Check | How to see it |
+| --- | --- | --- |
+| ☐ | Changed documents are re-chunked and re-embedded | `python -m cafe ingest`: `allergens.md changed` |
+| ☐ | Unchanged ones are skipped, by content hash | `kept 11 unchanged` |
+| ☐ | Chunks of deleted sections and documents are **removed** | `Remove 17 old chunks of changed or deleted documents` |
+| ☐ | A new embedding model means embedding **everything** again | `python -m cafe ingest --rebuild` |
+| ☐ | Restricted chunks never reach the wrong people | `--as customer` never sees `suppliers.md` |
+| ☐ | Answers show when their source was updated | `allergens.md › Chocolate brownie (updated 2026-12-01)` |
+| ☐ | Ingest runs whenever the documents change | After every menu update, not once a month |

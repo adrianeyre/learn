@@ -1,0 +1,134 @@
+---
+title: Aggregates & Invariants
+description: Find the rules an Order must always keep, then make the Order an aggregate, so every change goes through one object that checks those rules and nothing can change its lines behind its back.
+estimatedMinutes: 20
+recommendedLessons:
+  - ddd/entities-and-value-objects
+  - ddd/repositories-and-domain-services
+  - solid/single-responsibility
+relatedCheatsheets:
+  - ddd-building-blocks
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+At the end of the last Lesson, the café's Order became an **entity**, known by its number, with prices kept as `Money`. But an Order is more than a number and a price. It has rules. Its total must always match what's on it. You can't place an empty Order. Once it has gone to the counter, nobody can sneak another latte onto it. Right now, nothing checks any of these rules. Any piece of code can reach into an Order and change its list of Menu Items, and the total quietly goes wrong.
+
+This Lesson is about the tool DDD gives you for keeping rules like these. A rule that must always be true is called an **invariant**. A small group of objects that has to keep its invariants together is called an **aggregate**. One object in the group, the **root**, is its only way in, like a guard at the edge of a tray: things only go on or off the tray through the guard, who checks the rules each time. You'll meet aggregates in every system that has things like orders, baskets, bookings or bank accounts, and the same question comes up every time: where do the rules live, and can anything get round them?
+
+This Lesson builds on the value objects and entities from Entities & Value Objects. The next Lesson, Repositories & Domain Services, shows where whole aggregates are kept and fetched again.
+
+In the first Terminal Lab you'll change an Order behind its back and watch its total stay wrong. In the second you'll see the Order become an aggregate with five rules and tests for each one. In the third you'll try to break those rules in the Python shell, and see the Order refuse.
+</Overview>
+
+<Step id="a-total-that-lies" title="An Order that can change behind its back">
+Here is the café's Order at the start of this Lesson. It's an entity, known by its number, but everything inside it is open to anyone:
+
+```python caption="The Order at lesson-5-start, in cafe/ordering/order.py"
+@dataclass(eq=False)
+class Order:
+    number: int
+    customer: str
+    menu_items: list = field(default_factory=list)
+    total: Money = Money(0)
+    drinks: int = 0
+```
+
+The Till fills it in. For each Menu Item, it appends the code to `menu_items`, adds the price to `total` and counts the drinks. So the Order's three facts, what's on it, what it costs and how many drinks it has, are only right if **every** piece of code that touches an Order remembers to update all three, every time.
+
+Nothing makes them do that. `menu_items` is a plain Python list, so any code can call `order.menu_items.append("latte")`. The list grows, but the total and the drinks count don't. Loyalty would give too few Stamps, Supplies would use too little milk, and the customer would pay £5.80 for £9.00 of food and drink.
+
+In this Terminal Lab you'll start the Lesson, then do exactly that in the Python shell.
+
+<TerminalLab id="change-it-behind-its-back" />
+</Step>
+
+<Step id="invariants" title="Rules that must always be true">
+A rule about your data that must be true **every time anyone looks** is called an **invariant**. "Invariant" just means "doesn't vary": whatever happens, the rule still holds.
+
+The café's Order has five:
+
+1. **Every line has a quantity from 1 to 20.** No line for 0 lattes, and no line for 500.
+2. **A Menu Item is on one line at most.** A second latte makes the latte line say 2, not a new line.
+3. **An Order can't be placed until it has a line.** An empty Order is never sent to the counter.
+4. **Once it's placed, an Order can't be changed.** The kitchen and the till must agree on what was ordered.
+5. **The total is always the sum of the lines.**
+
+These aren't rules a programmer made up. They come from the café: from talking to the people who run the counter, in their own words. That's the shared language from Ubiquitous Language at work. Each rule is written down in the Order's docstring, and later in this Lesson each one gets a test.
+
+An invariant is different from a check you make once, such as "is this a real Menu Item?" when someone types a name. An invariant must hold **before and after every change**. So the question isn't just "what are the rules?" but "**who checks them, every time?**" At `lesson-5-start` the answer is: nobody. The Till happens to keep rule 5, but only because it updates three fields in the right order. Any other code could break it.
+</Step>
+
+<Step id="aggregates-and-their-root" title="An aggregate and its root">
+DDD's answer is the **aggregate**: a small group of objects that are changed together and must keep their invariants together. One object in the group is the **aggregate root**. It's the only object outside code may hold on to or call. Every change goes through the root, so the root can check the rules every time.
+
+Picture the Order as a tray, with a guard standing at its edge. The lines are the things on the tray. You can look at the tray as much as you like, but things only go on or off it through the guard, and the guard checks the rules each time. The edge of the tray is the aggregate's **boundary**: everything inside it is kept consistent together, in one go.
+
+In the café, the Order aggregate has:
+
+- **`Order`, the root.** It has the Order's number (its identity), the customer and whether it has been placed.
+- **`OrderLine`, a value object inside it**, such as "2 × Latte". It holds a Menu Item, a quantity and its own total. It's frozen, so it can't be changed once made: the Order swaps in a new line instead.
+
+```python caption="The Order's way in, at lesson-5-done, in cafe/ordering/order.py"
+    def add(self, code, menu_item, quantity=1):
+        """Add some of a Menu Item, or more of one that's already on the Order."""
+        self._check_not_placed()
+        line = self._lines.get(code)
+        new_quantity = quantity + (line.quantity if line else 0)
+        if quantity < 1 or new_quantity > MAX_QUANTITY:
+            raise OrderError(f"a line can have 1 to {MAX_QUANTITY} of a Menu Item, not {new_quantity}")
+        self._lines[code] = OrderLine(code, menu_item, new_quantity)
+```
+
+Three small Python habits keep the guard in charge:
+
+- **The lines live in `_lines`.** The leading underscore is Python's way of saying "private: only this class should touch this".
+- **`lines` hands out a tuple.** A tuple is a list that can't be changed, so outside code can read the lines but can't append to them.
+- **`total` and `drinks` are worked out from the lines** each time they're asked for, using `@property`. There is nothing stored to get out of step, so rule 5 can't be broken.
+
+When a rule would be broken, the Order raises an `OrderError` with a message in the café's words, such as "Order 1 has been placed, so it can't be changed". The Till no longer does the sums itself. It just calls `order.add(...)` for each Menu Item and then `order.place()`.
+</Step>
+
+<Step id="the-guard-at-work" title="See the guard at work">
+Now look at the Order after the change. The tests in `tests/test_order.py` have one test for each rule, named after the rule, so the test names read like the list in the last Step.
+
+In this Terminal Lab you'll move to `lesson-5-done`, see how the Till changed, run the Order's tests and place an Order with two lattes from the command line.
+
+<TerminalLab id="meet-the-aggregate" />
+
+The Order is now in charge of its own rules. In the next Terminal Lab, try the tricks from the first Lab again, plus one more: changing an Order that has already been placed.
+
+<TerminalLab id="try-to-break-the-rules" />
+
+Each trick fails in a different way, and each one is useful. The tuple can't be appended to. `total` has no setter, because it's worked out, not stored. And `add` raises an `OrderError` in plain words, which the command line catches and turns into a polite "Sorry: …" message.
+
+<PreferenceBlock for="hands-on" title="Break the quantity rules yourself">
+
+At `lesson-5-done`, open `python -q` and make an Order that hasn't been placed: `from cafe.ordering import MENU, Order`, then `order = Order(7, "C42")`. Try `order.add("latte", MENU["latte"], quantity=20)`, then add one more latte. Try `quantity=0`. Try `order.place()` on a brand new, empty `Order(8, "C42")`. Read each `OrderError` message and match it to one of the five rules.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="designing-aggregates" title="Keep aggregates small">
+Aggregates are easy to get wrong in two directions: too small, so a rule has no single guard, or too big, so everything is locked together. A few rules of thumb help:
+
+- **Draw the boundary round a real invariant.** The Order and its lines belong together because "the total is the sum of the lines" needs both. If two things have no rule linking them, they don't need to be in one aggregate.
+- **Keep it small.** A big aggregate is slow to load and save, and two people changing different parts of it get in each other's way. The Order doesn't hold the menu, the customer's loyalty card or the stockroom.
+- **Point at other aggregates by their identity.** The Order stores the customer as `"C42"`, the loyalty card's number, not the `LoyaltyCard` object itself. So nothing can change a loyalty card by going through an Order.
+- **Change one aggregate at a time.** Placing an Order should change the Order. Stamps on the loyalty card and milk in the stockroom are other aggregates, in other bounded contexts. They are updated as a result, but they don't have to be in the same step. Domain Events, two Lessons on, show a clean way to do that.
+
+Notice what's still missing. Placed Orders are kept in a plain Python list inside the Till, and nothing can find one again by its number. Where whole aggregates are kept, and how they're fetched again, is the next Lesson.
+</Step>
+
+<KeyPoints>
+- An invariant is a rule that must be true every time anyone looks, such as "an Order's total is the sum of its lines".
+- An aggregate is a small group of objects, such as an Order and its lines, that keep their invariants together.
+- The aggregate root, here the `Order`, is the only way in: outside code reads the lines but changes them only through `add`, `remove` and `place`.
+- Work values out instead of storing copies, hand out read-only views such as tuples, and raise a clear error, such as `OrderError`, when a rule would be broken.
+- Keep aggregates small, point at other aggregates by their identity, and change one aggregate at a time.
+</KeyPoints>

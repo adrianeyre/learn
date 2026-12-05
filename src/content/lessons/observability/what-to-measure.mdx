@@ -1,0 +1,187 @@
+---
+title: What to Measure
+description: Choose the few metrics that matter, using the four Golden Signals, RED for services and USE for resources, then give the café's Kitchen RED metrics for its tickets and USE metrics for its one oven, and watch the oven queue under a rush.
+estimatedMinutes: 25
+recommendedLessons:
+  - observability/metrics
+  - observability/why-observability
+  - networking-for-developers/load-balancers
+relatedCheatsheets:
+  - slo-and-alerting-checklist
+  - logs-metrics-and-traces-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    OpenTelemetry SDK: '1.45.3'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+In the last Lesson you learned how to make a metric: a counter, a histogram or a gauge. The harder question is **which** ones to make. A busy service could count hundreds of things: requests, bytes, threads, cache hits, open files. Measure everything and nobody can see what matters; measure the wrong things and the dashboard stays green while customers wait.
+
+This Lesson gives you three short checklists that teams all over the world use to choose. The **Golden Signals**, from Google's _Site Reliability Engineering_ book, are four things to watch on anything that serves users: latency, traffic, errors and saturation. **RED** (Rate, Errors, Duration) is the same idea trimmed for a **service** that answers requests. **USE** (Utilisation, Saturation, Errors) is for a **resource** that work queues for, such as a CPU, a disk or a café's oven.
+
+The café's Kitchen is a good place to practise, because it has both. Its **tickets** are requests, so they get RED. Its one **oven** is a resource that toasties have to share, so it gets USE. With the usual load the oven never has a queue. Send a rush of orders, and toasties start to wait: that's saturation, and it's the signal that warns you before customers complain.
+
+In the Terminal Labs you'll start Lesson 5, see that the Kitchen has no metrics at all, bring in the tests and the Kitchen's new metrics, then run the café twice: once with the usual 20 orders, and once with 60 orders, 8 at a time, to watch the oven start to queue.
+</Overview>
+
+<Step id="too-many-numbers" title="You can't watch everything">
+At `lesson-5-start` the Orders service has the three metrics from the last Lesson, but the Kitchen has none. If you asked "how is the Kitchen doing?", it couldn't tell you.
+
+You could fix that by measuring everything you can think of. That's a trap. A dashboard with 200 lines on it is no better than none: when something goes wrong, nobody knows which line to look at, and every extra metric costs storage and attention. The goal is the **few** numbers that tell you, at a glance, whether the service is doing its job, and point you at the problem when it isn't.
+
+So before writing any code, ask two questions:
+
+- **What does this thing do for its users?** The Kitchen makes tickets for the Orders service. Its users care that tickets are made, made correctly and made quickly.
+- **What does it depend on that could run out?** The Kitchen has one oven. Toasties have to take turns.
+
+The first question leads to measuring the **work**. The second leads to measuring the **resources** the work needs. The next three Steps give you a checklist for each.
+</Step>
+
+<Step id="golden-signals" title="The four Golden Signals">
+Google's engineers wrote down what they watch on every system that serves users in the book _Site Reliability Engineering: How Google Runs Production Systems_ (O'Reilly, 2016), in the chapter "Monitoring Distributed Systems". You can read it free on Google's SRE website. They called them the **four Golden Signals**:
+
+| Signal         | The question it answers                         | In the Kitchen                                     |
+| -------------- | ----------------------------------------------- | -------------------------------------------------- |
+| **Latency**    | How long does the work take?                    | How long each ticket takes to make                 |
+| **Traffic**    | How much work is being asked for?               | How many tickets arrive                            |
+| **Errors**     | How much of the work fails?                     | How many tickets fail, such as the blueberry muffin |
+| **Saturation** | How full is it? How close to running out?       | How many tickets are in progress; toasties waiting for the oven |
+
+The book adds one warning about latency that matters in the café: **time failed requests separately from good ones**. The Kitchen can't find the blueberry muffin, so it fails in no time at all. Mix those failures in with the good tickets and they drag the average down, so the Kitchen looks faster exactly when it's going wrong.
+
+**Saturation** is the subtle one. Latency, traffic and errors tell you what's happening now. Saturation tells you what's about to happen: a service that is 95% full still answers quickly, but one more push and it starts to queue. It's the signal that warns you first.
+</Step>
+
+<Step id="red-for-services" title="RED for a service">
+The Golden Signals are four things to think about, but "saturation" is hard to pin down for a whole service. In 2015, Tom Wilkie, then at Weaveworks, suggested a shorter checklist for any service that answers requests, which he called the **RED method**:
+
+- **Rate**: how many requests per second.
+- **Errors**: how many of those requests fail.
+- **Duration**: how long each request takes, kept as a **distribution** (a histogram), not just an average.
+
+RED is the Golden Signals' traffic, errors and latency, named for a service. Its strength is that it's the same for every service, so every service's dashboard can look the same, and anyone on the team can read any of them.
+
+For the Kitchen, a request is a **ticket**. So the Kitchen gets:
+
+| RED      | Metric                        | Kind                                             |
+| -------- | ----------------------------- | ------------------------------------------------ |
+| Rate     | `kitchen.tickets`             | a counter; how fast it grows is the rate         |
+| Errors   | `kitchen.tickets`, `outcome=failed` | the same counter, split by an `outcome` attribute |
+| Duration | `kitchen.ticket.duration`     | a histogram, in milliseconds, by item            |
+
+One counter covers both Rate and Errors, because every ticket is counted once with `outcome` set to `made` or `failed`. The Kitchen also gets `kitchen.tickets.in_progress`, an **up-down counter** that goes up when a ticket starts and down when it finishes. That's the Golden Signals' saturation for the service as a whole: how many tickets the Kitchen is juggling right now.
+</Step>
+
+<Step id="use-for-resources" title="USE for a resource">
+RED looks at a service from the outside, as its callers see it. When a service is slow, the next question is often "what is it waiting for?", and the answer is usually a **resource**: something with a limited amount that work has to share, such as a CPU, memory, a disk, a pool of database connections, or the café's one oven.
+
+For resources, Brendan Gregg (a performance engineer, then at Joyent) wrote the **USE method** in 2012. For every resource, check three things:
+
+- **Utilisation**: how much of the time the resource was busy. An oven toasting for 30 seconds of every minute is 50% utilised.
+- **Saturation**: how much work is **waiting** for it, because it was already busy. Toasties queuing at the oven.
+- **Errors**: how often the resource itself fails, such as the oven tripping a fuse.
+
+For the oven, that becomes:
+
+| USE         | Metric                   | Kind                                                            |
+| ----------- | ------------------------ | --------------------------------------------------------------- |
+| Utilisation | `kitchen.oven.busy_time` | a counter of milliseconds spent toasting; how fast it grows is utilisation |
+| Saturation  | `kitchen.oven.wait`      | a histogram of how long each toastie waited for the oven to be free |
+| Errors      | (none yet)               | the practice oven can't fail, so there's nothing to count       |
+
+A resource can be 100% utilised and still be fine, if nothing is waiting. It's saturation that hurts customers, because waiting time is added straight onto their order. That's why USE keeps the two apart.
+
+RED and USE work together. RED says **that** the Kitchen is slow; USE says **which resource** is the reason.
+
+<PreferenceBlock for="reading-writing" title="RED or USE?">
+
+Pick something you work on, or something you use every day, such as a website. Write down one **service** in it (something that answers requests) and one **resource** it depends on (something that can run out). For each, write the three metrics you'd add: Rate, Errors and Duration for the service, and Utilisation, Saturation and Errors for the resource. Save your list in **Take notes**.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="add-the-kitchen-metrics" title="Add RED and USE to the Kitchen">
+Here's how the Kitchen makes its metrics at `lesson-5-done`. As in the last Lesson, it only uses the OpenTelemetry **API**: `cafe/telemetry.py` still decides where they go.
+
+```python caption="The Kitchen's RED and USE metrics, made in Kitchen.__init__ in cafe/kitchen.py at lesson-5-done"
+meter = metrics.get_meter("cafe.kitchen", meter_provider=meter_provider)
+# RED, for the Kitchen service: the Rate of tickets, how many are Errors, and their Duration.
+self.tickets = meter.create_counter(
+    "kitchen.tickets", unit="{ticket}", description="Tickets, by item and outcome (made or failed)"
+)
+self.ticket_duration = meter.create_histogram(
+    "kitchen.ticket.duration", unit="ms", description="How long each ticket took to make"
+)
+self.tickets_in_progress = meter.create_up_down_counter(
+    "kitchen.tickets.in_progress", unit="{ticket}", description="Tickets being made right now"
+)
+# USE, for the oven: its Utilisation (time busy), Saturation (time tickets wait for it) and Errors (none yet).
+self.oven_busy = meter.create_counter(
+    "kitchen.oven.busy_time", unit="ms", description="Time the oven has spent toasting"
+)
+self.oven_wait = meter.create_histogram(
+    "kitchen.oven.wait", unit="ms", description="How long each toastie waited for the oven to be free"
+)
+```
+
+The oven is a `threading.Semaphore(1)`: a lock that only one toastie can hold at a time. The Kitchen notes the time **before** asking for it and again once it has it. The difference is the wait (saturation). The time spent inside is the busy time (utilisation).
+
+```python caption="Timing the wait for the oven, and the toasting, in Kitchen.do in cafe/kitchen.py at lesson-5-done"
+if step == "toast in oven":
+    waiting = time.perf_counter()
+    with self.oven:
+        self.oven_wait.record(since(waiting))
+        toasting = time.perf_counter()
+        time.sleep(STEP_SECONDS[step])
+        self.oven_busy.add(since(toasting))
+    return
+```
+
+`Kitchen.make` does the RED part. It adds 1 to `kitchen.tickets.in_progress` when a ticket starts, and in a `finally` block (so it runs even when the ticket fails) takes 1 off again, counts the ticket with its `item` and `outcome`, and records how long it took. Just as in Orders, an item that isn't on the menu is counted as `not on the menu`, so customers can't invent new attribute values.
+
+In this Terminal Lab you'll see the Kitchen with no metrics, bring in the new tests and watch them fail, then bring in the new `cafe/kitchen.py` and watch them pass.
+
+<TerminalLab id="measure-the-kitchen" />
+</Step>
+
+<Step id="read-the-control-panel" title="Read the Kitchen's control panel">
+Now the Kitchen can answer "how are you doing?". With the usual load of 20 orders, 4 at a time, read the five metrics as a control panel:
+
+- **Rate and errors**: `kitchen.tickets` shows 18 tickets made and 2 failed, both blueberry muffins.
+- **Duration**: `kitchen.ticket.duration` shows the oat-milk drinks taking between about 350 and 400 ms, and the failed muffins taking 0 ms. That's the Golden Signals' warning in action: if they were mixed in with the croissants, the croissants would look faster than they are.
+- **Saturation of the service**: `kitchen.tickets.in_progress` is 0, because every ticket has finished.
+- **Utilisation of the oven**: `kitchen.oven.busy_time` grew by about 120 ms for each toastie.
+- **Saturation of the oven**: `kitchen.oven.wait` shows every toastie waited 0 ms. No queue.
+
+Then you'll run a rush: 60 orders, 8 at a time. The oven is still the same one oven, so some toasties now arrive while another is toasting, and have to wait. The wait histogram moves, even though every order is still placed. That's why saturation matters: it changes **before** anything fails.
+
+<TerminalLab id="read-the-control-panel" />
+
+<PreferenceBlock for="visual" title="Draw the control panel">
+
+Draw four dials in a row, labelled latency, traffic, errors and saturation. Under the first three, write the Kitchen metric that drives it (`kitchen.ticket.duration`, the rate of `kitchen.tickets`, and `kitchen.tickets` with `outcome=failed`). Under saturation, draw a little oven with a queue of toasties in front of it, and write `kitchen.oven.wait`. Now shade each dial for the usual load, and again in another colour for the rush. Only the last dial moves much.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="choosing-well" title="Choosing well">
+The checklists tell you where to look. A few habits make the numbers worth looking at:
+
+- **Measure from the user's side first.** Start with RED for each service, because that's what callers feel. Add USE for the resources only when you need to know **why**.
+- **Keep durations as histograms.** An average hides the slow ones. In the Kitchen, flat whites average about 240 ms, but no flat white takes that long: the dairy ones take about 100 ms and the oat-milk ones nearly 400 ms.
+- **Split errors from successes**, and split by something useful, such as `item`, but only with a short, fixed list of values. A customer id belongs in logs and traces, not on a metric.
+- **Watch saturation.** It's the signal that changes first, while you still have time to act: open a second oven, or turn away toastie orders for a while.
+
+These metrics tell you **that** oat-milk orders are slow, and that the oven queues under a rush. They can't show you **where** inside one order the time goes. That's what traces are for, in the next Lesson.
+</Step>
+
+<KeyPoints>
+- Don't measure everything: choose the few numbers that show whether a service is doing its job, and what it's waiting for.
+- The four Golden Signals, from Google's Site Reliability Engineering book, are latency, traffic, errors and saturation. Time failed requests separately, because fast failures make an average look better.
+- RED (Rate, Errors, Duration; Tom Wilkie) is for services that answer requests: the Kitchen's tickets. USE (Utilisation, Saturation, Errors; Brendan Gregg) is for resources that work shares: the Kitchen's one oven.
+- Saturation, such as toasties waiting for the oven, changes before anything fails, so it's your early warning.
+</KeyPoints>

@@ -1,0 +1,121 @@
+---
+title: Caching Patterns at a Glance
+description: Cache-aside, read-through, write-through and write-behind, each drawn as a diagram with its trade-offs, plus how to choose, TTL or explicit invalidation, stopping a stampede, and measuring the speed-up on the Learn Café's menu service.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Redis: '8.12.0'
+    redis-cli: '8.12.0'
+    redis-py: '8.2.0'
+    Python: '3.15.2'
+    curl: '8.7.1'
+---
+
+## The words
+
+A **hit** is an answer from the cache; a **miss** means asking the slow store. The **source of truth** is the store that owns the real data (the café's kitchen database); a cache only holds **copies**. Data is **stale** when the copy no longer matches. A **TTL** (time to live) makes a copy expire by itself.
+
+## Cache-aside (lazy loading)
+
+![Cache-aside: 1, the menu service asks Redis; 2, on a miss it asks the kitchen database itself; 3, it stores a copy in Redis with a TTL. The service talks to both.](/cheatsheets/redis-and-caching/cache-aside.svg)
+
+The **app** checks the cache, and on a miss loads from the database and stores a copy. The café's menu service does this from Lesson 5.
+
+```python caption="Cache-aside in the café's menu/app.py at lesson-5-done (redis-py)"
+def cache_aside(key, load):
+    cached = cache.get(key)
+    if cached is not None:
+        return json.loads(cached), "cache"  # hit
+    value = load()  # miss: ask the kitchen
+    if value is not None:
+        cache.set(key, json.dumps(value), ex=CACHE_SECONDS)
+    return value, "kitchen"
+```
+
+| Good                                                  | Watch out for                                      |
+| ----------------------------------------------------- | -------------------------------------------------- |
+| Only caches what's asked for                          | The first request for each key is slow             |
+| If Redis is down, the app can still ask the database  | Every app that reads must hold the caching code    |
+| Works with any database; you choose the key and TTL   | Stale until the TTL ends or you delete the copy    |
+
+## Read-through
+
+![Read-through: 1, the menu service asks only the cache layer; 2, on a miss the cache layer loads from the kitchen database itself; 3, it keeps a copy and answers. The service never reads the database.](/cheatsheets/redis-and-caching/read-through.svg)
+
+Like cache-aside, but a **cache layer** (a library or a service in front of the database) does the loading, so the app only ever asks the cache.
+
+| Good                                            | Watch out for                                         |
+| ----------------------------------------------- | ----------------------------------------------------- |
+| Simple app code: one place to read from         | Needs a layer that knows how to load from the database |
+| Loading logic lives in one place                | If the layer is down, reads fail                      |
+
+## Write-through
+
+![Write-through: 1, the menu service writes to the cache layer; 2, the cache layer writes to the kitchen database straight away, in the same request; 3, only then is the write done. The cache is never behind the database.](/cheatsheets/redis-and-caching/write-through.svg)
+
+Every **write** goes to the cache and the database together, before the write counts as done. Often paired with read-through.
+
+| Good                                         | Watch out for                                          |
+| -------------------------------------------- | ------------------------------------------------------ |
+| The cache is never behind the database       | Every write is slower: it waits for both               |
+| Reads after a write are hits                 | Caches data that may never be read (use a TTL)         |
+
+## Write-behind (write-back)
+
+![Write-behind: 1, the menu service writes to the cache layer, which answers at once; 2, later, in batches, the cache layer writes the changes on to the kitchen database. Fast writes, but changes not yet written on can be lost.](/cheatsheets/redis-and-caching/write-behind.svg)
+
+Writes go to the cache, which answers at once and writes them on to the database **later**, often in batches.
+
+| Good                                              | Watch out for                                              |
+| ------------------------------------------------- | ---------------------------------------------------------- |
+| Very fast writes; batches take load off the database | Changes not yet written on are lost if the cache fails    |
+| Smooths out bursts of writes                       | The database is behind for a while; harder to get right   |
+
+## Which one?
+
+| Pattern       | Reads             | Writes                  | Risk                     | Fits                                  |
+| ------------- | ----------------- | ----------------------- | ------------------------ | ------------------------------------- |
+| Cache-aside   | App loads on miss | App writes the database | Stale until TTL or `DEL` | Most read-heavy apps: the café's menu |
+| Read-through  | Cache loads       | (any)                   | Stale until TTL          | Many apps sharing one loading layer   |
+| Write-through | (any)             | Cache and DB together   | Slower writes            | Data read right after it's written    |
+| Write-behind  | (any)             | Cache now, DB later     | Lost writes              | Counters, likes, many small writes    |
+
+Whichever you choose, the database stays the source of truth: Redis shouldn't be the only copy of data you can't lose.
+
+## Invalidation tips
+
+| Tip                                                  | Why                                                                     |
+| ---------------------------------------------------- | ----------------------------------------------------------------------- |
+| **Always set a TTL** (`SET … EX 60`)                 | A safety net: a forgotten copy is stale for 60 s at most; shorter for data that changes often |
+| **Delete on change**: `DEL menu:all menu:item:2`     | Explicit invalidation: the next read loads the new data at once          |
+| Delete **after** the database write succeeds         | Deleting first lets another request cache the old value again            |
+| **Delete, don't update** the copy                    | Two writers updating copies in the wrong order leave the wrong value     |
+| Delete **every** key that holds the data             | The café's flat white is in `menu:item:2` **and** `menu:all`            |
+| Spread TTLs a little (60 s plus a random few)        | Stops lots of keys expiring at the same moment                          |
+| Don't cache errors or "not found" for long           | The café doesn't cache `/menu/99` at all                                |
+
+## Stop a stampede
+
+When a popular key expires, many requests miss at once and all ask the database: a **stampede**. Let only one rebuild it, with a lock that expires by itself:
+
+```text caption="SET NX EX: the first request gets the lock, the rest get (nil) and wait for the copy"
+127.0.0.1:6379> SET lock:menu:all 1 NX EX 5
+OK
+127.0.0.1:6379> SET lock:menu:all 1 NX EX 5
+(nil)
+127.0.0.1:6379> DEL lock:menu:all
+(integer) 1
+```
+
+Other ways: refresh popular keys **before** they expire, or serve the stale copy while one request refreshes it.
+
+## Measure it
+
+```text caption="A miss, then a hit, on the café's menu with cache-aside"
+$ curl -s -o /dev/null -w '%{time_total}s\n' localhost:8090/menu
+1.007005s
+$ curl -s -o /dev/null -w '%{time_total}s\n' localhost:8090/menu
+0.002084s
+```
+
+Watch the **hit rate** in production: `keyspace_hits ÷ (keyspace_hits + keyspace_misses)` from `INFO stats`, with `evicted_keys` and `expired_keys` beside it.

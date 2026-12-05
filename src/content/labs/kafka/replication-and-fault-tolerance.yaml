@@ -1,0 +1,214 @@
+labs:
+  - id: read-the-replicas
+    title: Read the leaders, followers and ISR
+    points: 30
+    intro: You're on your laptop with Docker installed, and the Sample App is in `learn/sample-app`. Its images are already built. Start the three-broker cluster with the till and the kitchen, then see where every copy of the orders lives.
+    prompt: you@laptop:~$
+    steps:
+      - guide: Docker Compose reads `compose.yaml` from the folder you're in, so first move into the Sample App folder. `cd` means "change directory".
+        task: Type `cd learn/sample-app` and press Enter.
+        hint: There's a space after cd, and a forward slash between learn and sample-app.
+        accept:
+          - cd learn/sample-app
+          - cd learn/sample-app/
+          - cd ~/learn/sample-app
+        output: ''
+        explain: "`cd` prints nothing when it works. The prompt now shows the folder you're in."
+        prompt: you@laptop:~/learn/sample-app$
+      - guide: '`--file compose.cluster.yaml` uses the cluster file. `up --detach --wait` starts the three brokers, the job that creates `orders-placed` (3 partitions, 3 copies of each), the till and the kitchen.'
+        task: Type `docker compose --file compose.cluster.yaml up --detach --wait` to start the cluster.
+        hint: '`-f` is the short form of `--file`.'
+        accept:
+          - docker compose --file compose.cluster.yaml up --detach --wait
+          - docker compose -f compose.cluster.yaml up --detach --wait
+          - docker compose --file compose.cluster.yaml up -d --wait
+          - docker compose -f compose.cluster.yaml up -d --wait
+        output: |2
+           Network learn-cafe-cluster_default Created
+           Volume learn-cafe-cluster_kafka-1-data Created
+           Volume learn-cafe-cluster_kafka-2-data Created
+           Volume learn-cafe-cluster_kafka-3-data Created
+           Container learn-cafe-cluster-kafka-1-1 Started
+           Container learn-cafe-cluster-kafka-2-1 Started
+           Container learn-cafe-cluster-kafka-3-1 Started
+           Container learn-cafe-cluster-kafka-3-1 Healthy
+           Container learn-cafe-cluster-kafka-1-1 Healthy
+           Container learn-cafe-cluster-kafka-2-1 Healthy
+           Container learn-cafe-cluster-create-topic-1 Started
+           Container learn-cafe-cluster-create-topic-1 Exited
+           Container learn-cafe-cluster-till-1 Started
+           Container learn-cafe-cluster-kitchen-1 Started
+           Container learn-cafe-cluster-kitchen-1 Healthy
+           Container learn-cafe-cluster-till-1 Healthy
+        explain: Three healthy brokers, the topic made, and the till and the kitchen at work.
+      - guide: "`kafka-topics.sh --describe` shows where every replica of every partition lives. On the cluster, the tools run inside a broker's container, here `kafka-1`."
+        task: Type `docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders-placed` and press Enter.
+        hint: exec kafka-1 comes straight after the --file option.
+        accept:
+          - docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders-placed
+          - docker compose -f compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders-placed
+          - docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --topic orders-placed --describe
+          - docker compose -f compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --topic orders-placed --describe
+        output: |
+          Topic: orders-placed	TopicId: ZwEkJMenSve5YkQz1ke2TQ	PartitionCount: 3	ReplicationFactor: 3	Configs: min.insync.replicas=2
+          	Topic: orders-placed	Partition: 0	Leader: 3	Replicas: 3,1,2	Isr: 3,1,2	Elr: 	LastKnownElr: 
+          	Topic: orders-placed	Partition: 1	Leader: 1	Replicas: 1,2,3	Isr: 1,2,3	Elr: 	LastKnownElr: 
+          	Topic: orders-placed	Partition: 2	Leader: 2	Replicas: 2,3,1	Isr: 2,3,1	Elr: 	LastKnownElr: 
+        explain: '`Replicas` lists the brokers holding a copy; the first is the preferred leader. `Leader` is the copy that takes every write and read. `Isr` lists the in-sync replicas: all three are caught up. Each broker leads one partition.'
+      - guide: '`kafka-configs.sh --describe --entity-type topics --entity-name orders-placed` lists the settings changed on this one topic.'
+        task: Type `docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9092 --describe --entity-type topics --entity-name orders-placed` and press Enter.
+        hint: entity-type is topics, with an s.
+        accept:
+          - docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9092 --describe --entity-type topics --entity-name orders-placed
+          - docker compose -f compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9092 --describe --entity-type topics --entity-name orders-placed
+        output: |
+          Dynamic configs for topic orders-placed are:
+            min.insync.replicas=2 sensitive=false synonyms={DYNAMIC_TOPIC_CONFIG:min.insync.replicas=2, DYNAMIC_DEFAULT_BROKER_CONFIG:min.insync.replicas=1, DEFAULT_CONFIG:min.insync.replicas=1}
+        explain: "`min.insync.replicas=2`: with `acks=all`, a write needs at least 2 in-sync copies, so every confirmed order is on two disks. The synonyms show Kafka's own default is 1."
+      - guide: Adding `--under-replicated-partitions` to the describe command lists only partitions with fewer in-sync replicas than they should have.
+        task: Type `docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders-placed --under-replicated-partitions` and press Enter.
+        hint: It's the describe command with one more option on the end.
+        accept:
+          - docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders-placed --under-replicated-partitions
+          - docker compose -f compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders-placed --under-replicated-partitions
+        output: ''
+        explain: 'Nothing at all: every partition has all three copies in sync. On a healthy cluster this list is always empty.'
+  - id: lose-a-broker
+    title: Lose a broker and get it back
+    points: 40
+    intro: The cluster from the first Lab is running in `learn/sample-app`, with the till and kitchen at work. Broker 2 leads partition 2 of `orders-placed`. Stop it and watch Kafka cope.
+    prompt: you@laptop:~/learn/sample-app$
+    steps:
+      - guide: '`docker compose stop kafka-2` stops broker 2, as if its computer had crashed. Its container and data are kept.'
+        task: Type `docker compose --file compose.cluster.yaml stop kafka-2` and press Enter.
+        hint: stop, then the service name.
+        accept:
+          - docker compose --file compose.cluster.yaml stop kafka-2
+          - docker compose -f compose.cluster.yaml stop kafka-2
+        output: |2
+           Container learn-cafe-cluster-kafka-2-1 Stopping
+           Container learn-cafe-cluster-kafka-2-1 Stopped
+        explain: Broker 2 is down. It held a copy of every partition, and led partition 2.
+      - guide: Describe the topic again, the same way as before.
+        task: Type `docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders-placed` and press Enter.
+        hint: It's the describe command from the first Lab.
+        accept:
+          - docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders-placed
+          - docker compose -f compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders-placed
+          - docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --topic orders-placed --describe
+          - docker compose -f compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --topic orders-placed --describe
+        output: |
+          Topic: orders-placed	TopicId: ZwEkJMenSve5YkQz1ke2TQ	PartitionCount: 3	ReplicationFactor: 3	Configs: min.insync.replicas=2
+          	Topic: orders-placed	Partition: 0	Leader: 3	Replicas: 3,1,2	Isr: 3,1	Elr: 	LastKnownElr: 
+          	Topic: orders-placed	Partition: 1	Leader: 1	Replicas: 1,2,3	Isr: 1,3	Elr: 	LastKnownElr: 
+          	Topic: orders-placed	Partition: 2	Leader: 3	Replicas: 2,3,1	Isr: 3,1	Elr: 	LastKnownElr: 
+        explain: "Partition 2 has a new leader, broker 3: the controller elected it from the in-sync replicas. That's failover. Broker 2 has also left every `Isr` list, but it's still in `Replicas` because it's meant to hold a copy."
+      - guide: Check whether the café noticed. `logs --since 15s` shows the till's lines from the last 15 seconds.
+        task: Type `docker compose --file compose.cluster.yaml logs --since 15s till` and press Enter.
+        hint: --since takes a time, such as 15s.
+        accept:
+          - docker compose --file compose.cluster.yaml logs --since 15s till
+          - docker compose -f compose.cluster.yaml logs --since 15s till
+        output: |
+          till-1  | ✓ order placed → orders-placed partition 2 offset 2
+          till-1  | ✓ order placed → orders-placed partition 0 offset 3
+          till-1  | %6|1796233163.284|FAIL|cafe-till#producer-1| [thrd:kafka-2:9092/2]: kafka-2:9092/2: Disconnected: connection closed by peer: receive 0 after POLLIN (after 13653ms in state UP)
+          till-1  | ✓ order placed → orders-placed partition 0 offset 4
+          till-1  | ✓ order placed → orders-placed partition 0 offset 5
+        explain: The `%6` line is the till's Kafka library noticing that `kafka-2` disconnected. Then it carried on. It learned the new leader from the cluster's metadata, with no change of settings. That's fault tolerance.
+      - guide: '`--under-replicated-partitions` lists the partitions that are missing an in-sync copy. This is the first thing to check when a cluster has a problem.'
+        task: Type `docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders-placed --under-replicated-partitions` and press Enter.
+        hint: The same command as at the end of the first Lab.
+        accept:
+          - docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders-placed --under-replicated-partitions
+          - docker compose -f compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders-placed --under-replicated-partitions
+        output: |
+          	Topic: orders-placed	Partition: 0	Leader: 3	Replicas: 3,1,2	Isr: 3,1	Elr: 	LastKnownElr: 
+          	Topic: orders-placed	Partition: 1	Leader: 1	Replicas: 1,2,3	Isr: 1,3	Elr: 	LastKnownElr: 
+          	Topic: orders-placed	Partition: 2	Leader: 3	Replicas: 2,3,1	Isr: 3,1	Elr: 	LastKnownElr: 
+        explain: All three partitions are under-replicated, because broker 2 held a copy of each. They're still working, but less safe than before.
+      - guide: '`kafka-cluster.sh list-endpoints` lists the brokers. `--include-fenced-brokers` includes ones the controller has shut out.'
+        task: Type `docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-cluster.sh list-endpoints --bootstrap-server localhost:9092 --include-fenced-brokers` and press Enter.
+        hint: list-endpoints comes straight after kafka-cluster.sh.
+        accept:
+          - docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-cluster.sh list-endpoints --bootstrap-server localhost:9092 --include-fenced-brokers
+          - docker compose -f compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-cluster.sh list-endpoints --bootstrap-server localhost:9092 --include-fenced-brokers
+        output: |
+          ID         HOST    PORT       RACK       STATE      ENDPOINT_TYPE
+          1          kafka-1 9092       null       unfenced   broker
+          2          kafka-2 9092       null       fenced     broker
+          3          kafka-3 9092       null       unfenced   broker
+        explain: "Broker 2 is fenced: it can't lead any partition until it comes back and catches up."
+      - guide: "`--under-min-isr-partitions` lists partitions with fewer in-sync copies than `min.insync.replicas`. Those would refuse the till's writes."
+        task: Type `docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders-placed --under-min-isr-partitions` and press Enter.
+        hint: Like the under-replicated command, with --under-min-isr-partitions instead.
+        accept:
+          - docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders-placed --under-min-isr-partitions
+          - docker compose -f compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders-placed --under-min-isr-partitions
+        output: ''
+        explain: "Nothing: each partition still has 2 in-sync copies, which is enough for `min.insync.replicas=2`. A second broker down would drop them to 1, and the till's orders would be refused, so never stop two at once on this cluster."
+      - guide: Bring broker 2 back with `docker compose start`.
+        task: Type `docker compose --file compose.cluster.yaml start kafka-2` and press Enter.
+        hint: start is the opposite of stop.
+        accept:
+          - docker compose --file compose.cluster.yaml start kafka-2
+          - docker compose -f compose.cluster.yaml start kafka-2
+        output: |2
+           Container learn-cafe-cluster-kafka-2-1 Starting
+           Container learn-cafe-cluster-kafka-2-1 Started
+        explain: Broker 2 is starting. It comes back as a follower and copies every order it missed from the leaders.
+      - guide: About 10 seconds later, describe the topic again.
+        task: Type `docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders-placed` and press Enter.
+        hint: The describe command again.
+        accept:
+          - docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders-placed
+          - docker compose -f compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders-placed
+          - docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --topic orders-placed --describe
+          - docker compose -f compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --topic orders-placed --describe
+        output: |
+          Topic: orders-placed	TopicId: ZwEkJMenSve5YkQz1ke2TQ	PartitionCount: 3	ReplicationFactor: 3	Configs: min.insync.replicas=2
+          	Topic: orders-placed	Partition: 0	Leader: 3	Replicas: 3,1,2	Isr: 1,2,3	Elr: 	LastKnownElr: 
+          	Topic: orders-placed	Partition: 1	Leader: 1	Replicas: 1,2,3	Isr: 1,2,3	Elr: 	LastKnownElr: 
+          	Topic: orders-placed	Partition: 2	Leader: 3	Replicas: 2,3,1	Isr: 1,2,3	Elr: 	LastKnownElr: 
+        explain: Broker 2 has caught up and rejoined every ISR. But partition 2 is still led by broker 3, not its preferred leader, broker 2. Kafka moves leadership back by itself within about 5 minutes.
+      - guide: '`kafka-leader-election.sh --election-type preferred --all-topic-partitions` hands every partition back to its preferred leader straight away.'
+        task: Type `docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-leader-election.sh --bootstrap-server localhost:9092 --election-type preferred --all-topic-partitions` and press Enter.
+        hint: Show me fills in the whole command.
+        accept:
+          - docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-leader-election.sh --bootstrap-server localhost:9092 --election-type preferred --all-topic-partitions
+          - docker compose -f compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-leader-election.sh --bootstrap-server localhost:9092 --election-type preferred --all-topic-partitions
+        output: |
+          Successfully completed leader election (PREFERRED) for partitions __consumer_offsets-48, __consumer_offsets-45, orders-placed-2, __consumer_offsets-8, __consumer_offsets-2, __consumer_offsets-11, __consumer_offsets-14, __consumer_offsets-17, __consumer_offsets-20, __consumer_offsets-23, __consumer_offsets-26, __consumer_offsets-29, __consumer_offsets-32, __consumer_offsets-35, __consumer_offsets-38, __consumer_offsets-41, __consumer_offsets-44, __consumer_offsets-47, __consumer_offsets-5
+        explain: "`orders-placed-2` is in the list, so broker 2 leads partition 2 again. The `__consumer_offsets` partitions are Kafka's own topic, where it keeps each group's bookmarks; some of them were also led by broker 2."
+      - guide: Did the kitchen miss anything? Describe its consumer group.
+        task: Type `docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group kitchen` and press Enter.
+        hint: The tool is kafka-consumer-groups.sh, and the group is kitchen.
+        accept:
+          - docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group kitchen
+          - docker compose -f compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group kitchen
+        output: |
+          GROUP           TOPIC           PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG             CONSUMER-ID                                  HOST            CLIENT-ID
+          kitchen         orders-placed   0          19              20              1               rdkafka-3e9a71c2-58d4-4f0b-9c6e-2b1f8d7a4e05 /172.19.0.7     rdkafka
+          kitchen         orders-placed   1          -               0               -               rdkafka-3e9a71c2-58d4-4f0b-9c6e-2b1f8d7a4e05 /172.19.0.7     rdkafka
+          kitchen         orders-placed   2          12              13              1               rdkafka-3e9a71c2-58d4-4f0b-9c6e-2b1f8d7a4e05 /172.19.0.7     rdkafka
+        explain: A LAG of 1 just means an order arrived a moment before you looked. The kitchen read everything else, through a broker failure and back.
+      - guide: Tidy up. `down --volumes` removes the cluster's containers, network and all three data volumes.
+        task: Type `docker compose --file compose.cluster.yaml down --volumes` and press Enter.
+        hint: '`-v` is the short form of `--volumes`.'
+        accept:
+          - docker compose --file compose.cluster.yaml down --volumes
+          - docker compose -f compose.cluster.yaml down --volumes
+          - docker compose --file compose.cluster.yaml down -v
+          - docker compose -f compose.cluster.yaml down -v
+        output: |2
+           Container learn-cafe-cluster-kitchen-1 Removed
+           Container learn-cafe-cluster-till-1 Removed
+           Container learn-cafe-cluster-create-topic-1 Removed
+           Container learn-cafe-cluster-kafka-1-1 Removed
+           Container learn-cafe-cluster-kafka-2-1 Removed
+           Container learn-cafe-cluster-kafka-3-1 Removed
+           Volume learn-cafe-cluster_kafka-1-data Removed
+           Volume learn-cafe-cluster_kafka-2-data Removed
+           Volume learn-cafe-cluster_kafka-3-data Removed
+           Network learn-cafe-cluster_default Removed
+        explain: The cluster and its data are gone. Your Sample App files are unchanged.

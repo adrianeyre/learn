@@ -1,0 +1,243 @@
+---
+title: Persistence & Durability
+description: Find out what Redis keeps when it restarts or crashes, compare RDB snapshots with the append-only file (AOF), turn AOF on safely, back up a snapshot, and decide when Redis shouldn't be the only copy of your data.
+estimatedMinutes: 30
+recommendedLessons:
+  - redis-and-caching/redis-basics
+  - sql-and-postgresql/backup-restore
+  - docker/volumes-and-bind-mounts
+  - redis-and-caching/expiry-eviction
+  - redis-and-caching/cache-invalidation
+relatedCheatsheets:
+  - redis-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Redis: '8.12.0'
+    redis-cli: '8.12.0'
+    Git: '2.54.0'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+Redis keeps all its data in memory, which is why it's so fast. But memory forgets: when Redis stops, everything in memory is gone. So what happens to the café's keys when the Redis container restarts, or when the computer it runs on loses power? The answer depends on **persistence**: how, and how often, Redis writes its data to disk so it can load it again when it starts.
+
+Redis has two ways to do that. An **RDB snapshot** saves the whole dataset to one file every so often. The **append-only file (AOF)** writes down every change as it happens. They make different trade-offs between speed, file size and, most of all, how much you can lose in a crash. That last question is called **durability**: once Redis has said `OK`, how sure can you be that the change will still be there tomorrow?
+
+This matters even for a cache. An empty cache after a restart means every request goes to the slow kitchen at once. And it matters much more if anyone starts keeping data in Redis that exists nowhere else, such as order numbers or loyalty points.
+
+In three Terminal Labs you'll crash the café's Redis on purpose and see exactly what it loses, save a snapshot by hand and copy it out as a backup, then turn on AOF without losing anything and crash Redis again. By the end you'll be able to compare RDB with AOF, say what a crash could lose with each, and explain when Redis shouldn't be the only copy of your data.
+</Overview>
+
+<Step id="memory-forgets" title="Memory forgets">
+Everything Redis holds is in **memory** (RAM). Reading and writing memory is very fast, but it only lasts while the program is running. When Redis stops, for any reason, its memory is handed back and the data in it is gone.
+
+There are two very different ways for Redis to stop:
+
+| How it stops       | Café example                                     | Does Redis get to tidy up?                  |
+| ------------------ | ------------------------------------------------ | ------------------------------------------- |
+| A **clean stop**   | `docker compose restart redis`, or an upgrade    | Yes: it's asked to stop, and can save first |
+| A **crash**        | A power cut, the server is killed, out of memory | No: it's gone in an instant                 |
+
+To survive either, Redis has to write its data to **disk**, which keeps it with the power off. That's called **persistence**. The café's Redis writes to `/data` in its container, which is the `redis-data` volume in `compose.yaml`, so the files outlive the container too.
+
+```yaml caption="The redis service's volume: where Redis's files live"
+redis:
+  image: redis:8.12.0-trixie
+  volumes:
+    - redis-data:/data
+```
+
+Writing to disk is much slower than writing to memory, so Redis can't do it on every command without slowing down. The two kinds of persistence are two answers to "how often, and how much?": **RDB snapshots** and the **append-only file (AOF)**. The rest of this Lesson is about the trade-off between them.
+</Step>
+
+<Step id="rdb-snapshots" title="RDB snapshots">
+An **RDB snapshot** is a copy of everything in Redis at one moment, saved to one compact file, `dump.rdb`. (RDB stands for Redis DataBase.) It's like taking a photo of the café's menu board: quick to look at later, but it only shows the board as it was when you took it.
+
+The `save` setting says when Redis takes a snapshot by itself. The café uses Redis's own defaults:
+
+```text caption="The café's save rules in redis/redis.conf"
+save 3600 1 300 100 60 10000
+```
+
+Read it as pairs of numbers, "after this many seconds, if at least this many keys changed":
+
+| Pair        | Means                                              |
+| ----------- | -------------------------------------------------- |
+| `3600 1`    | After an hour, if at least 1 key changed           |
+| `300 100`   | After 5 minutes, if at least 100 keys changed      |
+| `60 10000`  | After a minute, if at least 10,000 keys changed    |
+
+So on a quiet day, when only a few keys change, Redis might not save for **up to an hour**.
+
+To take a snapshot, Redis **forks**: it makes a child copy of itself, and the child writes the file while the parent carries on answering clients. That's why it's called a **background save**. You can ask for one yourself:
+
+| Command    | What it does                                                                 |
+| ---------- | ---------------------------------------------------------------------------- |
+| `BGSAVE`   | Save a snapshot in the background. Answers at once: `Background saving started` |
+| `SAVE`     | Save in the foreground: every other client waits until it finishes. Avoid it  |
+| `LASTSAVE` | When the last snapshot finished, as a Unix time (seconds since 1970)          |
+
+A **clean stop** also saves: Redis takes one last snapshot before it exits, so a restart loses nothing. When Redis starts, it loads `dump.rdb` back into memory.
+</Step>
+
+<Step id="what-a-crash-loses" title="What a crash loses">
+The weak spot of snapshots is the gap between them. Anything that changed after the last snapshot exists **only in memory**. A clean stop saves it, but a crash doesn't give Redis the chance.
+
+```text caption="A crash between snapshots loses the change"
+09:00  snapshot saved        orders:next-id is 100
+09:10  INCR orders:next-id   orders:next-id is 101 (in memory only)
+09:12  crash!
+09:13  Redis starts again    loads the 09:00 snapshot: orders:next-id is 100
+```
+
+With the café's `save` rules, a crash can lose **up to an hour** of changes on a quiet day. For a cache, that's an empty or out-of-date cache, which is annoying but safe, because the kitchen still has the real menu. For an order counter, it's worse: the next order would get number 101 **again**.
+
+In the Practice Repository, `docker compose kill redis` is a crash: Docker stops Redis at once, without letting it save. `docker compose restart redis` is a clean stop.
+
+In this Terminal Lab you'll store an order number, restart Redis cleanly and see it kept, then change it and crash Redis to see the change disappear.
+
+<TerminalLab id="crash-without-aof" />
+</Step>
+
+<Step id="save-and-back-up" title="Save by hand and back up">
+If you know an important change has just happened, you don't have to wait for the `save` rules: `BGSAVE` takes a snapshot now. After that, a crash can only lose what changes next.
+
+`INFO persistence` shows how persistence is doing. A few of its lines are worth knowing:
+
+```text caption="Lines from INFO persistence, after two changes"
+rdb_changes_since_last_save:2
+rdb_last_save_time:1796330788
+aof_enabled:0
+```
+
+- `rdb_changes_since_last_save` is how many changes a crash would lose right now.
+- `rdb_last_save_time` is when the last snapshot finished (the same as `LASTSAVE`).
+- `aof_enabled:0` means the append-only file is off.
+
+A snapshot is also the simplest **backup**. `dump.rdb` is one file that holds everything, so you can copy it somewhere safe, and copy it back into `/data` (with Redis stopped) to restore it. `docker compose cp` copies a file out of a container:
+
+```bash caption="Copy the latest snapshot out of the container"
+mkdir -p backups
+docker compose cp redis:/data/dump.rdb backups/cafe.rdb
+```
+
+A copy on the same computer, or the same volume, doesn't protect you from losing that computer. Real backups go somewhere else, such as another server or cloud storage, and are tested by restoring them.
+
+In this Terminal Lab you'll change the order number, save it with `BGSAVE`, crash Redis and see it kept this time, then copy the snapshot out as a backup.
+
+<TerminalLab id="save-and-back-up" />
+</Step>
+
+<Step id="append-only-file" title="The append-only file">
+The **append-only file (AOF)** takes a different approach. Instead of a photo of the board now and then, it keeps a **diary**: every command that changes data is written to the end of a file as it happens. When Redis starts, it replays the diary from the start, and ends up exactly where it was.
+
+```text caption="The end of the AOF after INCR orders:next-id: the command itself, in Redis's own format"
+*2
+$4
+INCR
+$14
+orders:next-id
+```
+
+`*2` means "a command of two parts", and each `$` gives the length of the part after it. You never need to write this yourself, but it shows that the AOF really is a list of commands.
+
+Writing to a file isn't quite the same as it being safely on the disk: the operating system holds writes in memory for a moment first. **`appendfsync`** says how often Redis makes it **fsync**, forcing everything onto the disk:
+
+| `appendfsync`        | Forces it onto disk          | A crash can lose      | Speed                  |
+| -------------------- | ---------------------------- | --------------------- | ---------------------- |
+| `always`             | After every write            | Almost nothing        | Much slower            |
+| `everysec` (default) | Once a second                | About 1 second        | Nearly as fast as none |
+| `no`                 | When the operating system likes | Up to ~30 seconds  | Fastest                |
+
+The diary keeps growing, so now and then Redis **rewrites** it: it writes a fresh, short version of the current data, and starts a new diary after it. It does this by itself as the file grows, or when you run `BGREWRITEAOF`. Since Redis 7, the AOF is a folder, `appendonlydir`, with three kinds of file:
+
+| File                         | What it holds                                                  |
+| ---------------------------- | -------------------------------------------------------------- |
+| `appendonly.aof.1.base.rdb`  | The data at the last rewrite, in compact RDB form              |
+| `appendonly.aof.1.incr.aof`  | Every change since then, as commands                           |
+| `appendonly.aof.manifest`    | Which base and incr files to load, in order                    |
+</Step>
+
+<Step id="turn-on-aof" title="Turn on AOF safely">
+AOF is **off** in a fresh Redis, and in the café's `redis/redis.conf`. Turning it on is one setting, `appendonly yes`, but **how** you turn it on matters.
+
+If Redis starts with `appendonly yes` and finds no AOF yet, it starts from an **empty** AOF, and **ignores `dump.rdb`**. So if you just edit `redis.conf` and restart, all your data seems to disappear:
+
+```text caption="The trap: edit redis.conf to say appendonly yes, then restart"
+127.0.0.1:6379> GET orders:next-id
+"102"
+          (redis.conf changed to appendonly yes, then docker compose restart redis)
+127.0.0.1:6379> GET orders:next-id
+(nil)
+```
+
+The safe way has two parts:
+
+1. **Turn it on while Redis is running**, with `CONFIG SET appendonly yes`. Redis writes a new AOF from the data it has in memory, so nothing is lost.
+2. **Then make it permanent** in `redis.conf`, so it's still on after the next restart. (`CONFIG SET` only lasts until Redis restarts.)
+
+In the Practice Repository, the second part is already done for you at the tag `lesson-9-done`: its `redis.conf` says `appendonly yes`.
+
+```diff caption="What lesson-9-done changes in redis/redis.conf"
+-# AOF, the append-only file: write down every change as it happens. Off, as in a fresh Redis.
+-appendonly no
++# AOF, the append-only file: write down every change as it happens, and save it to disk every second.
++appendonly yes
+ appendfsync everysec
+```
+
+In this Terminal Lab you'll turn AOF on with `CONFIG SET`, look at its files, switch to `lesson-9-done` and restart, then crash Redis again. This time, the change survives.
+
+<TerminalLab id="turn-on-aof" />
+</Step>
+
+<Step id="rdb-or-aof" title="RDB, AOF or both?">
+Both kinds of persistence have a place, and many teams turn on both.
+
+|                        | RDB snapshots                                  | AOF                                                |
+| ---------------------- | ---------------------------------------------- | -------------------------------------------------- |
+| What's on disk         | The whole dataset, now and then                | Every change, as it happens                        |
+| A crash can lose       | Everything since the last snapshot (minutes)   | About a second, with `everysec`                    |
+| File size              | Small and compact                              | Bigger, until it's rewritten                       |
+| Starting up            | Fast: load one file                            | Slower: replay the changes since the last rewrite  |
+| Backups                | Easy: copy one file                            | Possible, but a folder of files                    |
+| Cost while running     | A fork now and then                            | A write for every change, and an fsync each second |
+
+Some rules of thumb:
+
+- **A pure cache**, where every key can be rebuilt from the database: persistence is optional. RDB is a good choice, so a restart starts with a **warm** cache rather than an empty one, and the kitchen isn't swamped. Some teams turn persistence off altogether.
+- **Data you'd be upset to lose**, such as counters or queues: turn on AOF with `everysec`, and keep RDB snapshots too, for backups.
+- **Data you can't lose at all**: don't rely on Redis alone. That's the next Step.
+
+You can change `appendfsync` to `always` to lose almost nothing, but every write then waits for the disk, and Redis is no longer much faster than a database.
+</Step>
+
+<Step id="not-the-only-copy" title="When Redis shouldn't be the only copy">
+Even with AOF, Redis is built to be fast first and durable second. `everysec` can still lose the last second. Replicas (Redis in Production) copy data **after** Redis has already said `OK`, so a failover can lose the newest writes too. And a mistake such as `FLUSHALL` is copied everywhere just as quickly.
+
+So ask one question about every kind of key: **if this disappeared, could I get it back?**
+
+| Café data                         | If Redis lost it                                   | Only copy in Redis?         |
+| --------------------------------- | -------------------------------------------------- | --------------------------- |
+| `menu:all`, `menu:item:2`         | Ask the kitchen again: slow for a moment, then fine | Fine: it's a cache          |
+| `ratelimit:fixed:…` counters      | Clients get a few extra requests for one window    | Fine: it doesn't matter much |
+| `orders:events` stream            | The record of which orders were ready is gone      | Risky: keep it elsewhere too |
+| Loyalty points, paid orders       | Customers lose points; the café loses money        | No: the database owns it    |
+
+The safe pattern is the one the café already uses for the menu: the **database is the source of truth**, the one place the real data lives, and Redis holds **copies** that can be rebuilt from it. If you do keep important data in Redis, write it to a database as well, turn on AOF, and keep tested backups somewhere else.
+
+<PreferenceBlock for="reading-writing" title="List your own keys">
+
+Think of an app you know that uses Redis, or the café. Write down each kind of key it keeps, and next to each, answer "If this vanished, where would I get it back from?" Any key without an answer is data that Redis shouldn't be the only copy of.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Redis keeps its data in memory, so it needs persistence to survive a restart. A clean stop saves a final snapshot; a crash doesn't get the chance.
+- RDB snapshots save the whole dataset to `dump.rdb` now and then (the `save` rules, or `BGSAVE`). They're compact and quick to load, but a crash loses everything since the last snapshot: up to an hour with the default rules.
+- AOF writes every change to `appendonlydir` as it happens; with `appendfsync everysec`, a crash loses about a second. Turn it on with `CONFIG SET appendonly yes` first, then in `redis.conf`, or Redis starts from an empty AOF.
+- A pure cache can live with RDB or no persistence at all. Data you can't lose belongs in a database as the source of truth, with Redis holding copies, plus tested backups somewhere else.
+</KeyPoints>

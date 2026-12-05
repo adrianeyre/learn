@@ -1,0 +1,423 @@
+# Terminal Labs for HTTP & curl › Caching & Conditional Requests.
+# Every output was captured from a real run against the Sample App's /api/ (sample-app/compose.http.yaml) with
+# curl 8.23.0, after POST /api/reset. ETags are hashes of the body, so they are the same on every run. Only the Date
+# and Expires headers, and the local port in curl -v's "Established connection" line, change between runs.
+labs:
+  - id: read-cache-headers
+    title: Read the café's caching rules
+    intro: Reset the café, then read the caching headers on three kinds of answer. The menu is the same for everyone, an order changes often, and a basket is private.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 30
+    steps:
+      - guide: Start from an empty café, so the order you place is order 1.
+        task: Type `curl -X POST http://localhost:8000/api/reset` and press Enter.
+        hint: '`-X POST` and the `/api/reset` address.'
+        accept:
+          - curl -X POST http://localhost:8000/api/reset
+          - curl --request POST http://localhost:8000/api/reset
+          - curl -X POST localhost:8000/api/reset
+        output: ''
+        explain: '`204 No Content`: no orders, no sessions.'
+
+      - guide: '`curl -I` shows only the headers. Look for the four caching headers: `Cache-Control`, `Expires`, `Last-Modified` and `ETag`.'
+        task: Type `curl -I http://localhost:8000/api/menu` and press Enter.
+        hint: A capital `I`.
+        accept:
+          - curl -I http://localhost:8000/api/menu
+          - curl --head http://localhost:8000/api/menu
+          - curl -I localhost:8000/api/menu
+        output: |
+          HTTP/1.1 200 OK
+          Server: gunicorn
+          Date: Thu, 03 Dec 2026 18:34:19 GMT
+          Connection: close
+          Content-Type: application/json
+          Content-Length: 897
+          Cache-Control: public, max-age=300
+          Expires: Thu, 03 Dec 2026 18:39:19 GMT
+          Last-Modified: Tue, 01 Dec 2026 09:00:00 GMT
+          ETag: "682f40b31d37f9fb"
+          Vary: Accept, Origin
+        explain: '`public, max-age=300`: any cache, private or shared, may reuse the menu for 300 seconds without asking. `Expires` says the same as a clock time. `Last-Modified` and `ETag` are the two validators a cache can use to ask "has it changed?" after that.'
+
+      - guide: 'Pick out just three headers with `grep -iE`, which matches any of the names in brackets, ignoring capitals. Compare `Date` with `Expires`.'
+        task: "Type `curl -sI http://localhost:8000/api/menu | grep -iE '^(date|cache-control|expires):'` and press Enter."
+        hint: Put the pattern in single quotes. `^` means "at the start of the line".
+        accept:
+          - "curl -sI http://localhost:8000/api/menu | grep -iE '^(date|cache-control|expires):'"
+          - "curl -s -I http://localhost:8000/api/menu | grep -iE '^(date|cache-control|expires):'"
+          - "curl -sI http://localhost:8000/api/menu | grep -Ei '^(date|cache-control|expires):'"
+        output: |
+          Date: Thu, 03 Dec 2026 18:34:19 GMT
+          Cache-Control: public, max-age=300
+          Expires: Thu, 03 Dec 2026 18:39:19 GMT
+        explain: "`Expires` is exactly 5 minutes (300 seconds) after `Date`, so the two agree. If they ever didn't, `max-age` would win. Your times will be different, but always 5 minutes apart."
+
+      - guide: Place an order, so there's one to look at. `-s` keeps curl quiet apart from the body.
+        task: 'Type `curl -s --json ''{"item": "flat-white", "customer": "Sam"}'' http://localhost:8000/api/orders` and press Enter.'
+        hint: '`--json` with the item and customer in single quotes.'
+        accept:
+          - 'curl -s --json ''{"item": "flat-white", "customer": "Sam"}'' http://localhost:8000/api/orders'
+          - curl -s --json '{"item":"flat-white","customer":"Sam"}' http://localhost:8000/api/orders
+          - 'curl --json ''{"item": "flat-white", "customer": "Sam"}'' http://localhost:8000/api/orders'
+        output: |
+          {
+            "id": 1,
+            "item": "flat-white",
+            "quantity": 1,
+            "customer": "Sam",
+            "status": "placed",
+            "total_pence": 320
+          }
+        explain: Order 1, a flat white for Sam, is `placed`. It will move on to `preparing`, `ready` and `collected`, so a copy of it won't stay right for long.
+
+      - guide: Now read the order's headers with `-i`.
+        task: Type `curl -i http://localhost:8000/api/orders/1` and press Enter.
+        hint: '`-i` and the address of order 1.'
+        accept:
+          - curl -i http://localhost:8000/api/orders/1
+          - curl --include http://localhost:8000/api/orders/1
+          - curl -i localhost:8000/api/orders/1
+        output: |
+          HTTP/1.1 200 OK
+          Server: gunicorn
+          Date: Thu, 03 Dec 2026 18:34:19 GMT
+          Connection: close
+          Content-Type: application/json
+          Content-Length: 120
+          ETag: "f00545a96a0a08da"
+          Cache-Control: no-cache
+          Vary: Origin
+
+          {
+            "id": 1,
+            "item": "flat-white",
+            "quantity": 1,
+            "customer": "Sam",
+            "status": "placed",
+            "total_pence": 320
+          }
+        explain: "`no-cache` with an `ETag`: a cache may keep this order, but must check with the café, using the ETag, every single time before it uses the copy. There's no `max-age` and no `Expires`, because it's never fresh without checking."
+
+      - guide: The basket needs a session, but even the "sign in first" answer has a caching rule. Look at just its `Cache-Control`.
+        task: Type `curl -sI http://localhost:8000/api/basket | grep -i cache-control` and press Enter.
+        hint: '`-sI` on the basket address, then `| grep -i cache-control`.'
+        accept:
+          - curl -sI http://localhost:8000/api/basket | grep -i cache-control
+          - curl -s -I http://localhost:8000/api/basket | grep -i cache-control
+          - curl -sI http://localhost:8000/api/basket | grep -i Cache-Control
+        output: |
+          Cache-Control: no-store
+        explain: '`no-store`: never keep this answer anywhere. Baskets are personal, and so is the answer telling you to sign in.'
+
+      - guide: 'A sign-in answer carries a session cookie, which is about as personal as an answer gets. Sign Sam in, throw the body away with `-o /dev/null`, print the headers with `-D -` and keep only `Cache-Control`.'
+        task: 'Type `curl -s -o /dev/null -D - --json ''{"member": "sam", "pin": "1234"}'' http://localhost:8000/api/loyalty/sign-in | grep -i cache-control` and press Enter.'
+        hint: The sign-in command from the last Lesson, with `-s -o /dev/null -D -` and `| grep -i cache-control`.
+        accept:
+          - 'curl -s -o /dev/null -D - --json ''{"member": "sam", "pin": "1234"}'' http://localhost:8000/api/loyalty/sign-in | grep -i cache-control'
+          - 'curl -s -D - -o /dev/null --json ''{"member": "sam", "pin": "1234"}'' http://localhost:8000/api/loyalty/sign-in | grep -i cache-control'
+          - curl -s -o /dev/null -D - --json '{"member":"sam","pin":"1234"}' http://localhost:8000/api/loyalty/sign-in | grep -i cache-control
+        output: |
+          Cache-Control: no-store
+        explain: "`no-store` again. If a shared cache kept this answer, it could hand Sam's `Set-Cookie`, and so Sam's session, to the next person. Three answers, three rules: `public, max-age=300`, `no-cache` and `no-store`."
+
+    extras:
+      - accept:
+          - curl -sI http://localhost:8000/api/menu/tea | grep -i cache-control
+        output: |
+          Cache-Control: public, max-age=300
+
+  - id: conditional-get
+    title: Ask "has it changed?"
+    intro: Fetch the flat white's menu entry and note its ETag. Then ask for it again with If-None-Match and If-Modified-Since, with versions that match and versions that don't.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: Fetch the flat white with `-i`, and note its `ETag` and `Last-Modified`.
+        task: Type `curl -i http://localhost:8000/api/menu/flat-white` and press Enter.
+        hint: '`-i` and the address `/api/menu/flat-white`.'
+        accept:
+          - curl -i http://localhost:8000/api/menu/flat-white
+          - curl --include http://localhost:8000/api/menu/flat-white
+          - curl -i localhost:8000/api/menu/flat-white
+        output: |
+          HTTP/1.1 200 OK
+          Server: gunicorn
+          Date: Thu, 03 Dec 2026 18:34:19 GMT
+          Connection: close
+          Content-Type: application/json
+          Content-Length: 95
+          Cache-Control: public, max-age=300
+          Expires: Thu, 03 Dec 2026 18:39:19 GMT
+          Last-Modified: Tue, 01 Dec 2026 09:00:00 GMT
+          ETag: "f250cb1912d3472a"
+          Vary: Accept, Origin
+
+          {
+            "id": "flat-white",
+            "name": "Flat white",
+            "category": "drinks",
+            "price_pence": 320
+          }
+        explain: 'The ETag is `"f250cb1912d3472a"`, double quotes included: they''re part of it. It''s the same on every computer, because it''s made from the body.'
+
+      - guide: 'Send the ETag back in `If-None-Match`: "only send the body if your ETag isn''t this one". Put the whole header in single quotes, so the shell keeps the double quotes.'
+        task: 'Type `curl -i -H ''If-None-Match: "f250cb1912d3472a"'' http://localhost:8000/api/menu/flat-white` and press Enter.'
+        hint: '`-H ''If-None-Match: "f250cb1912d3472a"''`: single quotes outside, double quotes round the ETag.'
+        accept:
+          - 'curl -i -H ''If-None-Match: "f250cb1912d3472a"'' http://localhost:8000/api/menu/flat-white'
+          - 'curl -i -H ''if-none-match: "f250cb1912d3472a"'' http://localhost:8000/api/menu/flat-white'
+          - 'curl -H ''If-None-Match: "f250cb1912d3472a"'' -i http://localhost:8000/api/menu/flat-white'
+        output: |
+          HTTP/1.1 304 NOT MODIFIED
+          Server: gunicorn
+          Date: Thu, 03 Dec 2026 18:34:19 GMT
+          Connection: close
+          Cache-Control: public, max-age=300
+          Expires: Thu, 03 Dec 2026 18:39:19 GMT
+          ETag: "f250cb1912d3472a"
+          Vary: Accept, Origin
+
+        explain: '`304 Not Modified`, and no body at all: "the copy you have is still right". The fresh `Cache-Control` and `Expires` give that copy another 5 minutes. No `Content-Type` or `Content-Length`, because there''s no body to describe.'
+
+      - guide: Now pretend your copy is a different version, with an ETag that doesn't match.
+        task: 'Type `curl -i -H ''If-None-Match: "0000000000000000"'' http://localhost:8000/api/menu/flat-white` and press Enter.'
+        hint: Sixteen zeros inside the double quotes.
+        accept:
+          - 'curl -i -H ''If-None-Match: "0000000000000000"'' http://localhost:8000/api/menu/flat-white'
+          - 'curl -H ''If-None-Match: "0000000000000000"'' -i http://localhost:8000/api/menu/flat-white'
+        output: |
+          HTTP/1.1 200 OK
+          Server: gunicorn
+          Date: Thu, 03 Dec 2026 18:34:19 GMT
+          Connection: close
+          Content-Type: application/json
+          Content-Length: 95
+          Cache-Control: public, max-age=300
+          Expires: Thu, 03 Dec 2026 18:39:19 GMT
+          Last-Modified: Tue, 01 Dec 2026 09:00:00 GMT
+          ETag: "f250cb1912d3472a"
+          Vary: Accept, Origin
+
+          {
+            "id": "flat-white",
+            "name": "Flat white",
+            "category": "drinks",
+            "price_pence": 320
+          }
+        explain: The ETags didn't match, so the café sent the full body with `200 OK` and its current ETag, which a cache would store in place of the old one.
+
+      - guide: '`If-Modified-Since` does the same job with the `Last-Modified` date: "only send it if it changed after this time". Send the exact date the café gave you.'
+        task: "Type `curl -i -H 'If-Modified-Since: Tue, 01 Dec 2026 09:00:00 GMT' http://localhost:8000/api/menu/flat-white` and press Enter."
+        hint: Copy the date from `Last-Modified` exactly, `GMT` and all.
+        accept:
+          - "curl -i -H 'If-Modified-Since: Tue, 01 Dec 2026 09:00:00 GMT' http://localhost:8000/api/menu/flat-white"
+          - "curl -H 'If-Modified-Since: Tue, 01 Dec 2026 09:00:00 GMT' -i http://localhost:8000/api/menu/flat-white"
+        output: |
+          HTTP/1.1 304 NOT MODIFIED
+          Server: gunicorn
+          Date: Thu, 03 Dec 2026 18:34:19 GMT
+          Connection: close
+          Cache-Control: public, max-age=300
+          Expires: Thu, 03 Dec 2026 18:39:19 GMT
+          ETag: "f250cb1912d3472a"
+          Vary: Accept, Origin
+
+        explain: Not changed since 1 December at 9am, so `304` again. The date is the older way to validate; it only counts whole seconds, which is why clients prefer the ETag when both are there.
+
+      - guide: Try a date a day earlier. The menu changed after that, so the café should send it. `| head -1` keeps only the status line.
+        task: "Type `curl -sI -H 'If-Modified-Since: Mon, 30 Nov 2026 09:00:00 GMT' http://localhost:8000/api/menu/flat-white | head -1` and press Enter."
+        hint: '`Mon, 30 Nov 2026`, then pipe into `head -1`.'
+        accept:
+          - "curl -sI -H 'If-Modified-Since: Mon, 30 Nov 2026 09:00:00 GMT' http://localhost:8000/api/menu/flat-white | head -1"
+          - "curl -s -I -H 'If-Modified-Since: Mon, 30 Nov 2026 09:00:00 GMT' http://localhost:8000/api/menu/flat-white | head -1"
+        output: |
+          HTTP/1.1 200 OK
+        explain: The menu was modified on 1 December, after 30 November, so the café sends the whole thing.
+
+      - guide: 'Each format of the menu has its own ETag. Ask for the plain-text menu, but send the JSON menu''s ETag, `"682f40b31d37f9fb"`, which you saw in the last Lab. `grep -iE ''^(HTTP|ETag)''` keeps the status line and the ETag.'
+        task: 'Type `curl -sI -H ''Accept: text/plain'' -H ''If-None-Match: "682f40b31d37f9fb"'' http://localhost:8000/api/menu | grep -iE ''^(HTTP|ETag)''` and press Enter.'
+        hint: Two `-H` options, `Accept` first, then `If-None-Match`.
+        accept:
+          - 'curl -sI -H ''Accept: text/plain'' -H ''If-None-Match: "682f40b31d37f9fb"'' http://localhost:8000/api/menu | grep -iE ''^(HTTP|ETag)'''
+          - 'curl -sI -H ''If-None-Match: "682f40b31d37f9fb"'' -H ''Accept: text/plain'' http://localhost:8000/api/menu | grep -iE ''^(HTTP|ETag)'''
+        output: |
+          HTTP/1.1 200 OK
+          ETag: "a222b3bcf1f70391"
+        explain: "A JSON copy isn't a plain-text copy, so the ETags don't match and the café sends the text menu, with its own ETag. That's why the menu says `Vary: Accept`: a cache must keep one copy per format."
+
+      - guide: Ask for the JSON menu with the same ETag, and leave `Accept` out so you get JSON.
+        task: 'Type `curl -sI -H ''If-None-Match: "682f40b31d37f9fb"'' http://localhost:8000/api/menu | grep -iE ''^(HTTP|ETag)''` and press Enter.'
+        hint: The last command without the `Accept` header.
+        accept:
+          - 'curl -sI -H ''If-None-Match: "682f40b31d37f9fb"'' http://localhost:8000/api/menu | grep -iE ''^(HTTP|ETag)'''
+          - 'curl -s -I -H ''If-None-Match: "682f40b31d37f9fb"'' http://localhost:8000/api/menu | grep -iE ''^(HTTP|ETag)'''
+        output: |
+          HTTP/1.1 304 NOT MODIFIED
+          ETag: "682f40b31d37f9fb"
+        explain: The JSON menu's ETag matches the JSON menu, so `304`. Same address, same ETag header, different answers, because the `Accept` header picked a different body.
+
+  - id: revalidate-with-curl
+    title: Let curl keep the ETag
+    intro: Reset the café and place an order. Save its ETag with --etag-save, check it with --etag-compare, then move the order on and watch the ETag change. Last, try -z with the menu's date.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: Start from an empty café, so your order is order 1 and its ETag matches this Lab.
+        task: Type `curl -X POST http://localhost:8000/api/reset` and press Enter.
+        hint: '`-X POST` and the `/api/reset` address.'
+        accept:
+          - curl -X POST http://localhost:8000/api/reset
+          - curl --request POST http://localhost:8000/api/reset
+          - curl -X POST localhost:8000/api/reset
+        output: ''
+        explain: '`204 No Content`: the café is empty.'
+
+      - guide: Place Sam's flat white order.
+        task: 'Type `curl -s --json ''{"item": "flat-white", "customer": "Sam"}'' http://localhost:8000/api/orders` and press Enter.'
+        hint: '`--json` with the item and customer.'
+        accept:
+          - 'curl -s --json ''{"item": "flat-white", "customer": "Sam"}'' http://localhost:8000/api/orders'
+          - curl -s --json '{"item":"flat-white","customer":"Sam"}' http://localhost:8000/api/orders
+          - 'curl --json ''{"item": "flat-white", "customer": "Sam"}'' http://localhost:8000/api/orders'
+        output: |
+          {
+            "id": 1,
+            "item": "flat-white",
+            "quantity": 1,
+            "customer": "Sam",
+            "status": "placed",
+            "total_pence": 320
+          }
+        explain: Order 1 is `placed`.
+
+      - guide: '`--etag-save order.etag` fetches the order as usual, and also saves its `ETag` header to a file called `order.etag`.'
+        task: Type `curl --etag-save order.etag http://localhost:8000/api/orders/1` and press Enter.
+        hint: '`--etag-save`, the file name, then the address.'
+        accept:
+          - curl --etag-save order.etag http://localhost:8000/api/orders/1
+          - curl --etag-save order.etag localhost:8000/api/orders/1
+        output: |
+          {
+            "id": 1,
+            "item": "flat-white",
+            "quantity": 1,
+            "customer": "Sam",
+            "status": "placed",
+            "total_pence": 320
+          }
+        explain: The body, as normal. The ETag went into the file.
+
+      - guide: Look in the file.
+        task: Type `cat order.etag` and press Enter.
+        hint: '`cat order.etag`.'
+        accept:
+          - cat order.etag
+          - cat ./order.etag
+        output: |
+          "f00545a96a0a08da"
+        explain: Just the ETag, quotes and all. You now hold a copy of the order and the name of its version.
+
+      - guide: '`--etag-compare order.etag` reads the ETag from the file and sends it in `If-None-Match`. Use `-v` to see the header curl adds.'
+        task: Type `curl -v --etag-compare order.etag http://localhost:8000/api/orders/1` and press Enter.
+        hint: '`-v`, then `--etag-compare order.etag`, then the address.'
+        accept:
+          - curl -v --etag-compare order.etag http://localhost:8000/api/orders/1
+          - curl --etag-compare order.etag -v http://localhost:8000/api/orders/1
+        output: |
+          * Host localhost:8000 was resolved.
+          * IPv6: ::1
+          * IPv4: 127.0.0.1
+          *   Trying 127.0.0.1:8000...
+          * Established connection to localhost (127.0.0.1 port 8000) from 127.0.0.1 port 52506
+          * using HTTP/1.x
+          > GET /api/orders/1 HTTP/1.1
+          > Host: localhost:8000
+          > User-Agent: curl/8.23.0
+          > Accept: */*
+          > If-None-Match: "f00545a96a0a08da"
+          >
+          * Request completely sent off
+          < HTTP/1.1 304 NOT MODIFIED
+          < Server: gunicorn
+          < Date: Thu, 03 Dec 2026 18:34:19 GMT
+          < Connection: close
+          < ETag: "f00545a96a0a08da"
+          < Cache-Control: no-cache
+          < Vary: Origin
+          <
+          * shutting down connection #0
+        explain: 'curl sent `If-None-Match: "f00545a96a0a08da"`, and the café answered `304 Not Modified` with no body. This is the check that `no-cache` asks for before every reuse: tiny, and the order hasn''t changed.'
+
+      - guide: The barista starts making the flat white. Move the order on to `preparing` with `PATCH`.
+        task: 'Type `curl -X PATCH --json ''{"status": "preparing"}'' http://localhost:8000/api/orders/1` and press Enter.'
+        hint: '`-X PATCH`, then `--json` with the new status.'
+        accept:
+          - 'curl -X PATCH --json ''{"status": "preparing"}'' http://localhost:8000/api/orders/1'
+          - curl -X PATCH --json '{"status":"preparing"}' http://localhost:8000/api/orders/1
+          - 'curl --json ''{"status": "preparing"}'' -X PATCH http://localhost:8000/api/orders/1'
+          - 'curl --request PATCH --json ''{"status": "preparing"}'' http://localhost:8000/api/orders/1'
+        output: |
+          {
+            "id": 1,
+            "item": "flat-white",
+            "quantity": 1,
+            "customer": "Sam",
+            "status": "preparing",
+            "total_pence": 320
+          }
+        explain: The order is `preparing`. The body changed, so its ETag will change too.
+
+      - guide: Check your saved copy again, this time with `-i`.
+        task: Type `curl -i --etag-compare order.etag http://localhost:8000/api/orders/1` and press Enter.
+        hint: The same as before, with `-i` instead of `-v`.
+        accept:
+          - curl -i --etag-compare order.etag http://localhost:8000/api/orders/1
+          - curl --etag-compare order.etag -i http://localhost:8000/api/orders/1
+        output: |
+          HTTP/1.1 200 OK
+          Server: gunicorn
+          Date: Thu, 03 Dec 2026 18:34:19 GMT
+          Connection: close
+          Content-Type: application/json
+          Content-Length: 123
+          ETag: "9b62ee7329c4c0fd"
+          Cache-Control: no-cache
+          Vary: Origin
+
+          {
+            "id": 1,
+            "item": "flat-white",
+            "quantity": 1,
+            "customer": "Sam",
+            "status": "preparing",
+            "total_pence": 320
+          }
+        explain: 'Your saved ETag no longer matches, so the café sent the new order with `200 OK` and a new ETag, `"9b62ee7329c4c0fd"`. Because orders are `no-cache`, nobody who checks first ever sees the old status. To keep up, you''d save the new ETag with `--etag-save order.etag` too.'
+
+      - guide: '`-z` sends `If-Modified-Since` with the date you give it. `-o /dev/null` throws away any body and `-w ''%{http_code}\n''` prints just the status code.'
+        task: "Type `curl -s -o /dev/null -w '%{http_code}\\n' -z 'Tue, 01 Dec 2026 09:00:00 GMT' http://localhost:8000/api/menu/tea` and press Enter."
+        hint: 'Single quotes round both the `-w` format and the date.'
+        accept:
+          - "curl -s -o /dev/null -w '%{http_code}\\n' -z 'Tue, 01 Dec 2026 09:00:00 GMT' http://localhost:8000/api/menu/tea"
+          - "curl -s -o /dev/null -z 'Tue, 01 Dec 2026 09:00:00 GMT' -w '%{http_code}\\n' http://localhost:8000/api/menu/tea"
+          - "curl -s -w '%{http_code}\\n' -o /dev/null -z 'Tue, 01 Dec 2026 09:00:00 GMT' http://localhost:8000/api/menu/tea"
+        output: |
+          304
+        explain: The tea hasn't changed since 1 December at 9am, its `Last-Modified` date, so `304`.
+
+      - guide: Try a day earlier.
+        task: "Type `curl -s -o /dev/null -w '%{http_code}\\n' -z 'Mon, 30 Nov 2026 09:00:00 GMT' http://localhost:8000/api/menu/tea` and press Enter."
+        hint: The same command, with `Mon, 30 Nov 2026`.
+        accept:
+          - "curl -s -o /dev/null -w '%{http_code}\\n' -z 'Mon, 30 Nov 2026 09:00:00 GMT' http://localhost:8000/api/menu/tea"
+          - "curl -s -o /dev/null -z 'Mon, 30 Nov 2026 09:00:00 GMT' -w '%{http_code}\\n' http://localhost:8000/api/menu/tea"
+        output: |
+          200
+        explain: It changed after 30 November, so the café sent it in full. A script can use this to download a file only when it has changed.
+
+    extras:
+      - accept:
+          - ls
+        output: |
+          order.etag

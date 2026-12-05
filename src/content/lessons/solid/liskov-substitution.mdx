@@ -1,0 +1,152 @@
+---
+title: Liskov Substitution
+description: Learn the Liskov Substitution Principle by finding the café payment method that breaks its promise and jams the till, then fixing it and proving every payment method keeps the promise.
+estimatedMinutes: 18
+recommendedLessons:
+  - solid/open-closed
+  - solid/interface-segregation
+relatedCheatsheets:
+  - solid-at-a-glance
+  - code-smells-and-fixes
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+The Learn Café takes three kinds of payment: card, cash and gift card. The till doesn't care which one a customer uses. It asks the payment method to pay, and reads the result. That only works if every payment method behaves the way the till expects. One of them doesn't, and when a gift card runs low, the whole till crashes.
+
+The **Liskov Substitution Principle** is the "L" in SOLID. It says that if code works with a base type, it must keep working when you hand it any **subtype**: a class that inherits from that base type. A subtype can do things its own way, but it must keep every promise the base type makes. You meet this whenever you plug something into a slot: a new payment provider, a different database, a test double. If one of them behaves differently in a way the caller didn't expect, things break far away from the real mistake.
+
+This Lesson follows on from Open/Closed, which gave the café slots to plug new code into. Liskov Substitution is about what makes a plug-in safe to use in that slot. The next Lesson, Interface Segregation, looks at slots that ask for too much in the first place.
+
+In the two Terminal Labs you'll jam the till with a gift card, run a set of **contract tests** that catch the broken promise, then fix the gift card and watch every payment method pass the same tests.
+</Overview>
+
+<Step id="a-promise" title="A base class makes a promise">
+Every payment method in the café inherits from one abstract class, `PaymentMethod`. Its `pay` method doesn't do any work itself. Instead, its docstring says what every payment method must do:
+
+```python caption="The promise every payment method makes, in cafe/payments.py"
+class PaymentMethod(ABC):
+    @abstractmethod
+    def pay(self, amount):
+        """Take `amount` pence and return a PaymentResult.
+
+        The promise every payment method keeps: if the payment can't be taken,
+        return a PaymentResult with approved=False. Never raise an error.
+        """
+```
+
+The till, `OrderService`, relies on that promise. It calls `pay`, then checks whether the payment was approved:
+
+```python caption="How OrderService uses any payment method, in cafe/orders.py"
+        result = payment.pay(price.total)
+        if not result.approved:
+            raise ValueError(f"payment declined: {result.message}")
+```
+
+This promise is called a **contract**: what callers can rely on, whatever the class underneath. A contract covers more than method names. It covers what goes in, what comes out, and what never happens, such as "never raise an error".
+</Step>
+
+<Step id="swap-them-in" title="Any payment method should fit the slot">
+In 1987, the computer scientist Barbara Liskov described what it means for one type to be a true subtype of another. In plain words: **anywhere you use the base type, you should be able to use a subtype instead, and the program should still be correct.** That's the Liskov Substitution Principle.
+
+For the café, that means the till should work the same way whether it's handed a `CardPayment`, a `CashPayment` or a `GiftCardPayment`. It shouldn't need to know which one it has.
+
+A subtype keeps the promise when it:
+
+- accepts everything the base type accepts (it doesn't ask for more);
+- gives back what the base type says it gives back (it doesn't return less, or something else);
+- doesn't do anything the base type says it never does, such as raise an error.
+
+Card and cash both keep it. Paying £3.20 with £1.00 of cash doesn't crash anything: `CashPayment` returns a result with `approved=False`, and the till says sorry politely.
+</Step>
+
+<Step id="the-till-jams" title="The gift card breaks the promise">
+Now look at the gift card. When its balance is too low, it doesn't return a declined result. It raises its own error instead:
+
+```python caption="GiftCardPayment at lesson-4-start, in cafe/payments.py"
+class GiftCardError(Exception):
+    pass
+
+
+class GiftCardPayment(PaymentMethod):
+    def __init__(self, balance):
+        self.balance = balance
+
+    def pay(self, amount):
+        if self.balance < amount:
+            raise GiftCardError(f"gift card balance {pounds(self.balance)} is too low")
+        self.balance -= amount
+        return PaymentResult(True, f"Paid by gift card, {pounds(self.balance)} left")
+```
+
+It looks reasonable on its own. But the till was promised that `pay` never raises, so it has no plan for a `GiftCardError`. The error escapes all the way out and the program crashes. Everything about `GiftCardPayment` passes its own tests. The bug only shows when it's swapped into the slot.
+
+In this Terminal Lab you'll pay with too little cash, then with a gift card that's too low, and compare what happens.
+
+<TerminalLab id="jam-the-till" />
+</Step>
+
+<Step id="keep-the-promise" title="Fix the gift card, not the till">
+There's a tempting quick fix: change the till to check which kind of payment it has, with something like `isinstance(payment, GiftCardPayment)`, and catch the gift card's error just for that one class. Don't. The till would then need to know about every payment method, and every new one would mean editing the till again, which breaks the Open/Closed Principle from the last Lesson. Checking the type of an object before using it is one of the clearest signs that a subtype isn't keeping its promise.
+
+The right fix is in the subtype that broke the promise. The gift card returns a declined result, just like cash does:
+
+```python caption="GiftCardPayment at lesson-4-done, in cafe/payments.py"
+class GiftCardPayment(PaymentMethod):
+    def __init__(self, balance):
+        self.balance = balance
+
+    def pay(self, amount):
+        if self.balance < amount:
+            return PaymentResult(False, f"gift card balance {pounds(self.balance)} is too low")
+        self.balance -= amount
+        return PaymentResult(True, f"Paid by gift card, {pounds(self.balance)} left")
+```
+
+To stop it happening again, `lesson-4-done` adds **contract tests**: the same tests, run against every payment method. `pytest.mark.parametrize` runs one test function once for each value in a list:
+
+```python caption="Contract tests for every payment method, in tests/test_payment_contract.py"
+def every_payment_method_with(pence):
+    return [CardPayment(), CashPayment(pence), GiftCardPayment(pence)]
+
+
+@pytest.mark.parametrize("method", every_payment_method_with(100), ids=lambda method: type(method).__name__)
+def test_it_never_raises_and_always_returns_a_result(method):
+    assert isinstance(method.pay(1000), PaymentResult)
+
+
+@pytest.mark.parametrize("method", every_payment_method_with(1000), ids=lambda method: type(method).__name__)
+def test_it_approves_a_payment_it_can_cover(method):
+    assert method.pay(320).approved
+```
+
+Any new payment method gets added to that list, and must pass the same tests before the till ever sees it. In this Terminal Lab you'll run the contract tests against the old gift card, then bring in the fix.
+
+<TerminalLab id="prove-the-promise" />
+</Step>
+
+<Step id="spotting-breaks" title="How to spot a broken promise">
+Liskov Substitution problems hide well, because each class looks fine on its own. Watch out for these signs:
+
+- **A subtype raises an error the base type never mentions**, like the gift card.
+- **A subtype raises `NotImplementedError`** for a method it was supposed to have. It's saying "I'm not really one of these." The next Lesson finds a toaster doing exactly that.
+- **A method that does nothing**, overridden just to switch off behaviour the caller relies on.
+- **Callers check the type** with `isinstance` before using an object.
+
+A classic example is a `Square` that inherits from `Rectangle`. Code that sets a rectangle's width and then its height expects the area to be width times height. A square that keeps both sides equal breaks that expectation, even though "a square is a rectangle" sounds true. Inheritance should follow behaviour, not everyday wording.
+
+When you find a broken promise, either fix the subtype so it keeps the contract, or stop it inheriting from that base type.
+</Step>
+
+<KeyPoints>
+- The Liskov Substitution Principle: anywhere you use a base type, any subtype must work too.
+- A subtype must keep the base type's contract: what it accepts, what it returns and what it never does.
+- The gift card raised an error instead of returning a declined result, so swapping it in crashed the till.
+- Fix the subtype, not the caller: `isinstance` checks are a sign of a broken promise.
+- Contract tests run the same checks against every subtype, so a new one can't break the promise unnoticed.
+</KeyPoints>

@@ -1,0 +1,194 @@
+---
+title: SQL Essentials
+description: The SQL you'll write every day in PostgreSQL, with Learn Café examples - choosing columns, filtering, sorting and paging, joining tables, grouping and totalling, and changing data safely with INSERT, UPDATE, DELETE and upserts.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    PostgreSQL: '19.0'
+    psql: '19.0'
+---
+
+## The shape of a query
+
+Write the clauses in this order, leaving out any you don't need. PostgreSQL runs them in the order in the last column, so `WHERE` can't use a column alias but `ORDER BY` can.
+
+| Clause             | Does                              | Runs |
+| ------------------ | --------------------------------- | ---- |
+| `SELECT cols`      | Which columns to show             | 5    |
+| `FROM t JOIN …`    | Where the rows come from          | 1    |
+| `WHERE …`          | Keep the rows that match          | 2    |
+| `GROUP BY cols`    | One group per value               | 3    |
+| `HAVING …`         | Keep the groups that match        | 4    |
+| `ORDER BY cols`    | Sort (`DESC`: biggest first)      | 6    |
+| `LIMIT n OFFSET m` | Skip `m` rows, then keep `n`      | 7    |
+
+```text caption="Every clause at once: categories with at least 4 items on sale"
+cafe=# SELECT category, count(*) AS items
+cafe-# FROM menu_items WHERE available
+cafe-# GROUP BY category HAVING count(*) >= 4
+cafe-# ORDER BY items DESC, category LIMIT 3;
+ category | items
+----------+-------
+ coffee   |     7
+ bakery   |     5
+ lunch    |     4
+(3 rows)
+```
+
+End every statement with `;`. Keywords ignore capitals; text in `'single quotes'` doesn't.
+
+## Choose columns
+
+| You write                         | You get                                   |
+| --------------------------------- | ----------------------------------------- |
+| `SELECT name, price`              | Those columns, in that order (`*`: all)   |
+| `price * 1.2 AS with_vat`         | A worked-out column, named by an **alias** |
+| `name \|\| ' (' \|\| category \|\| ')'` | Text joined: `Flat white (coffee)`  |
+| `coalesce(phone, 'email only')`   | The first value that isn't `NULL`         |
+| `ordered_at::date`                | A **cast** to another type                |
+| `SELECT DISTINCT city`            | Each different value once (8 cities)      |
+
+## Filter rows
+
+| Operator                          | Café example                                         |
+| --------------------------------- | ---------------------------------------------------- |
+| `=` `<>` `<` `<=` `>` `>=`        | `status <> 'cancelled'`                              |
+| `AND`, `OR`, `NOT`, `( )`         | `category = 'tea' AND (price < 2.5 OR available)`    |
+| `IN (…)`                          | `category IN ('cakes', 'bakery')`                    |
+| `BETWEEN a AND b` (includes both) | `price BETWEEN 3 AND 3.5`                            |
+| `LIKE`, `ILIKE` (any case)        | `name LIKE 'Sam %'`: `%` any letters, `_` one letter |
+| `IS NULL`, `IS NOT NULL`          | `phone IS NULL`: 1,536 customers                     |
+
+**Never `= NULL`.** `NULL` means "unknown", so `phone = NULL` is never true: it finds 0 customers, not 1,536.
+
+```text caption="IN, BETWEEN and two sort keys"
+cafe=# SELECT name, price FROM menu_items
+cafe-# WHERE category IN ('cakes', 'bakery')
+cafe-# AND price BETWEEN 3 AND 3.5
+cafe-# ORDER BY price DESC, name;
+        name        | price
+--------------------+-------
+ Almond croissant   |  3.40
+ Lemon drizzle cake |  3.40
+ Chocolate brownie  |  3.20
+ Cinnamon bun       |  3.20
+ Pain au chocolat   |  3.00
+(5 rows)
+```
+
+## Sort and page
+
+`ORDER BY price DESC, name` sorts by price, biggest first, then ties by name; add `NULLS FIRST` or `NULLS LAST` to place blanks. Without `ORDER BY`, the order isn't promised. `LIMIT 3 OFFSET 3` is the second page of three: always sort before paging.
+
+```text caption="The 4th to 6th most expensive items"
+cafe=# SELECT name, price FROM menu_items
+cafe-# ORDER BY price DESC, name LIMIT 3 OFFSET 3;
+      name      | price
+----------------+-------
+ Cheese toastie |  5.80
+ Tomato soup    |  5.20
+ Bacon roll     |  4.50
+(3 rows)
+```
+
+## Join tables
+
+`JOIN … ON` matches rows by a condition, usually a foreign key; `USING (order_id)` is short for matching columns with the same name. `JOIN` keeps rows that match on both sides, and `LEFT JOIN` keeps every row on the left. **Joins at a Glance** draws every kind.
+
+```text caption="Three tables: customer 42's first order lines"
+cafe=# SELECT o.order_id, m.name, l.quantity
+cafe-# FROM orders AS o
+cafe-# JOIN order_lines AS l
+cafe-#   ON l.order_id = o.order_id
+cafe-# JOIN menu_items AS m
+cafe-#   ON m.menu_item_id = l.menu_item_id
+cafe-# WHERE o.customer_id = 42
+cafe-# ORDER BY o.order_id, m.name LIMIT 3;
+ order_id |         name          | quantity
+----------+-----------------------+----------
+      129 | Croissant             |        2
+     3641 | Americano             |        1
+     3641 | English breakfast tea |        3
+(3 rows)
+```
+
+## Group and total
+
+| Aggregate              | Gives                                            |
+| ---------------------- | ------------------------------------------------ |
+| `count(*)`             | Rows                                             |
+| `count(phone)`         | Rows where `phone` isn't `NULL` (3,464 of 5,000) |
+| `count(DISTINCT city)` | Different values (8)                             |
+| `sum(x)`, `avg(x)`     | Total, mean (`round(avg(x), 1)` to tidy it)      |
+| `min(x)`, `max(x)`     | Smallest, largest                                |
+
+Every column in `SELECT` must be in `GROUP BY` or inside an aggregate. **`WHERE` filters rows before grouping; `HAVING` filters groups after.**
+
+```text caption="Daily takings, leaving out cancelled orders"
+cafe=# SELECT o.ordered_at::date AS day,
+cafe-#   count(DISTINCT o.order_id) AS orders,
+cafe-#   sum(l.quantity * l.unit_price) AS takings
+cafe-# FROM orders AS o JOIN order_lines AS l
+cafe-#   ON l.order_id = o.order_id
+cafe-# WHERE o.status <> 'cancelled'
+cafe-# GROUP BY day ORDER BY day LIMIT 3;
+    day     | orders | takings
+------------+--------+---------
+ 2026-01-01 |    511 | 3428.75
+ 2026-01-02 |    506 | 3352.65
+ 2026-01-03 |    745 | 4823.20
+(3 rows)
+```
+
+## Change data
+
+| Statement                          | Does                        |
+| ---------------------------------- | --------------------------- |
+| `INSERT INTO t (cols) VALUES (…)`  | Adds rows                   |
+| `UPDATE t SET col = v WHERE …`     | Changes the matching rows   |
+| `DELETE FROM t WHERE …`            | Removes the matching rows   |
+| `… RETURNING cols`                 | Shows the rows it changed   |
+| `… ON CONFLICT (col) DO UPDATE …`  | An **upsert**: add or change |
+| `… ON CONFLICT DO NOTHING`         | Skips rows already there    |
+
+**Write the `WHERE` first:** without one, `UPDATE` and `DELETE` change every row. Try it after `BEGIN;`, then `ROLLBACK;` to undo or `COMMIT;` to keep. A foreign key stops you deleting rows in use: deleting the Latte fails with `violates foreign key constraint`.
+
+```text caption="An upsert: 12 litres of oat milk (EXCLUDED, the row you tried to add) join the 9 in stock"
+cafe=# INSERT INTO stock (ingredient, quantity,
+cafe(#   unit, reorder_level, updated_at)
+cafe-# VALUES ('oat milk', 12, 'l', 12,
+cafe(#   '2026-07-01 10:00+00')
+cafe-# ON CONFLICT (ingredient) DO UPDATE
+cafe-# SET quantity = stock.quantity
+cafe-#   + EXCLUDED.quantity,
+cafe-#   updated_at = EXCLUDED.updated_at
+cafe-# RETURNING ingredient, quantity;
+ ingredient | quantity
+------------+----------
+ oat milk   |    21.00
+(1 row)
+
+INSERT 0 1
+```
+
+
+## Create a table
+
+| Type                  | Holds                                   |
+| --------------------- | --------------------------------------- |
+| `integer`             | Whole numbers                           |
+| `numeric(5,2)`        | Exact decimals, such as money: `3.20`   |
+| `text`, `boolean`     | Any text; `true` or `false` (`t`, `f`)  |
+| `date`, `timestamptz` | A day; an exact moment, with time zone  |
+| `jsonb`               | A JSON document                         |
+
+```sql caption="A generated key, rules and a foreign key"
+CREATE TABLE deliveries (
+  delivery_id integer
+    GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  supplier_id integer NOT NULL REFERENCES suppliers,
+  arrives_on  date NOT NULL,
+  boxes       integer NOT NULL CHECK (boxes > 0),
+  checked     boolean NOT NULL DEFAULT false
+);
+```

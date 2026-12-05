@@ -1,0 +1,315 @@
+labs:
+  - id: measure-the-sli
+    title: Measure the café's SLI
+    intro: You've started Lesson 10 with `scripts/monitoring-lesson.sh 10`, and `COMPOSE_FILE` is set. The café is failing 2 requests in 100. You'll measure its error ratio with PromQL before writing any rules.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 30
+    steps:
+      - guide: "`promtool query instant` runs one PromQL query against a Prometheus server and prints each result on a line. The `promtool` service runs it from the Prometheus image, on the stack's network, so Prometheus is at `http://prometheus:9090`. Start with the café's requests per second, split by status code."
+        task: 'Type `docker compose run --rm promtool query instant http://prometheus:9090 ''sum by (status) (rate(http_requests_total{job="cafe"}[5m]))''`.'
+        hint: The query goes in single quotes after the server's address.
+        accept:
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''sum by (status) (rate(http_requests_total{job="cafe"}[5m]))'''
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-210dff058a55 Creating
+           Container learn-cafe-monitoring-promtool-run-210dff058a55 Created
+          {status="200"} => 0.9832553476923076 @[1796331996.443]
+          {status="201"} => 0.6796711999999999 @[1796331996.443]
+          {status="404"} => 0.06970986666666666 @[1796331996.443]
+          {status="500"} => 0.021384622073578597 @[1796331996.443]
+          {status="204"} => 0.0036503363019013283 @[1796331996.443]
+        explain: About 1.8 requests a second in all. The `500`s are the fault switch failing requests on purpose, about 0.02 a second. The `404`s are customers asking for things that don't exist; they count as good for the SLO, because the café did its job.
+
+      - guide: The SLI is the share of requests that failed. Divide the 5xx rate by the rate of all requests, over a 10-minute window. `status=~"5.."` matches any status starting with 5.
+        task: 'Type `docker compose run --rm promtool query instant http://prometheus:9090 ''sum(rate(http_requests_total{job="cafe", status=~"5.."}[10m])) / sum(rate(http_requests_total{job="cafe"}[10m]))''`.'
+        hint: Two `sum(rate(…[10m]))` with a `/` between them. Watch the double quotes inside the single quotes.
+        accept:
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''sum(rate(http_requests_total{job="cafe", status=~"5.."}[10m])) / sum(rate(http_requests_total{job="cafe"}[10m]))'''
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-4c1f6b02a9e3 Creating
+           Container learn-cafe-monitoring-promtool-run-4c1f6b02a9e3 Created
+          {} => 0.012177039373905879 @[1796331996.912]
+        explain: About 1.2% of requests failed, a burn rate of 0.0122 ÷ 0.005 = about 2.4. The fault fails 2% at random, and over just a few hundred requests the share wobbles, which is one reason SLOs are measured over long windows. The labels are empty, `{}`, because `sum` without `by` adds everything into one number.
+
+      - guide: Which requests failed? `increase(…[10m])` turns the counter into "how many in the last 10 minutes", and `sum by (route, status)` splits that by route.
+        task: 'Type `docker compose run --rm promtool query instant http://prometheus:9090 ''sum by (route, status) (increase(http_requests_total{job="cafe", status=~"5.."}[10m]))''`.'
+        hint: '`increase` takes a range, like `rate`.'
+        accept:
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''sum by (route, status) (increase(http_requests_total{job="cafe", status=~"5.."}[10m]))'''
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''sum by (route,status) (increase(http_requests_total{job="cafe", status=~"5.."}[10m]))'''
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-8d2e0c7b51f4 Creating
+           Container learn-cafe-monitoring-promtool-run-8d2e0c7b51f4 Created
+          {route="/api/menu/<item_id>", status="500"} => 1.056008695652174 @[1796331997.913]
+          {route="/api/menu", status="500"} => 0 @[1796331997.913]
+          {route="/", status="500"} => 3.2147000000000006 @[1796331997.913]
+          {route="/orders", status="500"} => 2.1981846153846156 @[1796331997.913]
+        explain: About 6 failures in 10 minutes, spread across routes, because the fault switch fails any request at random. `increase` gives fractions because Prometheus estimates the whole 10 minutes from the samples it has. The SLO counts every route the same; a team could also set a tighter one just for `/orders`.
+
+  - id: record-and-alert
+    title: Add, check, test and load the SLO rules
+    intro: The café is still failing 2 requests in 100, and this Lesson's rules folder is empty. You'll add the SLO rules, check and test them with promtool, load them into Prometheus and see what they make.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: The finished SLO rules are in `monitoring/prometheus/rules/cafe-slo.yml`. Copy them into this Lesson's rules folder, which this Lesson's Prometheus reads. (If you wrote your own, skip this step.)
+        task: Type `cp monitoring/prometheus/rules/cafe-slo.yml monitoring/lessons/10-slos-burn-rate-alerts-in-practice/rules/`.
+        hint: Two paths, the file and then the folder, with a space between them.
+        accept:
+          - cp monitoring/prometheus/rules/cafe-slo.yml monitoring/lessons/10-slos-burn-rate-alerts-in-practice/rules/
+          - cp monitoring/prometheus/rules/cafe-slo.yml monitoring/lessons/10-slos-burn-rate-alerts-in-practice/rules
+          - cp monitoring/prometheus/rules/cafe-slo.yml monitoring/lessons/10-slos-burn-rate-alerts-in-practice/rules/cafe-slo.yml
+        output: ''
+        explain: Nothing printed, so it worked. Prometheus hasn't seen the file yet; it only reads rule files when it starts or reloads.
+
+      - guide: '`promtool check rules` checks a rule file without loading it: valid YAML, valid PromQL in every `expr`, and valid names. The `promtool` service starts in the `monitoring` folder, so the path starts at `lessons/`.'
+        task: Type `docker compose run --rm promtool check rules lessons/10-slos-burn-rate-alerts-in-practice/rules/cafe-slo.yml`.
+        hint: The path starts with `lessons/`, not `monitoring/lessons/`.
+        accept:
+          - docker compose run --rm promtool check rules lessons/10-slos-burn-rate-alerts-in-practice/rules/cafe-slo.yml
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-63b6beb53de8 Creating
+           Container learn-cafe-monitoring-promtool-run-63b6beb53de8 Created
+          Checking lessons/10-slos-burn-rate-alerts-in-practice/rules/cafe-slo.yml
+            SUCCESS: 10 rules found
+
+        explain: 'Ten rules: eight recording rules (the SLI over seven windows, and the objective) and two alerts. A typo in any expression would fail here, with the line, instead of silently stopping Prometheus loading the file.'
+
+      - guide: "`promtool test rules` runs a rule file's unit tests. The test file gives pretend series, evaluates the rules minute by minute, and checks which alerts fire and when. This Lesson's tests are ready in its `tests` folder, and point at `../rules/cafe-slo.yml`."
+        task: Type `docker compose run --rm promtool test rules lessons/10-slos-burn-rate-alerts-in-practice/tests/cafe-slo.test.yml`.
+        hint: '`test rules` this time, and the file in `tests/`.'
+        accept:
+          - docker compose run --rm promtool test rules lessons/10-slos-burn-rate-alerts-in-practice/tests/cafe-slo.test.yml
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-9a7c468a1f97 Creating
+           Container learn-cafe-monitoring-promtool-run-9a7c468a1f97 Created
+          Processing test file: lessons/10-slos-burn-rate-alerts-in-practice/tests/cafe-slo.test.yml
+            SUCCESS
+
+        explain: 'Every check passed: with 10% failing, both alerts fire with the right labels and annotations, and with 0.2% failing, neither does. If you change a threshold by mistake, this tells you before a real incident does.'
+
+      - guide: Prometheus re-reads its config and every rule file when it gets a `POST` to `/-/reload`. The `tools` service has `curl` on the stack's network. `-X POST` sends a POST; nothing comes back when it works.
+        task: Type `docker compose run --rm tools curl -s -X POST http://prometheus:9090/-/reload`.
+        hint: '`-X POST` goes before the address.'
+        accept:
+          - docker compose run --rm tools curl -s -X POST http://prometheus:9090/-/reload
+          - docker compose run --rm tools curl -X POST http://prometheus:9090/-/reload
+          - docker compose run --rm tools curl -s -XPOST http://prometheus:9090/-/reload
+        output: |2
+           Container learn-cafe-monitoring-tools-run-85977f654ca9 Creating
+           Container learn-cafe-monitoring-tools-run-85977f654ca9 Created
+        explain: No error, so Prometheus loaded the new rules. It evaluates them every 10 seconds, its `evaluation_interval`.
+
+      - guide: Each recording rule makes a new metric whose name starts with `cafe:`. `__name__` is the label that holds a metric's name, so a regular expression on it finds them all.
+        task: 'Type `docker compose run --rm promtool query instant http://prometheus:9090 ''{__name__=~"cafe:.+"}''`.'
+        hint: Two underscores before and after `name`.
+        accept:
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''{__name__=~"cafe:.+"}'''
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-ccbb118c0df1 Creating
+           Container learn-cafe-monitoring-promtool-run-ccbb118c0df1 Created
+          cafe:http_errors:ratio_rate5m => 0.013138520128206179 @[1796332021.292]
+          cafe:http_errors:ratio_rate30m => 0.013138520128206179 @[1796332021.292]
+          cafe:http_errors:ratio_rate1h => 0.013138520128206179 @[1796332021.292]
+          cafe:http_errors:ratio_rate2h => 0.013138520128206179 @[1796332021.292]
+          cafe:http_errors:ratio_rate6h => 0.01313852012820618 @[1796332021.292]
+          cafe:http_errors:ratio_rate1d => 0.01313852012820618 @[1796332021.292]
+          cafe:http_errors:ratio_rate3d => 0.01313852012820618 @[1796332021.292]
+          cafe:slo_availability:objective => 0.995 @[1796332021.292]
+        explain: The SLI for every window, and the objective. All seven windows agree, because Prometheus has only been running for a few minutes and a `[3d]` window can't see further back than the data it has. On a long-running server, they'd differ.
+
+      - guide: The burn rate is the error ratio divided by the error budget, `1 - 0.995`. Using the 1-hour recording rule makes the query short and cheap.
+        task: "Type `docker compose run --rm promtool query instant http://prometheus:9090 'cafe:http_errors:ratio_rate1h / (1 - 0.995)'`."
+        hint: Brackets around `1 - 0.995`, so the subtraction happens first.
+        accept:
+          - "docker compose run --rm promtool query instant http://prometheus:9090 'cafe:http_errors:ratio_rate1h / (1 - 0.995)'"
+          - "docker compose run --rm promtool query instant http://prometheus:9090 'cafe:http_errors:ratio_rate1h / 0.005'"
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-121d1b6b1ff1 Creating
+           Container learn-cafe-monitoring-promtool-run-121d1b6b1ff1 Created
+          {} => 2.6277040256412336 @[1796332021.796]
+        explain: A burn rate of about 2.6. Below the 14.4 and 6 that page someone, but above the 1 that the 3-day check allows, so it's a slow burn.
+
+      - guide: '`amtool alert query` lists the alerts Alertmanager has received from Prometheus. The `amtool` service is already pointed at `http://alertmanager:9093`.'
+        task: Type `docker compose run --rm amtool alert query`.
+        hint: '`alert query`, two words.'
+        accept:
+          - docker compose run --rm amtool alert query
+          - docker compose run --rm amtool alert
+        output: |2
+           Container learn-cafe-monitoring-amtool-run-0b7e93c4d2a1 Creating
+           Container learn-cafe-monitoring-amtool-run-0b7e93c4d2a1 Created
+          Alertname                Starts At                Summary                                      State
+          CafeErrorBudgetBurnSlow  2026-12-03 21:07:01 UTC  The café is slowly burning its error budget  active
+        explain: The slow-burn alert fired within seconds of the reload. Its 3-day check (over 0.5% failing) and its 6-hour check both passed, and there's no `for:` to wait out. The fast-burn alert is quiet, as it should be.
+
+      - guide: Alertmanager routed it by its labels. The pretend pager prints every notification it gets, with the receiver's name in square brackets.
+        task: Type `docker compose logs --tail 1 pager`.
+        hint: '`--tail 1` goes before the service name.'
+        accept:
+          - docker compose logs --tail 1 pager
+          - docker compose logs --tail=1 pager
+          - docker compose logs -n 1 pager
+        output: |
+          pager-1  | [cafe-tickets] FIRING CafeErrorBudgetBurnSlow (service=cafe, severity=ticket, team=cafe): The café is slowly burning its error budget
+        explain: '`severity="ticket"` sent it to the `cafe-tickets` receiver, which repeats once a day, not the pager that wakes people. A slow burn is a job for this week, not tonight.'
+
+  - id: watch-the-budget-burn
+    title: Watch a fast burn page, then stop
+    intro: The SLO rules are loaded and the slow-burn ticket is open. You'll make the café fail 1 request in 10, watch the fast-burn page arrive, fix it, and watch the page stop.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: 'The café''s fault switch is at `/faults`. A `PUT` with `{"error_rate": 0.1}` makes it fail 10% of requests from now on. `--json` sends the body as JSON, with the right headers.'
+        task: 'Type `docker compose run --rm tools curl -s -X PUT http://cafe:8000/faults --json ''{"error_rate": 0.1}''`.'
+        hint: The JSON goes in single quotes.
+        accept:
+          - 'docker compose run --rm tools curl -s -X PUT http://cafe:8000/faults --json ''{"error_rate": 0.1}'''
+          - 'docker compose run --rm tools curl -X PUT http://cafe:8000/faults --json ''{"error_rate": 0.1}'''
+        output: |2
+           Container learn-cafe-monitoring-tools-run-d94e077e17a5 Creating
+           Container learn-cafe-monitoring-tools-run-d94e077e17a5 Created
+          {"delay_seconds":0.0,"error_rate":0.1}
+        explain: The café now fails 1 request in 10, a burn rate of 0.1 ÷ 0.005 = 20. Kept up, that would empty the 30-day budget in a day and a half.
+
+      - guide: Give it two minutes, then look at the SLI over four windows. The regular expression on `__name__` picks the 5-minute, 30-minute, 1-hour and 6-hour rules.
+        task: 'Type `docker compose run --rm promtool query instant http://prometheus:9090 ''{__name__=~"cafe:http_errors:ratio_rate(5m|30m|1h|6h)"}''`.'
+        hint: '`(5m|30m|1h|6h)` matches any one of the four.'
+        accept:
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''{__name__=~"cafe:http_errors:ratio_rate(5m|30m|1h|6h)"}'''
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-5e8a1d3c07b6 Creating
+           Container learn-cafe-monitoring-promtool-run-5e8a1d3c07b6 Created
+          cafe:http_errors:ratio_rate5m => 0.04737156755079629 @[1796332154.571]
+          cafe:http_errors:ratio_rate30m => 0.035123289652765705 @[1796332154.571]
+          cafe:http_errors:ratio_rate1h => 0.035123289652765705 @[1796332154.571]
+          cafe:http_errors:ratio_rate6h => 0.03512328965276571 @[1796332154.571]
+        explain: 'The 5-minute ratio has climbed fastest, to 4.7%. The 1-hour one is 3.5%: under the 7.2% (14.4 × 0.005) of the first fast-burn check, but the 6-hour and 30-minute ratios are both over the 3% (6 × 0.005) of the second check.'
+
+      - guide: So the fast-burn alert should be firing. Ask Alertmanager.
+        task: Type `docker compose run --rm amtool alert query`.
+        hint: The same command as before.
+        accept:
+          - docker compose run --rm amtool alert query
+          - docker compose run --rm amtool alert
+        output: |2
+           Container learn-cafe-monitoring-amtool-run-6f2c9a8e14d7 Creating
+           Container learn-cafe-monitoring-amtool-run-6f2c9a8e14d7 Created
+          Alertname                Starts At                Summary                                      State
+          CafeErrorBudgetBurnSlow  2026-12-03 21:07:01 UTC  The café is slowly burning its error budget  active
+          CafeErrorBudgetBurnFast  2026-12-03 21:08:41 UTC  The café is burning its error budget fast    active
+        explain: The fast-burn alert started about a minute and a half after the café went wrong, as soon as both windows of its second check were over 3%.
+
+      - guide: Who was told? Look at the pager's last two lines.
+        task: Type `docker compose logs --tail 2 pager`.
+        hint: '`--tail 2` this time.'
+        accept:
+          - docker compose logs --tail 2 pager
+          - docker compose logs --tail=2 pager
+          - docker compose logs -n 2 pager
+        output: |
+          pager-1  | [cafe-tickets] FIRING CafeErrorBudgetBurnSlow (service=cafe, severity=ticket, team=cafe): The café is slowly burning its error budget
+          pager-1  | [cafe-pager] FIRING CafeErrorBudgetBurnFast (service=cafe, severity=page, team=cafe): The café is burning its error budget fast
+        explain: '`severity="page"` went to `cafe-pager`, the receiver that wakes someone up. The same SLO, two speeds of burn, two kinds of attention.'
+
+      - guide: You've found the cause. `DELETE /faults` turns the fault switch off, so the café stops failing requests.
+        task: Type `docker compose run --rm tools curl -s -X DELETE http://cafe:8000/faults`.
+        hint: '`-X DELETE` this time, and no body.'
+        accept:
+          - docker compose run --rm tools curl -s -X DELETE http://cafe:8000/faults
+          - docker compose run --rm tools curl -X DELETE http://cafe:8000/faults
+        output: |2
+           Container learn-cafe-monitoring-tools-run-eb4bcb2404b1 Creating
+           Container learn-cafe-monitoring-tools-run-eb4bcb2404b1 Created
+          {"delay_seconds":0.0,"error_rate":0.0}
+        explain: The café is healthy again, with no failures at all, not even the 2% it started with.
+
+      - guide: Wait two or three minutes, then ask Alertmanager again.
+        task: Type `docker compose run --rm amtool alert query`.
+        hint: The same command as before.
+        accept:
+          - docker compose run --rm amtool alert query
+          - docker compose run --rm amtool alert
+        output: |2
+           Container learn-cafe-monitoring-amtool-run-a3d81f60c25e Creating
+           Container learn-cafe-monitoring-amtool-run-a3d81f60c25e Created
+          Alertname                Starts At                Summary                                      State
+          CafeErrorBudgetBurnSlow  2026-12-03 21:07:01 UTC  The café is slowly burning its error budget  active
+        explain: "The fast-burn alert has stopped, less than three minutes after the fix: with no new failures, the share of failed requests fell below 3%. Here the 30-minute and 6-hour windows hold the same quarter of an hour of data, so both fell together. On a server with hours of history, the 6-hour ratio would stay over 3% for hours, and it's the 30-minute window that would stop the page. The slow-burn ticket stays: the café really did spend a lot of budget."
+
+      - guide: The pager is told when an alert stops, too, because each receiver has `send_resolved` turned on.
+        task: Type `docker compose logs --tail 2 pager`.
+        hint: '`--tail 2` shows the last two lines.'
+        accept:
+          - docker compose logs --tail 2 pager
+          - docker compose logs --tail=2 pager
+          - docker compose logs -n 2 pager
+        output: |
+          pager-1  | [cafe-pager] FIRING CafeErrorBudgetBurnFast (service=cafe, severity=page, team=cafe): The café is burning its error budget fast
+          pager-1  | [cafe-pager] RESOLVED CafeErrorBudgetBurnFast (service=cafe, severity=page, team=cafe): The café is burning its error budget fast
+        explain: The person who was paged hears that it's over, on the same receiver. A page that starts fast and stops fast is one people trust, and don't learn to ignore.
+
+  - id: slo-dashboard
+    title: Load the SLO dashboard
+    intro: The SLO rules are loaded, and this Lesson's Grafana reads dashboards from an empty folder. You'll add the café's SLO dashboard as a JSON file, check Grafana loaded it, and run its error-budget query yourself.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 30
+    steps:
+      - guide: Grafana looks in this Lesson's `dashboards` folder every 10 seconds and loads any dashboard JSON it finds there. Copy the finished SLO dashboard in. (If you built your own in Grafana, save its JSON there instead.)
+        task: Type `cp monitoring/grafana/dashboards/cafe-slo.json monitoring/lessons/10-slos-burn-rate-alerts-in-practice/dashboards/`.
+        hint: The file, then the folder.
+        accept:
+          - cp monitoring/grafana/dashboards/cafe-slo.json monitoring/lessons/10-slos-burn-rate-alerts-in-practice/dashboards/
+          - cp monitoring/grafana/dashboards/cafe-slo.json monitoring/lessons/10-slos-burn-rate-alerts-in-practice/dashboards
+        output: ''
+        explain: The file is in the folder Grafana reads. No restart and no clicking needed; that's what keeping dashboards as code buys you.
+
+      - guide: Open a shell in the `tools` container, which has `curl` and `jq` on the stack's network.
+        task: Type `docker compose run --rm tools`.
+        hint: '`run`, not `exec`.'
+        accept:
+          - docker compose run --rm tools
+        output: |2
+           Container learn-cafe-monitoring-tools-run-74d03cbbe0e7 Creating
+           Container learn-cafe-monitoring-tools-run-74d03cbbe0e7 Created
+        explain: You're in the tools container, in its `/monitoring` folder.
+
+      - prompt: '74d03cbbe0e7:/monitoring#'
+        guide: Grafana's `/api/search` lists dashboards. `type=dash-db` leaves out folders. `jq` prints each one's uid, title and folder.
+        task: "Type `curl -s 'http://grafana:3000/api/search?type=dash-db' | jq -r '.[] | \"\\(.uid) \\(.title) (\\(.folderTitle))\"'`."
+        hint: Single quotes around the address, because of the `?`, and around the jq program.
+        accept:
+          - "curl -s 'http://grafana:3000/api/search?type=dash-db' | jq -r '.[] | \"\\(.uid) \\(.title) (\\(.folderTitle))\"'"
+        output: |
+          cafe-slo Café SLO (Learn Café)
+        explain: Grafana loaded the file within 10 seconds, into the **Learn Café** folder that its provisioning config names. Its uid, `cafe-slo`, comes from the JSON, so links to it never change.
+
+      - guide: '`/api/dashboards/uid/<uid>` returns a whole dashboard as JSON, the same shape as the file. List its panels.'
+        task: "Type `curl -s http://grafana:3000/api/dashboards/uid/cafe-slo | jq -r '.dashboard.panels[] | \"\\(.type): \\(.title)\"'`."
+        hint: '`.dashboard.panels[]` goes through each panel.'
+        accept:
+          - "curl -s http://grafana:3000/api/dashboards/uid/cafe-slo | jq -r '.dashboard.panels[] | \"\\(.type): \\(.title)\"'"
+        output: |
+          stat: Availability (30 days)
+          gauge: Error budget left (30 days)
+          stat: Burn rate (1 hour)
+          timeseries: Burn rate by window
+        explain: The four panels from the Step. Two read the counters over 30 days, and two read the recording rules.
+
+      - guide: "Run the gauge's query yourself. Prometheus's `/api/v1/query` takes the query as `query=`; `--data-urlencode` makes the brackets and quotes safe to send. The answer is the share of the error budget left: 1 is all of it, 0 is none."
+        task: 'Type `curl -s http://prometheus:9090/api/v1/query --data-urlencode ''query=1 - (sum(increase(http_requests_total{job="cafe", status=~"5.."}[30d])) / sum(increase(http_requests_total{job="cafe"}[30d]))) / (1 - 0.995)'' | jq -r ''.data.result[0].value[1]''`.'
+        hint: It's long, so copy it carefully. The whole query goes in single quotes after `--data-urlencode`.
+        accept:
+          - 'curl -s http://prometheus:9090/api/v1/query --data-urlencode ''query=1 - (sum(increase(http_requests_total{job="cafe", status=~"5.."}[30d])) / sum(increase(http_requests_total{job="cafe"}[30d]))) / (1 - 0.995)'' | jq -r ''.data.result[0].value[1]'''
+        output: |
+          -5.160701505270193
+        explain: 'Minus 516%: the café has failed over five times the requests its budget allows, so the gauge is red, below zero. About 3% of all its requests failed, against 0.5% allowed. The "30 days" here really means "since Prometheus started", a quarter of an hour ago; on a real server the bad spell would be a small dent in a month of good requests.'
+
+      - guide: You've gone from an SLO to rules, alerts and a dashboard. Leave the tools container.
+        task: Type `exit`.
+        hint: Just the word exit.
+        accept:
+          - exit
+        output: |
+          exit
+        explain: Back on your computer. Open Grafana at http://localhost:3000 to see the dashboard, then stop everything with `docker compose down --volumes`.

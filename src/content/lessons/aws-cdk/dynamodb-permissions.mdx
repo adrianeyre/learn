@@ -1,0 +1,171 @@
+---
+title: DynamoDB & Permissions
+description: Keep the café's orders in a DynamoDB table, give each Lambda function exactly the access it needs with a grant method, then find and read the IAM policy CDK wrote, with cdk diff and the synthesised template, all without an AWS account.
+estimatedMinutes: 20
+recommendedLessons:
+  - secure-coding/access-control
+  - databases-and-data-modelling/sql-or-nosql
+  - terraform/plan-apply
+lastVerified:
+  date: 2026-12-05
+  tools:
+    aws-cdk-lib: '2.278.0'
+    AWS CDK CLI: '2.1149.0'
+    Node.js: '26.14.0'
+    TypeScript: '7.0.2'
+    esbuild: '0.28.2'
+    Git: '2.54'
+---
+
+<Overview>
+The café's orders API takes an order and answers "201 Created", but it doesn't keep the order anywhere. As soon as the function finishes, the order is gone. In this Lesson the café gets somewhere to keep them: a **DynamoDB table**, AWS's database that needs no servers. One function writes each new order to the table, and a second function reads them all back for the screen behind the counter.
+
+A table on its own isn't enough, though. In AWS, nothing may touch anything else until it's been given permission, and permissions are written in **IAM** (Identity and Access Management) policies. Writing IAM policies by hand is slow and easy to get wrong, so people often give far too much access "just to make it work". The CDK does better. One line, such as `ordersTable.grantWriteData(placeOrder)`, writes a policy with exactly the actions that job needs, on exactly that table.
+
+You still need to check what it wrote, because whatever a policy allows, a bug or an attacker can do too. So you'll learn where to find the policy CDK generated, how to read it, and the rule behind every good policy: **least privilege**, which means giving each part only the access it needs and nothing more.
+
+In the Terminal Labs you'll save the café's template from before the change, merge in the table and the grants, and find the table in the new template. Then you'll use `cdk diff` against the saved template to see every permission the change adds, without an AWS account, and read the two policies CDK wrote line by line.
+</Overview>
+
+<Step id="add-a-table" title="A table for the café's orders">
+**DynamoDB** keeps data in **tables**. A table holds **items**, and an item is a bit like a JSON object: a few named values, such as an order's item and the time it was placed. Every item has a **partition key**, a value that's unique to it, which DynamoDB uses to find it again quickly. The café's orders table uses `orderId` as its partition key, and the place-order function makes a new random one for every order.
+
+There's no server to look after and no space to plan. With **on-demand** billing, you pay for each read and write, and an empty, idle table costs almost nothing.
+
+In the CDK, the L2 construct for a DynamoDB table is **`TableV2`**:
+
+```ts caption="The orders table, in lib/cafe-stack.ts at lesson-6-done"
+// The orders table. Every order has a unique orderId, its partition key. On-demand billing (the default for
+// TableV2) means no capacity to plan, and an idle table costs nothing but storage.
+const ordersTable = new dynamodb.TableV2(this, 'OrdersTable', {
+  partitionKey: { name: 'orderId', type: dynamodb.AttributeType.STRING },
+  removalPolicy: cdk.RemovalPolicy.DESTROY,
+});
+```
+
+- **`partitionKey`** names the key and says what kind of value it holds. `STRING` means text.
+- **`removalPolicy: DESTROY`** deletes the table, and every order in it, when the stack is deleted. The default is `RETAIN`, which keeps the table safe even if the stack goes. The café uses `DESTROY` so that cleaning up after practice leaves nothing behind. A real café would keep its orders.
+
+There are two table constructs, and they make different things. The older **`Table`** synthesises an `AWS::DynamoDB::Table`. **`TableV2`** synthesises an **`AWS::DynamoDB::GlobalTable`**, even though the café's table is only in one Region. A global table can have **replicas**, copies kept in sync in other Regions, so you can add one later without rebuilding anything. The CDK's own documentation recommends `TableV2` for new tables. Choose at the start: a different resource type is a different resource, so simply swapping one construct for the other later would make CloudFormation replace the table with a new, empty one.
+
+<TerminalLab id="add-the-table" />
+</Step>
+
+<Step id="tell-the-functions" title="Tell each function where the table is">
+The place-order function needs the table's name to write to it. But the name doesn't exist yet: CloudFormation chooses it when it makes the table. So the CDK passes it in as an **environment variable**, a named setting the function can read when it runs:
+
+```ts caption="Two functions, each told the table's name, in lib/cafe-stack.ts at lesson-6-done"
+const placeOrder = new NodejsFunction(this, 'PlaceOrderFunction', {
+  entry: 'lambda/place-order.ts',
+  runtime: lambda.Runtime.NODEJS_26_X,
+  environment: {
+    TABLE_NAME: ordersTable.tableName,
+    QUEUE_URL: props.orderPlacedQueue.queueUrl,
+  },
+});
+const listOrders = new NodejsFunction(this, 'ListOrdersFunction', {
+  entry: 'lambda/list-orders.ts',
+  runtime: lambda.Runtime.NODEJS_26_X,
+  environment: { TABLE_NAME: ordersTable.tableName },
+});
+```
+
+`ordersTable.tableName` is a **token**: a placeholder for a value that is only known at deploy time. In the template it becomes `{ "Ref": "OrdersTable315BB997" }`, and CloudFormation fills in the real name. The place-order function also gets `QUEUE_URL`, so it can send an "order placed" message to the kitchen's queue from the messaging stack.
+
+The function's code reads both settings from `process.env`, and uses the AWS SDK to write the order and send the message:
+
+```ts caption="The end of the handler, in lambda/place-order.ts at lesson-6-done"
+const order = { orderId: randomUUID(), item, placedAt: new Date().toISOString() };
+// CDK set TABLE_NAME and QUEUE_URL when it made the function.
+await db.send(new PutCommand({ TableName: process.env.TABLE_NAME, Item: order }));
+await sqs.send(new SendMessageCommand({ QueueUrl: process.env.QUEUE_URL, MessageBody: JSON.stringify(order) }));
+return { statusCode: 201, body: JSON.stringify(order) };
+```
+
+The new list-orders function does the opposite: it reads every order with a `ScanCommand` and returns them. A second route, `GET /orders`, runs it, beside `POST /orders`.
+
+This code is all correct, and yet, deployed as it is, every order would fail with an **AccessDeniedException**. Nothing has said the functions are allowed to use the table.
+</Step>
+
+<Step id="grant-access" title="Give access with a grant method">
+Every Lambda function runs as an **IAM role**: an identity that AWS checks every time the function calls another service. The CDK makes a role for each function, and at first that role may only write the function's own logs. Calling DynamoDB or SQS is refused until a **policy**, a list of what the role is allowed to do, says otherwise.
+
+You could write the policy yourself. Instead, L2 constructs have **`grant` methods**, which write it for you:
+
+```ts caption="One grant for each job, in lib/cafe-stack.ts at lesson-6-done"
+// Least privilege: each grant adds only the IAM actions that job needs, on only this table or queue.
+ordersTable.grantWriteData(placeOrder);
+props.orderPlacedQueue.grantSendMessages(placeOrder);
+ordersTable.grantReadData(listOrders);
+```
+
+Read each line as "the table grants the function write access". A grant is called on the thing being used, with the thing that uses it. Each one adds a **statement** to the function role's policy, listing the actions that job needs and naming only that one table or queue. It also makes the function wait for its policy, so it never starts without its permissions.
+
+The table has a grant for each common job:
+
+| Grant                         | Lets the function…                    | Actions it adds, on this table only                                                                     |
+| ----------------------------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `grantReadData(fn)`           | Read items                            | `GetItem`, `BatchGetItem`, `Query`, `Scan`, `ConditionCheckItem`, `DescribeTable`, and two stream reads |
+| `grantWriteData(fn)`          | Add, change and delete items          | `PutItem`, `UpdateItem`, `DeleteItem`, `BatchWriteItem`, `DescribeTable`                                |
+| `grantReadWriteData(fn)`      | Both                                  | Both lists                                                                                              |
+| `grantFullAccess(fn)`         | Anything at all, even delete the table | `dynamodb:*`                                                                                           |
+| `grant(fn, 'dynamodb:PutItem')` | Exactly the actions you name        | Only those                                                                                              |
+
+Other constructs follow the same pattern: a queue has `grantSendMessages` and `grantConsumeMessages`, and a bucket has `grantRead` and `grantPut`. Whenever one part of the café needs to use another, look for a grant first.
+</Step>
+
+<Step id="read-the-policy" title="Find and read the IAM policy CDK wrote">
+A grant is only one line of TypeScript, so it's easy to forget how much it allows. Before you trust it, read what CDK wrote. There are two places to look.
+
+**First, `cdk diff`.** It compares your app with a template and lists what would change. It has a special table, **IAM Statement Changes**, with every permission being added (`+`) or removed (`-`). Normally `cdk diff` compares with the stack deployed in AWS, so it needs an AWS account. With **`--template`** it compares with a template file you saved instead, so it works on your own computer. **`--exclusively`** means "this stack only", so it doesn't also try to look up the messaging stack that the café stack depends on.
+
+Each row of the table has five columns:
+
+- **Resource**: what the permission is for, such as `${OrdersTable.Arn}`, the table's **ARN** (Amazon Resource Name, AWS's unique address for it).
+- **Effect**: `Allow` or `Deny`.
+- **Action**: what may be done, such as `dynamodb:PutItem`.
+- **Principal**: who may do it, such as `AWS:${PlaceOrderFunction/ServiceRole}`, the place-order function's role.
+- **Condition**: any extra rule, such as "only when API Gateway's `GET /orders` route asks".
+
+**Second, the template itself.** Each grant ends up in an `AWS::IAM::Policy` resource called `DefaultPolicy`, under the function's `ServiceRole`. Its `aws:cdk:path` metadata says which construct made it, so you can find it with `grep`.
+
+<TerminalLab id="read-the-policy" />
+</Step>
+
+<Step id="least-privilege" title="Least privilege">
+**Least privilege** is the rule that every part of a system gets the access it needs to do its job, and nothing more. It doesn't stop mistakes happening, but it keeps them small. If the list-orders function has a bug, or someone finds a way to make it run their own code, the worst it can do is read orders. It can't delete them, because its role never had `DeleteItem`.
+
+The café's grants follow the rule in three ways:
+
+- **The narrowest grant.** List-orders only reads, so it gets `grantReadData`, not `grantReadWriteData`. Place-order only writes, so it gets `grantWriteData`.
+- **One table, not every table.** Each statement's resource is the orders table's ARN. Neither function can touch any other table in the account.
+- **A role for each function.** Each function has its own role, so a grant to one gives nothing to the other.
+
+The grant that's easiest to reach for is the riskiest. Change the list-orders function's grant to `ordersTable.grantFullAccess(listOrders)` and its whole statement becomes:
+
+```yaml caption="The list-orders policy with grantFullAccess instead: every DynamoDB action"
+- Action: dynamodb:*
+  Effect: Allow
+  Resource:
+    Fn::GetAtt:
+      - OrdersTable315BB997
+      - Arn
+```
+
+`dynamodb:*` means every DynamoDB action, including deleting the table itself. It "works", which is exactly why it gets left in.
+
+Make reading the IAM Statement Changes table a habit, in every review. When a change adds an action you didn't expect, or a resource of `*`, ask why. When you deploy, `cdk deploy` also stops and asks you to confirm any change that widens permissions, so the question comes up even if nobody reviewed the diff.
+
+<PreferenceBlock for="hands-on" title="Watch a grant get too big">
+
+In your `learn-cdk-practice` on the `lesson-6` branch, open `lib/cafe-stack.ts` and change `ordersTable.grantReadData(listOrders);` to `ordersTable.grantFullAccess(listOrders);`. Run `npx cdk diff --exclusively --template ../cafe-before.template.json Cafe` again, and find the list-orders row in the IAM Statement Changes table: its eight read actions have become `dynamodb:*`. Put the line back with `git restore lib/cafe-stack.ts`.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- `TableV2` makes a DynamoDB table, synthesised as an `AWS::DynamoDB::GlobalTable`, with a partition key and on-demand billing; functions find it through an environment variable such as `TABLE_NAME: ordersTable.tableName`.
+- A Lambda function's role can do nothing until it's given permission, and a `grant` method such as `ordersTable.grantWriteData(placeOrder)` adds exactly the actions that job needs, on only that table.
+- Find the IAM policy CDK wrote in `cdk diff`'s IAM Statement Changes table, or in the template as the function's `DefaultPolicy`; `cdk diff --exclusively --template <saved template> Cafe` works without an AWS account.
+- Least privilege means the narrowest grant, on one resource, for each function's own role; be wary of `grantFullAccess` and of any `*`.
+</KeyPoints>

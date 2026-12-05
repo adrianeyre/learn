@@ -1,0 +1,259 @@
+---
+title: Firewalls & NAT
+description: Explain what a firewall rule allows or blocks, how NAT and port forwarding let traffic in and out of a private network, and why a container's port has to be published before anyone can reach it.
+estimatedMinutes: 30
+recommendedLessons:
+  - docker/container-networking
+  - docker/docker-compose
+  - docker/container-security-basics
+  - networking-for-developers/proxies-reverse-proxies
+  - networking-for-developers/ip-addresses-subnets
+  - networking-for-developers/tcp-udp-ports
+relatedCheatsheets:
+  - ports-and-protocols
+  - network-debugging-commands
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10.1'
+    Docker Compose: '5.8.0'
+    nginx: '1.30.8'
+    curl: '8.23.0'
+    iproute2: '7.0.0'
+    iptables: '1.8.13'
+    Python: '3.15.2'
+    Git: '2.54.1'
+---
+
+<Overview>
+So far in this Course you've followed a request from your laptop to the Learn Café and back. You've seen the addresses, the ports, the names, the HTTP and the proxy in the middle. But there's a question you haven't asked yet: **who is allowed in?** Why can you reach the café's proxy on port 8080, but not the menu service on port 8001, even though it's running and listening? And how does a request from your laptop find its way into a network of addresses like `172.30.80.10`, which mean nothing outside Docker?
+
+The answers are two ideas that sit on almost every network you'll ever use. A **firewall** is a set of rules that allows some traffic and blocks the rest. **NAT** (Network Address Translation) lets a whole private network share one address with the outside world, and **port forwarding** is the rule that lets the outside in, one port at a time. Your home router does both. So does every cloud network, and so does Docker: every time you write `ports: - '8080:80'`, Docker writes a port forwarding rule and a firewall rule for you.
+
+This matters because "I can't connect" is very often a firewall or a missing port forward, not a bug in the code. A container that works perfectly but whose port isn't published is just as unreachable as one that has crashed. And a port you publish without thinking can be reachable by everyone on the same Wi-Fi.
+
+In this Lesson you'll learn what a firewall rule allows or blocks, how NAT and port forwarding work, and why a container port has to be published to be reached. There are three Terminal Labs. In the first, you'll find out which of the café's ports your laptop can reach, and why. In the second, you'll explore the café's **kitchen network**, an `internal` network with no way in or out. In the third, you'll open the stock room to café staff only, with an `allow` and `deny` rule in the proxy. Start the café at this Lesson's starting point: from the folder above `learn-networking-practice`, run `bash learn/src/practice/networking-practice/setup.sh --force --lesson 9`.
+</Overview>
+
+<Step id="what-a-firewall-does" title="A firewall allows some traffic and blocks the rest">
+A **firewall** is a list of rules that decides which network traffic may pass. Each rule looks at a few facts about a packet and says **allow** (let it through) or **deny** (block it). The facts a rule can check are the ones you met earlier in this Course:
+
+| A rule can match on…   | For example                                   |
+| ---------------------- | --------------------------------------------- |
+| The source address     | "from 172.30.80.100" (where it comes from)    |
+| The destination address | "to 172.30.80.10" (where it's going)         |
+| The protocol           | TCP or UDP                                    |
+| The destination port   | "port 80" (which service it's for)            |
+| The direction          | coming in, or going out                       |
+
+Think of the Learn Café. The front door is open to everyone. The kitchen door has a sign: **staff only**. The stock room is locked, and only someone with a key can go in. Each of those is a firewall rule: who (customers, staff), which door (port), allowed or not.
+
+Three habits make firewalls work:
+
+- **Rules are checked in order, and the first one that matches wins.** "Allow staff, then deny everyone" lets staff in. "Deny everyone, then allow staff" lets nobody in, because the first rule already matched.
+- **The last rule is usually "deny everything else".** This is called **default deny**: anything you didn't plan for is blocked. It's much safer than trying to list every bad thing.
+- **A blocked packet is either dropped or rejected.** **Drop** means the firewall throws it away and says nothing, so the sender waits until it gives up: a **timeout**. **Reject** means the firewall sends back a "no", so the sender finds out straight away. You'll use this difference in the Debugging Connections Lesson.
+
+Firewalls live in many places, and a request may pass through several: your laptop's own firewall, your home router, a company network, a cloud provider's **security group**, the firewall on the server (on Linux, tools such as `ufw` and `iptables`) and even inside an app. nginx, the café's proxy, can allow and deny by address too, and you'll write one of those rules at the end of this Lesson.
+</Step>
+
+<Step id="nat" title="NAT: a private network shares one address">
+In the IP Addresses & Subnets Lesson you met **private addresses**: three ranges set aside for networks inside a home, an office or a computer. They are `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`. The café's networks, `172.30.80.0/24` and `172.30.81.0/24`, are inside the second range. Thousands of homes use `192.168.1.0/24` at the same time, which is fine because **private addresses are never used on the internet**. The internet's routers don't know where to send them.
+
+So how does a laptop at `192.168.1.20` load a web page? Its home router has one **public address**, given by the internet provider, and it does **NAT**, Network Address Translation:
+
+1. The laptop sends a packet "from 192.168.1.20, port 51000" to a web server.
+2. On the way out, the router **rewrites the source** to its own public address and a port of its choosing, and writes the swap down in a table.
+3. The web server answers the router's public address. It never sees `192.168.1.20`.
+4. The answer arrives at the router, which looks up its table, swaps the address back and passes the answer to the laptop.
+
+Every device in the house shares that one public address, told apart by the port numbers in the router's table. It's like the café's post: every letter goes out with the café's address on the back, and when the replies come in, the person at the counter knows which table each one is for.
+
+**Docker does exactly the same for containers.** Each Docker network has a **gateway**, an address that belongs to Docker on your computer. For the café network, it's `172.30.80.1`. When a container talks to the internet, its packets go to the gateway, and Docker rewrites their source to your computer's address on the way out. You'll see the gateway in the toolbox's routing table in the second Lab: `default via 172.30.80.1`.
+
+NAT has one big side effect. The router's table only has entries for conversations that started **inside**. A packet that arrives from the internet out of the blue matches nothing in the table, so the router doesn't know which device it's for, and it's dropped. That's a useful bit of protection, but it also means nothing on the outside can start a conversation with something on the inside. Unless you add a port forward.
+
+<PreferenceBlock for="visual" title="Picture the swap">
+
+Draw two boxes: "inside" on the left, "outside" on the right, with the router (or Docker's gateway) as a door between them. Draw a packet going out labelled "from 192.168.1.20". As it passes the door, cross out the source and write the public address. Draw the answer coming back to the public address, and at the door, cross it out again and write 192.168.1.20. NAT is just those two crossings-out, plus a table at the door that remembers them.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="port-forwarding" title="Port forwarding: a way in through NAT">
+**Port forwarding** is a rule at the NAT door that says: "anything that arrives on **this** port, send to **that** address and port inside". It's the opposite direction to the NAT in the last Step: instead of rewriting the **source** of packets going out, it rewrites the **destination** of packets coming in.
+
+Back at home, if you ran a game server on `192.168.1.20` port 25565, you'd add a rule in your router: "port 25565 on the public address goes to 192.168.1.20 port 25565". Without it, players' packets would arrive at the router and be dropped.
+
+The café's `compose.yaml` has two of these rules for the proxy:
+
+```yaml caption="The proxy's published ports in compose.yaml"
+  proxy:
+    image: nginx:1.30.8-alpine
+    ports:
+      - '8080:80'
+      - '8443:443'
+```
+
+Read `'8080:80'` as **"your computer's port 8080 forwards to the container's port 80"**: the host port first, then the container port. Docker calls this **publishing** a port. When you `curl http://localhost:8080/`, the packet arrives at your computer on port 8080, Docker changes its destination to `172.30.80.10` port 80 (the proxy), and the answer is swapped back on the way out. Publishing a port **is** port forwarding through NAT.
+
+On a Linux computer, Docker writes these rules into the kernel's firewall, and you can see them. This is optional and only works where Docker runs natively on Linux (including WSL with Docker Engine). On macOS and Windows, Docker Desktop keeps them inside its own hidden Linux virtual machine:
+
+```text caption="sudo iptables -t nat -L DOCKER -n on a Linux computer running the café"
+Chain DOCKER (2 references)
+target     prot opt source               destination
+DNAT       tcp  --  0.0.0.0/0            127.0.0.1            tcp dpt:8053 to:172.30.80.53:53
+DNAT       udp  --  0.0.0.0/0            127.0.0.1            udp dpt:8053 to:172.30.80.53:53
+DNAT       tcp  --  0.0.0.0/0            0.0.0.0/0            tcp dpt:8080 to:172.30.80.10:80
+DNAT       tcp  --  0.0.0.0/0            0.0.0.0/0            tcp dpt:8443 to:172.30.80.10:443
+```
+
+**DNAT** means Destination NAT: port forwarding. `tcp dpt:8080 to:172.30.80.10:80` is `'8080:80'`, written the kernel's way. The DNS server's two rules only match when the destination is `127.0.0.1`; you'll see why in a later Step. And here's the NAT going out:
+
+```text caption="sudo iptables -t nat -L POSTROUTING -n on a Linux computer running the café"
+Chain POSTROUTING (policy ACCEPT)
+target     prot opt source               destination
+MASQUERADE  all  --  172.30.80.0/24       0.0.0.0/0
+MASQUERADE  all  --  172.18.0.0/16        0.0.0.0/0
+```
+
+**MASQUERADE** is source NAT: packets from the café network (`172.30.80.0/24`) going anywhere else get your computer's address. The second line is Docker's own default network, whose range may be different on your computer. Notice that the kitchen network, `172.30.81.0/24`, isn't there at all.
+
+One side effect shows up in the café's own logs. Because Docker forwards your request into the café network through its gateway, the proxy sees it coming **from `172.30.80.1`**, not from your laptop. You'll see that in the first Lab, and it matters in the last one.
+</Step>
+
+<Step id="published-ports" title="Why a container's port has to be published">
+Every service in the café listens on a port: the menu service on 8001, orders on 8002, the stock room on 8003. They're all running. Yet from your laptop, only the proxy answers. Why?
+
+Because a container lives on a private Docker network, **behind NAT**. Listening on a port only means "I'll answer anyone who reaches me". Reaching it from outside is a separate problem, and the only way in is a port forward. If a port isn't published, there's no forwarding rule, so a request to `localhost:8001` arrives at your computer, finds nothing listening on 8001, and is **refused**.
+
+Docker adds a firewall rule for each published port too. On Linux, its `DOCKER` firewall chain allows exactly the published ports, and then drops everything else that comes from outside the network: default deny.
+
+```text caption="sudo iptables -L DOCKER -n on a Linux computer running the café"
+Chain DOCKER (2 references)
+target     prot opt source               destination
+ACCEPT     tcp  --  0.0.0.0/0            172.30.80.10         tcp dpt:443
+ACCEPT     tcp  --  0.0.0.0/0            172.30.80.10         tcp dpt:80
+ACCEPT     udp  --  0.0.0.0/0            172.30.80.53         udp dpt:53
+ACCEPT     tcp  --  0.0.0.0/0            172.30.80.53         tcp dpt:53
+DROP       all  --  0.0.0.0/0            0.0.0.0/0
+DROP       all  --  0.0.0.0/0            0.0.0.0/0
+```
+
+The proxy (ports 80 and 443) and the DNS server (port 53) are allowed in; one `DROP` per Docker network blocks the rest. Containers on the **same** network don't pass through this check, which is why the proxy can reach the menu service on 8001 and you can't. (On Linux, the computer running Docker sits on every Docker network itself, so it can sometimes reach a container's own address directly. Nobody else can, and on macOS and Windows not even your computer can, so never rely on it.)
+
+This is the café's design on purpose. The proxy is the **only front door**. The menu and orders services don't need to be published, because the proxy reaches them on the café network. Fewer published ports means fewer ways in, and fewer things to protect.
+
+In this Lab you'll check which ports are published, try one that isn't, and see the address the café thinks you come from.
+
+<TerminalLab id="whats-open" />
+</Step>
+
+<Step id="who-can-reach-it" title="Who can reach a published port?">
+A published port has one more setting, which is easy to miss: **which of your computer's addresses** it listens on. Look at the two kinds in the café:
+
+```yaml caption="Two ways to publish a port in the café's compose.yaml"
+  proxy:
+    ports:
+      - '8080:80'                   # every address on your computer
+  dns:
+    ports:
+      - '127.0.0.1:8053:53/udp'     # only 127.0.0.1, your computer itself
+      - '127.0.0.1:8053:53/tcp'
+```
+
+`'8080:80'` is short for `'0.0.0.0:8080:80'`. `0.0.0.0` means **every** address your computer has, including its Wi-Fi address. So anyone on the same network as you, in a café or an office, can type your laptop's address and port 8080 and reach the proxy. The `0.0.0.0:8080->80/tcp` in `docker compose ps` tells you that.
+
+`'127.0.0.1:8053:53/udp'` only listens on `127.0.0.1`, the **loopback** address from the IP Addresses Lesson. Only programs on your own computer can use it. That's the right choice for anything you only need yourself while you develop: a database, an admin page, the café's DNS server. It's a firewall rule written into the port itself.
+
+There's a famous trap on Linux. Many people protect a server with `ufw`, a simple firewall that says "deny everything except SSH". But Docker's port forwarding rewrites the packet's destination as soon as it arrives, so it's handled as traffic passing **through** your computer to a container, and `ufw`'s usual rules, which guard traffic **to** your computer, never see it. A port published as `'5432:5432'` is reachable from the whole internet even though `ufw` says it's blocked. Two good habits avoid it: publish only the ports that really need to be reached, and add `127.0.0.1:` in front of anything that's just for you.
+
+<PreferenceBlock for="reading-writing" title="Write your own rules">
+
+Write down, in plain words, the firewall rules the café has right now: "Anyone may reach the proxy on 8080 and 8443. Only this computer may reach the DNS server on 8053. Nobody outside may reach menu, orders or stock." Then do the same for a project you work on. If you can't say who should reach each port, that's a sign something is published that doesn't need to be.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="internal-networks" title="The kitchen: a network with no way in or out">
+The café has a second network, the **kitchen**, `172.30.81.0/24`. Only three containers are on it: the stock room, the orders service (which asks the stock room how many lattes are left) and the toolbox (so you can look around). Here is how `compose.yaml` makes it:
+
+```yaml caption="The two café networks at the end of compose.yaml"
+networks:
+  cafe:
+    ipam:
+      config:
+        - subnet: 172.30.80.0/24
+  kitchen:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.81.0/24
+```
+
+`internal: true` is a firewall setting for a whole network. It tells Docker:
+
+- **no gateway out:** containers on it get no default route, so there's no NAT and they can't reach the internet;
+- **no way in:** a container that's only on it gets no published ports, even if you ask for them, and Docker drops anything that tries to cross into it from another network;
+- **only neighbours:** containers on the kitchen network can talk to each other, and that's all.
+
+The stock room is **only** on the kitchen network. So the stock room can't leak anything to the internet, and nothing can reach it except the containers you chose to put beside it. The menu service, which is only on the café network, can't even find its name. A container on two networks, like orders or the toolbox, has one address on each, and can talk to both sides.
+
+This is how real systems protect their most precious parts. A database sits on a private network that only the app servers share; the app servers sit on another network that the load balancer shares; and only the load balancer is published.
+
+In this Lab you'll look at the kitchen from three containers: the toolbox (on both networks), the menu service (café only) and the stock room itself (kitchen only).
+
+<TerminalLab id="the-kitchen-network" />
+</Step>
+
+<Step id="allow-and-deny" title="A firewall rule in the proxy: allow and deny">
+The café's staff want to check the stock from the toolbox through the proxy, at `http://learn-cafe.test/stock/`. Customers must not see it. That needs two changes.
+
+First, the proxy has to **reach** the stock room. The stock room is only on the kitchen network, so the proxy must join it too. In `compose.yaml`, add the kitchen network to the proxy's networks, and wait for the stock room to be healthy before the proxy starts:
+
+```yaml caption="compose.yaml: the proxy joins the kitchen network"
+  proxy:
+    networks:
+      cafe:
+        ipv4_address: 172.30.80.10
+      kitchen:
+        ipv4_address: 172.30.81.10
+    depends_on:
+      # … certs, menu-1, menu-2 and orders, as before …
+      stock:
+        condition: service_healthy
+```
+
+Second, the proxy must let **only staff** in. nginx has its own small firewall: `allow` and `deny` rules inside a `location`. Add this new `location` to `proxy/conf.d/cafe.conf`, inside the `server { … }` block, after `/orders/`:
+
+```nginx caption="proxy/conf.d/cafe.conf: the stock room, for staff only"
+    # The stock room, for café staff only: a firewall rule in nginx. Only the toolbox may ask.
+    location /stock/ {
+        allow 172.30.80.100;
+        deny all;
+        proxy_pass http://stock:8003/;
+    }
+```
+
+nginx checks `allow` and `deny` in order, and the first one that matches wins. A request from `172.30.80.100`, the toolbox, matches `allow` and goes through to the stock room. Anything else falls through to `deny all` and gets **403 Forbidden**. That's default deny again. If you swapped the two lines, `deny all` would match first and even the toolbox would be turned away.
+
+Here's where the last Steps come together. Your laptop's requests arrive through Docker's port forward, so the proxy sees them coming from the gateway, `172.30.80.1`. That isn't `172.30.80.100`, so your laptop is denied, which is just what the café wants. (It also means the proxy can't tell one laptop from another: they all look like `172.30.80.1`. Rules by address only work when NAT doesn't hide the address you care about.)
+
+Make both changes in your editor. If you'd rather not type them, `git checkout lesson-9-done -- compose.yaml proxy/conf.d/cafe.conf` copies the finished files from the Lesson's end point, which is what the Lab does. Changing `compose.yaml` means the proxy has to be **recreated** with its new network, so you'll run `docker compose up --detach --wait` again. It only recreates the containers whose settings changed.
+
+<TerminalLab id="staff-only-stock" />
+
+<PreferenceBlock for="hands-on" title="Try it yourself">
+
+Swap the `allow` and `deny all` lines in `cafe.conf`, check it with `docker compose exec proxy nginx -t` and reload with `docker compose exec proxy nginx -s reload`. Now the toolbox gets 403 too. Then try `allow 172.30.80.0/24;` instead: a rule can match a whole subnet, so every container on the café network is let in. Try `curl http://localhost:8080/stock/` from your laptop too: it's let in as well, because the gateway, `172.30.80.1`, is inside that subnet. That's NAT surprising you again. Put the file back with `git checkout lesson-9-done -- proxy/conf.d/cafe.conf` and reload when you've finished.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A firewall rule allows or denies traffic by source, destination, protocol and port; rules are checked in order, the first match wins, and the last rule is usually "deny everything else".
+- NAT lets a private network share one address: on the way out, the router (or Docker's gateway) rewrites the source address and remembers the swap so the answer can come back.
+- Port forwarding rewrites the destination of traffic coming in. Docker's `ports: - '8080:80'` is port forwarding through NAT: your computer's port 8080 goes to the container's port 80.
+- A container's port must be published to be reached from outside Docker, because the container sits behind NAT; containers on the same network reach each other without publishing.
+- `internal: true` networks, `127.0.0.1:` port bindings and nginx `allow`/`deny` rules all limit who can reach what, like the café's staff-only stock room.
+</KeyPoints>

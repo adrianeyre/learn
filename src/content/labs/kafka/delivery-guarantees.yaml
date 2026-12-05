@@ -1,0 +1,181 @@
+labs:
+  - id: survive-an-outage
+    title: Take Kafka away from a busy till
+    intro: The café's Kafka stack is running, and the till places an order every 2 seconds. You'll check how the till's producer is set up, stop Kafka for a short while, and prove no order was lost.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: '`grep` prints the lines of a file that match a pattern. `-n` adds each line''s number, and `-E` lets the pattern use `|` to mean "or". Here it finds the two settings that make the till safe.'
+        task: Type `grep -n -E "acks|idempotence" events/producer.py` and press Enter.
+        hint: Keep the double quotes around the pattern, so your shell doesn't treat `|` as a pipe.
+        accept:
+          - grep -n -E "acks|idempotence" events/producer.py
+          - grep -nE "acks|idempotence" events/producer.py
+          - grep -En "acks|idempotence" events/producer.py
+        output: |
+          35:            "acks": "all",
+          36:            "enable.idempotence": True,
+        explain: The till waits for every in-sync replica (`acks=all`) and numbers its messages (`enable.idempotence`). Together they mean "never lose an order, and never write one twice".
+
+      - guide: "`docker compose stop` stops a service's container but doesn't delete it, so it can start again with the same data. Stopping only `kafka` leaves the till running, like a broker crashing during a busy lunch."
+        task: Type `docker compose stop kafka` to stop Kafka.
+        hint: The service is called `kafka`, all lower case.
+        accept:
+          - docker compose stop kafka
+        output: |
+          Container learn-cafe-kafka-1 Stopping
+          Container learn-cafe-kafka-1 Stopped
+        explain: Kafka is gone, but the till keeps taking an order every 2 seconds. With nowhere to send them, its producer keeps them in memory and keeps retrying.
+
+      - guide: Give the till about 15 seconds without Kafka. Then `docker compose start` starts the stopped container again, with the same volume and the same data.
+        task: After about 15 seconds, type `docker compose start kafka`.
+        hint: '`start` is the opposite of `stop`.'
+        accept:
+          - docker compose start kafka
+        output: |
+          Container learn-cafe-kafka-1 Starting
+          Container learn-cafe-kafka-1 Started
+        explain: The same container is back, so every order written before the stop is still there.
+        featured: true
+
+      - guide: '`docker compose logs` shows what a service has printed. `--since 1m` shows only the last minute, which covers the time Kafka was away.'
+        task: Type `docker compose logs till --since 1m` to read the till's log.
+        hint: 'Put `till` (the service name) after `logs`. `1m` means one minute.'
+        accept:
+          - docker compose logs till --since 1m
+          - docker compose logs --since 1m till
+          - docker compose logs --since=1m till
+          - docker compose logs till --since=1m
+        output: |
+          till-1  | ✓ order placed → orders-placed partition 2 offset 4
+          till-1  | %6|1796233182.578|FAIL|cafe-till#producer-1| [thrd:kafka:9092/1]: kafka:9092/1: Disconnected: connection closed by peer: receive 0 after POLLIN (after 23443ms in state UP)
+          till-1  | %3|1796233183.134|FAIL|cafe-till#producer-1| [thrd:kafka:9092/bootstrap]: kafka:9092/bootstrap: Failed to resolve 'kafka:9092': Name or service not known (after 42ms in state CONNECT)
+          till-1  | %3|1796233199.114|FAIL|cafe-till#producer-1| [thrd:kafka:9092/bootstrap]: kafka:9092/bootstrap: Connect to ipv4#172.23.0.3:9092 failed: Connection refused (after 0ms in state CONNECT)
+          till-1  | ✓ order placed → orders-placed partition 2 offset 5
+          till-1  | ✓ order placed → orders-placed partition 2 offset 6
+          till-1  | ✓ order placed → orders-placed partition 2 offset 7
+          till-1  | ✓ order placed → orders-placed partition 2 offset 8
+          till-1  | ✓ order placed → orders-placed partition 0 offset 7
+          till-1  | ✓ order placed → orders-placed partition 0 offset 8
+        explain: First Kafka disconnected, then its name couldn't be found, then it refused connections while starting. As soon as it was back, the till delivered every waiting order. Partition 2 goes 4, 5, 6, 7, 8 with no gaps, so nothing was lost.
+
+      - guide: "`kafka-transactions.sh` is a Kafka tool, run inside the `kafka` container with `docker compose exec`. Its `describe-producers` command lists the producers writing to one partition, chosen with `--topic` and `--partition`, with each one's producer id and latest sequence number."
+        task: Type `docker compose exec kafka /opt/kafka/bin/kafka-transactions.sh --bootstrap-server localhost:9092 describe-producers --topic orders-placed --partition 0`.
+        hint: '`--bootstrap-server` comes before `describe-producers`; `--topic` and `--partition` come after it.'
+        accept:
+          - docker compose exec kafka /opt/kafka/bin/kafka-transactions.sh --bootstrap-server localhost:9092 describe-producers --topic orders-placed --partition 0
+          - docker compose exec kafka /opt/kafka/bin/kafka-transactions.sh --bootstrap-server localhost:9092 describe-producers --partition 0 --topic orders-placed
+        output: |
+          ProducerId	ProducerEpoch	LatestCoordinatorEpoch	LastSequence	LastTimestamp	CurrentTransactionStartOffset
+          0         	0            	-1                    	8           	1796233201107	None
+        explain: '`ProducerId 0` is the till: Kafka gave it this id when it started. `LastSequence 8` is the number on the last order it sent to this partition. A retried copy would carry a number Kafka has already seen, so Kafka would drop it.'
+
+      - guide: The till keeps placing orders, so its sequence number on this partition should keep going up. Run the same command again to watch it move.
+        task: 'Wait a few seconds, then type the same command again: `docker compose exec kafka /opt/kafka/bin/kafka-transactions.sh --bootstrap-server localhost:9092 describe-producers --topic orders-placed --partition 0` (the up arrow brings it back).'
+        hint: It's exactly the command from the last Step.
+        accept:
+          - docker compose exec kafka /opt/kafka/bin/kafka-transactions.sh --bootstrap-server localhost:9092 describe-producers --topic orders-placed --partition 0
+          - docker compose exec kafka /opt/kafka/bin/kafka-transactions.sh --bootstrap-server localhost:9092 describe-producers --partition 0 --topic orders-placed
+        output: |
+          ProducerId	ProducerEpoch	LatestCoordinatorEpoch	LastSequence	LastTimestamp	CurrentTransactionStartOffset
+          0         	0            	-1                    	11          	1796233211100	None
+        explain: Same producer id, but the sequence number has gone up from 8 to 11 as the till placed three more orders on this partition. Each partition keeps its own count for each producer.
+
+      - guide: "Kafka's console producer is a Java producer. `--command-property` passes it a setting. Here you ask for idempotence but only `acks=1`, a mix that can't keep its promise, to see what Kafka does."
+        task: Type `docker compose exec kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic orders-placed --command-property acks=1 --command-property enable.idempotence=true`.
+        hint: Each setting needs its own `--command-property`.
+        accept:
+          - docker compose exec kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic orders-placed --command-property acks=1 --command-property enable.idempotence=true
+          - docker compose exec kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic orders-placed --command-property enable.idempotence=true --command-property acks=1
+        output: |
+          org.apache.kafka.common.config.ConfigException: Must set acks to all in order to use the idempotent producer. Otherwise we cannot guarantee idempotence.
+          ...
+        explain: The producer refuses to start. Idempotence only works when every in-sync copy has each message, so it needs `acks=all`. A long list of program lines follows the message; the first line is the one that matters.
+
+  - id: commit-or-not
+    title: Commit, or read it all again
+    intro: The café's stack is still running and `orders-placed` is filling up. You'll play a kitchen in a new consumer group called `practice`, first one that never commits, then one that does.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: "The console consumer joins the group `practice` and reads 3 orders (`--max-messages 3`) from the start (`--from-beginning`). `--command-property enable.auto.commit=false` turns committing off. The four `--formatter-property` settings print each order's partition, offset and key (the customer) instead of the whole order."
+        task: Type `docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic orders-placed --group practice --from-beginning --max-messages 3 --command-property enable.auto.commit=false --formatter-property print.partition=true --formatter-property print.offset=true --formatter-property print.key=true --formatter-property print.value=false`.
+        hint: It's long. Check each `--formatter-property` has a value with `=true` or `=false`, and that there are no spaces around the `=`.
+        accept:
+          - docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic orders-placed --group practice --from-beginning --max-messages 3 --command-property enable.auto.commit=false --formatter-property print.partition=true --formatter-property print.offset=true --formatter-property print.key=true --formatter-property print.value=false
+        output: |
+          The consumer rebalance protocol (KIP-848) is production-ready! Set group.protocol=consumer to try it out. See https://kafka.apache.org/documentation/#consumer_rebalance_protocol
+          Partition:0	Offset:0	Bea
+          Partition:0	Offset:1	Dee
+          Partition:0	Offset:2	Dee
+          Processed a total of 3 messages
+        explain: The first three orders on partition 0, keyed by customer. The note at the top is about a newer way of sharing partitions; you can ignore it. Nothing was committed.
+
+      - guide: A kitchen that crashes before it commits restarts from its last bookmark. This group has no bookmark at all, so where will it start? Run the very same command to find out.
+        task: 'Type the same command again: `docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic orders-placed --group practice --from-beginning --max-messages 3 --command-property enable.auto.commit=false --formatter-property print.partition=true --formatter-property print.offset=true --formatter-property print.key=true --formatter-property print.value=false` (the up arrow brings it back).'
+        hint: It's exactly the command from the last Step, including `enable.auto.commit=false`.
+        accept:
+          - docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic orders-placed --group practice --from-beginning --max-messages 3 --command-property enable.auto.commit=false --formatter-property print.partition=true --formatter-property print.offset=true --formatter-property print.key=true --formatter-property print.value=false
+        output: |
+          The consumer rebalance protocol (KIP-848) is production-ready! Set group.protocol=consumer to try it out. See https://kafka.apache.org/documentation/#consumer_rebalance_protocol
+          Partition:0	Offset:0	Bea
+          Partition:0	Offset:1	Dee
+          Partition:0	Offset:2	Dee
+          Processed a total of 3 messages
+        explain: The same three orders again. With no commit, the group started from the beginning, just like a kitchen that crashed before committing. That's at least once.
+
+      - guide: Now leave automatic commits on, which is the default. Drop the `--command-property enable.auto.commit=false` part and keep everything else. The console consumer will commit its place when it finishes.
+        task: Type `docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic orders-placed --group practice --from-beginning --max-messages 3 --formatter-property print.partition=true --formatter-property print.offset=true --formatter-property print.key=true --formatter-property print.value=false`.
+        hint: It's the last command without the `--command-property` part.
+        accept:
+          - docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic orders-placed --group practice --from-beginning --max-messages 3 --formatter-property print.partition=true --formatter-property print.offset=true --formatter-property print.key=true --formatter-property print.value=false
+        output: |
+          The consumer rebalance protocol (KIP-848) is production-ready! Set group.protocol=consumer to try it out. See https://kafka.apache.org/documentation/#consumer_rebalance_protocol
+          Partition:0	Offset:0	Bea
+          Partition:0	Offset:1	Dee
+          Partition:0	Offset:2	Dee
+          Processed a total of 3 messages
+        explain: Still offsets 0 to 2, because nothing had been committed yet. But this time the console consumer committed its place when it finished.
+
+      - guide: The group has a bookmark now. Run the command from the last Step once more and see where it starts.
+        task: 'Type the same command again: `docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic orders-placed --group practice --from-beginning --max-messages 3 --formatter-property print.partition=true --formatter-property print.offset=true --formatter-property print.key=true --formatter-property print.value=false` (the up arrow brings it back).'
+        hint: It's the command without `enable.auto.commit=false`.
+        accept:
+          - docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic orders-placed --group practice --from-beginning --max-messages 3 --formatter-property print.partition=true --formatter-property print.offset=true --formatter-property print.key=true --formatter-property print.value=false
+        output: |
+          The consumer rebalance protocol (KIP-848) is production-ready! Set group.protocol=consumer to try it out. See https://kafka.apache.org/documentation/#consumer_rebalance_protocol
+          Partition:0	Offset:3	Cam
+          Partition:0	Offset:4	Bea
+          Partition:0	Offset:5	Dee
+          Processed a total of 3 messages
+        explain: Offsets 3, 4 and 5. `--from-beginning` only counts when a group has no committed offset. This group has one now, so it carried on where it stopped.
+
+      - guide: "`kafka-consumer-groups.sh --describe --group practice` shows a group's committed offset for each partition, and how far behind the newest order it is."
+        task: Type `docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group practice`.
+        hint: '`--describe` and `--group practice` can go in either order.'
+        accept:
+          - docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group practice
+          - docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --group practice --describe
+        output: |
+
+          Consumer group 'practice' has no active members.
+
+          GROUP           TOPIC           PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG             CONSUMER-ID     HOST            CLIENT-ID
+          practice        orders-placed   0          6               20              14              -               -               -
+          practice        orders-placed   1          0               0               0               -               -               -
+          practice        orders-placed   2          0               17              17              -               -               -
+        explain: CURRENT-OFFSET on partition 0 is 6, the next order the group will read. LOG-END-OFFSET is where the newest order is, and LAG is the gap between them. Nobody is reading right now, so there are no active members.
+
+      - guide: The `kitchen` group is the café's real kitchen, which commits for itself every few seconds. Describe it the same way, with a different group name.
+        task: Type `docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group kitchen`.
+        hint: Only the group name changes.
+        accept:
+          - docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group kitchen
+          - docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --group kitchen --describe
+        output: |
+
+          GROUP           TOPIC           PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG             CONSUMER-ID                                  HOST            CLIENT-ID
+          kitchen         orders-placed   0          21              21              0               rdkafka-f9e28b18-7984-46e4-a007-adb8f5a3fc79 /172.23.0.5     rdkafka
+          kitchen         orders-placed   1          -               0               -               rdkafka-f9e28b18-7984-46e4-a007-adb8f5a3fc79 /172.23.0.5     rdkafka
+          kitchen         orders-placed   2          17              17              0               rdkafka-f9e28b18-7984-46e4-a007-adb8f5a3fc79 /172.23.0.5     rdkafka
+        explain: The kitchen is reading right now, so it has a consumer id, and its LAG is 0. Partition 1 shows `-` because no order has landed there yet, so there was nothing to commit.

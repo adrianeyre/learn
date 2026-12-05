@@ -1,0 +1,128 @@
+---
+title: SQL at a Glance
+description: The SQLite SQL used in the Databases & Data Modelling Course, with the Learn Café's tables. Making and changing tables with types and constraints, SELECT with WHERE, JOIN and GROUP BY, INSERT, UPDATE and DELETE, transactions, indexes and EXPLAIN QUERY PLAN, migrations and JSON.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    SQLite: '3.54.1'
+---
+
+## Run SQL
+
+| Command                           | What it does                                                         |
+| --------------------------------- | -------------------------------------------------------------------- |
+| `python -m sqlite3 cafe.db "SQL"` | Runs one statement; prints each row as a tuple, such as `(11,)`      |
+| `python -m sqlite3 cafe.db`       | Opens the shell: end each statement with `;`, and `.quit` to leave   |
+| `PRAGMA foreign_keys = ON;`       | Checks foreign keys, on **this connection only** (off by default)    |
+| `PRAGMA table_info(customers);`   | Describes a table, one row per column                                |
+
+Keywords aren't case-sensitive; text goes in **single quotes**, `'Latte'`; `NULL` means "no value".
+
+## Make and change tables
+
+```sql caption="A table with a type and a rule on every column"
+-- STRICT checks every value's type; money is whole pence
+CREATE TABLE menu_items (
+  id          INTEGER PRIMARY KEY,
+  name        TEXT    NOT NULL UNIQUE,
+  category    TEXT    NOT NULL CHECK (category IN ('drink', 'food')),
+  price_pence INTEGER NOT NULL CHECK (price_pence > 0)
+) STRICT;
+```
+
+| Constraint                  | Refuses                                          |
+| --------------------------- | ------------------------------------------------ |
+| `PRIMARY KEY`               | a second row with the same key                   |
+| `NOT NULL` / `UNIQUE`       | a missing value / a value another row has       |
+| `CHECK (...)`               | a row where the condition is false               |
+| `REFERENCES customers (id)` | a key with no matching row (once foreign keys are `ON`) |
+| `STRICT` (on the table)     | a value of the wrong type                        |
+
+Each refusal is an error such as `CHECK constraint failed: price_pence > 0`. Types: `INTEGER`, `REAL`, `TEXT`, `BLOB`. Composite key: `PRIMARY KEY (order_id, menu_item_id)`. Change a table with `ALTER TABLE customers ADD COLUMN phone TEXT` (a `NOT NULL` column needs a `DEFAULT`), `RENAME COLUMN name TO full_name` or `DROP COLUMN phone`; `DROP TABLE` deletes it and every row.
+
+## Ask questions
+
+```sql caption="Filter, sort and limit"
+SELECT name, price_pence FROM menu_items
+WHERE category = 'food' ORDER BY price_pence DESC LIMIT 2;
+-- ('Cheese Toastie', 450) / ('Brownie', 300)
+```
+
+`WHERE` uses `=`, `<>`, `<`, `>=`, `AND`, `OR`, `IN (7, 8)`, `LIKE 'S%'` (`%` is any text) and `IS NULL` (never `= NULL`).
+
+```sql caption="JOIN two tables on a key; LEFT JOIN keeps rows with no match"
+SELECT customers.name, orders.id
+FROM orders JOIN customers ON customers.id = orders.customer_id
+WHERE orders.id = 14;
+-- ('Chris Patel', 14)
+SELECT customers.name, count(orders.id) AS placed
+FROM customers LEFT JOIN orders ON orders.customer_id = customers.id
+GROUP BY customers.id HAVING placed < 4 ORDER BY placed;
+-- ('Zara Khan', 0) / ('Mia Wong', 3) / ('Tom Hughes', 3)
+```
+
+| Clause, in written order          | Does                                                       |
+| --------------------------------- | ---------------------------------------------------------- |
+| `SELECT ... FROM ... JOIN ... ON` | Which columns, from which tables, matched how              |
+| `WHERE` / `HAVING`                | Keeps rows **before** grouping / groups **after** it       |
+| `GROUP BY`                        | One row per group: `count(*)`, `sum`, `avg`, `min`, `max`  |
+| `ORDER BY ... DESC` / `LIMIT n`   | Sorts (rows have no order otherwise), keeps the first n    |
+
+`LEFT JOIN ... WHERE order_lines.order_id IS NULL` finds rows with **no** match, such as the Peppermint Tea nobody ordered.
+
+## Change data
+
+```sql caption="Add, change and delete rows"
+-- Ana gets the next id, 9
+INSERT INTO customers (name, email) VALUES ('Ana Silva', 'ana@example.com');
+-- The Latte goes from 280 to 290
+UPDATE menu_items SET price_pence = price_pence + 10 WHERE name = 'Latte';
+DELETE FROM customers WHERE id = 9;
+```
+
+Always write the `WHERE` on `UPDATE` and `DELETE`: without it, **every row** changes.
+
+## Transactions
+
+```sql caption="All or nothing: ROLLBACK undoes everything since BEGIN"
+BEGIN;
+UPDATE stock SET on_hand = on_hand - 2 WHERE menu_item_id = 12;
+INSERT INTO orders (customer_id, placed_at) VALUES (3, '2026-04-27 08:00');
+-- or COMMIT; to keep both
+ROLLBACK;
+```
+
+- `BEGIN IMMEDIATE` takes the write lock first, so a read-then-write can't lose another till's update.
+- Or read and write in **one** statement: `UPDATE stock SET on_hand = on_hand - 1 WHERE menu_item_id = 12 AND on_hand >= 1`.
+- In Python, `sqlite3.connect(path, autocommit=True)` adds no transactions of its own: write `BEGIN` yourself.
+
+## Indexes and query plans
+
+```sql caption="See whether a query reads every row (SCAN) or jumps to them (SEARCH)"
+CREATE INDEX IF NOT EXISTS orders_by_customer ON orders (customer_id, placed_at);
+EXPLAIN QUERY PLAN SELECT id, placed_at FROM orders WHERE customer_id = 1 ORDER BY placed_at;
+-- SEARCH orders USING COVERING INDEX orders_by_customer (customer_id=?)
+```
+
+| Plan says                      | Means                                           |
+| ------------------------------ | ----------------------------------------------- |
+| `SCAN orders`                  | Reads every row: slow on a big table            |
+| `SEARCH ... USING INDEX`       | Jumps straight to the matching rows             |
+| `USE TEMP B-TREE FOR ORDER BY` | Sorts the rows after finding them               |
+
+Put the `=` column first in an index. Indexes cost space and slow writes; `PRIMARY KEY` and `UNIQUE` each make one.
+
+## Migrations and JSON
+
+`python -m cafe.migrate --status` lists the numbered `NNN_words.sql` files as `applied` or `pending`; `python -m cafe.migrate` runs each pending one once, in a transaction, and records it in `schema_migrations`.
+
+```sql caption="Query inside a JSON document"
+SELECT body ->> '$.customer.name' FROM order_documents WHERE id = 8;
+-- ('Mia Wong',)
+SELECT order_documents.id FROM order_documents, json_each(order_documents.body, '$.lines') AS line
+WHERE line.value ->> '$.item' = 'Brownie';
+-- (6,) / (8,) / (16,) / (23,)
+```
+
+`->>` gives a plain value, `->` a piece of JSON. Try it all in the [practice repository](https://github.com/adrianeyre/learn/tree/main/src/practice/db-practice).

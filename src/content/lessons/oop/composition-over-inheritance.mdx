@@ -1,0 +1,285 @@
+---
+title: Composition over Inheritance
+description: See how a subclass for every mix of options makes an inheritance tree grow out of control, then rebuild the café's oat lattes and extra shots as a drink that has a milk and a list of extras, and learn a rule of thumb for choosing between inheritance and composition.
+estimatedMinutes: 25
+recommendedLessons:
+  - oop/inheritance
+  - oop/abstraction-with-abcs-and-protocols
+  - oop/special-methods-and-dataclasses
+  - design-patterns/decorator
+  - design-patterns/strategy
+  - solid/open-closed
+  - solid/liskov-substitution
+relatedCheatsheets:
+  - oop-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    mypy: '2.4.1'
+    Git: '2.54'
+---
+
+<Overview>
+Inheritance, from Lesson 5, lets a class say "I'm one of those, but different": a `Drink` is a `MenuItem` that costs 50p more when it's large. It's a good tool, and it's easy to reach for it every time something new needs to be a bit different. That's how codebases end up with classes called `OatExtraShotLatte`.
+
+Between the last Lesson and this one, someone added oat milk and extra shots to the café's till, the inheritance way. There is now an `OatLatte`, an `ExtraShotLatte`, an `OatExtraShotLatte` and the same again for cappuccinos: twelve classes in the menu, and a customer still can't have soya milk, or syrup, or oat milk in their tea. Every new option **multiplies** the number of classes, because the tree needs one class for every mix.
+
+The cure is **composition**: building an object out of other objects it holds, instead of out of the classes it inherits from. A drink **has** a milk and **has** a list of extras. It asks them for their price and their name when it works out its own. Adding soya milk becomes one new object, not a new branch of the tree, and a customer can choose any mix at the till.
+
+In two Terminal Labs you'll start Lesson 8, count the classes and see which drinks the till can't sell, then take the composed version into your branch, order `latte+oat+shot` and `tea+soya+syrup`, and count again. Along the way you'll get a rule of thumb for when inheritance is still the right tool. Design Patterns builds on this Lesson: its Decorator and Strategy patterns are composition with a name.
+</Overview>
+
+<Step id="options-the-hard-way" title="Options the hard way: a class for every mix">
+Here is part of the café's menu at `lesson-8-start`:
+
+```python caption="Lattes in cafe/menu.py at lesson-8-start, with ExtraShotLatte shortened"
+OAT_MILK_PRICE = 40
+EXTRA_SHOT_PRICE = 60
+
+
+class Latte(Drink):
+    def __init__(self, name: str = "latte", size: str = "regular") -> None:
+        super().__init__(name, 320, size)
+
+    def label(self) -> str:
+        # Not super().label(): the name might be "oat-latte", and the receipt should still say "Latte".
+        if self.size == "large":
+            return "Large latte"
+        return "Latte"
+
+
+class OatLatte(Latte):
+    def __init__(self, size: str = "regular") -> None:
+        super().__init__("oat-latte", size)
+
+    def unit_price(self) -> int:
+        return super().unit_price() + OAT_MILK_PRICE
+
+    def label(self) -> str:
+        return f"{super().label()} with oat milk"
+
+
+class ExtraShotLatte(Latte):
+    ...  # the same again, with EXTRA_SHOT_PRICE and "with an extra shot"
+
+
+class OatExtraShotLatte(OatLatte):
+    def __init__(self, size: str = "regular") -> None:
+        super().__init__(size)
+        self.name = "oat-extra-shot-latte"
+
+    def unit_price(self) -> int:
+        return super().unit_price() + EXTRA_SHOT_PRICE
+
+    def label(self) -> str:
+        return f"{super().label()} and an extra shot"
+```
+
+Then the same four classes again for cappuccinos: `Cappuccino`, `OatCappuccino`, `ExtraShotCappuccino` and `OatExtraShotCappuccino`. Each one is put on the menu, so a customer orders `oat-extra-shot-latte`, one long word.
+
+Every class here is reasonable on its own. Each `unit_price` adds one price to its parent's, and each `label` adds a few words. The trouble is the **shape**. Each option is a new level in the tree, and each mix of options is a new class. In this Terminal Lab you'll count them, and try some drinks the tree doesn't have.
+
+<TerminalLab id="count-the-drink-classes" />
+</Step>
+
+<Step id="why-the-tree-is-brittle" title="Why the tree gets brittle">
+**Brittle** code breaks in surprising places when you change something nearby. The drinks tree is brittle in four ways.
+
+**1. The number of classes multiplies.** Each kind of option multiplies the classes by how many choices it has. Watch what happens as the café asks for more:
+
+| What the café sells | Drink classes needed |
+| ------------------- | -------------------- |
+| Latte and cappuccino, with or without oat milk and an extra shot (today) | 2 × 2 × 2 = **8** |
+| ...and soya milk as well | 2 × 3 × 2 = **12** |
+| ...and vanilla syrup | 2 × 3 × 2 × 2 = **24** |
+| ...and the same options for tea | 3 × 3 × 2 × 2 = **36** |
+
+```python caption="Counting the classes a subclass-per-mix menu would need (an example, not in the café)"
+from itertools import product
+
+drinks = ["latte", "cappuccino", "tea"]
+milks = ["usual", "oat", "soya"]
+shots = ["no shot", "extra shot"]
+syrups = ["no syrup", "syrup"]
+
+print(len(list(product(drinks, milks, shots, syrups))), "classes, one for each mix")
+```
+
+```text caption="What it prints"
+36 classes, one for each mix
+```
+
+This is often called a **class explosion**. Nobody would write 36 classes, so in real code the tree stops growing and customers simply can't have what they ask for.
+
+**2. The same code is copied.** `+ EXTRA_SHOT_PRICE` is written four times, once in each extra-shot class. If a shot goes up to 70p and someone misses one, an oat extra-shot latte costs a different amount for the extra shot from a plain extra-shot latte.
+
+**3. Children depend on their parents' details.** `Latte` has to override `label()` and ignore its own name, because `MenuItem.label()` would turn `"oat-latte"` into `"Oat-latte"`. `OatExtraShotLatte` calls its parent's `__init__`, which sets the name to `"oat-latte"`, then overwrites it. Change how a parent works, and a child two levels down quietly changes too. This is called the **fragile base class** problem.
+
+**4. The choice is fixed when the code is written.** An object's class can't change after it's made, so "a latte, and oh, can I have oat milk?" means a different class, chosen in advance. The customer chooses at the till; the tree chose when someone wrote it.
+
+You might try **multiple inheritance**, a class with two parents, to build `OatExtraShotLatte` from `OatLatte` and `ExtraShotLatte`. Python allows it, but the parents weren't written to share:
+
+```python caption="Two parents for one drink (an example, run against lesson-8-start)"
+from cafe.menu import ExtraShotLatte, OatLatte
+
+
+class OatExtraShotLatte(OatLatte, ExtraShotLatte):
+    """Both options, by inheriting from both classes."""
+
+
+print([cls.__name__ for cls in OatExtraShotLatte.__mro__])
+drink = OatExtraShotLatte()
+```
+
+```text caption="What it prints, ending in a TypeError"
+['OatExtraShotLatte', 'OatLatte', 'ExtraShotLatte', 'Latte', 'Drink', 'MenuItem', 'object']
+Traceback (most recent call last):
+  ...
+TypeError: ExtraShotLatte.__init__() takes from 1 to 2 positional arguments but 3 were given
+```
+
+The **method resolution order** (MRO), from Lesson 5, puts `ExtraShotLatte` straight after `OatLatte`. So when `OatLatte.__init__` calls `super().__init__("oat-latte", size)`, meaning to reach `Latte`, it reaches `ExtraShotLatte` instead, which doesn't take a name. It still needs one class per mix, too.
+</Step>
+
+<Step id="has-a-not-is-a" title="Has-a, not is-a">
+Inheritance describes an **"is-a"** relationship: a `Drink` **is a** `MenuItem`. Ask the same question about the options, and it sounds wrong. Is an oat latte a kind of latte? Sort of. Is oat milk a kind of latte? No. A latte **has** oat milk. That's a **"has-a"** relationship, and the way to build it is **composition**: the drink holds other objects as its attributes.
+
+At `lesson-8-done`, milks and extras are small classes of their own:
+
+```python caption="Milk, Extra and the options in cafe/menu.py at lesson-8-done"
+class Milk:
+    """A milk a drink can be made with, and what it adds to the price."""
+
+    def __init__(self, name: str, price: int) -> None:
+        self.name = name
+        self.price = price
+
+
+class Extra:
+    """Something added to a drink, such as an extra shot, and what it adds to the price."""
+
+    def __init__(self, name: str, price: int) -> None:
+        self.name = name
+        self.price = price
+
+
+OAT = Milk("oat", 40)
+SOYA = Milk("soya", 40)
+EXTRA_SHOT = Extra("extra shot", 60)
+SYRUP = Extra("vanilla syrup", 50)
+```
+
+And a `Drink` **has** a milk, or `None` for the usual milk, and **has** a tuple of extras:
+
+```python caption="Drink.__init__ in cafe/menu.py at lesson-8-done"
+class Drink(MenuItem):
+    """A drink. It has a size, and may have a milk and some extras: it doesn't inherit them, it holds them."""
+
+    LARGE_EXTRA = 50
+
+    def __init__(
+        self, name: str, price: int, size: str = "regular", milk: Milk | None = None, extras: tuple[Extra, ...] = ()
+    ) -> None:
+        super().__init__(name, price)
+        if size not in ("regular", "large"):
+            raise ValueError(f"a drink is regular or large, not {size!r}")
+        self.size = size
+        self.milk = milk
+        self.extras = extras
+```
+
+Notice that `Drink` still inherits from `MenuItem`. Composition doesn't mean "never inherit". A drink really **is** a menu item, everywhere a menu item is used, so that stays. What changed is that the **options** stopped being subclasses and became parts.
+
+The eight latte and cappuccino classes are gone. `Latte` and `Cappuccino` are back to being `Drink("latte", 320)` and `Drink("cappuccino", 310)`, like tea. Soya milk and syrup are one line each, and they work for every drink, including tea.
+</Step>
+
+<Step id="delegate-to-the-parts" title="Delegate to the parts">
+A drink that holds its options works out its price and label by asking them. Handing part of a job to an object you hold is called **delegation**:
+
+```python caption="unit_price and label on Drink at lesson-8-done"
+    def unit_price(self) -> int:
+        price = self.price
+        if self.size == "large":
+            price += self.LARGE_EXTRA
+        if self.milk is not None:
+            price += self.milk.price
+        return price + sum(extra.price for extra in self.extras)
+
+    def label(self) -> str:
+        label = f"Large {self.name}" if self.size == "large" else super().label()
+        added = ([f"{self.milk.name} milk"] if self.milk is not None else []) + [extra.name for extra in self.extras]
+        if added:
+            label += " with " + ", ".join(added)
+        return label
+```
+
+The drink doesn't know that oat milk costs 40p or that a shot costs 60p. It asks `self.milk.price` and each `extra.price`. Change the price of a shot in one place, `EXTRA_SHOT = Extra("extra shot", 70)`, and every drink with a shot agrees. There's one `unit_price` and one `label` for every mix, instead of one per class.
+
+Because the options are objects, they can be chosen **at run time**, when the customer orders. `find_item` now reads words such as `latte+oat+shot`: the drink's name, then its options, joined with `+`. It finds the `latte`, then asks it for a new drink with those options:
+
+```python caption="Drink.with_options in cafe/menu.py at lesson-8-done"
+    def with_options(self, words: list[str]) -> "Drink":
+        """Return a new drink like this one, with a milk or extras such as ["oat", "shot"]."""
+        milk = self.milk
+        extras = list(self.extras)
+        for word in words:
+            if word in MILKS:
+                milk = MILKS[word]
+            elif word in EXTRAS:
+                extras.append(EXTRAS[word])
+            else:
+                raise ValueError(f"{word!r} isn't a milk or an extra: use {', '.join([*MILKS, *EXTRAS])}")
+        return Drink(self.name, self.price, self.size, milk, tuple(extras))
+```
+
+It returns a **new** `Drink`, and leaves the latte on the menu as it was, so one customer's oat milk never ends up in the next customer's coffee.
+
+In this Terminal Lab you'll take the composed drinks into your branch, count the classes again, and order drinks the old tree couldn't make.
+
+<TerminalLab id="compose-a-drink" />
+
+<PreferenceBlock for="hands-on" title="Add a new option in one line">
+
+Add a caramel syrup: put `CARAMEL = Extra("caramel syrup", 50)` under `SYRUP` in `cafe/menu.py`, and `"caramel": CARAMEL` to `EXTRAS`. Then run `python -m cafe cappuccino+soya+caramel`. Count how many classes you added (none), and compare with the table in "Why the tree gets brittle". Run `mypy` and `python -m pytest -q` to check nothing broke, then put it back with `git restore cafe/menu.py`.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="choosing-inheritance-or-composition" title="Choosing between inheritance and composition">
+You'll often hear the advice "favour composition over inheritance", from the 1994 book *Design Patterns* by Gamma, Helm, Johnson and Vlissides. It doesn't mean "never inherit". It means: when you're not sure, start with composition, because it's easier to change later.
+
+**A rule of thumb.** Use inheritance when all of these are true; otherwise, use composition.
+
+1. **It's a real "is-a".** The child is a kind of the parent, everywhere the parent is used. `Drink` is a `MenuItem`. An oat latte "is a" latte only in a loose sense, and that looseness is what caused the `label()` work-arounds.
+2. **There's one way to vary.** Drinks and food differ in one way: how their price and label are worked out. When things vary in two or more independent ways, such as milk **and** extras **and** size, a tree needs a class for every mix, but composition needs one part for each choice.
+3. **The tree stays shallow.** One level, perhaps two. Every extra level is another parent whose details its children rely on.
+4. **The choice is fixed when the object is made.** A drink is a drink for its whole life. If the choice is made later, or may change, such as which milk or which discount, hold it as a part you can swap.
+
+| Compared | Inheritance | Composition |
+| --- | --- | --- |
+| Relationship | is-a: a `Drink` is a `MenuItem` | has-a: a `Drink` has a `Milk` |
+| A new option costs | A class for every mix it joins | One new object |
+| Chosen | When the code is written | When the program runs |
+| Shares code by | Inheriting the parent's methods | Asking the parts: delegation |
+| Risk | Children break when a parent changes | More small objects to wire together |
+
+Composition has a cost too. There are more objects, and to understand a drink you need to look at its parts as well as its class. That's usually a good trade when options multiply, and a bad one for something simple that never varies.
+
+Two patterns in the Design Patterns Course are composition with a name. [Decorator](/courses/design-patterns/decorator/) wraps an object in another with the same interface, so oat milk and extra shots can **stack** around a drink in any order. [Strategy](/courses/design-patterns/strategy/) holds a swappable object for one part of a job, such as how a discount is worked out, so it can change at run time. The [Liskov Substitution](/courses/solid/liskov-substitution/) Lesson in SOLID Principles is a sharper test for rule 1: whether a child really can stand in for its parent.
+
+<PreferenceBlock for="reading-writing" title="Find a tree in your own code">
+
+Think of a class in code you know whose name joins two or more ideas, such as `CachedHttpClient` or `AdminReadOnlyUser`. Write down the separate ways it varies. Could each be a part the object holds instead? What would it cost to add one more choice to each, with a subclass and with a part? Note your answer in **Take notes**.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A subclass for every mix of options multiplies: the café's 8 latte and cappuccino classes would become 36 with soya, syrup and tea. Copies of the same code and children that rely on their parents' details make the tree brittle.
+- Composition builds an object from parts it holds: a `Drink` has a `Milk` and a tuple of `Extra`s. It delegates to them, asking each for its price and name, so there is one `unit_price` and one `label` for every mix.
+- With composition, a new option is one object, not a new branch of the tree, and options can be chosen at run time: `latte+oat+shot`, `tea+soya+syrup`.
+- Use inheritance for a real, shallow "is-a" that varies in one way and is fixed when the object is made; otherwise, use composition. `Drink` still inherits from `MenuItem`.
+- Decorator and Strategy in Design Patterns are composition with a name, for stacking options and for swapping behaviour at run time.
+</KeyPoints>

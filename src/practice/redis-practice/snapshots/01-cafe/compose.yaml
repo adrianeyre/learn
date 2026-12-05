@@ -1,0 +1,64 @@
+# The Learn Café's menu service and its Redis server. Start them with:
+#   docker compose up --detach --wait                     (the first start builds the menu service's image)
+#   curl http://localhost:8090/menu                       the menu service: slow, until you add caching
+#   docker compose exec redis redis-cli                   redis-cli, connected to the café's Redis (type quit to leave)
+#   ./reset.sh --lesson N                                 put everything back as Lesson N starts
+#   docker compose down                                   stop it (your Redis data is kept; add --volumes to throw it away)
+#
+# Valkey instead of Redis, with the same commands:  docker compose -f compose.yaml -f valkey.yaml up --detach --wait
+# Redis isn't published on your computer: you reach it through `docker compose exec`, so there's nothing to install
+# but Docker, and it never clashes with a Redis you already run.
+name: learn-redis
+
+services:
+  # The café's Redis server, with the settings in redis/redis.conf and its data in the redis-data volume.
+  redis:
+    image: redis:8.12.0-trixie
+    command: [redis-server, /usr/local/etc/redis/redis.conf]
+    volumes:
+      - redis-data:/data
+      - ./redis:/usr/local/etc/redis:ro
+    healthcheck: &ready
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 30s
+      start_interval: 1s
+
+  # The menu service (menu/app.py): a small Python web API in front of the kitchen's slow database.
+  menu:
+    build: ./menu
+    environment:
+      REDIS_HOST: redis
+      KITCHEN_DELAY: '1' # seconds the kitchen takes to answer
+    ports:
+      - 127.0.0.1:${MENU_PORT:-8090}:8000 # only your own computer can reach it
+    volumes:
+      - ./menu:/app:ro # your code: `docker compose restart menu` runs your changes
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 30s
+      start_interval: 1s
+
+  # A read-only copy of the café's Redis, kept up to date by replication (Redis in Production). Not started with
+  # the café:  docker compose --profile replica up --detach --wait
+  replica:
+    image: redis:8.12.0-trixie
+    command: [redis-server, /usr/local/etc/redis/redis.conf, --replicaof, redis, '6379']
+    volumes:
+      - ./redis:/usr/local/etc/redis:ro
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck: *ready
+    profiles: [replica]
+
+volumes:
+  redis-data:

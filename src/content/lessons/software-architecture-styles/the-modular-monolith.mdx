@@ -1,0 +1,188 @@
+---
+title: The Modular Monolith
+description: Split one program into modules by part of the business, each with a small public interface, then let a tool check the boundaries. Turn the café into Ordering, Loyalty and Supplies modules, add import-linter contracts, and watch a forbidden import fail the check while every test still passes.
+estimatedMinutes: 24
+recommendedLessons:
+  - software-architecture-styles/the-monolith
+  - software-architecture-styles/microservices
+  - ddd/bounded-contexts-and-context-maps
+  - ddd/what-ddd-is-for
+  - solid/dependency-inversion
+relatedCheatsheets:
+  - architecture-styles-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+    import-linter: '2.17'
+---
+
+<Overview>
+In the last Lesson, The Monolith, you saw what one program run as one process is good at: one thing to deploy, simple tests, easy refactoring and one database transaction around everything. You also saw where it starts to hurt. In the café's layered app, the code for orders, loyalty stamps and the stockroom is mixed together inside every layer, so nobody can say where one part of the café ends and the next begins.
+
+A **modular monolith** keeps everything that's good about a monolith, and fixes that. It's still one program and one process, but the code is split into **modules** by _part of the business_: here Ordering, Loyalty and Supplies. Each module has a small **public interface**, the few things other modules are allowed to use, and keeps everything else private. A tool then checks those rules on every change, so the boundaries stay real instead of slowly wearing away.
+
+It matters because most systems don't need to be split into separate services, but almost all of them need clear boundaries. Good boundaries make a big program easier to understand, let teams work side by side without treading on each other, and keep the option to split a module out into a service of its own later, if you ever need to.
+
+In the Terminal Labs you'll bring in the change that splits the café into three modules and check every test still passes. Then you'll add **import-linter** contracts, switch to a branch where Ordering reaches into Loyalty's private code, and watch `lint-imports` catch it while `pytest` says nothing is wrong.
+</Overview>
+
+<Step id="split-by-part-of-the-cafe" title="Split by part of the café, not by layer">
+At the start of this Lesson the café is arranged in four layers: presentation, application, domain and data. Layers split the code by **technical job**. That's tidy, but it means each part of the café is smeared across all four. Loyalty's rules sit in the domain layer next to stock levels, its SQL sits in the data layer next to the menu's, and one class, `CafeService`, does the work for all three parts.
+
+A **module** is a folder of code that looks after one part of the business, from top to bottom. The café has three, and you may recognise them from the Domain-Driven Design Lesson [Bounded Contexts & Context Maps](/courses/ddd/bounded-contexts-and-context-maps/), where they're the café's **bounded contexts**: parts of the business that each have their own words and their own model:
+
+| Module       | Looks after                                | Its tables         |
+| ------------ | ------------------------------------------ | ------------------ |
+| **Ordering** | The menu and the orders customers place    | `menu`, `orders`   |
+| **Loyalty**  | Customers' stamps and free drinks          | `loyalty_cards`    |
+| **Supplies** | The stockroom, recipes and what to reorder | `recipes`, `stock` |
+
+The layers don't disappear. They move _inside_ each module and get smaller: each one has an `http.py` (presentation), a `service.py` (rules and use cases) and a `store.py` (data). Think of it as turning the layers on their side. Instead of four wide floors shared by everybody, there are three narrow towers, one per part of the café.
+
+Why split this way? Because changes usually come from one part of the business. A new loyalty rule, such as "double stamps on Mondays", now touches one folder, `cafe/loyalty/`, instead of a little bit of every layer.
+</Step>
+
+<Step id="public-interfaces" title="Give each module a public interface">
+A boundary only helps if other code respects it. So each module says what it lets others use. In Python, the natural place is the module's `__init__.py`: the file that runs when someone writes `from cafe.loyalty import …`. Whatever it lists is the module's **public interface**. Everything else in the folder is **private**, meaning "for this module's own use".
+
+```python caption="cafe/loyalty/__init__.py at lesson-5-modules"
+"""Loyalty: customers' stamps and free drinks.
+
+This file is Loyalty's public interface. Other modules may use what it exports, and nothing else inside cafe.loyalty.
+"""
+
+from cafe.loyalty.http import routes
+from cafe.loyalty.service import Loyalty
+
+__all__ = ["Loyalty", "routes"]
+```
+
+Two names, and that's all: the `Loyalty` class, and `routes`, its web addresses. Loyalty's SQL in `store.py` is private, so Loyalty can change its tables without asking anybody.
+
+When an order is placed, Ordering needs Loyalty and Supplies. It doesn't import them. It's **given** them when the café starts, in `cafe/app.py`, and only ever calls their public methods:
+
+```python caption="Ordering.place_order in cafe/ordering/service.py at lesson-5-modules"
+with Transaction(self.db):
+    items = [self.menu.get(item_id) for item_id in item_ids]
+    for item_id, item in zip(item_ids, items):
+        if item is None:
+            raise InvalidOrder(f"unknown item: {item_id}")
+    total = sum(item["price_pence"] for item in items)
+    order_id = self.orders.add(customer, item_ids, total)
+    card = self.loyalty.add_stamps(customer, order_id, item_ids)
+    self.supplies.use(item_ids)
+```
+
+`self.loyalty.add_stamps(…)` and `self.supplies.use(…)` are the only ways Ordering touches the other two. Notice it's still one process with one database, so all three are saved in one **transaction**: all of it is saved, or none of it. That's one of the monolith's strengths, and the modular monolith keeps it.
+</Step>
+
+<Step id="split-into-modules" title="Split the café into modules">
+The change that does the split is on the tag `lesson-5-modules`. It deletes the four layer folders and adds three module folders, plus three small shared files that every module may use: `cafe/web.py` (the HTTP plumbing), `cafe/money.py` (turning pence into "£3.20") and `cafe/database.py` (one SQLite file, with each module's tables kept apart).
+
+Nothing a customer sees should change. The URLs and answers are exactly the same, and so are the tests that check them. That's how you know a reorganisation like this is safe: the behaviour stays still while the code moves.
+
+In this Terminal Lab you'll start your `lesson-5` branch, ask the café which parts each route uses, bring in the split, and run the tests.
+
+<TerminalLab id="split-into-modules" />
+</Step>
+
+<Step id="a-rule-nobody-checks" title="A rule nobody checks gets broken">
+The comment in `cafe/loyalty/__init__.py` says "nothing else inside cafe.loyalty". But it's only a comment. Python lets any file import any other file, so nothing stops Ordering from reaching straight into Loyalty's private code.
+
+Picture a busy afternoon. The till needs to show free drinks on the receipt. Loyalty's public interface doesn't offer that yet, but its store does. So a developer writes a quick fix in Ordering:
+
+```python caption="The quick fix in cafe/ordering/service.py on the forbidden-import branch"
+from cafe.loyalty.store import CardStore
+
+# Quick fix: the till wants to show free drinks too, so read them straight from Loyalty's store.
+free_drinks = CardStore(self.db).get(customer)["free_drinks"]
+```
+
+It works, and every test passes. But Ordering now depends on how Loyalty stores its cards. The day Loyalty renames a column or moves its cards somewhere else, Ordering breaks, and the Loyalty team had no way of knowing. One shortcut like this is easy to spot. A hundred of them, built up over a few years, turn a modular monolith back into a tangled one: what people call a **big ball of mud**.
+
+The better fix is to ask the Loyalty module to add what the till needs to its public interface, such as a `free_drinks` field in what `add_stamps` returns. That keeps the knowledge about cards inside Loyalty.
+</Step>
+
+<Step id="contracts-with-import-linter" title="Write the rules down as contracts">
+**import-linter** is a tool that reads every `import` in a Python package and checks them against rules you write down, called **contracts**. Its command is `lint-imports`. If any contract is broken, it fails, the same way a failing test does.
+
+The café's contracts live in a file called `.importlinter`:
+
+```ini caption=".importlinter at lesson-5-done"
+# Contracts for the café's modules, checked by import-linter: run `lint-imports`.
+[importlinter]
+root_package = cafe
+
+[importlinter:contract:public-interfaces]
+name = Ordering uses Loyalty and Supplies only through their public interfaces
+type = forbidden
+source_modules =
+    cafe.ordering
+forbidden_modules =
+    cafe.loyalty.*
+    cafe.supplies.*
+allow_indirect_imports = True
+
+[importlinter:contract:no-calling-back]
+name = Loyalty and Supplies don't use Ordering
+type = forbidden
+source_modules =
+    cafe.loyalty
+    cafe.supplies
+forbidden_modules =
+    cafe.ordering
+allow_indirect_imports = True
+
+[importlinter:contract:independent]
+name = Loyalty and Supplies don't use each other
+type = independence
+modules =
+    cafe.loyalty
+    cafe.supplies
+```
+
+There are three contracts, using two kinds of rule:
+
+- A **forbidden** contract says "these modules must not import those". The first one forbids `cafe.loyalty.*` and `cafe.supplies.*`: anything _inside_ those modules. Importing `cafe.loyalty` itself, the public interface, is still allowed. `allow_indirect_imports = True` means it only checks Ordering's own imports, not what Loyalty imports for itself.
+- The second forbidden contract makes dependencies go one way: Ordering may call Loyalty and Supplies, but they never call back.
+- An **independence** contract says "none of these may import each other". Loyalty and Supplies don't know the other exists.
+
+The same change adds a **CI** workflow, `.github/workflows/ci.yml`. CI (continuous integration) is a service that runs checks on every change pushed to the shared repository. Here it runs `python -m pytest` and then `lint-imports`, so a broken boundary blocks a change just like a failing test.
+
+In this Terminal Lab you'll bring in the contracts, check them, then switch to the `forbidden-import` branch and see the quick fix caught.
+
+<TerminalLab id="check-the-boundaries" />
+
+<PreferenceBlock for="hands-on" title="Break a contract yourself">
+
+On your `lesson-5` branch, open `cafe/supplies/service.py` and add `from cafe.loyalty.service import Loyalty` under the other import. Run `python -m pytest -q`: the tests still pass. Now run `lint-imports --no-logo`. The independence contract breaks, with "cafe.supplies is not allowed to import cafe.loyalty". Undo the change with `git restore cafe/supplies/service.py`.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="keep-the-option-to-split" title="Keep the option to split later">
+Here is the modular monolith's quiet superpower. Ordering only uses Loyalty through `Loyalty`'s public methods, and it's handed the Loyalty object when the café starts. So Ordering doesn't know, or care, where Loyalty's code actually runs.
+
+That means you could one day move Loyalty into a separate program of its own, a **service**, and give Ordering a stand-in object with the same methods that makes a network call instead. Ordering's code would hardly change. That's exactly what the next Lesson, Microservices, does. Without the boundary, splitting Loyalty out would first mean hunting down every place that reached into its insides.
+
+A modular monolith lets you put that decision off until you have a real reason, such as one part needing to scale on its own, or a separate team owning it. Many teams never need to split at all, and they still get clear code and teams that don't trip over each other.
+
+Be honest about what the contracts _don't_ check. import-linter looks at Python imports, not SQL. All three modules still share one database, and nothing stops one module's SQL from reading another module's tables. Lesson 8, Data Ownership & Splitting a Database, shows that kind of hidden link breaking things while `lint-imports` still passes.
+
+<PreferenceBlock for="visual" title="Draw the boundaries">
+
+Draw one big rectangle for the café's program. Split it into three tall boxes: Ordering, Loyalty and Supplies. On the edge of Loyalty and Supplies, draw a small door: the public interface. Draw arrows from Ordering to each door. Then draw a dotted arrow from Ordering straight through Loyalty's wall to a box inside it labelled `store`, and cross it out: that's the import `lint-imports` stops.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A modular monolith is still one program, one process and one database, split into modules by part of the business (Ordering, Loyalty, Supplies) rather than by technical layer.
+- Each module has a small public interface, here its `__init__.py`; everything else inside it is private to that module.
+- A boundary only written in a comment wears away. import-linter contracts (`forbidden` and `independence`) turn it into a check that `lint-imports` and CI run on every change.
+- Tests can pass while a boundary is broken: `pytest` checks behaviour, `lint-imports` checks structure, so run both.
+- Clean boundaries keep the option to split a module into its own service later, without having to decide now.
+</KeyPoints>

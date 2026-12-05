@@ -1,0 +1,408 @@
+# Terminal Labs for CI/CD with GitHub Actions › Environments, Approvals & Deployments
+# The git output was captured from real runs (Git 2.47.3) on a copy made with start-lesson.sh; the push went to a local
+# stand-in for GitHub, so its `To` and `From` lines and GitHub's `remote:` lines are written as GitHub prints them, and
+# the squash merge GitHub makes was made in a second clone (the pull's fetch progress lines are left out).
+# `production.json` was saved and printed for real. The `gh` output is written in gh 2.103.3's exact format (no GitHub
+# repository can have environments or run workflows while writing the Course); the deploy steps' own output (the image
+# and SHA they deploy, and the missing-secret error in the Lesson) comes from running the Lesson's ci.yml with act 0.2.99.
+labs:
+  - id: create-the-environments
+    title: Create staging and production
+    intro: You're in your copy of the café. You've saved `production.json` from this Step in the folder, with your own user ID in it. Create the two environments, protect production, and check what GitHub has.
+    prompt: 'you@laptop:~/learn-cafe-ci (main)$'
+    points: 30
+    steps:
+      - guide: "`gh api` sends a request to GitHub's API and prints the answer. `user` is your own account, and `--jq .id` picks out just its ID: the number the reviewers list needs."
+        task: Type `gh api user --jq .id` and press Enter.
+        hint: '`gh api user`, then `--jq .id`.'
+        accept:
+          - gh api user --jq .id
+          - gh api user --jq '.id'
+          - gh api user -q .id
+        output: |
+          190000123
+        explain: "That's your account's ID. Yours will be a different number; it's the one to put in `production.json`."
+
+      - guide: Read the file back before you send it. One wrong bracket and GitHub refuses it.
+        task: Type `cat production.json` and press Enter.
+        hint: '`cat`, then the file name.'
+        accept:
+          - cat production.json
+        output: |
+          {
+            "reviewers": [{ "type": "User", "id": 190000123 }],
+            "prevent_self_review": false,
+            "deployment_branch_policy": {
+              "protected_branches": false,
+              "custom_branch_policies": true
+            }
+          }
+        explain: 'One reviewer (you), self-review allowed because you are the only reviewer, and only the branches you list may deploy.'
+
+      - guide: '`--method PUT` creates or updates something. `repos/{owner}/{repo}/environments/staging` is the staging environment of this repository: `gh` fills in `{owner}` and `{repo}` for you. `--silent` hides the long JSON answer.'
+        task: Type `gh api --method PUT repos/{owner}/{repo}/environments/staging --silent` and press Enter.
+        hint: '`gh api --method PUT`, the path ending in `environments/staging`, then `--silent`.'
+        accept:
+          - gh api --method PUT repos/{owner}/{repo}/environments/staging --silent
+          - gh api -X PUT repos/{owner}/{repo}/environments/staging --silent
+          - gh api --method PUT repos/you/learn-cafe-ci/environments/staging --silent
+        output: ''
+        explain: Nothing printed, which means it worked. Staging exists, with no protection rules, so it deploys as soon as a job asks.
+
+      - guide: Production is created the same way, with `--input production.json` sending the file as the request's body.
+        task: Type `gh api --method PUT repos/{owner}/{repo}/environments/production --input production.json --silent` and press Enter.
+        hint: Like the last command, ending in `production`, with `--input production.json` before `--silent`.
+        accept:
+          - gh api --method PUT repos/{owner}/{repo}/environments/production --input production.json --silent
+          - gh api -X PUT repos/{owner}/{repo}/environments/production --input production.json --silent
+          - gh api --method PUT repos/you/learn-cafe-ci/environments/production --input production.json --silent
+        output: ''
+        explain: Production now exists, with you as its required reviewer and a rule that only listed branches may deploy. The list is empty so far.
+
+      - guide: "`--method POST` adds something to a list. This adds `main` to production's deployment branches. `-f name=main` sends one field, `name`, set to `main`."
+        task: Type `gh api --method POST repos/{owner}/{repo}/environments/production/deployment-branch-policies -f name=main --silent` and press Enter.
+        hint: 'The path ends in `deployment-branch-policies`; then `-f name=main --silent`.'
+        accept:
+          - gh api --method POST repos/{owner}/{repo}/environments/production/deployment-branch-policies -f name=main --silent
+          - gh api -X POST repos/{owner}/{repo}/environments/production/deployment-branch-policies -f name=main --silent
+          - gh api --method POST repos/you/learn-cafe-ci/environments/production/deployment-branch-policies -f name=main --silent
+        output: ''
+        explain: Only runs from `main` can deploy to production now. A run from any other branch would fail at the production job, even with an approval.
+
+      - guide: A request without `--method` just reads. `.environments[].name` picks the name of every environment in the answer.
+        task: Type `gh api repos/{owner}/{repo}/environments --jq '.environments[].name'` and press Enter.
+        hint: "The path ends in `environments`; then `--jq '.environments[].name'`."
+        accept:
+          - gh api repos/{owner}/{repo}/environments --jq '.environments[].name'
+          - gh api repos/{owner}/{repo}/environments -q '.environments[].name'
+          - gh api repos/you/learn-cafe-ci/environments --jq '.environments[].name'
+        output: |
+          production
+          staging
+        explain: Both environments exist. You'd see the same two under **Settings › Environments**.
+
+      - guide: Each environment has a list of `protection_rules`. Print the type of each of production's rules.
+        task: Type `gh api repos/{owner}/{repo}/environments/production --jq '.protection_rules[].type'` and press Enter.
+        hint: "The path ends in `environments/production`; then `--jq '.protection_rules[].type'`."
+        accept:
+          - gh api repos/{owner}/{repo}/environments/production --jq '.protection_rules[].type'
+          - gh api repos/{owner}/{repo}/environments/production -q '.protection_rules[].type'
+          - gh api repos/you/learn-cafe-ci/environments/production --jq '.protection_rules[].type'
+        output: |
+          required_reviewers
+          branch_policy
+        explain: 'Two rules: a required reviewer, and the branch rule. Any job with `environment: production` now waits for your approval, and only from `main`.'
+
+      - guide: GitHub has the rules now, so you don't need `production.json` any more. Delete it, so it isn't committed by mistake.
+        task: Type `rm production.json` and press Enter.
+        hint: '`rm`, then the file name.'
+        accept:
+          - rm production.json
+        output: ''
+        explain: Gone. If you ever want to change the rules, **Settings › Environments › production** shows them all.
+
+  - id: environment-secrets
+    title: Give each environment its secret and URL
+    intro: Both environments exist. Give each one its own `DEPLOY_TOKEN` secret and `CAFE_URL` variable, then check what production has. The deploy is pretend, so the secrets are pretend too.
+    prompt: 'you@laptop:~/learn-cafe-ci (main)$'
+    points: 30
+    steps:
+      - guide: '`gh secret set` from Lesson 6, with `--env staging` so the secret belongs to the staging environment instead of the whole repository. `--body` gives the value; for a real key, leave it out and paste the value when asked.'
+        task: Type `gh secret set DEPLOY_TOKEN --env staging --body "pretend-staging-token"` and press Enter.
+        hint: '`gh secret set DEPLOY_TOKEN`, then `--env staging`, then `--body` and the value in quotes.'
+        accept:
+          - gh secret set DEPLOY_TOKEN --env staging --body "pretend-staging-token"
+          - gh secret set DEPLOY_TOKEN -e staging --body "pretend-staging-token"
+          - gh secret set DEPLOY_TOKEN --env staging -b "pretend-staging-token"
+          - gh secret set DEPLOY_TOKEN -e staging -b "pretend-staging-token"
+        output: |
+          ✓ Set Actions secret DEPLOY_TOKEN for you/learn-cafe-ci
+        explain: 'Set. The message names the repository, but the secret belongs to staging: only jobs with `environment: staging` can read it.'
+
+      - guide: Now production's own token, with a different value.
+        task: Type `gh secret set DEPLOY_TOKEN --env production --body "pretend-production-token"` and press Enter.
+        hint: Like the last command, with `production` instead of `staging`, twice.
+        accept:
+          - gh secret set DEPLOY_TOKEN --env production --body "pretend-production-token"
+          - gh secret set DEPLOY_TOKEN -e production --body "pretend-production-token"
+          - gh secret set DEPLOY_TOKEN --env production -b "pretend-production-token"
+          - gh secret set DEPLOY_TOKEN -e production -b "pretend-production-token"
+        output: |
+          ✓ Set Actions secret DEPLOY_TOKEN for you/learn-cafe-ci
+        explain: Two secrets with the same name, one in each environment. The deploy step reads `secrets.DEPLOY_TOKEN` and gets the one for the environment its job names.
+
+      - guide: "`gh variable set` works the same way for settings that aren't secret. `CAFE_URL` is where staging lives; the job's `url` shows it on the run's page."
+        task: Type `gh variable set CAFE_URL --env staging --body "https://staging.learn-cafe.example"` and press Enter.
+        hint: '`gh variable set CAFE_URL`, `--env staging`, then `--body` and the address in quotes.'
+        accept:
+          - gh variable set CAFE_URL --env staging --body "https://staging.learn-cafe.example"
+          - gh variable set CAFE_URL -e staging --body "https://staging.learn-cafe.example"
+          - gh variable set CAFE_URL --env staging -b "https://staging.learn-cafe.example"
+          - gh variable set CAFE_URL -e staging -b "https://staging.learn-cafe.example"
+        output: |
+          ✓ Created variable CAFE_URL for you/learn-cafe-ci environment staging
+        explain: Created, in the staging environment. Variables are not hidden in logs, so never put a secret in one.
+
+      - guide: And production's address.
+        task: Type `gh variable set CAFE_URL --env production --body "https://learn-cafe.example"` and press Enter.
+        hint: Like the last command, with `production` and the address without `staging.`.
+        accept:
+          - gh variable set CAFE_URL --env production --body "https://learn-cafe.example"
+          - gh variable set CAFE_URL -e production --body "https://learn-cafe.example"
+          - gh variable set CAFE_URL --env production -b "https://learn-cafe.example"
+          - gh variable set CAFE_URL -e production -b "https://learn-cafe.example"
+        output: |
+          ✓ Created variable CAFE_URL for you/learn-cafe-ci environment production
+        explain: Each environment now has its own address, from the same `vars.CAFE_URL` in the workflow.
+
+      - guide: "`gh secret list --env production` lists production's secrets."
+        task: Type `gh secret list --env production` and press Enter.
+        hint: '`gh secret list`, then `--env production`.'
+        accept:
+          - gh secret list --env production
+          - gh secret list -e production
+          - gh secret ls --env production
+        output: |
+          NAME          UPDATED
+          DEPLOY_TOKEN  less than a minute ago
+        explain: The name and when it changed, but never the value. Nobody can read a secret back out of GitHub, not even you; you can only replace it.
+
+      - guide: '`gh variable list --env production` does the same for variables.'
+        task: Type `gh variable list --env production` and press Enter.
+        hint: '`gh variable list`, then `--env production`.'
+        accept:
+          - gh variable list --env production
+          - gh variable list -e production
+          - gh variable ls --env production
+        output: |
+          NAME      VALUE                       UPDATED
+          CAFE_URL  https://learn-cafe.example  less than a minute ago
+        explain: A variable's value is shown, because it isn't secret. That's the difference between the two.
+
+  - id: push-the-deploy-jobs
+    title: Open and merge the pull request
+    intro: You're on `main` in your copy of the café. You've added the `deploy-staging` and `deploy-production` jobs to `.github/workflows/ci.yml` in your editor, as in this Step. Since Lesson 4, `main` only takes changes through a pull request, so put them on a branch, open a pull request, and merge it once the checks pass.
+    prompt: 'you@laptop:~/learn-cafe-ci (main)$'
+    points: 30
+    steps:
+      - guide: '`git switch -c` makes a new branch and moves onto it, taking your unsaved-to-Git change with it.'
+        task: 'Type `git switch -c deploy-with-approval` and press Enter.'
+        hint: '`git switch -c`, then the branch name.'
+        accept:
+          - git switch -c deploy-with-approval
+          - git checkout -b deploy-with-approval
+        output: |
+          Switched to a new branch 'deploy-with-approval'
+        prompt: 'you@laptop:~/learn-cafe-ci (deploy-with-approval)$'
+        explain: You're on the new branch. Your change to `ci.yml` came with you.
+
+      - guide: '`git diff --stat` shows how many lines changed in each file, without the lines themselves.'
+        task: 'Type `git diff --stat` and press Enter.'
+        hint: '`git diff`, then `--stat`.'
+        accept:
+          - git diff --stat
+        output: |2
+             .github/workflows/ci.yml | 56 +++++++++++++++++++++++++++++++++++++++++++++---
+             1 file changed, 53 insertions(+), 3 deletions(-)
+        explain: Only `ci.yml` changed. The environments, their secrets and their rules live in GitHub's settings, not in your repository, so they don't show up here. The 53 new lines are the two deploy jobs and a longer comment at the top; the three removed lines are the old comment.
+
+      - guide: Commit it with a message that says what it does.
+        task: 'Type `git commit -am "Deploy to staging, then production after approval"` and press Enter.'
+        hint: '`-am` stages every changed file Git already tracks, then commits with the message in quotes.'
+        accept:
+          - 'git commit -am "Deploy to staging, then production after approval"'
+          - 'git commit -a -m "Deploy to staging, then production after approval"'
+        output: |
+          [deploy-with-approval 6b21876] Deploy to staging, then production after approval
+           1 file changed, 53 insertions(+), 3 deletions(-)
+        explain: Committed on the branch. Your commit ID will be different.
+
+      - guide: Push the branch to GitHub.
+        task: 'Type `git push -u origin deploy-with-approval` and press Enter.'
+        hint: '`git push -u origin`, then the branch name.'
+        accept:
+          - git push -u origin deploy-with-approval
+          - git push --set-upstream origin deploy-with-approval
+          - git push -u origin HEAD
+        output: |
+          Enumerating objects: 9, done.
+          Counting objects: 100% (9/9), done.
+          Delta compression using up to 8 threads
+          Compressing objects: 100% (5/5), done.
+          Writing objects: 100% (5/5), 1.23 KiB | 1.23 MiB/s, done.
+          Total 5 (delta 2), reused 0 (delta 0), pack-reused 0 (from 0)
+          remote: Resolving deltas: 100% (2/2), completed with 2 local objects.
+          remote: 
+          remote: Create a pull request for 'deploy-with-approval' on GitHub by visiting:
+          remote:      https://github.com/you/learn-cafe-ci/pull/new/deploy-with-approval
+          remote: 
+          To https://github.com/you/learn-cafe-ci.git
+           * [new branch]      deploy-with-approval -> deploy-with-approval
+          branch 'deploy-with-approval' set up to track 'origin/deploy-with-approval'.
+        explain: The branch is on GitHub.
+
+      - guide: Open the pull request. `--fill` uses your commit's message as its title.
+        task: 'Type `gh pr create --fill` and press Enter.'
+        hint: '`gh pr create`, then `--fill`.'
+        accept:
+          - gh pr create --fill
+          - gh pr create -f
+        output: |
+          Creating pull request for deploy-with-approval into main in you/learn-cafe-ci
+
+          https://github.com/you/learn-cafe-ci/pull/8
+        explain: Pull request 8. CI has started on it. Your number may be different.
+
+      - guide: Wait for the checks, and look at which jobs ran.
+        task: 'Type `gh pr checks --watch` and press Enter.'
+        hint: '`gh pr checks`, then `--watch`.'
+        accept:
+          - gh pr checks --watch
+          - gh pr checks 8 --watch
+        output: |
+          All checks were successful
+          0 cancelled, 0 failing, 6 successful, 3 skipped, and 0 pending checks
+
+             NAME                                           DESCRIPTION  ELAPSED  URL
+          ✓  CI/Checks / Lint (pull_request)                             13s      https://github.com/you/learn-cafe-ci/actions/runs/20187211934/job/57905733120
+          ✓  CI/Checks / Test (Python 3.13) (pull_request)               24s      https://github.com/you/learn-cafe-ci/actions/runs/20187211934/job/57905733126
+          ✓  CI/Checks / Test (Python 3.14) (pull_request)               23s      https://github.com/you/learn-cafe-ci/actions/runs/20187211934/job/57905733131
+          ✓  CI/Checks / Test (Python 3.15) (pull_request)               24s      https://github.com/you/learn-cafe-ci/actions/runs/20187211934/job/57905733139
+          ✓  CI/Docker image (pull_request)                              51s      https://github.com/you/learn-cafe-ci/actions/runs/20187211934/job/57905802256
+          ✓  CI/Smoke test (pull_request)                                18s      https://github.com/you/learn-cafe-ci/actions/runs/20187211934/job/57905802249
+          -  CI/Deploy to production (pull_request)                               https://github.com/you/learn-cafe-ci/actions/runs/20187211934/job/57905941863
+          -  CI/Deploy to staging (pull_request)                                  https://github.com/you/learn-cafe-ci/actions/runs/20187211934/job/57905941850
+          -  CI/Push the image (pull_request)                                     https://github.com/you/learn-cafe-ci/actions/runs/20187211934/job/57905941842
+        explain: 'The checks passed, and the image built. The last three are **skipped** (`-`): `Push the image` only runs on a push to `main`, and both deploys need it. A pull request can never deploy anything.'
+
+      - guide: Merge it. The merge is a push to `main`, and that's what starts the deploys.
+        task: 'Type `gh pr merge --squash --delete-branch` and press Enter.'
+        hint: '`gh pr merge`, then `--squash --delete-branch`.'
+        accept:
+          - gh pr merge --squash --delete-branch
+          - gh pr merge -s -d
+          - gh pr merge 8 --squash --delete-branch
+        output: |
+          ✓ Squashed and merged pull request you/learn-cafe-ci#8 (Deploy to staging, then production after approval)
+          From https://github.com/you/learn-cafe-ci
+           * branch            main       -> FETCH_HEAD
+             8826ba6..4695f1b  main       -> origin/main
+          Updating 8826ba6..4695f1b
+          Fast-forward
+           .github/workflows/ci.yml | 56 +++++++++++++++++++++++++++++++++++++++++++++---
+           1 file changed, 53 insertions(+), 3 deletions(-)
+          ✓ Deleted local branch deploy-with-approval and switched to branch main
+          ✓ Deleted remote branch deploy-with-approval
+        prompt: 'you@laptop:~/learn-cafe-ci (main)$'
+        explain: Merged as commit `4695f1b` on `main`. That push to `main` has started a new run of the CI workflow, and this time the image will be pushed and deployed. The next Lab follows it.
+
+  - id: approve-the-deploy
+    title: Watch the run wait, and approve it
+    intro: Merging your pull request has started a run of the CI workflow on `main`. Wait for it to stop at production, approve the deploy from the terminal, and check what was deployed.
+    prompt: 'you@laptop:~/learn-cafe-ci (main)$'
+    points: 30
+    steps:
+      - guide: '`gh run list` shows the latest runs. `--limit 1` shows only the newest.'
+        task: Type `gh run list --workflow ci.yml --limit 1` and press Enter.
+        hint: '`gh run list`, `--workflow ci.yml`, then `--limit 1`.'
+        accept:
+          - gh run list --workflow ci.yml --limit 1
+          - gh run list --workflow=ci.yml --limit 1
+          - gh run list -w ci.yml -L 1
+          - gh run list --limit 1
+          - gh run list -L 1
+        output: |
+          STATUS  TITLE                                                   WORKFLOW  BRANCH  EVENT  ID           ELAPSED  AGE
+          *       Deploy to staging, then production after approval (#8)  CI        main    push   20187345216  3m52s    about 4 minutes ago
+        explain: 'Still going (`*`) after almost four minutes, which is longer than the checks take. Something is waiting.'
+
+      - guide: '`gh run view` shows each job and how it went.'
+        task: Type `gh run view 20187345216` and press Enter.
+        hint: '`gh run view`, then the run ID.'
+        accept:
+          - gh run view 20187345216
+        output: |
+          * main CI · 20187345216
+          Triggered via push about 4 minutes ago
+
+          JOBS
+          ✓ Checks / Lint in 21s (ID 57906112830)
+          ✓ Checks / Test (Python 3.13) in 27s (ID 57906112838)
+          ✓ Checks / Test (Python 3.14) in 25s (ID 57906112845)
+          ✓ Checks / Test (Python 3.15) in 26s (ID 57906112851)
+          ✓ Smoke test in 19s (ID 57906174402)
+          ✓ Docker image in 52s (ID 57906174415)
+          ✓ Push the image in 24s (ID 57906301277)
+          ✓ Deploy to staging in 3s (ID 57906352908)
+          * Deploy to production (ID 57907018663)
+
+          ARTIFACTS
+          test-results-python-3.13
+          test-results-python-3.14
+          test-results-python-3.15
+          learn-cafe-image
+
+          For more information about a job, try: gh run view --job=<job-id>
+          View this run on GitHub: https://github.com/you/learn-cafe-ci/actions/runs/20187345216
+        explain: "Everything passed, including the deploy to staging, which needed nobody. `Deploy to production` has a `*` and no time: it hasn't started. It's waiting for a reviewer."
+
+      - guide: "`pending_deployments` lists the environments a run is waiting for. The `--jq` filter prints each one's name and ID; you need the ID to approve it."
+        task: Type `gh api repos/{owner}/{repo}/actions/runs/20187345216/pending_deployments --jq '.[].environment | "\(.name) \(.id)"'` and press Enter.
+        hint: 'The path ends in `runs/20187345216/pending_deployments`. Copy the `--jq` filter exactly, quotes and all.'
+        accept:
+          - gh api repos/{owner}/{repo}/actions/runs/20187345216/pending_deployments --jq '.[].environment | "\(.name) \(.id)"'
+          - gh api repos/you/learn-cafe-ci/actions/runs/20187345216/pending_deployments --jq '.[].environment | "\(.name) \(.id)"'
+        output: |
+          production 5038827451
+        explain: The run is waiting for one environment, `production`, whose ID is `5038827451`. Yours will be different.
+
+      - guide: 'Approve it with a POST to the same address. `-F "environment_ids[]=5038827451"` sends a list of environment IDs (the `[]` makes it a list), `-f state=approved` approves, and `-f comment=...` leaves a note in the run''s history.'
+        task: Type `gh api --method POST repos/{owner}/{repo}/actions/runs/20187345216/pending_deployments -F "environment_ids[]=5038827451" -f state=approved -f comment="Staging looks good" --silent` and press Enter.
+        hint: '`--method POST`, the same path, then the three fields and `--silent`.'
+        accept:
+          - gh api --method POST repos/{owner}/{repo}/actions/runs/20187345216/pending_deployments -F "environment_ids[]=5038827451" -f state=approved -f comment="Staging looks good" --silent
+          - gh api -X POST repos/{owner}/{repo}/actions/runs/20187345216/pending_deployments -F "environment_ids[]=5038827451" -f state=approved -f comment="Staging looks good" --silent
+          - gh api --method POST repos/you/learn-cafe-ci/actions/runs/20187345216/pending_deployments -F "environment_ids[]=5038827451" -f state=approved -f comment="Staging looks good" --silent
+        output: ''
+        explain: Approved. That's exactly what pressing **Approve and deploy** in the browser does. The production job can now read production's secrets, and it starts.
+
+      - guide: '`--compact` makes `gh run watch` show only one line for each job that passed, which keeps a long pipeline on one screen.'
+        task: Type `gh run watch 20187345216 --compact` and press Enter.
+        hint: '`gh run watch`, the run ID, then `--compact`.'
+        accept:
+          - gh run watch 20187345216 --compact
+          - gh run watch 20187345216 --compact --exit-status
+          - gh run watch 20187345216
+        output: |
+          ✓ main CI · 20187345216
+          Triggered via push about 6 minutes ago
+
+          JOBS
+          ✓ Checks / Lint in 21s (ID 57906112830)
+          ✓ Checks / Test (Python 3.13) in 27s (ID 57906112838)
+          ✓ Checks / Test (Python 3.14) in 25s (ID 57906112845)
+          ✓ Checks / Test (Python 3.15) in 26s (ID 57906112851)
+          ✓ Smoke test in 19s (ID 57906174402)
+          ✓ Docker image in 52s (ID 57906174415)
+          ✓ Push the image in 24s (ID 57906301277)
+          ✓ Deploy to staging in 3s (ID 57906352908)
+          ✓ Deploy to production in 4s (ID 57907018663)
+
+          ✓ Run CI (20187345216) completed with 'success'
+        explain: The production job ran as soon as you approved it, and the whole run is green.
+
+      - guide: Finally, check what each deploy printed. `grep "Deploying ghcr.io"` keeps only the lines the pretend deploys printed, and skips the lines that show the script itself.
+        task: Type `gh run view 20187345216 --log | grep "Deploying ghcr.io"` and press Enter.
+        hint: '`gh run view` with the run ID and `--log`, then `| grep "Deploying ghcr.io"`.'
+        accept:
+          - gh run view 20187345216 --log | grep "Deploying ghcr.io"
+          - gh run view --log 20187345216 | grep "Deploying ghcr.io"
+        output: |
+          Deploy to staging	Deploy the image (pretend)	2026-12-03T10:24:41.2950117Z Deploying ghcr.io/you/learn-cafe-ci:4695f1b926dedd2165ca105fb8794c1ca009a3a6 to staging
+          Deploy to production	Deploy the image (pretend)	2026-12-03T10:26:18.6603841Z Deploying ghcr.io/you/learn-cafe-ci:4695f1b926dedd2165ca105fb8794c1ca009a3a6 to production
+        explain: The same image, tagged with your commit's full SHA, went to staging by itself and to production a minute and a half later, after your approval. That's continuous delivery with a person at the last gate.
+
+    extras:
+      - accept: [gh run view 20187345216 --web, gh run view --web 20187345216]
+        output: |
+          Opening https://github.com/you/learn-cafe-ci/actions/runs/20187345216 in your browser.

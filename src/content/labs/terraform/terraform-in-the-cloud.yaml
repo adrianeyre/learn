@@ -1,0 +1,803 @@
+# Terminal Labs for Terraform › Terraform in the Cloud (a Cloud Lesson, AWS only)
+#
+# AUTHORED OUTPUT — the Course was released with these Steps unchecked against AWS, because no AWS account could be
+# used (ADR 0021). When someone runs the Lesson in an AWS account, swap in their real output. The output of these Lab
+# Steps was written by hand in Terraform's and the AWS CLI's real formats (account 123456789012, IAM user learner, region eu-west-2, bucket
+# learn-cafe-menu-20261203100512345600000001), not recorded:
+#   - plan-in-aws, Step 2: aws sts get-caller-identity (signed in)
+#   - apply-in-aws, Step 1: terraform apply -auto-approve (the plan part is the real recorded plan below; the
+#     "Creating..." lines, timings, ids and outputs after it are authored)
+#   - apply-in-aws, Step 2: terraform output
+#   - apply-in-aws, Step 3: aws s3 ls
+#   - apply-in-aws, Step 4: aws s3 cp s3://$(terraform output -raw menu_bucket)/menu.html - (prints aws/menu.html,
+#     copied from the practice repository)
+#   - clean-up-aws, Step 1: terraform destroy -auto-approve
+#   - clean-up-aws, Step 2: aws s3 ls (empty)
+#   - clean-up-aws, Step 3: aws dynamodb list-tables
+# Everything else is copied from a real run (Terraform 1.17.3, AWS provider 6.74.0, AWS CLI 2.39): git switch, cd,
+# ls, cat main.tf, terraform init, terraform validate, aws sts get-caller-identity and terraform plan before signing
+# in (the real errors), and terraform plan in plan-in-aws, Step 3, which was recorded with the provider's credential
+# checks skipped, so it is exactly the plan a signed-in Learner sees.
+labs:
+  - id: read-the-aws-code
+    title: Read the café's AWS code
+    intro: >-
+      You're in `learn-terraform-practice`. Start the Lesson, go into the `aws` folder and read what it will make.
+      Nothing in this Lab costs anything.
+    prompt: 'you@laptop:~/learn-terraform-practice (main)$'
+    points: 30
+    steps:
+      - guide: >-
+          `git switch --create` makes a new branch and switches to it. `lesson-8-start` adds an `aws` folder: the
+          café's small set of AWS resources, with its own code and its own state.
+        task: Type `git switch --create lesson-8 lesson-8-start` and press Enter.
+        hint: '`-c` is the short form of `--create`. If the branch already exists, use `-C` to start it again.'
+        accept:
+          - git switch --create lesson-8 lesson-8-start
+          - git switch -c lesson-8 lesson-8-start
+          - git checkout -b lesson-8 lesson-8-start
+        output: |
+          Switched to a new branch 'lesson-8'
+        prompt: 'you@laptop:~/learn-terraform-practice (lesson-8)$'
+        explain: You're on your own `lesson-8` branch.
+
+      - guide: >-
+          `cd` changes folder. Terraform works on the `.tf` files in the folder you're in, so going into `aws` means
+          every command from now on works on the AWS code only, never the Docker café.
+        task: Type `cd aws` and press Enter.
+        hint: '`cd`, a space, then the folder name.'
+        accept:
+          - cd aws
+          - cd aws/
+          - cd ./aws
+        output: ''
+        prompt: 'you@laptop:~/learn-terraform-practice/aws (lesson-8)$'
+        explain: "`cd` prints nothing. The prompt now shows you're in the `aws` folder."
+
+      - guide: '`ls` lists the files in this folder.'
+        task: Type `ls` and press Enter.
+        hint: Just `ls`.
+        accept:
+          - ls
+        output: |
+          main.tf
+          menu.html
+          outputs.tf
+          variables.tf
+          versions.tf
+        explain: >-
+          The same layout as the Docker café: `main.tf` for the resources, `variables.tf` and `outputs.tf`, and
+          `versions.tf` for the provider. `menu.html` is the page to upload.
+
+      - guide: Read the resources before you make them. Knowing exactly what you'll create is how you know what it will cost.
+        task: Type `cat main.tf` and press Enter.
+        hint: '`cat`, then the file name.'
+        accept:
+          - cat main.tf
+          - cat ./main.tf
+        output: |
+          # The Learn Café in AWS: a private S3 bucket holding the menu page, and a DynamoDB table for orders.
+          # Both cost a fraction of a penny for this Lesson. Run terraform destroy when you're done.
+
+          resource "aws_s3_bucket" "menu" {
+            # Bucket names are shared by everyone in AWS, so AWS adds a unique ending to this prefix.
+            bucket_prefix = "learn-cafe-menu-"
+            # Let terraform destroy delete the bucket even when files are still in it.
+            force_destroy = true
+          }
+
+          resource "aws_s3_bucket_public_access_block" "menu" {
+            bucket = aws_s3_bucket.menu.id
+
+            block_public_acls       = true
+            block_public_policy     = true
+            ignore_public_acls      = true
+            restrict_public_buckets = true
+          }
+
+          resource "aws_s3_object" "menu" {
+            bucket       = aws_s3_bucket.menu.id
+            key          = "menu.html"
+            source       = "${path.module}/menu.html"
+            etag         = filemd5("${path.module}/menu.html")
+            content_type = "text/html"
+          }
+
+          resource "aws_dynamodb_table" "orders" {
+            name = "learn-cafe-orders"
+            # On-demand: you pay per request, and nothing at all while nobody uses it.
+            billing_mode = "PAY_PER_REQUEST"
+            hash_key     = "order_id"
+
+            attribute {
+              name = "order_id"
+              type = "S"
+            }
+          }
+        explain: >-
+          Four resources: an S3 bucket, a block on all public access to it, the menu page as a file in it, and a
+          DynamoDB table for orders. `bucket_prefix` lets AWS add a unique ending to the name, `force_destroy` lets
+          `terraform destroy` empty the bucket, and `PAY_PER_REQUEST` means the table costs nothing while nobody
+          uses it.
+
+  - id: init-and-sign-in
+    title: Get ready, and check whether you're signed in
+    intro: >-
+      You're in the `aws` folder on your `lesson-8` branch. Download the AWS provider and check the code, then ask
+      AWS who you are.
+    prompt: 'you@laptop:~/learn-terraform-practice/aws (lesson-8)$'
+    points: 30
+    steps:
+      - guide: >-
+          `terraform init` downloads the providers this folder needs. Here that's the **AWS provider**,
+          `hashicorp/aws`, pinned to one exact version.
+        task: Type `terraform init` and press Enter.
+        hint: Two words, `terraform` then `init`.
+        accept:
+          - terraform init
+        output: |
+          Initializing the backend...
+
+          Initializing provider plugins...
+          - Reusing version 6.74.0 of hashicorp/aws from the dependency lock file
+          - Installing hashicorp/aws v6.74.0...
+          - Installed hashicorp/aws v6.74.0 (signed by HashiCorp)
+
+          Terraform has been successfully initialized!
+
+          You may now begin working with Terraform. Try running "terraform plan" to see
+          any changes that are required for your infrastructure. All Terraform commands
+          should now work.
+
+          If you ever set or change modules or backend configuration for Terraform,
+          rerun this command to reinitialize your working directory. If you forget, other
+          commands will detect it and remind you to do so if necessary.
+        explain: >-
+          The AWS provider 6.74.0 is installed, "signed by HashiCorp", who write it. The lock file already listed
+          that version, so everyone on the team gets exactly the same one.
+
+      - guide: >-
+          `terraform validate` checks the code makes sense: the right blocks, arguments and types. It doesn't talk
+          to AWS, so it works before you sign in.
+        task: Type `terraform validate` and press Enter.
+        hint: '`terraform`, then `validate`.'
+        accept:
+          - terraform validate
+        output: |+
+          Success! The configuration is valid.
+
+        explain: The code is valid. Nothing has been created, and nothing has cost anything.
+
+      - guide: >-
+          `aws sts get-caller-identity` asks AWS who you are signed in as. It's the quickest way to check you're
+          signed in, and to which **account**, before you make anything.
+        task: Type `aws sts get-caller-identity` and press Enter.
+        hint: "`sts` is AWS's Security Token Service. The command is `get-caller-identity`."
+        accept:
+          - aws sts get-caller-identity
+        output: |
+
+          aws: [ERROR]: An error occurred (NoCredentials): Unable to locate credentials. You can configure credentials by running "aws login".
+        explain: >-
+          "Unable to locate credentials". The AWS CLI has no **credentials**: nothing that proves who you are. It
+          even suggests running `aws login`.
+
+  - id: plan-in-aws
+    title: Sign in, and plan before you pay
+    intro: >-
+      You're in the `aws` folder, not signed in to AWS yet. Try to plan, sign in, then read the plan and work out
+      what it will cost.
+    prompt: 'you@laptop:~/learn-terraform-practice/aws (lesson-8)$'
+    points: 30
+    steps:
+      - guide: >-
+          Try to plan before you sign in. To plan, the AWS provider has to ask AWS what already exists, so it needs
+          credentials too.
+        task: Type `terraform plan` and press Enter.
+        hint: Two words, `terraform` then `plan`.
+        accept:
+          - terraform plan
+        output: |
+
+          Planning failed. Terraform encountered an error while generating this plan.
+
+          ╷
+          │ Error: No valid credential sources found
+          │ 
+          │   with provider["registry.terraform.io/hashicorp/aws"],
+          │   on versions.tf line 10, in provider "aws":
+          │   10: provider "aws" {
+          │ 
+          │ Please see https://registry.terraform.io/providers/hashicorp/aws
+          │ for more information about providing credentials.
+          │ 
+          │ Error: failed to refresh cached credentials, no EC2 IMDS role found,
+          │ operation error ec2imds: GetMetadata, exceeded maximum number of attempts,
+          │ 3, request send failed, Get
+          │ "http://169.254.169.254/latest/meta-data/iam/security-credentials/": dial
+          │ tcp 169.254.169.254:80: connect: connection refused
+          │ 
+          ╵
+        explain: >-
+          "No valid credential sources found", pointing at the `provider "aws"` block in `versions.tf`. The provider
+          looked everywhere it knows: environment variables, your AWS config files and, last of all, the
+          **instance metadata service** at `169.254.169.254` that servers inside AWS use. You're not on an AWS server,
+          so that failed too. Terraform uses the same sign-in as the AWS CLI, so signing in once fixes both.
+
+      - guide: >-
+          Now you sign in: `aws login` opens your web browser, where you sign in as the IAM user `learner`. (The Lab
+          skips that part, because it happens in your browser.) Check who you're signed in as, again.
+        task: Type `aws sts get-caller-identity` and press Enter.
+        hint: The same command as before.
+        accept:
+          - aws sts get-caller-identity
+        output: |
+          {
+              "UserId": "AIDAXQ4EXAMPLE7KZ3P2M",
+              "Account": "123456789012",
+              "Arn": "arn:aws:iam::123456789012:user/learner"
+          }
+        explain: >-
+          `Account` is your 12-digit account ID, and `Arn` names you: the IAM user `learner`. Everything you make
+          will be in, and billed to, this account. If it's the wrong one, stop here.
+
+      - guide: >-
+          Now plan. Read it as a shopping list: every `+` is something AWS will make, and may charge for.
+        task: Type `terraform plan` and press Enter.
+        hint: Two words, `terraform` then `plan`.
+        accept:
+          - terraform plan
+        output: |
+
+          Terraform used the selected providers to generate the following execution
+          plan. Resource actions are indicated with the following symbols:
+            + create
+
+          Terraform will perform the following actions:
+
+            # aws_dynamodb_table.orders will be created
+            + resource "aws_dynamodb_table" "orders" {
+                + arn              = (known after apply)
+                + billing_mode     = "PAY_PER_REQUEST"
+                + hash_key         = "order_id"
+                + id               = (known after apply)
+                + name             = "learn-cafe-orders"
+                + read_capacity    = (known after apply)
+                + region           = "eu-west-2"
+                + stream_arn       = (known after apply)
+                + stream_label     = (known after apply)
+                + stream_view_type = (known after apply)
+                + tags_all         = {
+                    + "ManagedBy" = "terraform"
+                    + "Project"   = "learn-cafe"
+                  }
+                + write_capacity   = (known after apply)
+
+                + attribute {
+                    + name = "order_id"
+                    + type = "S"
+                  }
+
+                + global_secondary_index (known after apply)
+
+                + global_table_witness (known after apply)
+
+                + point_in_time_recovery (known after apply)
+
+                + server_side_encryption (known after apply)
+
+                + ttl (known after apply)
+
+                + warm_throughput (known after apply)
+              }
+
+            # aws_s3_bucket.menu will be created
+            + resource "aws_s3_bucket" "menu" {
+                + acceleration_status         = (known after apply)
+                + acl                         = (known after apply)
+                + arn                         = (known after apply)
+                + bucket                      = (known after apply)
+                + bucket_domain_name          = (known after apply)
+                + bucket_namespace            = (known after apply)
+                + bucket_prefix               = "learn-cafe-menu-"
+                + bucket_region               = (known after apply)
+                + bucket_regional_domain_name = (known after apply)
+                + force_destroy               = true
+                + hosted_zone_id              = (known after apply)
+                + id                          = (known after apply)
+                + object_lock_enabled         = (known after apply)
+                + policy                      = (known after apply)
+                + region                      = "eu-west-2"
+                + request_payer               = (known after apply)
+                + tags_all                    = {
+                    + "ManagedBy" = "terraform"
+                    + "Project"   = "learn-cafe"
+                  }
+                + website_domain              = (known after apply)
+                + website_endpoint            = (known after apply)
+
+                + cors_rule (known after apply)
+
+                + grant (known after apply)
+
+                + lifecycle_rule (known after apply)
+
+                + logging (known after apply)
+
+                + object_lock_configuration (known after apply)
+
+                + replication_configuration (known after apply)
+
+                + server_side_encryption_configuration (known after apply)
+
+                + versioning (known after apply)
+
+                + website (known after apply)
+              }
+
+            # aws_s3_bucket_public_access_block.menu will be created
+            + resource "aws_s3_bucket_public_access_block" "menu" {
+                + block_public_acls       = true
+                + block_public_policy     = true
+                + bucket                  = (known after apply)
+                + id                      = (known after apply)
+                + ignore_public_acls      = true
+                + region                  = "eu-west-2"
+                + restrict_public_buckets = true
+              }
+
+            # aws_s3_object.menu will be created
+            + resource "aws_s3_object" "menu" {
+                + acl                                   = (known after apply)
+                + arn                                   = (known after apply)
+                + bucket                                = (known after apply)
+                + bucket_key_enabled                    = (known after apply)
+                + checksum_crc32                        = (known after apply)
+                + checksum_crc32c                       = (known after apply)
+                + checksum_crc64nvme                    = (known after apply)
+                + checksum_sha1                         = (known after apply)
+                + checksum_sha256                       = (known after apply)
+                + content_type                          = "text/html"
+                + etag                                  = "72333288249d43d41fae6f0f23149566"
+                + force_destroy                         = false
+                + id                                    = (known after apply)
+                + key                                   = "menu.html"
+                + kms_key_id                            = (known after apply)
+                + object_lock_event_hold                = (known after apply)
+                + object_lock_event_hold_duration_days  = (known after apply)
+                + object_lock_event_hold_duration_years = (known after apply)
+                + object_lock_retain_until_date         = (known after apply)
+                + region                                = "eu-west-2"
+                + server_side_encryption                = (known after apply)
+                + source                                = "./menu.html"
+                + storage_class                         = (known after apply)
+                + tags_all                              = {
+                    + "ManagedBy" = "terraform"
+                    + "Project"   = "learn-cafe"
+                  }
+                + version_id                            = (known after apply)
+              }
+
+          Plan: 4 to add, 0 to change, 0 to destroy.
+
+          Changes to Outputs:
+            + menu_bucket  = (known after apply)
+            + orders_table = "learn-cafe-orders"
+
+          ─────────────────────────────────────────────────────────────────────────────
+
+          Note: You didn't use the -out option to save this plan, so Terraform can't
+          guarantee to take exactly these actions if you run "terraform apply" now.
+        explain: >-
+          "Plan: 4 to add". A DynamoDB table with `billing_mode = "PAY_PER_REQUEST"`, a bucket, its public access
+          block and one small file, all in `eu-west-2`. Every one has `tags_all` with `ManagedBy` and `Project`,
+          from the provider's `default_tags`. There's nothing that's charged by the hour, such as a server or a
+          load balancer, so the cost is a tiny amount of storage and a few requests.
+
+  - id: apply-in-aws
+    title: Make the café's resources in AWS
+    intro: >-
+      You're signed in as `learner` and you've read the plan. Make the resources, then look at them with the AWS CLI.
+      From here until you finish the Clean-up Step, these resources exist in your account.
+    prompt: 'you@laptop:~/learn-terraform-practice/aws (lesson-8)$'
+    points: 30
+    steps:
+      - guide: >-
+          Apply. `-auto-approve` skips the "Enter a value:" question, so the Lab doesn't need a second answer. In
+          real work, leave it off, read the plan, and type `yes` yourself.
+        task: Type `terraform apply -auto-approve` and press Enter.
+        hint: One hyphen before `auto-approve`.
+        accept:
+          - terraform apply -auto-approve
+          - terraform apply --auto-approve
+        output: |
+
+          Terraform used the selected providers to generate the following execution
+          plan. Resource actions are indicated with the following symbols:
+            + create
+
+          Terraform will perform the following actions:
+
+            # aws_dynamodb_table.orders will be created
+            + resource "aws_dynamodb_table" "orders" {
+                + arn              = (known after apply)
+                + billing_mode     = "PAY_PER_REQUEST"
+                + hash_key         = "order_id"
+                + id               = (known after apply)
+                + name             = "learn-cafe-orders"
+                + read_capacity    = (known after apply)
+                + region           = "eu-west-2"
+                + stream_arn       = (known after apply)
+                + stream_label     = (known after apply)
+                + stream_view_type = (known after apply)
+                + tags_all         = {
+                    + "ManagedBy" = "terraform"
+                    + "Project"   = "learn-cafe"
+                  }
+                + write_capacity   = (known after apply)
+
+                + attribute {
+                    + name = "order_id"
+                    + type = "S"
+                  }
+
+                + global_secondary_index (known after apply)
+
+                + global_table_witness (known after apply)
+
+                + point_in_time_recovery (known after apply)
+
+                + server_side_encryption (known after apply)
+
+                + ttl (known after apply)
+
+                + warm_throughput (known after apply)
+              }
+
+            # aws_s3_bucket.menu will be created
+            + resource "aws_s3_bucket" "menu" {
+                + acceleration_status         = (known after apply)
+                + acl                         = (known after apply)
+                + arn                         = (known after apply)
+                + bucket                      = (known after apply)
+                + bucket_domain_name          = (known after apply)
+                + bucket_namespace            = (known after apply)
+                + bucket_prefix               = "learn-cafe-menu-"
+                + bucket_region               = (known after apply)
+                + bucket_regional_domain_name = (known after apply)
+                + force_destroy               = true
+                + hosted_zone_id              = (known after apply)
+                + id                          = (known after apply)
+                + object_lock_enabled         = (known after apply)
+                + policy                      = (known after apply)
+                + region                      = "eu-west-2"
+                + request_payer               = (known after apply)
+                + tags_all                    = {
+                    + "ManagedBy" = "terraform"
+                    + "Project"   = "learn-cafe"
+                  }
+                + website_domain              = (known after apply)
+                + website_endpoint            = (known after apply)
+
+                + cors_rule (known after apply)
+
+                + grant (known after apply)
+
+                + lifecycle_rule (known after apply)
+
+                + logging (known after apply)
+
+                + object_lock_configuration (known after apply)
+
+                + replication_configuration (known after apply)
+
+                + server_side_encryption_configuration (known after apply)
+
+                + versioning (known after apply)
+
+                + website (known after apply)
+              }
+
+            # aws_s3_bucket_public_access_block.menu will be created
+            + resource "aws_s3_bucket_public_access_block" "menu" {
+                + block_public_acls       = true
+                + block_public_policy     = true
+                + bucket                  = (known after apply)
+                + id                      = (known after apply)
+                + ignore_public_acls      = true
+                + region                  = "eu-west-2"
+                + restrict_public_buckets = true
+              }
+
+            # aws_s3_object.menu will be created
+            + resource "aws_s3_object" "menu" {
+                + acl                                   = (known after apply)
+                + arn                                   = (known after apply)
+                + bucket                                = (known after apply)
+                + bucket_key_enabled                    = (known after apply)
+                + checksum_crc32                        = (known after apply)
+                + checksum_crc32c                       = (known after apply)
+                + checksum_crc64nvme                    = (known after apply)
+                + checksum_sha1                         = (known after apply)
+                + checksum_sha256                       = (known after apply)
+                + content_type                          = "text/html"
+                + etag                                  = "72333288249d43d41fae6f0f23149566"
+                + force_destroy                         = false
+                + id                                    = (known after apply)
+                + key                                   = "menu.html"
+                + kms_key_id                            = (known after apply)
+                + object_lock_event_hold                = (known after apply)
+                + object_lock_event_hold_duration_days  = (known after apply)
+                + object_lock_event_hold_duration_years = (known after apply)
+                + object_lock_retain_until_date         = (known after apply)
+                + region                                = "eu-west-2"
+                + server_side_encryption                = (known after apply)
+                + source                                = "./menu.html"
+                + storage_class                         = (known after apply)
+                + tags_all                              = {
+                    + "ManagedBy" = "terraform"
+                    + "Project"   = "learn-cafe"
+                  }
+                + version_id                            = (known after apply)
+              }
+
+          Plan: 4 to add, 0 to change, 0 to destroy.
+
+          Changes to Outputs:
+            + menu_bucket  = (known after apply)
+            + orders_table = "learn-cafe-orders"
+          aws_dynamodb_table.orders: Creating...
+          aws_s3_bucket.menu: Creating...
+          aws_s3_bucket.menu: Creation complete after 2s [id=learn-cafe-menu-20261203100512345600000001]
+          aws_s3_bucket_public_access_block.menu: Creating...
+          aws_s3_object.menu: Creating...
+          aws_s3_bucket_public_access_block.menu: Creation complete after 1s [id=learn-cafe-menu-20261203100512345600000001]
+          aws_s3_object.menu: Creation complete after 0s [id=menu.html]
+          aws_dynamodb_table.orders: Creation complete after 7s [id=learn-cafe-orders]
+
+          Apply complete! Resources: 4 added, 0 changed, 0 destroyed.
+
+          Outputs:
+
+          menu_bucket = "learn-cafe-menu-20261203100512345600000001"
+          orders_table = "learn-cafe-orders"
+        explain: >-
+          The same plan, then four resources made in a few seconds. Terraform made the bucket first, because the
+          public access block and the file both use its id. Your bucket's name ends differently: it's the time it
+          was made, plus a counter.
+
+      - guide: '`terraform output` prints the outputs from `outputs.tf`, read from the state.'
+        task: Type `terraform output` and press Enter.
+        hint: '`terraform`, then `output`.'
+        accept:
+          - terraform output
+        output: |
+          menu_bucket = "learn-cafe-menu-20261203100512345600000001"
+          orders_table = "learn-cafe-orders"
+        explain: The bucket's full name, and the table's name. You'll use the bucket's name in a moment.
+
+      - guide: '`aws s3 ls` lists the S3 buckets in your account.'
+        task: Type `aws s3 ls` and press Enter.
+        hint: '`aws`, `s3`, then `ls`, just like listing files.'
+        accept:
+          - aws s3 ls
+        output: |
+          2026-12-03 10:05:13 learn-cafe-menu-20261203100512345600000001
+        explain: >-
+          Your new bucket, with the time it was made. If your account has other buckets, they're listed too.
+
+      - guide: >-
+          `aws s3 cp` copies a file. Copying it to `-` means "print it here". Rather than typing the long bucket
+          name, `$(terraform output -raw menu_bucket)` puts the output's value into the command. `-raw` prints it
+          without quotes.
+        task: Type `aws s3 cp s3://$(terraform output -raw menu_bucket)/menu.html -` and press Enter.
+        hint: "`s3://`, then the bucket name, then `/menu.html`. Don't forget the `-` at the end."
+        accept:
+          - aws s3 cp s3://$(terraform output -raw menu_bucket)/menu.html -
+          - aws s3 cp s3://learn-cafe-menu-20261203100512345600000001/menu.html -
+        output: |
+          <!doctype html>
+          <html lang="en-GB">
+            <head>
+              <meta charset="utf-8" />
+              <title>Learn Café menu</title>
+            </head>
+            <body>
+              <h1>Learn Café</h1>
+              <ul>
+                <li>Espresso £2.40</li>
+                <li>Latte £3.20</li>
+                <li>Blueberry muffin £2.60</li>
+              </ul>
+            </body>
+          </html>
+        explain: >-
+          The café's menu, read back from the bucket. Only you can read it: the bucket is private, and the public
+          access block stops anyone making it public by mistake.
+
+  - id: clean-up-aws
+    title: Delete everything you made in AWS
+    intro: >-
+      You're still in the `aws` folder, signed in as `learner`. Delete every resource this Lesson made, then check
+      with the AWS CLI that nothing is left.
+    prompt: 'you@laptop:~/learn-terraform-practice/aws (lesson-8)$'
+    points: 30
+    steps:
+      - guide: >-
+          `terraform destroy` deletes everything in this folder's state, in the right order. `force_destroy = true`
+          on the bucket lets it be deleted even though the menu file is in it.
+        task: Type `terraform destroy -auto-approve` and press Enter.
+        hint: '`destroy` with the same `-auto-approve` flag.'
+        accept:
+          - terraform destroy -auto-approve
+          - terraform destroy --auto-approve
+        output: |
+          aws_dynamodb_table.orders: Refreshing state... [id=learn-cafe-orders]
+          aws_s3_bucket.menu: Refreshing state... [id=learn-cafe-menu-20261203100512345600000001]
+          aws_s3_bucket_public_access_block.menu: Refreshing state... [id=learn-cafe-menu-20261203100512345600000001]
+          aws_s3_object.menu: Refreshing state... [id=menu.html]
+
+          Terraform used the selected providers to generate the following execution
+          plan. Resource actions are indicated with the following symbols:
+            - destroy
+
+          Terraform will perform the following actions:
+
+            # aws_dynamodb_table.orders will be destroyed
+            - resource "aws_dynamodb_table" "orders" {
+                - arn                         = "arn:aws:dynamodb:eu-west-2:123456789012:table/learn-cafe-orders" -> null
+                - billing_mode                = "PAY_PER_REQUEST" -> null
+                - deletion_protection_enabled = false -> null
+                - hash_key                    = "order_id" -> null
+                - id                          = "learn-cafe-orders" -> null
+                - name                        = "learn-cafe-orders" -> null
+                - read_capacity               = 0 -> null
+                - region                      = "eu-west-2" -> null
+                - stream_enabled              = false -> null
+                - table_class                 = "STANDARD" -> null
+                - tags                        = {} -> null
+                - tags_all                    = {
+                    - "ManagedBy" = "terraform"
+                    - "Project"   = "learn-cafe"
+                  } -> null
+                - write_capacity              = 0 -> null
+                  # (7 unchanged attributes hidden)
+
+                - attribute {
+                    - name = "order_id" -> null
+                    - type = "S" -> null
+                  }
+
+                - point_in_time_recovery {
+                    - enabled                 = false -> null
+                    - recovery_period_in_days = 0 -> null
+                  }
+
+                - ttl {
+                    - enabled        = false -> null
+                      # (1 unchanged attribute hidden)
+                  }
+              }
+
+            # aws_s3_bucket.menu will be destroyed
+            - resource "aws_s3_bucket" "menu" {
+                - arn                         = "arn:aws:s3:::learn-cafe-menu-20261203100512345600000001" -> null
+                - bucket                      = "learn-cafe-menu-20261203100512345600000001" -> null
+                - bucket_domain_name          = "learn-cafe-menu-20261203100512345600000001.s3.amazonaws.com" -> null
+                - bucket_namespace            = "global" -> null
+                - bucket_prefix               = "learn-cafe-menu-" -> null
+                - bucket_region               = "eu-west-2" -> null
+                - bucket_regional_domain_name = "learn-cafe-menu-20261203100512345600000001.s3.eu-west-2.amazonaws.com" -> null
+                - force_destroy               = true -> null
+                - hosted_zone_id              = "Z3GKZC51ZF0DB4" -> null
+                - id                          = "learn-cafe-menu-20261203100512345600000001" -> null
+                - object_lock_enabled         = false -> null
+                - region                      = "eu-west-2" -> null
+                - request_payer               = "BucketOwner" -> null
+                - tags                        = {} -> null
+                - tags_all                    = {
+                    - "ManagedBy" = "terraform"
+                    - "Project"   = "learn-cafe"
+                  } -> null
+                  # (3 unchanged attributes hidden)
+
+                - grant {
+                    - id          = "c4f1e6a2b8d3907f5e2a1c6b4d8f0e3a7b9c2d5e8f1a4b7c0d3e6f9a2b5c8d1e" -> null
+                    - permissions = [
+                        - "FULL_CONTROL",
+                      ] -> null
+                    - type        = "CanonicalUser" -> null
+                      # (1 unchanged attribute hidden)
+                  }
+
+                - server_side_encryption_configuration {
+                    - rule {
+                        - bucket_key_enabled = false -> null
+
+                        - apply_server_side_encryption_by_default {
+                            - sse_algorithm     = "AES256" -> null
+                              # (1 unchanged attribute hidden)
+                          }
+                      }
+                  }
+
+                - versioning {
+                    - enabled    = false -> null
+                    - mfa_delete = false -> null
+                  }
+              }
+
+            # aws_s3_bucket_public_access_block.menu will be destroyed
+            - resource "aws_s3_bucket_public_access_block" "menu" {
+                - block_public_acls       = true -> null
+                - block_public_policy     = true -> null
+                - bucket                  = "learn-cafe-menu-20261203100512345600000001" -> null
+                - id                      = "learn-cafe-menu-20261203100512345600000001" -> null
+                - ignore_public_acls      = true -> null
+                - region                  = "eu-west-2" -> null
+                - restrict_public_buckets = true -> null
+              }
+
+            # aws_s3_object.menu will be destroyed
+            - resource "aws_s3_object" "menu" {
+                - arn                    = "arn:aws:s3:::learn-cafe-menu-20261203100512345600000001/menu.html" -> null
+                - bucket                 = "learn-cafe-menu-20261203100512345600000001" -> null
+                - bucket_key_enabled     = false -> null
+                - content_type           = "text/html" -> null
+                - etag                   = "72333288249d43d41fae6f0f23149566" -> null
+                - force_destroy          = false -> null
+                - id                     = "menu.html" -> null
+                - key                    = "menu.html" -> null
+                - region                 = "eu-west-2" -> null
+                - server_side_encryption = "AES256" -> null
+                - source                 = "./menu.html" -> null
+                - storage_class          = "STANDARD" -> null
+                - tags                   = {} -> null
+                - tags_all               = {
+                    - "ManagedBy" = "terraform"
+                    - "Project"   = "learn-cafe"
+                  } -> null
+                  # (11 unchanged attributes hidden)
+              }
+
+          Plan: 0 to add, 0 to change, 4 to destroy.
+
+          Changes to Outputs:
+            - menu_bucket  = "learn-cafe-menu-20261203100512345600000001" -> null
+            - orders_table = "learn-cafe-orders" -> null
+          aws_s3_bucket_public_access_block.menu: Destroying... [id=learn-cafe-menu-20261203100512345600000001]
+          aws_s3_object.menu: Destroying... [id=menu.html]
+          aws_dynamodb_table.orders: Destroying... [id=learn-cafe-orders]
+          aws_s3_object.menu: Destruction complete after 0s
+          aws_s3_bucket_public_access_block.menu: Destruction complete after 1s
+          aws_s3_bucket.menu: Destroying... [id=learn-cafe-menu-20261203100512345600000001]
+          aws_s3_bucket.menu: Destruction complete after 1s
+          aws_dynamodb_table.orders: Destruction complete after 3s
+
+          Destroy complete! Resources: 4 destroyed.
+        explain: >-
+          "Destroy complete! Resources: 4 destroyed." Terraform removed the file and the public access block before
+          the bucket, the reverse of the order it made them.
+
+      - guide: Check for yourself. List your buckets again.
+        task: Type `aws s3 ls` and press Enter.
+        hint: '`aws s3 ls`, as before.'
+        accept:
+          - aws s3 ls
+        output: ''
+        explain: >-
+          Nothing at all: the café's bucket has gone. (If your account has other buckets of its own, you'll still see
+          those, but no `learn-cafe-menu-` one.)
+
+      - guide: '`aws dynamodb list-tables` lists the DynamoDB tables in your region.'
+        task: Type `aws dynamodb list-tables` and press Enter.
+        hint: '`aws`, `dynamodb`, then `list-tables`.'
+        accept:
+          - aws dynamodb list-tables
+        output: |
+          {
+              "TableNames": []
+          }
+        explain: >-
+          An empty list: `learn-cafe-orders` has gone. Every resource the Lesson made is deleted, so nothing more
+          can be charged.

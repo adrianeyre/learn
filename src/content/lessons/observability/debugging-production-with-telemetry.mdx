@@ -1,0 +1,198 @@
+---
+title: Debugging Production with Telemetry
+description: Solve a slow-order mystery without a debugger, by moving from a missed objective to a metric, from the metric to the slowest trace, and from the trace to its log lines, then fix it and check the objective again.
+estimatedMinutes: 30
+recommendedLessons:
+  - observability/alerts-that-matter
+  - observability/traces-and-spans
+  - observability/following-a-request-across-services
+  - observability/log-context-and-correlation-ids
+  - observability/why-observability
+  - event-driven-architecture/observing-and-debugging-event-driven-systems
+  - data-structures-and-algorithms/big-o-in-plain-english
+  - tdd/test-driving-a-bug-fix
+  - debugging-and-troubleshooting/a-debugging-mindset
+relatedCheatsheets:
+  - logs-metrics-and-traces-at-a-glance
+  - slo-and-alerting-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    OpenTelemetry SDK: '1.45.3'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+The café has shipped a new feature: every receipt now shows the customer's **loyalty points**, one for every order they've ever made. Customers love it. Then the latency objective from the last Lesson is missed. Some orders are taking more than a second, nobody knows which ones or why, and nothing in the code review looked slow.
+
+This is what observability is for. In Lesson 1, you met the idea of **unknown unknowns**: problems nobody predicted, so nobody wrote a check or an alert for them. You can't attach a debugger to the live café and pause it while customers wait, and you can't always make the problem happen on your laptop. What you can do is ask questions of the telemetry the café already writes: its metrics, its traces and its logs.
+
+This Lesson follows one investigation from start to finish. The objective says **that** something is wrong. The metrics say roughly **where**. A trace says **which step**, and for **whom**. The logs say exactly **what happened**. At each stage you'll make a guess, a **hypothesis**, and test it against the telemetry, the same way a scientist would.
+
+In the Terminal Labs you'll switch to `lesson-10-start`, send the usual orders and see the latency objective missed. You'll follow `python -m cafe metrics`, `python -m cafe trace --slowest` and `grep` from the spike to the cause, then bring in the fix and the new test, and check the objective is met again.
+</Overview>
+
+<Step id="the-alert-fires" title="The alert fires">
+Since Lesson 9, the café has two objectives in `slos.json`: 99% of orders placed, and 95% of orders ready within 500 ms. The blueberry muffins have always missed the first. The second has always been met: even the slow oat-milk drinks come in at about 450 ms.
+
+At `lesson-10-start`, the café has one new commit: "Show each customer's loyalty points on their order". Run the usual 20 orders and check the objectives, and the latency one has broken:
+
+```text caption="python -m cafe slo at lesson-10-start, after python load.py"
+OBJECTIVE                            TARGET   MEASURED        GOOD  BUDGET USED
+Orders are placed                    99.0%     90.0%    18 of 20       1000%  MISSED
+Orders are ready within 500 ms       95.0%     90.0%    18 of 20        200%  MISSED
+```
+
+Two orders out of 20 took over 500 ms, where the budget allows one. That's a **symptom**: something customers feel. It doesn't say what's wrong, and it shouldn't. Its job, as the last Lesson said, is to tell you **that** customers are being let down, whatever the cause.
+
+It's tempting to jump straight to a guess: "the new feature did it, roll it back". Sometimes that's the right first move, to protect customers while you look. But it won't tell you **why**, and a team that only ever rolls back never learns. So follow the evidence.
+</Step>
+
+<Step id="what-the-metrics-say" title="What the metrics say, and what they can't">
+Metrics are the first place to look, because they're cheap and they cover every order. `python -m cafe metrics cafe.order.duration` shows the order-time histogram, split by item:
+
+```text caption="python -m cafe metrics cafe.order.duration at lesson-10-start (the flat white and cheese toastie lines)"
+  item=cheese toastie    count 3    mean  401  max  835  p50 ≤ 250   p95 ≤ 1000  p99 ≤ 1000
+  item=flat white        count 4    mean  439  max 1087  p50 ≤ 250   p95 ≤ 2500  p99 ≤ 2500
+```
+
+A flat white that took 1,087 ms and a cheese toastie that took 835 ms. In Lesson 9 the slowest flat white took 422 ms and the slowest toastie 178 ms. But the **p50** (the middle order) of both is still in the bucket up to 250 ms, so most of them are as quick as ever. Only a few are slow.
+
+Here the metrics run out. Is it something about flat whites and toasties? They have nothing in common: one is coffee with milk, the other is made in the oven. Is it a particular customer? The metric can't say, because it has **no customer attribute**, on purpose. Back in Lesson 4, the café chose not to add one: every different customer would make a new **time series** to store, and the bill would grow with the number of customers. That trade-off is right, but it means metrics can tell you **that** and **roughly where**, not **who** or **why**.
+
+In this Terminal Lab you'll start Lesson 10, send the orders, see the objective missed and look at the metrics. `python load.py | tail -1` shows only the last line of the load script's report, the summary, as an alert would.
+
+<TerminalLab id="spot-the-spike" />
+</Step>
+
+<Step id="observe-hypothesise-test" title="Observe, hypothesise, test">
+Debugging production isn't about knowing the answer. It's a loop you can follow every time:
+
+1. **Observe**: look at what the telemetry says, not what you expect it to say.
+2. **Hypothesise**: make a guess that would explain it, and that you could prove wrong.
+3. **Test**: ask the telemetry a question whose answer would show whether the guess is right.
+
+Then go round again with what you learned. Write each hypothesis down, even the wrong ones: when you're tired, it stops you testing the same idea twice.
+
+Try it on what you have. **Observation**: some flat whites and toasties are slow; most aren't. **Hypothesis 1**: "it's the oat milk again". **Test**: a cheese toastie has no milk at all, and it's slow too, so oat milk can't be the whole story. **Hypothesis 2**: "something in each slow order's own request is slow". To test that, you need to see inside one slow order, step by step. That's what a trace is for.
+
+Why not attach a **debugger** and step through the code? Because the café is live. Pausing the Orders service on a breakpoint stops every customer's order, not just one. And the slow orders only happen sometimes, for reasons you don't know yet, so you might wait all day for one to hit your breakpoint. The telemetry has already recorded every slow order, for you to look at whenever you like.
+
+<PreferenceBlock for="reading-writing" title="Keep an investigation log">
+
+Start a note with three columns: **what I saw**, **what I think it means** and **how I'll check**. Fill in a row for each stage of this Lesson as you go. It's the habit that makes the difference on a real incident, at 2 in the morning, when the details are hard to keep in your head. Keep it in **Take notes**.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="from-metric-to-trace" title="From the metric to a trace, and on to the logs">
+Every order since Lesson 7 has a **trace**: one span for each step, in both services, on one timeline. `python -m cafe trace --slowest` lists the traces with the slowest first, so you can jump from "some orders are slow" straight to the slowest ones.
+
+The waterfall of the slowest shows where its time went. The oat-milk fetch is there, at about 300 ms, as it always has been: that's the known slow path, and it's inside `call kitchen`. But the longest bar belongs to a step that's new since Lesson 9, **`loyalty points`**, taking over 600 ms on its own.
+
+Adding `--attributes` shows what each span knows about itself. The `loyalty points` span says `cafe.customer = C-1004` and `cafe.loyalty.pages_read = 61`. A trace **can** have a customer attribute, even though the metric can't, because a trace is one record of one order: it doesn't create a new series to store for every customer.
+
+That's a new hypothesis: **C-1004's loyalty lookup is slow**. To test it, look at the second slowest trace. If it's also C-1004 and also slow in `loyalty points`, the item doesn't matter; the customer does.
+
+Then the logs. Since Lesson 7, every log line carries the `trace_id` of the order it belongs to, so `grep` with the slowest trace's id finds exactly that order's lines, out of hundreds. The `loyalty points read` line says `"points": 6000, "pages_read": 61`. You've moved from a metric, to a trace, to the matching logs, without guessing once.
+
+In this Terminal Lab you'll list the slowest traces, draw the slowest, look at its attributes, check the second slowest, find the trace's log lines, and finally test the hypothesis directly by asking the loyalty code for two customers' points.
+
+<TerminalLab id="follow-the-trace" />
+</Step>
+
+<Step id="the-cause" title="The cause: one read for every hundred orders">
+Now you know where to look in the code. Here's how the new feature counts a customer's points:
+
+```python caption="cafe/loyalty.py at lesson-10-start: counting points a page at a time"
+PAGE_SIZE = 100
+READ_SECONDS = 0.010
+
+# How many orders each customer has made before today. C-1004 has been coming every day for years.
+PAST_ORDERS = {"C-1001": 140, "C-1002": 35, "C-1003": 260, "C-1004": 6000, "C-1005": 90, "C-1006": 12}
+
+
+def read_page(customer, page):
+    """One page of the customer's past orders from the loyalty database: up to PAGE_SIZE of them."""
+    time.sleep(READ_SECONDS)
+    total = PAST_ORDERS.get(customer, 0)
+    return min(PAGE_SIZE, max(0, total - page * PAGE_SIZE))
+
+
+def points(customer):
+    """(points, pages read): one point for every past order, counted a page at a time."""
+    total, page = 0, 0
+    while True:
+        found = read_page(customer, page)
+        total += found
+        page += 1
+        if found < PAGE_SIZE:
+            return total, page
+```
+
+Each read from the loyalty database takes about 10 ms, and returns up to 100 past orders. A customer with 12 past orders needs one read. C-1004, the café's most loyal regular, has 6,000: that's 61 reads, about 610 ms, on every single order. The work grows with the number of past orders, so the café's best customers get the slowest service, and it gets worse every day they come back.
+
+No test caught it, because the tests use customers with a few orders. No code review caught it, because the loop looks innocent. And no alert for a **cause** could have caught it, because nobody imagined it. The symptom alert did, because C-1004 felt it.
+
+The fix keeps each customer's balance in one row of its own, so reading it is always one read, whoever the customer is:
+
+```python caption="cafe/loyalty.py at lesson-10-done: one read, whoever the customer is"
+# Each customer's points balance, kept in one row of its own. Counting every past order, a page at a time, made
+# regulars wait longest: C-1004's 6,000 orders took 61 reads. Reading the balance is always one read.
+BALANCES = dict(PAST_ORDERS)
+
+
+def read_balance(customer):
+    """The customer's points balance: one row from the loyalty database."""
+    time.sleep(READ_SECONDS)
+    return BALANCES.get(customer, 0)
+
+
+def points(customer):
+    """(points, pages read): read the balance, whoever the customer is."""
+    return read_balance(customer), 1
+```
+
+<PreferenceBlock for="visual" title="Picture the pages">
+
+Draw a stack of 61 thin pages next to a stack of 1, and label them C-1004 and C-1006. The trace's `loyalty points` bar is as long as the tall stack. Now draw a single card labelled "balance: 6000" for each customer: that's the fix.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="fix-and-recheck" title="Fix it, then check the objective again">
+A fix isn't finished until the symptom has gone. First, pin the bug down with a test, so it can't quietly come back: `lesson-10-done` adds `test_a_regular_customer_waits_no_longer_than_anyone_else`, which says C-1004's points take one read, the same as anyone else's. It fails against the old code and passes against the fix.
+
+Then do what the alert did: send the same orders and check the **same objective** that fired. Not "the code looks right", and not "it's quicker on my laptop", but the measurement customers feel. If the latency objective is met again, the investigation is over. If it isn't, there's a second cause, and you go back round the loop.
+
+In this Terminal Lab you'll bring in the new test and watch it fail, bring in the fix and watch it pass, then send the orders and check the objective.
+
+<TerminalLab id="fix-and-check" />
+</Step>
+
+<Step id="the-debugging-mindset" title="The debugging mindset">
+Look back at what made this quick. Every stage was a question the telemetry could already answer:
+
+| Question                       | Signal  | What answered it                                   |
+| ------------------------------ | ------- | -------------------------------------------------- |
+| Are customers being let down?  | SLO     | `Orders are ready within 500 ms` was `MISSED`      |
+| Which orders, roughly?         | Metrics | Slow flat whites and cheese toasties               |
+| Which step, and for whom?      | Traces  | `loyalty points`, 600+ ms, `cafe.customer = C-1004` |
+| What exactly happened?         | Logs    | `loyalty points read`, `"pages_read": 61`          |
+
+None of it needed a debugger, a new log line or a redeploy, because the café was instrumented **before** the problem arrived. That's the promise from Lesson 1: with good telemetry you can answer questions nobody thought to ask in advance, the unknown unknowns. The `cafe.loyalty.pages_read` attribute is what made the cause obvious. When an investigation leaves you wishing you'd recorded something, add it, so the next one is quicker.
+
+The loop of observe, hypothesise and test isn't only for telemetry. It's how good engineers approach any bug: change one thing at a time, keep notes, and believe the evidence over the hunch. The [Debugging & Troubleshooting](/courses/debugging-and-troubleshooting/) Course takes that mindset further, with techniques for when there's no telemetry at all.
+
+This is the last Lesson in Observability. You've taken two small services from `print` statements to structured logs, metrics, traces across both services, OpenTelemetry's shared names, objectives customers would recognise, and a mystery solved from the telemetry alone. Those ideas work with whichever tools your team uses.
+</Step>
+
+<KeyPoints>
+- Debug production by asking the telemetry, not by pausing the live service: a debugger stops every customer, and the problem may not happen on your laptop.
+- Follow the signals in order: the SLO says that customers are let down, metrics say roughly where, traces say which step and for whom, and logs found by trace id say exactly what happened.
+- Work in a loop: observe, make a hypothesis you could prove wrong, test it against the telemetry, and go round again.
+- Metrics leave out high-cardinality details such as the customer on purpose; traces and logs can carry them, which is why you need all three.
+- A fix is done when the symptom has gone: add a test for the bug, then check the same objective that fired.
+</KeyPoints>

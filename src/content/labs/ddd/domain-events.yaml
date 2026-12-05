@@ -1,0 +1,215 @@
+# Terminal Labs for Domain-Driven Design › Domain Events
+labs:
+  - id: three-jobs-by-hand
+    title: See one Order do three jobs by hand
+    intro: You've built the café's practice repository and activated its virtual environment (Lesson 1 shows how). Start the Lesson, place an Order, and read the code that tells Loyalty and Supplies what to do.
+    prompt: '(.venv) you@laptop:~/learn-ddd-practice (main)$'
+    points: 30
+    steps:
+      - guide: '`git switch --create` makes a new branch and switches to it. The tag at the end, `lesson-7-start`, starts the branch from the café just before this Lesson.'
+        task: Type `git switch --create lesson-7 lesson-7-start` and press Enter.
+        hint: '`-c` is the short form of `--create`. If the branch already exists, use `--force-create` (or `-C`) to start it again.'
+        accept:
+          - git switch --create lesson-7 lesson-7-start
+          - git switch -c lesson-7 lesson-7-start
+          - git checkout -b lesson-7 lesson-7-start
+        output: |
+          Switched to a new branch 'lesson-7'
+        prompt: '(.venv) you@laptop:~/learn-ddd-practice (lesson-7)$'
+        explain: You're on your own `lesson-7` branch.
+
+      - guide: '`python -m cafe` runs the café from the terminal. `order` places an Order for the Menu Items after it, and `--customer C42` says whose loyalty card to stamp.'
+        task: Type `python -m cafe order latte croissant --customer C42` and press Enter.
+        hint: 'Menu Items are separated by spaces. `--customer` has two hyphens.'
+        accept:
+          - python -m cafe order latte croissant --customer C42
+          - python3 -m cafe order latte croissant --customer C42
+        output: |
+          Order 1 for C42: 1 × Latte, 1 × Croissant
+          Total: £5.80
+          Stamps: 1
+          Purchase Order raised: 2 × box of 12 croissants
+        explain: 'One Order did three jobs. Ordering took the Order and added it up. Loyalty gave C42 a Stamp for the one drink. Supplies used a croissant, saw the stock was low and raised a Purchase Order.'
+
+      - guide: '`cat` prints a file. `cafe/app.py` is the code that joins the three bounded contexts together.'
+        task: Type `cat cafe/app.py` and press Enter.
+        hint: '`cat`, a space, then the path.'
+        accept:
+          - cat cafe/app.py
+          - less cafe/app.py
+        output: |
+          """The whole café: one Order at the counter also updates Loyalty and Supplies."""
+
+          from cafe.loyalty import LoyaltyScheme
+          from cafe.ordering import InMemoryOrderRepository, Till
+          from cafe.supplies import CATALOGUE, Stockroom, plan_restock
+
+
+          class Cafe:
+              def __init__(self):
+                  self.till = Till(InMemoryOrderRepository())
+                  self.loyalty = LoyaltyScheme()
+                  self.stockroom = Stockroom()
+
+              def place_order(self, customer, menu_items):
+                  order = self.till.place_order(customer, menu_items)
+                  self.loyalty.add_stamps(customer, order.drinks)
+                  self.stockroom.use({line.code: line.quantity for line in order.lines})
+                  for purchase_order in plan_restock(self.stockroom, CATALOGUE):
+                      self.stockroom.record(purchase_order)
+                  return order
+        explain: '`place_order` tells each context what to do, one line at a time. It knows Loyalty wants `order.drinks`, and it reaches into `order.lines` to build what Supplies wants. A kitchen screen would mean another line here.'
+
+      - guide: Run every test. `-q` (quiet) prints one dot per passing test.
+        task: Type `python -m pytest -q` and press Enter.
+        hint: Two words after `python -m`, then `-q`.
+        accept:
+          - python -m pytest -q
+          - python -m pytest --quiet
+          - pytest -q
+        output: |
+          ..................................                                       [100%]
+          34 passed in 0.08s
+        explain: All 34 tests pass. Nothing is broken; the problem is how much `place_order` has to know. Your timing will differ.
+
+  - id: order-placed
+    title: Publish OrderPlaced and watch the café react
+    intro: Carrying on from the last Lab, you're on your `lesson-7` branch. Switch to the end of the Lesson, read the new event and the new wiring, and watch the café publish OrderPlaced.
+    prompt: '(.venv) you@laptop:~/learn-ddd-practice (lesson-7)$'
+    points: 40
+    steps:
+      - guide: '`lesson-7-done` is the café at the end of this Lesson. `git switch --detach` moves to a tag to look around, without making a branch.'
+        task: Type `git switch --detach lesson-7-done` and press Enter.
+        hint: '`--detach` goes before the tag name.'
+        accept:
+          - git switch --detach lesson-7-done
+          - git checkout lesson-7-done
+        output: |
+          HEAD is now at a14e68f Publish OrderPlaced, and let Loyalty and Supplies react to it
+        prompt: '(.venv) you@laptop:~/learn-ddd-practice ((lesson-7-done))$'
+        explain: The commit message sums up the Lesson. Commit ids are the same on every computer, so yours says `a14e68f` too.
+
+      - guide: '`git diff` with two tags shows what changed between them. Adding `-- cafe/app.py` shows only that one file. Lines starting with `-` were removed and `+` were added.'
+        task: Type `git diff lesson-7-start lesson-7-done -- cafe/app.py` and press Enter.
+        hint: The start tag, the done tag, then two hyphens and the file.
+        accept:
+          - git diff lesson-7-start lesson-7-done -- cafe/app.py
+          - git diff lesson-7-start lesson-7-done cafe/app.py
+          - git diff lesson-7-start..lesson-7-done -- cafe/app.py
+        output: |
+          diff --git a/cafe/app.py b/cafe/app.py
+          index cbe4edf..80f0746 100644
+          --- a/cafe/app.py
+          +++ b/cafe/app.py
+          @@ -1,20 +1,19 @@
+          -"""The whole café: one Order at the counter also updates Loyalty and Supplies."""
+          +"""The whole café: Ordering announces each Order, and Loyalty and Supplies react to it."""
+
+           from cafe.loyalty import LoyaltyScheme
+          -from cafe.ordering import InMemoryOrderRepository, Till
+          -from cafe.supplies import CATALOGUE, Stockroom, plan_restock
+          +from cafe.ordering import InMemoryOrderRepository, OrderPlaced, Till
+          +from cafe.shared import EventBus
+          +from cafe.supplies import CATALOGUE, Stockroom, SuppliesReactions
+
+
+           class Cafe:
+               def __init__(self):
+          -        self.till = Till(InMemoryOrderRepository())
+          +        self.events = EventBus()
+          +        self.till = Till(InMemoryOrderRepository(), self.events)
+                   self.loyalty = LoyaltyScheme()
+                   self.stockroom = Stockroom()
+          +        self.events.subscribe(OrderPlaced, self.loyalty.when_order_placed)
+          +        self.events.subscribe(OrderPlaced, SuppliesReactions(self.stockroom, CATALOGUE).when_order_placed)
+
+               def place_order(self, customer, menu_items):
+          -        order = self.till.place_order(customer, menu_items)
+          -        self.loyalty.add_stamps(customer, order.drinks)
+          -        self.stockroom.use({line.code: line.quantity for line in order.lines})
+          -        for purchase_order in plan_restock(self.stockroom, CATALOGUE):
+          -            self.stockroom.record(purchase_order)
+          -        return order
+          +        return self.till.place_order(customer, menu_items)
+        explain: '`place_order` shrank to one line: it just asks the Till. The café now makes an `EventBus` and subscribes Loyalty and Supplies to `OrderPlaced` once, when it starts.'
+
+      - guide: The event itself lives in Ordering, the context where it happens. Print it.
+        task: Type `cat cafe/ordering/events.py` and press Enter.
+        hint: '`cat`, then the path to `events.py` inside `cafe/ordering`.'
+        accept:
+          - cat cafe/ordering/events.py
+          - less cafe/ordering/events.py
+        output: |
+          """Ordering's domain events."""
+
+          from dataclasses import dataclass
+
+
+          @dataclass(frozen=True)
+          class OrderPlaced:
+              """A domain event: an Order was placed at the counter.
+
+              Named in the past tense, because it has already happened and can't be refused. It carries plain values, not
+              Ordering's own objects, so the contexts that react to it don't depend on how Ordering works inside.
+              """
+
+              order_number: int
+              customer: str
+              menu_items: tuple  # (Menu Item, how many) pairs, such as (("latte", 2),)
+              drinks: int
+              total_pence: int
+        explain: "`OrderPlaced` is in the past tense, frozen so it can't change, and holds only plain values: numbers, text and a tuple."
+
+      - guide: Place the same Order as before. The command line now also prints every event that was published.
+        task: Type `python -m cafe order latte croissant --customer C42` and press Enter.
+        hint: The same command as in the last Lab.
+        accept:
+          - python -m cafe order latte croissant --customer C42
+          - python3 -m cafe order latte croissant --customer C42
+        output: |
+          Order 1 for C42: 1 × Latte, 1 × Croissant
+          Total: £5.80
+          Event: OrderPlaced(order_number=1, customer='C42', menu_items=(('latte', 1), ('croissant', 1)), drinks=1, total_pence=580)
+          Stamps: 1
+          Purchase Order raised: 2 × box of 12 croissants
+        explain: 'The same Stamp and the same Purchase Order as before, but now they happened because Loyalty and Supplies heard `OrderPlaced`, not because `place_order` told them to.'
+
+      - guide: '`git grep -n` searches every file Git tracks and shows line numbers. Search for the handlers.'
+        task: Type `git grep -n "when_order_placed"` and press Enter.
+        hint: '`git grep -n`, then the word in quotes.'
+        accept:
+          - git grep -n "when_order_placed"
+          - git grep -n when_order_placed
+          - git grep "when_order_placed"
+        output: |
+          cafe/app.py:15:        self.events.subscribe(OrderPlaced, self.loyalty.when_order_placed)
+          cafe/app.py:16:        self.events.subscribe(OrderPlaced, SuppliesReactions(self.stockroom, CATALOGUE).when_order_placed)
+          cafe/loyalty/cards.py:44:    def when_order_placed(self, event):
+          cafe/supplies/reactions.py:11:    def when_order_placed(self, event):
+          tests/test_events.py:34:    loyalty.when_order_placed(placed(drinks=3))
+          tests/test_events.py:42:    SuppliesReactions(stockroom, CATALOGUE).when_order_placed(placed())
+        explain: "Each handler lives in its own context: Loyalty's in `cafe/loyalty`, Supplies' in `cafe/supplies`. Nothing in `cafe/ordering` mentions them. A search like this is how you find every reaction to an event."
+
+      - guide: Run every test, including the new ones in `tests/test_events.py`.
+        task: Type `python -m pytest -q` and press Enter.
+        hint: The same command as in the last Lab.
+        accept:
+          - python -m pytest -q
+          - python -m pytest --quiet
+          - pytest -q
+        output: |
+          .......................................                                  [100%]
+          39 passed in 0.08s
+        explain: '39 tests pass: the 34 from before and 5 new ones. One of them subscribes a pretend kitchen screen and checks it hears the Order, with no change to Ordering. Your timing will differ.'
+
+      - guide: Go back to your own branch.
+        task: Type `git switch lesson-7` and press Enter.
+        hint: '`git switch`, then your branch name.'
+        accept:
+          - git switch lesson-7
+          - git checkout lesson-7
+        output: |
+          Previous HEAD position was a14e68f Publish OrderPlaced, and let Loyalty and Supplies react to it
+          Switched to branch 'lesson-7'
+        prompt: '(.venv) you@laptop:~/learn-ddd-practice (lesson-7)$'
+        explain: You're back on `lesson-7`, which still calls Loyalty and Supplies by hand. To keep the events, you could run `git merge lesson-7-done`.

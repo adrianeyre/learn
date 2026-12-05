@@ -1,0 +1,92 @@
+# The café's CI pipeline, now with a smoke test that uses a variable and a secret
+# (CI/CD with GitHub Actions › Secrets & Variables). Before it runs, set them in your repository:
+#   gh variable set CAFE_NAME --body "Learn Café (CI)"
+#   gh secret set ADMIN_TOKEN
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version-file: .python-version
+          # Keep pip's downloads between runs. The key changes when a requirements file changes.
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - name: Install the dependencies
+        run: pip install -r requirements-dev.txt
+      - name: Lint with ruff
+        run: ruff check --output-format github .
+
+  test:
+    name: Test (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      # Let every version finish, so one failure shows which versions are affected.
+      fail-fast: false
+      matrix:
+        python-version: ['3.13', '3.14', '3.15']
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - name: Install the dependencies
+        run: pip install -r requirements-dev.txt
+      - name: Run the tests
+        run: python -m pytest
+
+  smoke:
+    name: Smoke test
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    env:
+      # A variable is for settings that aren't secret; a secret is for anything that must stay private.
+      CAFE_NAME: ${{ vars.CAFE_NAME || 'Learn Café' }}
+      ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
+    steps:
+      - name: Check the secret is set
+        run: |
+          if [ -z "$ADMIN_TOKEN" ]; then
+            echo "::error::The ADMIN_TOKEN secret isn't set. Run: gh secret set ADMIN_TOKEN"
+            exit 1
+          fi
+      - name: Check out the code
+        uses: actions/checkout@v7
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version-file: .python-version
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - name: Install the dependencies
+        run: pip install -r requirements.txt
+      - name: Start the café
+        env:
+          DATA_DIR: ${{ runner.temp }}/cafe-data
+        run: gunicorn --bind 127.0.0.1:8000 --daemon app.main:app
+      - name: Say hello to the café
+        run: curl --silent --show-error --fail --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8000/
+      - name: Clearing orders needs the admin token
+        run: |
+          without="$(curl --silent --output /dev/null --write-out '%{http_code}' -X DELETE http://127.0.0.1:8000/orders)"
+          with="$(curl --silent --output /dev/null --write-out '%{http_code}' -X DELETE \
+            --header "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8000/orders)"
+          echo "Without the token: $without. With the token: $with."
+          [ "$without" = 401 ] && [ "$with" = 204 ]

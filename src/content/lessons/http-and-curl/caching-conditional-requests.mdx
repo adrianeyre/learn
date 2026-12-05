@@ -1,0 +1,215 @@
+---
+title: Caching & Conditional Requests
+description: Read Cache-Control and Expires to see how long an answer may be kept, fingerprint a body with its ETag and Last-Modified date, ask "has it changed?" with If-None-Match and get a 304 Not Modified, and tell a browser's private cache from the shared caches in between.
+estimatedMinutes: 30
+recommendedLessons:
+  - http-and-curl/headers-content-types
+  - http-and-curl/methods-status-codes
+  - http-and-curl/cookies-sessions
+  - networking-for-developers/proxies-reverse-proxies
+  - api-design/http-methods-and-status-codes
+  - http-and-curl/cors
+  - http-and-curl/curl-in-depth
+relatedCheatsheets:
+  - curl-essentials
+  - http-headers-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    curl: '8.23.0'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+The fastest request is the one you never send. A **cache** keeps a copy of an answer so it can be used again: your browser keeps the café's logo so it doesn't download it on every page, and big websites keep copies of their pages in servers all over the world, close to their visitors. Caching makes the web fast and cheap, but only if every copy knows how long it can be trusted. Keep a copy too long and people see an old menu; never keep one and the café's server does the same work again and again.
+
+HTTP has a set of headers that decide this, and this Lesson teaches them. **`Cache-Control`** and the older **`Expires`** say how long an answer stays **fresh**, and who may keep it. **`ETag`** and **`Last-Modified`** fingerprint a body, so a client holding an old copy can ask "has it changed?" with **`If-None-Match`** or **`If-Modified-Since`**. If it hasn't, the server answers **`304 Not Modified`** with no body at all, and the client keeps using its copy. Last, you'll see the difference between your browser's own **private cache** and the **shared caches**, such as proxies and content delivery networks, that sit between you and the server and keep one copy for many people.
+
+You'll use this whenever a page "won't update", when an API is slower or busier than it should be, and when you need to be sure private data, such as a signed-in basket, is never kept where someone else could get it.
+
+In three Terminal Labs you'll read the café's three caching policies (the menu, an order and a basket), make conditional requests by hand until you get a `304`, and let `curl` save and compare ETags for you while an order changes. Start the café first: in the `sample-app` folder, run `docker compose -f compose.http.yaml up --detach --build --wait`.
+</Overview>
+
+<Step id="why-caches" title="A cache keeps a copy to use again">
+A **cache** is a store of answers that have already been fetched, kept so they can be reused. When a client wants something, it checks its cache first. If there's a copy it's allowed to use, it uses that, and no request goes to the server at all.
+
+Picture the café's menu board. The menu changes maybe once a week, but a hundred people a day want to read it. Nobody asks the manager to read the whole menu aloud to each customer; they read the board. That board is a cache.
+
+Caching saves three things:
+
+| What it saves    | Why it matters                                                         |
+| ---------------- | ---------------------------------------------------------------------- |
+| **Time**         | A copy on your computer, or a server nearby, arrives much faster       |
+| **Data**         | The body isn't downloaded again, which matters on a slow or paid connection |
+| **Server work**  | The café's server doesn't build the same answer again and again       |
+
+The hard part is knowing when a copy is too old. HTTP gives a cache two tools:
+
+1. **Freshness.** The server says how long the copy can be used **without asking**. While it's **fresh**, the cache just uses it. When that time is up, it's **stale**.
+2. **Validation.** When a copy is stale, the cache doesn't have to download it all again. It can ask the server "I've got this version; has it changed?" If not, the server says so in a few bytes, and the copy is fresh again.
+
+Only answers that are safe to reuse get cached. In practice that means answers to `GET` (and `HEAD`), as you saw in Methods & Status Codes: a `POST` that places an order must always reach the café.
+</Step>
+
+<Step id="cache-control" title="Cache-Control says who may keep it, and for how long">
+The server sets the rules with the **`Cache-Control`** response header. Its value is a list of **directives**, separated by commas:
+
+| Directive           | What it tells caches                                                                 |
+| ------------------- | ------------------------------------------------------------------------------------ |
+| `max-age=300`       | The copy is fresh for 300 seconds after it was sent                                  |
+| `public`            | Any cache may keep it, including shared ones                                         |
+| `private`           | Only the user's own browser may keep it, never a shared cache                        |
+| `no-cache`          | You **may** keep it, but must check with the server **every time** before using it  |
+| `no-store`          | **Never** keep it, anywhere, not even for a moment                                   |
+| `must-revalidate`   | Once it's stale, never use it without checking, even if the server can't be reached |
+| `s-maxage=600`      | Like `max-age`, but only for shared caches; it overrides `max-age` there             |
+| `immutable`         | It will never change while fresh, so don't even check if the user presses reload     |
+
+The names catch everyone out: **`no-cache` does not mean "don't cache"**. It means "always check first". The one that means "don't keep it" is `no-store`.
+
+The café uses three policies, one for each kind of answer:
+
+| Answer                        | `Cache-Control`         | Why                                                                 |
+| ----------------------------- | ----------------------- | ------------------------------------------------------------------- |
+| The menu (`/api/menu`)        | `public, max-age=300`   | Same for everyone, changes rarely: anyone may reuse it for 5 minutes |
+| An order (`/api/orders/1`)    | `no-cache`              | Changes often (placed, preparing, ready): keep it, but check each time |
+| A basket, a sign-in, staff data | `no-store`            | Private to one person, with a session behind it: never keep it      |
+
+`Cache-Control` can also be a **request** header. `curl -H 'Cache-Control: no-cache'` asks any cache on the way to fetch a fresh answer from the server, which is what your browser sends when you force a reload.
+
+In this Terminal Lab you'll read all three policies from the café.
+
+<TerminalLab id="read-cache-headers" />
+</Step>
+
+<Step id="expires-and-age" title="Expires, Date and how old a copy is">
+Before `Cache-Control` existed, HTTP/1.0 had **`Expires`**: a date and time after which the copy is stale. The café still sends it, for old clients:
+
+```text caption="The menu's Date, Cache-Control and Expires headers"
+you@laptop:~/learn/sample-app$ curl -sI http://localhost:8000/api/menu | grep -iE '^(date|cache-control|expires):'
+Date: Thu, 03 Dec 2026 18:34:19 GMT
+Cache-Control: public, max-age=300
+Expires: Thu, 03 Dec 2026 18:39:19 GMT
+```
+
+`Date` is when the café sent the answer. `Expires` is 18:39:19, exactly 300 seconds later, so the two headers agree. When both are there, **`Cache-Control: max-age` wins**, and `Expires` is ignored.
+
+Why is `max-age` better? `Expires` is a clock time, so it only works if the cache's clock agrees with the server's. A laptop whose clock is ten minutes fast would think the menu was stale before it arrived. `max-age` counts seconds from when the answer was made, so nobody's clock has to be right.
+
+A cache works out a copy's **age**, how long ago the server made it, and compares it with `max-age`:
+
+| Age of the menu copy | `max-age=300` | What the cache does                                     |
+| -------------------- | ------------- | ------------------------------------------------------- |
+| 60 seconds           | fresh         | Uses it, without asking the café                        |
+| 299 seconds          | fresh         | Uses it, without asking the café                        |
+| 301 seconds          | stale         | Asks the café whether it has changed (next Steps)       |
+
+A shared cache that hands you a copy adds an **`Age`** header, saying how many seconds old it already is. `Age: 120` on the menu means it has 180 seconds of freshness left. The café talks to you directly, with no cache in between, so you won't see `Age` from it.
+
+Freshness is a promise you can't take back. Once the café has said "fresh for 5 minutes", every cache may show the old menu for up to 5 minutes, even if the price of a flat white changes. So pick `max-age` by asking "how long could people live with an old copy?", not "how often does it change?".
+</Step>
+
+<Step id="validators" title="ETag and Last-Modified fingerprint a body">
+To ask "has it changed?", the client needs a way to name the version it has. The server gives it one of two **validators**, or both:
+
+| Header           | The café's menu item        | What it is                                                    |
+| ---------------- | --------------------------- | ------------------------------------------------------------- |
+| `ETag`           | `"f250cb1912d3472a"`        | A fingerprint of this exact body, in double quotes            |
+| `Last-Modified`  | `Tue, 01 Dec 2026 09:00:00 GMT` | When the thing last changed                               |
+
+An **ETag** (entity tag) is any short string the server chooses, as long as it changes whenever the body does. The café makes its ETags from a hash of the body, so the same body always gets the same ETag, and any change, even one letter, gets a new one. An ETag can also be **weak**, written with `W/` in front, like `W/"f250cb19"`. A weak ETag means "the same in every way that matters", for example the same page with a different timestamp in a corner. The café's are **strong**: the same, byte for byte.
+
+Because the body decides the ETag, each format of the menu has its own. The JSON menu is `"682f40b31d37f9fb"`; the plain-text menu is `"a222b3bcf1f70391"`. That's another reason for `Vary: Accept`: a cache must keep them apart.
+
+**`Last-Modified`** is simpler: a date and time. The café's menu last changed on 1 December at 9am. It has two weaknesses: it only counts whole seconds, so two changes in the same second look the same, and a body can change back to how it was, but its date still moves on. When a server sends both, clients prefer the ETag.
+
+Validators come back with the copy and the cache stores them with it. They're the "version number" it shows the server next time.
+</Step>
+
+<Step id="conditional-requests" title="If-None-Match and 304 Not Modified">
+A **conditional request** is a normal `GET` with an extra header that says "only send the body if…". There are two, one for each validator:
+
+| Request header                                 | Means                                             | If nothing changed  | If it changed      |
+| ---------------------------------------------- | ------------------------------------------------- | ------------------- | ------------------ |
+| `If-None-Match: "f250cb1912d3472a"`            | Send it only if the ETag isn't this one           | `304 Not Modified`  | `200 OK` and the new body |
+| `If-Modified-Since: Tue, 01 Dec 2026 09:00:00 GMT` | Send it only if it changed after this date     | `304 Not Modified`  | `200 OK` and the new body |
+
+**`304 Not Modified`** is a `3xx` status, but it isn't really a redirect: it points the client at the copy it already has. It has **no body**, only headers, so it's tiny. It brings fresh `Cache-Control`, `Expires` and `ETag` headers, and the cache uses them to refresh its copy's freshness: another 5 minutes for the menu.
+
+Here's the whole thing at the café. The till has the flat white's menu entry, with ETag `"f250cb1912d3472a"`, and it's now 6 minutes old, so stale:
+
+1. The till sends `GET /api/menu/flat-white` with `If-None-Match: "f250cb1912d3472a"`.
+2. The café builds the answer, sees the ETag matches, and sends `304 Not Modified`, with no body.
+3. The till keeps using its copy, now fresh for another 300 seconds.
+
+If a client sends both headers, the server uses `If-None-Match` and ignores the date, because the ETag is more exact. `If-None-Match` can also list several ETags, separated by commas, or be `*` ("anything at all").
+
+In this Terminal Lab you'll make conditional requests by hand, with matching and non-matching ETags and dates.
+
+<TerminalLab id="conditional-get" />
+
+<PreferenceBlock for="visual" title="Picture the till asking the board">
+
+Picture the till holding a photo of the menu board with a version number written on the back: the ETag. When the photo gets old, the till doesn't ask for a new photo. It holds up the number and asks "still this one?". The café nods (`304`), and the till keeps its photo. Only if the café shakes its head does a new photo, with a new number, come back (`200`).
+
+</PreferenceBlock>
+</Step>
+
+<Step id="no-cache-no-store" title="no-cache checks first; no-store never keeps">
+Orders change all the time: placed, preparing, ready, collected. A copy that's even a minute old might be wrong. So the café sends orders with **`Cache-Control: no-cache`** and an `ETag`. A cache may keep the order, but must send a conditional request **every time** before using it. Most of the time the order hasn't moved, and the answer is a tiny `304`. When it has, the new order comes straight back. You never see an old order, but you rarely download the same one twice.
+
+The basket is different. It belongs to one signed-in member, and it's reached with a session cookie. The café sends it, and every sign-in and staff answer, with **`Cache-Control: no-store`**: don't keep it anywhere, not in the browser, not on disk, not in a shared cache. A copy of Sam's basket in a shared cache could be handed to the next person who asks.
+
+`curl` has no cache of its own, but it can do the validator work for you:
+
+| Option                         | What it does                                                                     |
+| ------------------------------ | -------------------------------------------------------------------------------- |
+| `--etag-save order.etag`       | Save the answer's `ETag` to a file                                               |
+| `--etag-compare order.etag`    | Send `If-None-Match` with the ETag from that file                                |
+| `-z 'Tue, 01 Dec 2026 09:00:00 GMT'` | Send `If-Modified-Since` with that date (`-z` can also take a file name, and uses its date) |
+| `-w '%{http_code}\n'`          | Print the status code, handy for seeing `304` or `200` at a glance               |
+
+In this Terminal Lab you'll save an order's ETag, get a `304`, change the order, and see the ETag change with it.
+
+<TerminalLab id="revalidate-with-curl" />
+</Step>
+
+<Step id="browser-and-shared-caches" title="Browser caches and shared caches">
+Not every cache belongs to you. There are two kinds:
+
+| Kind              | Where it is                                                                   | Who it serves                    |
+| ----------------- | ----------------------------------------------------------------------------- | -------------------------------- |
+| **Private cache** | Inside your browser (or your app), on your device                             | You, and only you                |
+| **Shared cache**  | Between you and the server: a company proxy, a **CDN** (content delivery network) near you, or a reverse proxy in front of the server | Everyone who goes through it |
+
+A private cache can keep anything that's yours, because nobody else will see it. A shared cache keeps one copy and hands it to many people, so it must never keep something meant for one person.
+
+| `Cache-Control`             | Browser (private) cache | Shared cache                                  |
+| --------------------------- | ----------------------- | --------------------------------------------- |
+| `public, max-age=300`       | Keeps it 5 minutes      | Keeps it 5 minutes                            |
+| `private, max-age=300`      | Keeps it 5 minutes      | Must not keep it                              |
+| `public, max-age=60, s-maxage=600` | Keeps it 1 minute | Keeps it 10 minutes                          |
+| `no-cache`                  | Keeps it, checks every time | Keeps it, checks every time               |
+| `no-store`                  | Never keeps it          | Never keeps it                                |
+
+A shared cache also won't keep an answer to a request that had an `Authorization` header unless the answer clearly allows it (with `public`, `s-maxage` or `must-revalidate`), because it's probably personal. Answers that carry a `Set-Cookie` are often personal too, which is why the café's sign-in is `no-store`.
+
+**`Vary`** matters most to shared caches. The café's menu says `Vary: Accept, Origin`: "my answer depends on these request headers". A shared cache then keeps a separate copy for each `Accept` (and each `Origin`), so the manager's CSV never reaches the till that asked for JSON. Without `Vary`, a shared cache would hand the first format it saw to everyone.
+
+At the café, the menu is a good fit for shared caches: the same for everyone, and a CDN could answer most menu requests without the café's server hearing about them. Orders and baskets are not: they're kept, if at all, only after checking (`no-cache`) or never (`no-store`).
+
+<PreferenceBlock for="reading-writing" title="Choose the Cache-Control">
+
+Write the `Cache-Control` header you'd send for each answer, and one line saying why: the café's logo, which never changes once published under its file name; today's specials, the same for everyone and changed each morning; Sam's loyalty points; the kitchen's queue of orders, which changes every few seconds. (One good set: `public, max-age=31536000, immutable`; `public, max-age=600`; `private, no-cache` or `no-store`; `no-cache`.)
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- `Cache-Control` says who may keep an answer and for how long: `max-age` (seconds fresh), `public` or `private`, `no-cache` (keep, but check every time) and `no-store` (never keep).
+- `Expires` is the older, clock-time way of saying how long; when both are sent, `Cache-Control: max-age` wins.
+- `ETag` and `Last-Modified` name the version of a body, so a client can ask "has it changed?" with `If-None-Match` or `If-Modified-Since`.
+- If nothing changed the server answers `304 Not Modified` with no body, and the client keeps its copy; `curl --etag-save`, `--etag-compare` and `-z` make these requests for you.
+- A browser's private cache serves one person, while shared caches (proxies, CDNs) serve many, so personal answers must be `private` or `no-store`, and `Vary` keeps different versions apart.
+</KeyPoints>

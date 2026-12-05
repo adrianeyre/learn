@@ -1,0 +1,64 @@
+# When CI passes after a merge into `main`, release with semantic-release (release.config.js): it works out the next
+# version from the Conventional Commit messages, writes it into package.json and the notes into CHANGELOG.md, commits
+# both back to `main` with [skip ci], tags it and creates a GitHub Release. The footer shows that version as
+# "Version: x.y.z", which opens the changelog.
+#
+# The [skip ci] release commit doesn't rebuild the site, so after a release this runs CI on `main` again by hand
+# (workflow_dispatch); that run's success makes deploy.yml publish the site with the new version. Its own success
+# doesn't release again, because only a run from a push does.
+name: Release
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    # Only after a successful CI run on main from a push (a merge). Never for pull requests, even from a fork's branch
+    # called main, and never for the CI run this workflow starts.
+    if: >-
+      ${{ github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # push the release commit and tag, and create the GitHub Release
+      actions: write # run CI again on main after a release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0 # semantic-release reads every commit and tag since the last release
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - id: semantic-release
+        name: Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          before=$(node -p "require('./package.json').version")
+          pnpm exec semantic-release
+          after=$(node -p "require('./package.json').version")
+          echo "released=$([ "$before" != "$after" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "version=$after" >> "$GITHUB_OUTPUT"
+      - name: Rebuild and deploy the site with the new version
+        if: ${{ steps.semantic-release.outputs.released == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run ci.yml --ref main

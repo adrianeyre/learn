@@ -1,0 +1,257 @@
+---
+title: Dictionaries, Sets & Hashing
+description: Find out how a dict or a set goes straight to the right item instead of checking every one. Build a small hash table by hand to see hashing, buckets and collisions, swap the menu's slow list lookup for a dict and time the difference, and learn which keys are hashable and why.
+estimatedMinutes: 25
+recommendedLessons:
+  - data-structures-and-algorithms/lists-and-arrays
+  - data-structures-and-algorithms/why-data-structures-matter
+  - data-structures-and-algorithms/big-o-in-plain-english
+  - data-structures-and-algorithms/choosing-the-right-structure
+relatedCheatsheets:
+  - big-o-at-a-glance
+  - which-data-structure-when
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+When a customer asks for a brownie, the till has to find "Brownie" on the menu. At `lesson-4-start` it does that the obvious way: it starts at the top of the menu list and checks each item in turn until it finds a match. With 22 items that's quick enough, but it's **O(n)**: a menu ten times longer takes ten times as long, and an item the café doesn't sell means checking every single one.
+
+A **dictionary** (Python's `dict`) and a **set** do something cleverer. They turn the name into a number with a **hash function**, and that number says exactly where to look. Instead of checking every item, they go straight to the right place: O(1) on average, however big they get. This one idea, **hashing**, is behind Lesson 1's loyalty-card speed-up, behind database indexes and caches, and behind most of the "how did that get so fast?" moments in everyday code.
+
+In this Lesson you'll build a small **hash table** by hand, the structure inside every `dict` and `set`, and see how keys are hashed into **buckets** and what happens when two keys land in the same bucket, a **collision**. Then you'll swap the menu's slow list lookup for a `dict` and measure the difference. Finally you'll find out why a tuple can be a key but a list can't, which is what **hashable** means.
+
+In the Terminal Labs you'll time the slow lookup, bring in the tests for `HashTable` and watch them fail then pass, look inside its buckets, bring in the `dict` and race the two, and try some keys that Python turns away.
+</Overview>
+
+<Step id="finding-by-name" title="Finding an item by name">
+Here is how the till finds an item at `lesson-4-start`:
+
+```python caption="find_item in cafe/menu.py at lesson-4-start"
+def find_item(name):
+    """The menu item called `name`, or None if the café doesn't sell it."""
+    for item in MENU:
+        if item.name == name:
+            return item
+    return None
+```
+
+`MENU` is a list of 22 `MenuItem`s, in the order they're printed on the menu, from Espresso at the top to Brownie at the bottom. This is called a **linear search**: look at each item in a line until you find it. The **best case** is the first item, found after one check. The **worst case** is the last item, or one that isn't there at all, which means checking all 22.
+
+Nothing is wrong with this code. It's clear and it works. But how long it takes depends on where the item is and how long the menu is, and that's the thing to fix.
+
+In this Terminal Lab you'll start Lesson 4 and time `find_item` for the first item on the menu, the last one, and one the café doesn't sell.
+
+<TerminalLab id="slow-lookup" />
+</Step>
+
+<Step id="hash-functions" title="Hash functions and buckets">
+Imagine the café kept its menu cards in 8 pigeonholes, numbered 0 to 7, instead of in one long pile. If you knew which pigeonhole "Brownie" was in, you could go straight there and only look at the few cards inside. A **hash function** is a rule that tells you which pigeonhole, every time.
+
+A hash function turns a **key** (the thing you look up by, here an item's name) into a whole number, called its **hash**. The café's own one is called `simple_hash`. It starts at 0 and, for each letter, multiplies by 31 and adds the letter's code number (`ord` gives it: `ord("L")` is 76):
+
+```python caption="simple_hash in cafe/handmade/hash_table.py at lesson-4-done"
+def simple_hash(key):
+    """A whole number made from the key, the same every time. Strings use the café's own little formula."""
+    if isinstance(key, str):
+        number = 0
+        for character in key:
+            number = (number * 31 + ord(character)) % 2**32
+        return number
+    return hash(key)  # numbers and tuples; a list, dict or set raises TypeError: it can change, so it can't be a key
+```
+
+(`% 2**32` keeps the number from growing for ever: `%` gives the remainder after dividing, and `2**32` is 2 to the power 32, about 4 billion.)
+
+`simple_hash("Latte")` is **73,192,496**. To turn that into a pigeonhole, which programmers call a **bucket**, divide by the number of buckets and keep the remainder: 73,192,496 ÷ 8 leaves 0, so "Latte" goes in bucket 0.
+
+A good hash function has three jobs:
+
+- **The same key always gives the same number.** Otherwise you'd look in the wrong bucket and never find it.
+- **It's quick**, because it runs on every lookup.
+- **It spreads keys out**, so the buckets fill up evenly. "Latte" and "latte" give very different numbers, even though they differ by one letter.
+
+Two different keys **can** give the same bucket, though. That's a collision, and it's coming up after you've built the table.
+</Step>
+
+<Step id="build-a-hash-table" title="Build a hash table">
+A **hash table** is a list of buckets. Each bucket is a small list of `[key, value]` pairs. To put a key in, hash it to find its bucket, then add the pair to that bucket, or change the value if the key is already there. To get a key, hash it to find its bucket and check only the pairs in that one bucket.
+
+```python caption="HashTable in cafe/handmade/hash_table.py at lesson-4-done (trimmed)"
+class HashTable:
+    def __init__(self, buckets=8):
+        self._buckets = [[] for _ in range(buckets)]
+        self._count = 0
+
+    def bucket_of(self, key):
+        """Which bucket `key` belongs in."""
+        return simple_hash(key) % len(self._buckets)
+
+    def put(self, key, value):
+        bucket = self._buckets[self.bucket_of(key)]
+        for pair in bucket:
+            if pair[0] == key:
+                pair[1] = value
+                return
+        bucket.append([key, value])
+        self._count += 1
+
+    def get(self, key, default=None):
+        for stored_key, value in self._buckets[self.bucket_of(key)]:
+            if stored_key == key:
+                return value
+        return default
+
+    def bucket_sizes(self):
+        """How many keys are in each bucket: anything over 1 is a collision."""
+        return [len(bucket) for bucket in self._buckets]
+```
+
+It also has `__contains__`, so `"Brownie" in table` works, and `__len__`, so `len(table)` does.
+
+Notice that `get` still compares keys with `==` once it's in the right bucket. The hash only narrows down **where** to look; equality decides whether it's really the same key. That's why two keys that are equal must always have the same hash.
+
+In this Terminal Lab you'll bring in the tests for `HashTable` and watch them fail, bring in the finished code and watch them pass, then hash some names and put the whole menu into the table to see how full each bucket is.
+
+<TerminalLab id="build-a-hash-table" />
+</Step>
+
+<Step id="collisions" title="Collisions, and why tables grow">
+22 items in 8 buckets can't fit one to a bucket, so some must share. When two keys land in the same bucket, that's a **collision**. The café's table handles it the simple way, called **chaining**: the bucket is a list, and both pairs go in it. Looking up a key then means checking each pair in its bucket.
+
+The menu filled the buckets like this: `[1, 2, 6, 4, 2, 2, 2, 3]`. Bucket 2 holds 6 items, and Brownie is one of them:
+
+```text caption="List the menu items that land in bucket 2 of an 8-bucket HashTable"
+$ python -c "from cafe.handmade.hash_table import HashTable; from cafe.menu import MENU
+table = HashTable()
+for item in MENU: table.put(item.name, item.price)
+print([name for name in (item.name for item in MENU) if table.bucket_of(name) == 2])"
+['Espresso', 'Flat White', 'Mocha', 'Sparkling Water', 'Cheese Toastie', 'Brownie']
+```
+
+So finding Brownie means hashing its name, then up to 6 checks. That's better than 22, but if the café kept adding items to the same 8 buckets, the buckets would get longer and longer, and lookups would creep back towards O(n). The cure is **more buckets**. With 64 buckets, no bucket has more than 2 items:
+
+<TryIt>
+
+```text caption="Put the menu into a HashTable of 8 buckets, then 64, and print the biggest bucket and every bucket's size"
+$ python -c "from cafe.handmade.hash_table import HashTable; from cafe.menu import MENU
+for size in (8, 64):
+    table = HashTable(size)
+    for item in MENU: table.put(item.name, item.price)
+    print(size, max(table.bucket_sizes()), table.bucket_sizes())"
+8 6 [1, 2, 6, 4, 2, 2, 2, 3]
+64 2 [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 0, 2, 0, 2, 0, 0, 1, 1, 1, 0, 1, 2, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1]
+```
+
+</TryIt>
+
+The café's table stays the size you give it, so you can watch collisions pile up. Python's `dict` and `set` don't: when the table gets about **two-thirds full**, they move everything into a bigger table, the same trick as the dynamic array in the last Lesson. That keeps every bucket short, so a lookup stays O(1) on average. You can see a `dict` grow with `sys.getsizeof`: its size jumps when it reaches 6, 11 and 22 keys.
+
+```text caption="Add 25 keys to a dict and print its length and size in bytes each time the size changes"
+$ python -c "import sys; d = {}; last = sys.getsizeof(d); print(0, last)
+for n in range(25):
+    d[n] = n
+    size = sys.getsizeof(d)
+    if size != last: print(len(d), size); last = size"
+0 64
+1 224
+6 352
+11 632
+22 1168
+```
+
+(Python's `dict` doesn't keep a little list in each bucket. When a slot is taken, it tries another slot, following a fixed pattern, which is called **open addressing**. The idea is the same: hash, go to the slot, check the key.)
+
+Those spare slots are the price of speed. As Big-O in Plain English showed, a `set` of 10,000 loyalty cards takes over 6 times the memory of a list of them. Usually that's a good trade.
+</Step>
+
+<Step id="swap-in-a-dict" title="Swap the list for a dict">
+Back to the till. The fix at `lesson-4-done` is two lines. It builds a `dict` from each item's name to the item, once, when the menu loads, and `find_item` asks the `dict` instead of searching the list:
+
+```python caption="The change to cafe/menu.py between lesson-4-start and lesson-4-done"
+# The same menu again, as a dict from name to item: finding a name takes one step, however long the menu.
+MENU_BY_NAME = {item.name: item for item in MENU}
+
+
+def find_item(name):
+    """The menu item called `name`, or None if the café doesn't sell it."""
+    return MENU_BY_NAME.get(name)
+```
+
+`{item.name: item for item in MENU}` is a **dict comprehension**: a short way to build a dict from a list. `.get(name)` gives the value for `name`, or `None` if it isn't there, which is just what `find_item` promised. The list `MENU` stays as it was, because the menu still needs printing in order.
+
+A `set` is the same idea without the values: just keys. Use it when the only question is "is it in there?", like Lesson 1's loyalty cards. A `dict` answers "what goes with this key?".
+
+In this Terminal Lab you'll look at the change, bring it in, run the tests, then time `find_item` again, race your hand-made table against a `dict`, and race a list of names against a set of them.
+
+<TerminalLab id="swap-in-a-dict" />
+
+<PreferenceBlock for="hands-on" title="Make the menu longer">
+
+Make a long pretend menu of 100,000 names and time looking for the last one, first in a list and then in a set:
+
+```bash caption="Time finding the last of 100,000 names in a list, then in a set"
+python -m timeit -s "names = [f'Item {n}' for n in range(100_000)]" "'Item 99999' in names"
+python -m timeit -s "names = set(f'Item {n}' for n in range(100_000))" "'Item 99999' in names"
+```
+
+Then change `'Item 99999'` to `'Item 5'` and time both again, and try `range(1_000_000)`. Which one cares where the item is? Which one cares how long the menu is?
+
+</PreferenceBlock>
+</Step>
+
+<Step id="what-can-be-a-key" title="Which keys are hashable, and why">
+A dict or set finds a key by its hash. So imagine what would happen if a key could **change** after it was put in. Its hash would change too, and it would be sitting in the wrong bucket: you'd look in the new bucket and never find it. To stop that, Python only lets a value be a key if it is **hashable**: it has a hash that can never change during its life, and equal values have equal hashes.
+
+In practice, that means:
+
+| Hashable: can be a key        | Not hashable: can't be a key |
+| ----------------------------- | ---------------------------- |
+| `str`, such as `"Latte"`      | `list`, such as `["Latte"]`  |
+| `int` and `float`, such as `320` or `3.2` | `dict`                    |
+| `tuple` of hashable things, such as `("Latte", "Croissant")` | `set` |
+| `frozenset` (a set that can't change) | anything holding a list, dict or set |
+| a frozen `dataclass`, like the café's `MenuItem` |            |
+
+Things that can change, like a list, are called **mutable**. Things that can't, like a string or a tuple, are **immutable**. Mutable things aren't hashable. If you need a list as a key, such as a meal deal of a latte and a croissant, turn it into a tuple first.
+
+There's one more surprise. Python's own `hash()` of a string gives a **different number every time Python starts**. Python mixes in a random number, called a **salt**, so that an attacker can't send a web app thousands of keys made to land in the same bucket and slow it to a crawl. That's fine, because a dict only needs the hash to stay the same while the program is running. The café's `simple_hash` doesn't do this, so that its buckets are the same on every computer for this Course.
+
+In this Terminal Lab you'll try to hash a list, use a tuple as a key instead, hash the same string twice and get two different numbers, and put the whole menu in a set.
+
+<TerminalLab id="hashable-keys" />
+</Step>
+
+<Step id="dicts-and-sets-in-practice" title="Dicts and sets in everyday code">
+Reach for a `dict` or a `set` whenever your code keeps asking "is this in there?" or "what goes with this?":
+
+- **Look things up by a key**: a menu item by name, a customer by card number, an order by its id. Use a `dict`.
+- **Check membership**: is this card in the loyalty club? Has this order been paid? Use a `set`.
+- **Remove duplicates**: `set(names)` keeps each name once. `{"Latte", "Tea", "Latte"}` holds just two names, Latte and Tea.
+- **Count things**: a `dict` from item to count, as Big-O in Plain English did for repeat customers. (`collections.Counter` is a dict made for counting.)
+- **Compare groups**: sets can do `|` (in either), `&` (in both) and `-` (in the first but not the second), each without checking every pair.
+
+A few things to remember:
+
+- A `dict` keeps its keys in the order you added them. A `set` makes no promise about order, so don't rely on it: a set of strings can even print in a different order each time Python starts, because their hashes change.
+- O(1) is **on average**. Bad luck, or a bad hash function, can put many keys in one bucket. Python's own hashing makes that very rare.
+- They cost memory, for all those spare slots.
+- Building one is O(n), so it pays off when you look things up many times, not just once.
+
+<PreferenceBlock for="reading-writing" title="Explain it to a new barista">
+
+Write four or five sentences explaining to a new barista why the till can find "Brownie" without reading the whole menu. Use the words "hash", "bucket" and "collision", and give one example of something that can't be a key, and why.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A hash function turns a key into a number, and the number (divided by how many buckets there are) says which bucket to look in. The same key always gives the same number.
+- When two keys land in the same bucket it's a collision; the bucket holds both and checks each. Tables grow when they get about two-thirds full, so buckets stay short and lookups are O(1) on average.
+- Swapping a list search for a `dict` or `set` turns an O(n) lookup into O(1) on average: `find_item("Brownie")` went from about 161 nanoseconds to about 22.
+- Only hashable values can be keys: ones whose hash can't change, such as strings, numbers, tuples and frozen dataclasses. Lists, dicts and sets can change, so they can't be keys.
+</KeyPoints>

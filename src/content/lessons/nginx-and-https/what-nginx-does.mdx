@@ -1,0 +1,271 @@
+---
+title: What Nginx Does
+description: See the jobs Nginx does in front of an app, start it with Docker Compose and reach it with curl, meet its master and worker processes, read the shape of nginx.conf (http, server and location blocks), and change the config safely with nginx -t and nginx -s reload.
+estimatedMinutes: 25
+recommendedLessons:
+  - networking-for-developers/proxies-reverse-proxies
+  - networking-for-developers/http-over-the-wire
+  - docker/docker-compose
+  - http-and-curl/curl-in-depth
+relatedCheatsheets:
+  - nginx-config-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    nginx: '1.30.8'
+    curl: '8.23.0'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+Almost every web app you use has a **web server** standing in front of it. When you open a website, your request usually doesn't reach the app first. It reaches a program like **Nginx** (said "engine-x"), which sends back pages and pictures itself and passes everything else on to the app. Nginx is one of the most used web servers in the world, so sooner or later you'll read, change or debug its config.
+
+This Course puts Nginx in front of the Learn Café's Sample App, and you write its config yourself, one Lesson at a time. This first Lesson is about Nginx itself: the jobs it does, how it runs as one **master process** and a few **worker processes**, and the shape of its config file, `nginx.conf`, with its `http`, `server` and `location` blocks. Most of all, you'll learn the safe way to change config: test it with **`nginx -t`**, then load it with **`nginx -s reload`**, without stopping the site.
+
+You'll use this every time you touch a server: a change that skips the test can take a whole site down, and a change you forget to reload does nothing at all. Every later Lesson in this Course changes config in exactly this way.
+
+In five short Terminal Labs you'll start Nginx and the café with `docker compose`, reach Nginx with `curl`, find its master and workers, read its config, change its welcome message and reload it, and see what happens when the config has a mistake. Everything runs on your own computer, in the `sample-app` folder: `docker compose -f compose.nginx.yaml up --detach --build --wait` starts it all at `http://localhost:8080/`.
+</Overview>
+
+<Step id="web-server-and-reverse-proxy" title="Nginx stands at the café's front door">
+A **web server** is a program that listens for HTTP requests and sends back answers. A **reverse proxy** is a server that sits in front of your app: it takes the request, passes it on to the app, and hands the app's answer back. Nginx is both. The ideas behind proxies, and what an HTTP request looks like on the wire, are explained in Networking for Developers: see [Proxies & Reverse Proxies](/courses/networking-for-developers/proxies-reverse-proxies/) and [HTTP Over the Wire](/courses/networking-for-developers/http-over-the-wire/). This Course is about running Nginx and writing its config.
+
+Picture the Learn Café. The front counter deals with every customer. It hands over a menu or a pastry straight away, and only passes real cooking orders back to the kitchen. Nginx is that counter, and the café's app is the kitchen.
+
+These are the jobs Nginx does in front of the café, and the Lessons in this Course where you'll set each one up:
+
+| Job                               | What it means at the café                                                        | Lesson                            |
+| --------------------------------- | -------------------------------------------------------------------------------- | --------------------------------- |
+| **Serve static files**            | Sends the café's web pages, pictures and CSS straight from disk                  | Serving Static Files              |
+| **Reverse-proxy the app**         | Passes `/api/` requests on to the café's app and returns its answers             | Reverse-Proxying the Sample App   |
+| **Route requests**                | Picks where each path goes: a file, the app, or a redirect                       | `location` Blocks & Routing       |
+| **Turn on HTTPS**                 | Holds the certificate and does the encryption, so the app doesn't have to        | HTTPS with Your Own Certificate   |
+| **Share the work**                | Spreads requests across two copies of the app, and skips one that's down         | Load Balancing & Health Checks    |
+| **Cache and compress**            | Keeps copies of answers and squeezes them smaller                                | Caching & Compression             |
+| **Protect the app**               | Slows down clients that ask too fast and adds security headers                   | Rate Limits & Security Headers    |
+
+Nginx is very good at these jobs: it can hold thousands of connections open at once using very little memory, so one small Nginx can sit in front of many copies of an app. That's why your app can stay simple. It doesn't need to know about certificates or pictures; it just answers its own requests.
+
+Nginx isn't the only web server that does this. **Caddy** turns on HTTPS by itself, and **Traefik** finds containers and sets up their routes for you. This Course doesn't teach them, but the ideas you learn here carry straight over.
+</Step>
+
+<Step id="start-nginx" title="Start Nginx with Docker Compose">
+You'll run Nginx in a container, in front of two copies of the café, using the Sample App's `compose.nginx.yaml`. (Compose itself is taught in the Docker Course's [Docker Compose](/courses/docker/docker-compose/) Lesson.) It starts three services:
+
+```text caption="What compose.nginx.yaml starts"
+curl ──▶ Nginx (:8080, :8443) ──┬──▶ nginx/html/         the café's web pages (static files)
+                                └──▶ cafe-1, cafe-2       two copies of the Sample App (:8000 inside the network)
+```
+
+Only Nginx is **published** on your computer, on port 8080 for HTTP (and 8443 for HTTPS, from Lesson 5). The two café copies have no published ports: from now on you reach the café only through Nginx, just as visitors to a real website do.
+
+Nginx reads two config files, both from the `sample-app/nginx/` folder on your computer:
+
+| On your computer                     | Inside the Nginx container       | What it is                                   |
+| ------------------------------------ | -------------------------------- | -------------------------------------------- |
+| `nginx/nginx.conf`                   | `/etc/nginx/nginx.conf`          | The main config. You won't need to change it |
+| `nginx/conf.d/default.conf`          | `/etc/nginx/conf.d/default.conf` | **Your config**, the file each Lesson changes |
+
+Because the folder is shared with the container, a change you save on your computer is seen by Nginx straight away. But Nginx only reads its config when it starts, or when you tell it to reload. You'll see why that matters later in this Lesson.
+
+To start at this Lesson's beginning, run this in the `sample-app` folder. It puts this Lesson's starting config in place and starts everything (copy your own `nginx/conf.d/default.conf` somewhere first if you want to keep it):
+
+```bash caption="Put Lesson 1's starting config in place and start Nginx and the café"
+scripts/nginx-lesson.sh 1
+```
+
+In this Terminal Lab you'll start Nginx and the café with `docker compose`, check what's running, and ask Nginx for its home page with `curl`.
+
+<TerminalLab id="start-nginx" />
+</Step>
+
+<Step id="master-and-workers" title="One master process and its workers">
+Nginx doesn't run as one program doing everything. It runs as a small team of **processes** (running programs):
+
+- The **master process** is the manager. It reads the config, opens the ports (8080 here), and starts the workers. It never answers a request itself. It runs as `root`, the all-powerful user, because only `root` may open some ports.
+- The **worker processes** do the real work: they accept connections, read requests and send answers. Each worker can look after many connections at once, up to the `worker_connections` limit (1024 here). They run as the user `nginx`, which can do far less, so a fault in a worker can do less harm.
+
+How many workers? The `worker_processes` setting decides. Usually it's `auto`, one per CPU core, so every core has a worker. The café's `nginx/nginx.conf` sets `worker_processes 2;`, so everyone sees the same thing on every computer.
+
+At the café, the master is the manager who unlocks the doors and sets the rules for the day, and the workers are the staff behind the counter serving customers. When the rules change, the manager briefs new staff with the new rules, and the old staff finish serving whoever they're serving, then go home. Nobody is left waiting at the counter. That's exactly what a reload does, as you'll see.
+
+In this Terminal Lab you'll find the master and its two workers inside the Nginx container.
+
+<TerminalLab id="see-the-processes" />
+</Step>
+
+<Step id="config-shape" title="The shape of nginx.conf">
+Nginx's config is made of **directives**. A directive is a name, then its values, ending with a **semicolon** (`;`):
+
+```nginx caption="Two simple directives from nginx.conf"
+worker_processes  2;
+error_log  /var/log/nginx/error.log notice;
+```
+
+Some directives are **blocks**: a name, then curly brackets `{ }` holding more directives. A block is also called a **context**, because it sets where its directives apply. Blocks sit inside each other, like boxes in boxes:
+
+| Context      | Where it goes      | What it's for                                                         |
+| ------------ | ------------------ | --------------------------------------------------------------------- |
+| **main**     | Outside any block  | Settings for Nginx as a whole: the user, the workers, the error log   |
+| `events`     | In main            | How each worker handles connections                                   |
+| `http`       | In main            | Everything about HTTP: every website, log formats, caches             |
+| `server`     | In `http`          | One website: the port it listens on and the names it answers to       |
+| `location`   | In `server`        | What to do for requests whose path matches                            |
+
+Here is the café's real `nginx/nginx.conf`, the main config. Read it from the top: the main context, then `events`, then `http`.
+
+```nginx caption="sample-app/nginx/nginx.conf: the main config, mounted at /etc/nginx/nginx.conf"
+# The main config: /etc/nginx/nginx.conf in the Nginx container. It's the nginx image's own, with two workers.
+# You won't need to change it: each Lesson's config goes in conf.d/, which is included inside `http { … }` below.
+
+# The main context: settings for Nginx as a whole.
+user  nginx;
+# How many worker processes answer requests. `auto` means one per CPU core; 2 here, so everyone sees the same.
+worker_processes  2;
+
+error_log  /var/log/nginx/error.log notice;
+pid        /run/nginx.pid;
+
+
+# How each worker handles connections.
+events {
+    worker_connections  1024;
+}
+
+
+# Everything about HTTP: servers, locations, upstreams, caches, log formats…
+http {
+    include       /etc/nginx/mime.types;
+    default_type  application/octet-stream;
+
+    log_format  main  '$remote_addr - $remote_user [$time_local] "$request" '
+                      '$status $body_bytes_sent "$http_referer" '
+                      '"$http_user_agent" "$http_x_forwarded_for"';
+
+    access_log  /var/log/nginx/access.log  main;
+
+    sendfile        on;
+    #tcp_nopush     on;
+
+    keepalive_timeout  65;
+
+    #gzip  on;
+
+    include /etc/nginx/conf.d/*.conf;
+}
+```
+
+A few things to notice:
+
+- A line starting with `#` is a **comment**: Nginx ignores it. `#gzip  on;` is a directive that's been switched off this way.
+- Extra spaces don't matter. `worker_processes  2;` with two spaces is the same as with one.
+- A directive can run over several lines, like `log_format`: it ends at the `;`, not at the end of the line.
+- **`include`** pulls in other files as if they were typed right there. The last line, `include /etc/nginx/conf.d/*.conf;`, pulls in every `.conf` file in `conf.d/`, **inside** the `http` block. That's where your config goes, so every `server` block you write is inside `http` without you writing `http { }` yourself.
+
+In this Terminal Lab you'll read the main config's `include` lines, then your own config, and check Nginx can see it.
+
+<TerminalLab id="read-the-config" />
+</Step>
+
+<Step id="server-and-location" title="Your server and location blocks">
+Your config, `nginx/conf.d/default.conf`, holds one `server` block with one `location` block inside it. This is this Lesson's starting point:
+
+```nginx caption="sample-app/nginx/conf.d/default.conf at the start of this Lesson"
+# Nginx & HTTPS › What Nginx Does: the starting point.
+# This file is included inside the `http { … }` block of /etc/nginx/nginx.conf. One server, one location.
+server {
+    listen 8080;
+    server_name localhost;
+
+    location / {
+        default_type text/plain;
+        return 200 "Hello from Nginx\n";
+    }
+}
+```
+
+Read it from the outside in:
+
+| Directive                           | What it says                                                                                     |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `server { … }`                      | Here is one website                                                                              |
+| `listen 8080;`                      | It takes requests on port 8080                                                                   |
+| `server_name localhost;`            | It answers for the name `localhost` (the `Host` the client asks for)                             |
+| `location / { … }`                  | For any path starting with `/`, which is every path, do this                                     |
+| `default_type text/plain;`          | Label the answer as plain text (`Content-Type: text/plain`)                                      |
+| `return 200 "Hello from Nginx\n";`  | Answer straight away with status `200` and this body. `\n` is a new line, so it ends neatly      |
+
+So the whole path of a request is: the `http` block, then the `server` that listens on the right port, then the `location` that matches the path, then the directives inside it. Here there's only one of each, so every request ends at `return 200`. Later Lessons add more `location` blocks, and Nginx picks the one that matches each path best.
+
+`return` is the simplest thing a `location` can do. The next Lessons swap it for real jobs: serving the café's pages from disk with `root`, and passing `/api/` to the app with `proxy_pass`.
+
+<PreferenceBlock for="reading-writing" title="Draw the boxes">
+
+Draw the café's config as boxes inside boxes: a big box for the main context, with `events` and `http` inside it, a `server` box inside `http` (from `conf.d/default.conf`), and a `location /` box inside that. Write each directive in the box it belongs to. Which box would a second website go in? (Answer: a second `server` box, also inside `http`.)
+
+</PreferenceBlock>
+</Step>
+
+<Step id="test-and-reload" title="Test with nginx -t, then reload">
+Changing Nginx's config always takes three steps:
+
+1. **Edit** the config file and save it.
+2. **Test** it with **`nginx -t`**. Nginx reads every config file, checks it, prints `syntax is ok` and `test is successful`, or tells you the file and line of the first mistake. It changes nothing while it does this.
+3. **Reload** with **`nginx -s reload`**. `-s` sends a **signal**, a short message, to the master process. On `reload`, the master reads the config again, starts new workers with it, and tells the old workers to finish the requests they're serving and then stop. The site never goes down, and no request is dropped.
+
+Saving the file alone does nothing to the running site: Nginx keeps using the config it read when it started, until you reload. And always test before you reload, so you find a mistake while the old config is still safely running.
+
+Nginx runs in a container, so you run these commands inside it with `docker compose exec`:
+
+```bash caption="Test the config, then load it, inside the Nginx container"
+docker compose -f compose.nginx.yaml exec nginx nginx -t
+docker compose -f compose.nginx.yaml exec nginx nginx -s reload
+```
+
+The first `nginx` is the Compose service name; the second is the program you run inside it.
+
+Here's the change you'll make: the café wants its own welcome. This Lesson's end config is the same as the start, with one line changed:
+
+```nginx caption="The changed line in the end config, nginx/lessons/01-what-nginx-does/end/default.conf"
+        return 200 "Welcome to the Learn Café\n";
+```
+
+You'd normally make this change in your editor. In the Lab you'll copy the finished file over yours with `cp`, which makes the same change in one command. Then you'll test, reload, and see the new welcome.
+
+<TerminalLab id="change-the-welcome" />
+
+<PreferenceBlock for="hands-on" title="Change it in your editor">
+
+Open `sample-app/nginx/conf.d/default.conf` in your editor and change the welcome to anything you like, such as `"Welcome to the Learn Café, open 7am to 6pm\n"`. Save, run `nginx -t`, reload, and `curl http://localhost:8080/` again. Then put the Lab's version back with `cp nginx/lessons/01-what-nginx-does/end/default.conf nginx/conf.d/default.conf` and reload, so you're ready for the next Lesson.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="when-config-is-wrong" title="When the config has a mistake">
+Config mistakes are easy to make: a missing `;`, a `}` too many, a directive in the wrong block. `nginx -t` finds them and tells you exactly where:
+
+```text caption="nginx -t finding a missing semicolon"
+2026/12/04 14:46:58 [emerg] 81#81: unexpected "}" in /etc/nginx/conf.d/broken.conf:1
+nginx: [emerg] unexpected "}" in /etc/nginx/conf.d/broken.conf:1
+nginx: configuration file /etc/nginx/nginx.conf test failed
+```
+
+The error appears twice: once from Nginx's error log, with the time and the process number, and once printed by `nginx -t` itself. **`[emerg]`** means an emergency: Nginx can't use this config at all. The message names the file and the line number after the colon, here line 1 of `broken.conf`. The mistake isn't always exactly where Nginx points. Here the real problem is a missing `;` after `listen 8081`, so Nginx read `}` as another value for `listen`, which it didn't expect. Look at the line it names and the line just before it.
+
+What if you reload anyway? `nginx -s reload` checks the config first too. If it's broken, it prints the same error and the master keeps running the **old** config, with the old workers. Your site stays up, but your change hasn't happened. That's a safety net, not a reason to skip `nginx -t`: a stopped Nginx, or one started fresh with `docker compose up`, can't fall back on an old config, so it won't start at all.
+
+In this Terminal Lab you'll add a broken file on purpose, watch `nginx -t` and `nginx -s reload` refuse it, check the café is still answering, and then remove it.
+
+<TerminalLab id="catch-a-mistake" />
+
+When you've finished, leave Nginx running for the next Lesson, Serving Static Files, or stop everything with `docker compose -f compose.nginx.yaml down`.
+</Step>
+
+<KeyPoints>
+- Nginx stands in front of an app as a web server and reverse proxy: it serves static files, passes requests on to the app, and adds HTTPS, load balancing, caching and rate limits so the app doesn't have to.
+- `docker compose -f compose.nginx.yaml up --detach --build --wait` starts Nginx and the café, and `curl http://localhost:8080/` asks Nginx for its home page.
+- Nginx runs as one master process, which reads the config and opens the ports, and worker processes (`worker_processes`), which answer the requests.
+- `nginx.conf` is directives ending in `;` and blocks in `{ }`: the main context holds `events` and `http`, `http` holds each `server`, and each `server` holds `location` blocks; `include conf.d/*.conf` pulls your config into `http`.
+- Change config by editing, testing with `nginx -t`, then loading it with `nginx -s reload`; a reload starts new workers without dropping requests, and a broken config is refused while the old one keeps running.
+</KeyPoints>

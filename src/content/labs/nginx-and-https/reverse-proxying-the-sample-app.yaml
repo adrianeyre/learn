@@ -1,0 +1,352 @@
+# Terminal Labs for Nginx & HTTPS › Reverse-Proxying the Sample App.
+# Every output was captured from a real run of sample-app/compose.nginx.yaml (nginx 1.30.8, curl 8.23.0, Docker
+# 29.10.1, Docker Compose 5.8.1), starting from `scripts/nginx-lesson.sh 3`. curl ran inside the tools container, so
+# its version matches, and so the visitor's address in the logs is 127.0.0.1: from your own computer it's the address
+# of Docker's network gateway instead, such as 172.18.0.1. Times, dates, process numbers (PIDs), container addresses
+# and timings change between runs.
+labs:
+  - id: proxy-the-api
+    title: Proxy /api/ to the café
+    intro: Nginx only serves files so far, so /api/ is not found. Put in this Lesson's config without its forwarded headers, reload, ask again, and see what the café was told.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: Ask Nginx for the café's API, `/api/`, before changing anything.
+        task: Type `curl -i http://localhost:8080/api/` and press Enter.
+        hint: '`-i`, then the address ending in `/api/`.'
+        accept:
+          - curl -i http://localhost:8080/api/
+          - curl --include http://localhost:8080/api/
+          - curl -i localhost:8080/api/
+        output: |
+          HTTP/1.1 404 Not Found
+          Server: nginx/1.30.8
+          Date: Fri, 04 Dec 2026 15:06:26 GMT
+          Content-Type: text/html; charset=utf-8
+          Content-Length: 328
+          Connection: keep-alive
+          ETag: "6b12d47b-148"
+
+          <!doctype html>
+          <html lang="en-GB">
+            <head>
+              <meta charset="utf-8" />
+              <title>Not found · The Learn Café</title>
+              <link rel="stylesheet" href="/css/styles.css" />
+            </head>
+            <body>
+              <h1>Sorry, that's not on the menu</h1>
+              <p>We couldn't find that page. <a href="/">Back to the café</a></p>
+            </body>
+          </html>
+        explain: "The café's own 404 page, from Lesson 2. Only `location /` exists, so Nginx looked for a folder called `api` on disk, found none, and used `=404`. The request never reached the app."
+
+      - guide: "`grep -v proxy_set_header` prints every line of this Lesson's end config except the four `proxy_set_header` lines, and `>` saves that as your config. So you get the end config without its forwarded headers."
+        task: Type `grep -v proxy_set_header nginx/lessons/03-reverse-proxying-the-sample-app/end/default.conf > nginx/conf.d/default.conf` and press Enter.
+        hint: '`-v` means "lines that don''t match". Then the end config''s path, `>`, and your config''s path.'
+        accept:
+          - grep -v proxy_set_header nginx/lessons/03-reverse-proxying-the-sample-app/end/default.conf > nginx/conf.d/default.conf
+          - grep --invert-match proxy_set_header nginx/lessons/03-reverse-proxying-the-sample-app/end/default.conf > nginx/conf.d/default.conf
+          - grep -v 'proxy_set_header' nginx/lessons/03-reverse-proxying-the-sample-app/end/default.conf > nginx/conf.d/default.conf
+        output: ''
+        explain: 'Your config now has `location /api/` with `proxy_pass http://cafe-1:8000;`, `location /cafe/`, and the timeouts, but no `proxy_set_header` lines.'
+
+      - guide: Test.
+        task: Type `docker compose -f compose.nginx.yaml exec nginx nginx -t` and press Enter.
+        hint: '`exec nginx nginx -t`.'
+        accept:
+          - docker compose -f compose.nginx.yaml exec nginx nginx -t
+          - docker compose --file compose.nginx.yaml exec nginx nginx -t
+        output: |
+          nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+          nginx: configuration file /etc/nginx/nginx.conf test is successful
+        explain: "`nginx -t` also checks that the name `cafe-1` can be looked up. If it couldn't, the test would fail with `host not found in upstream`."
+
+      - guide: Reload.
+        task: Type `docker compose -f compose.nginx.yaml exec nginx nginx -s reload` and press Enter.
+        hint: '`-s reload`.'
+        accept:
+          - docker compose -f compose.nginx.yaml exec nginx nginx -s reload
+          - docker compose --file compose.nginx.yaml exec nginx nginx -s reload
+        output: |
+          2026/12/04 15:06:26 [notice] 57#57: signal process started
+        explain: The new workers pass `/api/` on to the café.
+
+      - guide: Ask for `/api/` again.
+        task: Type `curl -i http://localhost:8080/api/` and press Enter.
+        hint: The same command as the first step. The up arrow brings it back.
+        accept:
+          - curl -i http://localhost:8080/api/
+          - curl --include http://localhost:8080/api/
+          - curl -i localhost:8080/api/
+        output: |
+          HTTP/1.1 200 OK
+          Server: nginx/1.30.8
+          Date: Fri, 04 Dec 2026 15:06:26 GMT
+          Content-Type: application/json
+          Content-Length: 237
+          Connection: keep-alive
+          Vary: Origin
+
+          {
+            "cafe": "Learn Café",
+            "links": {
+              "menu": "/api/menu",
+              "orders": "/api/orders",
+              "special": "/api/special",
+              "basket": "/api/basket",
+              "coffee_machine": "/api/coffee-machine",
+              "feedback": "/api/feedback"
+            }
+          }
+        explain: "The café's app answered, through Nginx: JSON, with the app's own `Vary` header. `Server` still says `nginx/1.30.8`, because Nginx swaps in its own `Server` and `Date`; the visitor never learns what the app runs on."
+        featured: true
+
+      - guide: "What did the café see? `docker compose logs cafe-1` prints the café's log, and `grep /api/` keeps the lines about `/api/` (leaving out its health checks)."
+        task: Type `docker compose -f compose.nginx.yaml logs cafe-1 | grep /api/` and press Enter.
+        hint: '`logs cafe-1`, then `| grep /api/`.'
+        accept:
+          - docker compose -f compose.nginx.yaml logs cafe-1 | grep /api/
+          - docker compose -f compose.nginx.yaml logs cafe-1 | grep '/api/'
+          - docker compose --file compose.nginx.yaml logs cafe-1 | grep /api/
+        output: |
+          cafe-1-1  | 172.18.0.4 "GET /api/ HTTP/1.1" 200 xff=- proto=- host=cafe-1:8000
+        explain: "The request came from `172.18.0.4`, Nginx's own address, not yours. `xff=-` and `proto=-` mean no `X-Forwarded-For` or `X-Forwarded-Proto` was sent, and `host=cafe-1:8000` is the name from `proxy_pass`, not the one you typed. The app has no idea who really asked."
+
+  - id: forward-the-headers
+    title: Forward the host, address and scheme
+    intro: Put the full end config in place, with its four proxy_set_header lines, and compare what the café is told now.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 30
+    steps:
+      - guide: Copy the full end config over yours. The only difference is the four `proxy_set_header` lines in the `server` block.
+        task: Type `cp nginx/lessons/03-reverse-proxying-the-sample-app/end/default.conf nginx/conf.d/default.conf` and press Enter.
+        hint: "`cp`, the end config's path, then your config's path."
+        accept:
+          - cp nginx/lessons/03-reverse-proxying-the-sample-app/end/default.conf nginx/conf.d/default.conf
+          - cp nginx/lessons/03-reverse-proxying-the-sample-app/end/default.conf nginx/conf.d/
+          - cp nginx/lessons/03-reverse-proxying-the-sample-app/end/default.conf nginx/conf.d
+        output: ''
+        explain: Your config is now this Lesson's end point.
+
+      - guide: Test.
+        task: Type `docker compose -f compose.nginx.yaml exec nginx nginx -t` and press Enter.
+        hint: '`exec nginx nginx -t`.'
+        accept:
+          - docker compose -f compose.nginx.yaml exec nginx nginx -t
+          - docker compose --file compose.nginx.yaml exec nginx nginx -t
+        output: |
+          nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+          nginx: configuration file /etc/nginx/nginx.conf test is successful
+        explain: '`proxy_set_header` is allowed in `server`, and every `location` inside it inherits it.'
+
+      - guide: Reload.
+        task: Type `docker compose -f compose.nginx.yaml exec nginx nginx -s reload` and press Enter.
+        hint: '`-s reload`.'
+        accept:
+          - docker compose -f compose.nginx.yaml exec nginx nginx -s reload
+          - docker compose --file compose.nginx.yaml exec nginx nginx -s reload
+        output: |
+          2026/12/04 15:06:26 [notice] 71#71: signal process started
+        explain: The new workers add the four headers to every request they pass on.
+
+      - guide: 'Ask for `/api/` once more. `-I` is enough: you only need the café to log the request.'
+        task: Type `curl -I http://localhost:8080/api/` and press Enter.
+        hint: A capital `I`.
+        accept:
+          - curl -I http://localhost:8080/api/
+          - curl --head http://localhost:8080/api/
+          - curl -I localhost:8080/api/
+        output: |
+          HTTP/1.1 200 OK
+          Server: nginx/1.30.8
+          Date: Fri, 04 Dec 2026 15:06:26 GMT
+          Content-Type: application/json
+          Content-Length: 237
+          Connection: keep-alive
+          Vary: Origin
+        explain: 'The same answer as before, headers only. `-I` sends a `HEAD` request, and Nginx passes the method on as it is.'
+
+      - guide: Read the café's log again.
+        task: Type `docker compose -f compose.nginx.yaml logs cafe-1 | grep /api/` and press Enter.
+        hint: '`logs cafe-1`, then `| grep /api/`.'
+        accept:
+          - docker compose -f compose.nginx.yaml logs cafe-1 | grep /api/
+          - docker compose -f compose.nginx.yaml logs cafe-1 | grep '/api/'
+          - docker compose --file compose.nginx.yaml logs cafe-1 | grep /api/
+        output: |
+          cafe-1-1  | 172.18.0.4 "GET /api/ HTTP/1.1" 200 xff=- proto=- host=cafe-1:8000
+          cafe-1-1  | 172.18.0.4 "HEAD /api/ HTTP/1.1" 200 xff=127.0.0.1 proto=http host=localhost
+        explain: "Before and after. The connection still comes from Nginx (`172.18.0.4`), but now the app is told the visitor's address in `xff=` (`X-Forwarded-For`: yours will differ, such as 172.18.0.1 from your own computer), that they used `http`, and that they asked for `localhost`. `$host` leaves out the port."
+        featured: true
+
+  - id: trailing-slash
+    title: Follow a path through proxy_pass
+    intro: One proxy_pass in your config has a slash after the port and one doesn't. Ask for a path through each, then read the path the café really received.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 30
+    steps:
+      - guide: Find the two `proxy_pass` lines, with their line numbers.
+        task: Type `grep -n proxy_pass nginx/conf.d/default.conf` and press Enter.
+        hint: "`grep -n proxy_pass`, then your config's path."
+        accept:
+          - grep -n proxy_pass nginx/conf.d/default.conf
+          - grep proxy_pass nginx/conf.d/default.conf
+          - grep -n 'proxy_pass' nginx/conf.d/default.conf
+        output: |
+          28:        proxy_pass http://cafe-1:8000;
+          34:        proxy_pass http://cafe-1:8000/;
+        explain: 'Line 28, in `location /api/`, ends at the port: the path is kept. Line 34, in `location /cafe/`, has a `/` after the port: `/cafe/` is swapped for `/`.'
+
+      - guide: Ask for one item from the menu, through `location /api/`.
+        task: Type `curl http://localhost:8080/api/menu/flat-white` and press Enter.
+        hint: The path is `/api/menu/flat-white`.
+        accept:
+          - curl http://localhost:8080/api/menu/flat-white
+          - curl localhost:8080/api/menu/flat-white
+        output: |
+          {
+            "id": "flat-white",
+            "name": "Flat white",
+            "category": "drinks",
+            "price_pence": 320
+          }
+        explain: The café found `/api/menu/flat-white`, so it must have received the whole path.
+
+      - guide: Now the app's own home page, through `location /cafe/`.
+        task: Type `curl http://localhost:8080/cafe/` and press Enter.
+        hint: The path is `/cafe/`, ending in a slash.
+        accept:
+          - curl http://localhost:8080/cafe/
+          - curl localhost:8080/cafe/
+        output: |
+          {"cafe":"Learn Caf\u00e9","menu":["coffee","tea","hot chocolate","cake","toast"],"message":"Welcome to the Learn Caf\u00e9!","served_by":"cafe-1"}
+        explain: 'The app''s `/` route answered, with `"served_by":"cafe-1"`: the copy Nginx passed the request to. The app has no `/cafe/` route, so the path must have changed on the way.'
+
+      - guide: And the app's health check, `/healthz`, through the same `location`.
+        task: Type `curl http://localhost:8080/cafe/healthz` and press Enter.
+        hint: The path is `/cafe/healthz`.
+        accept:
+          - curl http://localhost:8080/cafe/healthz
+          - curl localhost:8080/cafe/healthz
+        output: |
+          {"status":"ok"}
+        explain: The app's health check answered, so `/cafe/healthz` reached it as `/healthz`.
+
+      - guide: "Check in the café's log. Every request that came through Nginx now has `proto=http`, and the café's own health checks don't, so `grep proto=http` keeps just the proxied ones."
+        task: Type `docker compose -f compose.nginx.yaml logs cafe-1 | grep proto=http` and press Enter.
+        hint: '`logs cafe-1`, then `| grep proto=http`.'
+        accept:
+          - docker compose -f compose.nginx.yaml logs cafe-1 | grep proto=http
+          - docker compose -f compose.nginx.yaml logs cafe-1 | grep 'proto=http'
+          - docker compose --file compose.nginx.yaml logs cafe-1 | grep proto=http
+        output: |
+          cafe-1-1  | 172.18.0.4 "HEAD /api/ HTTP/1.1" 200 xff=127.0.0.1 proto=http host=localhost
+          cafe-1-1  | 172.18.0.4 "GET /api/menu/flat-white HTTP/1.1" 200 xff=127.0.0.1 proto=http host=localhost
+          cafe-1-1  | 172.18.0.4 "GET / HTTP/1.1" 200 xff=127.0.0.1 proto=http host=localhost
+          cafe-1-1  | 172.18.0.4 "GET /healthz HTTP/1.1" 200 xff=127.0.0.1 proto=http host=localhost
+        explain: "`/api/menu/flat-white` arrived as it was: no path in `proxy_pass`. `/cafe/` arrived as `/` and `/cafe/healthz` as `/healthz`: the `/` in `proxy_pass` took the place of `/cafe/`. That's the trailing-slash rule."
+        featured: true
+
+  - id: timeouts
+    title: Brew past the timeout
+    intro: The café's coffee machine can be made slow on purpose. Read your timeouts, brew a quick coffee and a slow one, and find out what happened to the slow one.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: Find the timeouts in your config.
+        task: Type `grep -n timeout nginx/conf.d/default.conf` and press Enter.
+        hint: "`grep -n timeout`, then your config's path."
+        accept:
+          - grep -n timeout nginx/conf.d/default.conf
+          - grep timeout nginx/conf.d/default.conf
+          - grep -n _timeout nginx/conf.d/default.conf
+        output: |
+          18:    proxy_connect_timeout 2s;
+          19:    proxy_send_timeout 10s;
+          20:    proxy_read_timeout 3s;
+        explain: "2 seconds to connect, 10 between writes of the request, and 3 seconds waiting to read the app's answer. `s` is seconds; without it, Nginx reads the number as seconds too."
+
+      - guide: '`/api/coffee-machine/brew?seconds=2` waits 2 seconds before it answers. Put the address in quotes, because `?` means something special to your shell.'
+        task: 'Type `curl -i "http://localhost:8080/api/coffee-machine/brew?seconds=2"` and press Enter.'
+        hint: Double quotes round the whole address.
+        accept:
+          - curl -i "http://localhost:8080/api/coffee-machine/brew?seconds=2"
+          - curl --include "http://localhost:8080/api/coffee-machine/brew?seconds=2"
+          - curl -i "localhost:8080/api/coffee-machine/brew?seconds=2"
+        output: |
+          HTTP/1.1 200 OK
+          Server: nginx/1.30.8
+          Date: Fri, 04 Dec 2026 15:06:30 GMT
+          Content-Type: application/json
+          Content-Length: 43
+          Connection: keep-alive
+          Cache-Control: no-store
+          Vary: Origin
+
+          {
+            "status": "brewed",
+            "seconds": 2.0
+          }
+        explain: Brewed. 2 seconds is inside the 3-second `proxy_read_timeout`, so Nginx waited and passed the answer on.
+
+      - guide: Now a 5-second brew.
+        task: 'Type `curl -i "http://localhost:8080/api/coffee-machine/brew?seconds=5"` and press Enter.'
+        hint: The same command with `seconds=5`.
+        accept:
+          - curl -i "http://localhost:8080/api/coffee-machine/brew?seconds=5"
+          - curl --include "http://localhost:8080/api/coffee-machine/brew?seconds=5"
+          - curl -i "localhost:8080/api/coffee-machine/brew?seconds=5"
+        output: |
+          HTTP/1.1 504 Gateway Time-out
+          Server: nginx/1.30.8
+          Date: Fri, 04 Dec 2026 15:06:33 GMT
+          Content-Type: text/html; charset=utf-8
+          Content-Length: 167
+          Connection: keep-alive
+
+          <html>
+          <head><title>504 Gateway Time-out</title></head>
+          <body>
+          <center><h1>504 Gateway Time-out</h1></center>
+          <hr><center>nginx/1.30.8</center>
+          </body>
+          </html>
+        explain: "`504 Gateway Time-out`, Nginx's own page. After 3 seconds with no answer, Nginx gave up on the app. (Lesson 10 swaps this page for the café's own.)"
+        featured: true
+
+      - guide: "How long did you wait? `-s` hides the progress, `-o /dev/null` throws the body away, and `-w` prints the status code and the total time in seconds. (`-w` is taught in HTTP & curl's curl in Depth.)"
+        task: "Type `curl -s -o /dev/null -w '%{http_code} %{time_total}\\n' \"http://localhost:8080/api/coffee-machine/brew?seconds=5\"` and press Enter."
+        hint: "Single quotes round the `-w` format, ending in `\\n`, and double quotes round the address."
+        accept:
+          - "curl -s -o /dev/null -w '%{http_code} %{time_total}\\n' \"http://localhost:8080/api/coffee-machine/brew?seconds=5\""
+          - "curl -so /dev/null -w '%{http_code} %{time_total}\\n' \"http://localhost:8080/api/coffee-machine/brew?seconds=5\""
+          - "curl --silent --output /dev/null --write-out '%{http_code} %{time_total}\\n' \"http://localhost:8080/api/coffee-machine/brew?seconds=5\""
+        output: |
+          504 3.001908
+        explain: '`504` after just over 3 seconds: exactly `proxy_read_timeout 3s`. With the default of 60 seconds, a stuck app would keep each visitor waiting a full minute.'
+
+      - guide: Nginx writes every timeout in its error log.
+        task: "Type `docker compose -f compose.nginx.yaml logs nginx | grep 'timed out'` and press Enter."
+        hint: Put `timed out` in quotes, because it has a space in it.
+        accept:
+          - "docker compose -f compose.nginx.yaml logs nginx | grep 'timed out'"
+          - docker compose -f compose.nginx.yaml logs nginx | grep "timed out"
+          - "docker compose --file compose.nginx.yaml logs nginx | grep 'timed out'"
+        output: |
+          nginx-1  | 2026/12/04 15:06:33 [error] 77#77: *16 upstream timed out (110: Operation timed out) while reading response header from upstream, client: 127.0.0.1, server: localhost, request: "GET /api/coffee-machine/brew?seconds=5 HTTP/1.1", upstream: "http://172.18.0.2:8000/api/coffee-machine/brew?seconds=5", host: "localhost:8080"
+          nginx-1  | 2026/12/04 15:06:36 [error] 77#77: *19 upstream timed out (110: Operation timed out) while reading response header from upstream, client: 127.0.0.1, server: localhost, request: "GET /api/coffee-machine/brew?seconds=5 HTTP/1.1", upstream: "http://172.18.0.2:8000/api/coffee-machine/brew?seconds=5", host: "localhost:8080"
+        explain: 'One line for each slow brew. "while reading response header from upstream": it was waiting for the start of the app''s answer, so `proxy_read_timeout` ran out. `upstream:` names the exact address Nginx called: `cafe-1` looked up as `172.18.0.2`.'
+
+      - guide: Did the café give up too? Look for the brews in its own log.
+        task: Type `docker compose -f compose.nginx.yaml logs cafe-1 | grep brew` and press Enter.
+        hint: '`logs cafe-1`, then `| grep brew`.'
+        accept:
+          - docker compose -f compose.nginx.yaml logs cafe-1 | grep brew
+          - docker compose -f compose.nginx.yaml logs cafe-1 | grep 'brew'
+          - docker compose --file compose.nginx.yaml logs cafe-1 | grep brew
+        output: |
+          cafe-1-1  | 172.18.0.4 "GET /api/coffee-machine/brew?seconds=2 HTTP/1.1" 200 xff=127.0.0.1 proto=http host=localhost
+          cafe-1-1  | 172.18.0.4 "GET /api/coffee-machine/brew?seconds=5 HTTP/1.1" 200 xff=127.0.0.1 proto=http host=localhost
+          cafe-1-1  | 172.18.0.4 "GET /api/coffee-machine/brew?seconds=5 HTTP/1.1" 200 xff=127.0.0.1 proto=http host=localhost
+        explain: 'No: the café brewed all three and answered `200`. The 5-second ones were just too late, after Nginx had already sent you a `504`. A timeout stops the waiting, not the work, so be careful with slow requests that change things, such as orders.'

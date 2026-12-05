@@ -1,0 +1,174 @@
+---
+title: Errors That Help
+description: Turn the café's vague errors into Problem Details (RFC 9457) that say what went wrong, which field is at fault and how to put it right, so client developers can fix a request without guessing.
+estimatedMinutes: 20
+recommendedLessons:
+  - api-design/http-methods-and-status-codes
+  - api-design/request-and-response-shapes
+  - api-design/pagination-filtering-and-sorting
+  - secure-coding/never-trust-input
+relatedCheatsheets:
+  - http-status-codes-at-a-glance
+  - api-design-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    FastAPI: '0.165.1'
+    pytest: '9.2.0'
+    Git: '2.54'
+    curl: '8.7'
+---
+
+<Overview>
+Every API says no sometimes. An order asks for something that isn't on the menu, a quantity is 0, or a till asks for an order that was cancelled an hour ago. What the API says when it says no is part of its design, just like its URLs and its happy answers. A good error tells the person reading it **what** went wrong, **where**, and **what to do next**. A bad one says "Bad request" and leaves them to guess.
+
+The people who read errors are mostly **client developers**: the people writing the till app, the kitchen screen or the delivery app that use the café's API. They meet your errors while they're building, often late at night with a deadline. A helpful error saves them an hour of digging or an email to your team. Their code reads your errors too, so every error needs the same shape, or each one needs its own special code to handle it.
+
+This Lesson teaches **Problem Details**, a standard shape for HTTP API errors, written down in RFC 9457. (An **RFC**, or Request for Comments, is a numbered document that sets out an internet standard, such as HTTP itself.) A Problem Details object has five fields, `type`, `title`, `status`, `detail` and `instance`, and you can add your own, such as a list of the fields at fault. It builds on the status codes from HTTP Methods & Status Codes and the request shapes from Request & Response Shapes. The next Lesson, Pagination, Filtering & Sorting, uses these errors when a page is too big or a cursor is made up.
+
+In the first Terminal Lab you'll send the café three wrong requests and read three unhelpful answers in three different shapes. In the second and third you'll move to `lesson-5-done`, send the same requests and see Problem Details that name the problem, point at the exact field and say how to fix it.
+</Overview>
+
+<Step id="errors-that-dont-help" title="Errors that don't help">
+At the start of this Lesson, the café's API already uses the right status codes. Asking for an order that isn't there gives **404 Not Found**, and changing a collected order back to `brewing` gives **409 Conflict**. That's a good start, because the status code is the first thing a client checks.
+
+But a status code only says what **kind** of thing went wrong. Here is how the café raises its errors at `lesson-5-start`:
+
+```python caption="Errors at lesson-5-start, in cafe/app.py"
+def find_order(order_id: int) -> dict:
+    if order_id not in orders:
+        raise HTTPException(status_code=404, detail="Not found")
+    return orders[order_id]
+
+...
+
+    if any(line.item_id not in MENU for line in new_order.lines):
+        raise HTTPException(status_code=400, detail="Bad request")
+```
+
+Each message just repeats the status code in words. Nothing says which order, which line or which menu item. And when a request doesn't fit the order's shape at all, FastAPI (the web framework the café is built with) answers with its own, different shape before the café's code even runs.
+
+In this Terminal Lab you'll start the Lesson, serve the café and send it three requests that are wrong in different ways. You'll need two terminals: one to run the server, and one to send requests to it with `curl`.
+
+<TerminalLab id="unhelpful-errors" />
+</Step>
+
+<Step id="who-reads-an-error" title="Who reads an error, and what they need">
+Think about who meets each of those errors, and what they do next.
+
+- **A client developer** is building the till app. They send an order, get `{"detail":"Bad request"}`, and stare at it. Their JSON looks fine. Is it the customer id? The quantity? The URL? They try changing things one at a time until it works, or they email the café's team and wait.
+- **Their code** reads the error too. It wants to know, without a human, whether to show a message, retry, or put a red mark next to a box on the screen. With three different shapes, it can't even find the message reliably.
+- **The person at the till** may see the message in the end. "Bad request" means nothing to them.
+
+Now compare the same mistake, an order for a `lattee`, answered two ways:
+
+| Unhelpful                                 | Helpful                                                                                 |
+| ----------------------------------------- | --------------------------------------------------------------------------------------- |
+| `400 Bad Request`                         | `422 Unprocessable Content`                                                             |
+| `{"detail":"Bad request"}`                | `"detail": "There's no menu item called 'lattee'. GET /menu lists everything you can order."` |
+| Doesn't say where                         | `"pointer": "#/lines/0/item_id"`: the item of the first line                            |
+| A different shape from other errors       | The same shape as every other error, with a `type` code can check                       |
+
+The helpful one answers three questions: **what** went wrong (that item isn't on the menu), **where** (the first line's `item_id`), and **what to do next** (look at `GET /menu`). A developer can fix their request in seconds, without reading the café's code.
+
+This matters more than it looks. An API is used by many more people than the team that builds it, and every confusing error costs each of them time. Helpful errors mean fewer support emails, faster building and fewer bugs, because developers can see what they did wrong instead of guessing.
+
+There's one thing a helpful error must **not** do: show the API's insides. A stack trace, a database query or a file path helps an attacker more than a client developer. Say what the client sent wrong and how to fix it, and keep everything about how the server works to your own logs. The Secure Coding Course comes back to this.
+</Step>
+
+<Step id="problem-details" title="Problem Details: one shape for every error">
+You could invent your own error shape, and many APIs do. But then every API has a different one, and every client developer has to learn each one. **Problem Details** is a standard shape, so any developer, and any tool, can read it. It's written down in **RFC 9457**, which replaced the older RFC 7807 in 2023.
+
+A Problem Details object is a JSON object sent with the content type `application/problem+json`, so a client can tell it's an error from the header alone. It has five standard fields:
+
+| Field      | What it holds                                                               | The café's example                                             |
+| ---------- | --------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| `type`     | A URL that names the **kind** of problem. It's the same every time it happens | `https://cafe.example/problems/order-not-found`                |
+| `title`    | A short, human summary of that kind of problem. It doesn't change from one time to the next | `Order not found`                                              |
+| `status`   | The HTTP status code, repeated in the body                                  | `404`                                                          |
+| `detail`   | What went wrong **this time**, and what to do about it                      | `There's no order 99. Check the id, or list orders with GET /orders.` |
+| `instance` | Which request went wrong, usually its URL                                   | `/orders/99`                                                   |
+
+Every field is optional, but the more you fill in, the more it helps. The difference between `type` and `detail` is important: **code** checks `type`, because it never changes, while **people** read `detail`, because it's written for this one case. Ideally the `type` URL leads to a page that explains that problem, but it doesn't have to. When there's nothing more to say than the status code, `type` is `about:blank`, and the `title` is just the status code's name, such as `Not Found`.
+
+You can add **extension members**: extra fields of your own. The café adds `errors`, a list with one entry for each thing at fault. Each entry says where the problem is, either as a `parameter` name (for something in the URL's query string, such as `limit`) or as a **JSON Pointer**. A JSON Pointer is a standard way of writing a path into a JSON document, one step at a time: `#/lines/0/quantity` means "the body, then `lines`, then the first line (counting from 0), then its `quantity`".
+
+Here is the heart of `cafe/problems.py`, the file that sends every error in this shape:
+
+```python caption="Building a Problem Details response, in cafe/problems.py at lesson-5-done"
+PROBLEMS = "https://cafe.example/problems/"
+
+
+def problem_response(request: Request, status: int, type_: str, title: str, detail: str, **extra) -> JSONResponse:
+    body = {"type": type_, "title": title, "status": status, "detail": detail, "instance": request.url.path, **extra}
+    return JSONResponse(body, status_code=status, media_type="application/problem+json")
+
+
+def where(loc) -> dict:
+    if loc[0] == "body":
+        return {"pointer": "#/" + "/".join(str(part) for part in loc[1:])}
+    return {"parameter": str(loc[-1])}
+```
+
+`problems.py` also adds three **exception handlers**: functions FastAPI calls when something goes wrong. One handles the café's own `Problem` errors. One handles FastAPI's checks of the request's shape, turning each `loc`, such as `["body", "lines", 0, "quantity"]`, into a JSON Pointer with `where`. And one handles anything else, such as a URL that doesn't exist, with `about:blank`, keeping any headers the error came with, such as the `Allow` header on a **405 Method Not Allowed** that lists the methods that do work. So every error, whoever raised it, comes out the same.
+</Step>
+
+<Step id="helpful-errors-in-the-cafe" title="See the café's errors help">
+In the café's code, each error is now raised with a `Problem`: a status code, a short name for its `type`, a `title`, and a `detail` that says what to do next.
+
+```python caption="An unknown menu item at lesson-5-done, in cafe/app.py"
+    for n, line in enumerate(new_order.lines):
+        if line.item_id not in MENU:
+            raise Problem(
+                422,
+                "unknown-menu-item",
+                "Unknown menu item",
+                f"There's no menu item called '{line.item_id}'. GET /menu lists everything you can order.",
+                errors=[{"pointer": f"#/lines/{n}/item_id", "detail": "Not on the menu"}],
+            )
+```
+
+Notice the status code changed from 400 to **422 Unprocessable Content**. A **400 Bad Request** means "I couldn't make sense of what you sent", such as broken JSON. The order for a `lattee` was perfectly good JSON in the right shape: it just asked for something the café can't do. That's what 422 is for, and it now matches the 422 that FastAPI gives for a quantity of 0.
+
+In this Terminal Lab you'll move to `lesson-5-done`, see which files changed, and send the first two requests from the last Lab again.
+
+<TerminalLab id="helpful-errors" />
+
+In the next Terminal Lab, try the request with two mistakes at once, a status change that isn't allowed, a URL that doesn't exist and a method that isn't allowed. Watch how every answer has the same five fields.
+
+<TerminalLab id="point-at-the-field" />
+
+<PreferenceBlock for="hands-on" title="Find more of the café's problems">
+
+With the café running at `lesson-5-done`, try `curl -i http://127.0.0.1:8000/menu/flatwhite`, `curl -i http://127.0.0.1:8000/customers/C99` and `curl -i -X DELETE http://127.0.0.1:8000/orders/1`. For each one, write down its `type` and `status`, and say in your own words what the `detail` tells you to do.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="writing-errors-that-help" title="Writing errors that help">
+Problem Details gives every error the same shape. What you put in it is still up to you. A few rules of thumb:
+
+- **Say what to do next.** "There's no order 99" is good. "There's no order 99. Check the id, or list orders with `GET /orders`" is better.
+- **Point at the field.** Use a JSON Pointer or the parameter name, so a client can show the problem next to the right box.
+- **Report every problem at once.** If two fields are wrong, list both. Fixing one, sending again and finding the next is slow and annoying.
+- **Keep `type` and `title` stable.** Client code may check `type` to decide what to do, so changing it breaks their code, just like changing a field name would.
+- **Pick the right status code.** 400 for a request the API can't read, 404 for something that isn't there, 409 for a clash with how things are now, 422 for a well-formed request that can't be done. The code and the Problem Details work together.
+- **Write for a person.** Plain words, in the café's terms, with no blame: "There's no menu item called 'lattee'", not "Invalid input".
+- **Never show the insides.** No stack traces, database errors or file paths. Log those on the server, where your team can see them.
+- **Use one shape everywhere**, including errors your framework raises for you, such as an unknown URL.
+
+<PreferenceBlock for="reading-writing" title="Rewrite three unhelpful errors">
+
+Rewrite each of these as a Problem Details object, with all five fields and an `errors` list where it helps: `{"error": "Invalid"}` for an order with a quantity of 25 (the most is 20); `{"message": "Error 1042"}` for cancelling an order that has been collected; and `500 Internal Server Error` with a stack trace, for a customer email with no `@` in it. For the last one, also choose a better status code.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A helpful error says what went wrong, where, and what to do next, so a client developer can fix their request without reading your code.
+- Problem Details (RFC 9457) is a standard error shape, sent as `application/problem+json`, with five fields: `type`, `title`, `status`, `detail` and `instance`.
+- Code checks `type`, which never changes for a kind of problem; people read `detail`, which explains this one case. `about:blank` means the status code says it all.
+- Add extension members such as an `errors` list, with a JSON Pointer like `#/lines/0/quantity` or a parameter name for each field at fault.
+- Use one shape for every error, including your framework's own, pick the right status code, and never show stack traces or other insides.
+</KeyPoints>

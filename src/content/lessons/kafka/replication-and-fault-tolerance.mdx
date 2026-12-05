@@ -1,0 +1,251 @@
+---
+title: Replication & Fault Tolerance
+description: Keep three copies of every café order on a three-broker cluster, read leaders, followers and in-sync replicas, then stop a broker, watch leadership move, spot under-replicated partitions and bring the broker back.
+estimatedMinutes: 22
+recommendedLessons:
+  - kafka/brokers-and-clusters
+  - kafka/topics-partitions-and-offsets
+  - docker/docker-compose
+relatedCheatsheets:
+  - kafka-cli-essentials
+  - kafka-concepts-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    Docker Compose: '5.8'
+    Apache Kafka: '4.4'
+    confluent-kafka: '2.16'
+---
+
+<Overview>
+In Brokers & Clusters you spread a topic's partitions over three brokers, with one copy of each. That shares out the work, but it isn't safe: if a broker stops, its partitions stop with it, and if its disk breaks, their events are gone for good. This Lesson fixes that with **replication**: keeping copies of every partition on several brokers.
+
+Replication is what lets Kafka promise that a confirmed event won't be lost, even when a computer fails. Each partition gets one **leader** copy that takes the writes, and **follower** copies that keep up with it. When the leader's broker stops, Kafka promotes a follower that's fully caught up, and the apps follow the new leader by themselves. Settings such as the **replication factor** and `min.insync.replicas` decide how many failures a topic can survive.
+
+In real work, almost every production topic has a replication factor of 3. "Under-replicated partitions" is one of the first things people check when a cluster is unwell, and restarting brokers one at a time for upgrades only works because of replication. This Lesson uses the same three-broker cluster as Brokers & Clusters, and the next Lesson, Delivery Guarantees, builds on it to explain exactly what "confirmed" means.
+
+In the first Terminal Lab you start the cluster and read the leaders, followers and in-sync replicas of the café's orders topic. In the second you stop a broker while the till and kitchen are working, watch leadership move and spot the under-replicated partitions, then bring the broker back and hand leadership back to it.
+</Overview>
+
+<Step id="why-copies" title="One copy is not enough">
+In Lesson 3 you spread a `table-bookings` topic across three brokers, with one copy of each partition. That shares out the work, but think about what happens when a broker stops. Its partitions stop too: nobody can write to them or read from them until it comes back. And if its disk breaks, those bookings are gone for good.
+
+The fix is to keep **copies**. Kafka calls each copy of a partition a **replica**, and copying them is **replication**. The number of copies is the topic's **replication factor**. With a replication factor of 3, every partition has a copy on three different brokers, so one broker can stop and two copies are still there.
+
+This Lesson uses the three-broker cluster from Lesson 3, which lives in the Sample App's `compose.cluster.yaml`. Starting the whole thing runs the three Kafka nodes, a job that creates the `orders-placed` topic, the till and the kitchen:
+
+```bash caption="Go into the Sample App folder and start the cluster, the till and the kitchen"
+cd learn/sample-app
+docker compose --file compose.cluster.yaml up --detach --wait
+```
+
+The job creates the topic with these settings:
+
+```yaml caption="How compose.cluster.yaml creates the orders topic (some lines left out)"
+- --topic=orders-placed
+- --partitions=3
+- --replication-factor=3
+- --config=min.insync.replicas=2
+```
+
+Three partitions, and three copies of each. You'll meet `min.insync.replicas` in Step 3.
+</Step>
+
+<Step id="leaders-and-followers" title="One leader, two followers">
+Describing the topic shows where every copy lives:
+
+```bash caption="Describe the orders-placed topic"
+docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders-placed
+```
+
+```text caption="Output of kafka-topics.sh --describe (the empty Elr and LastKnownElr columns left out)"
+Topic: orders-placed   TopicId: ZwEkJMenSve5YkQz1ke2TQ   PartitionCount: 3   ReplicationFactor: 3   Configs: min.insync.replicas=2
+    Topic: orders-placed   Partition: 0   Leader: 3   Replicas: 3,1,2   Isr: 3,1,2
+    Topic: orders-placed   Partition: 1   Leader: 1   Replicas: 1,2,3   Isr: 1,2,3
+    Topic: orders-placed   Partition: 2   Leader: 2   Replicas: 2,3,1   Isr: 2,3,1
+```
+
+Read one line at a time. For partition 2:
+
+- `Replicas: 2,3,1` means its three copies are on brokers 2, 3 and 1.
+- `Leader: 2` means broker 2 holds the **leader replica**. The till writes every order for partition 2 to the leader, and the kitchen reads from it.
+- Brokers 3 and 1 hold **follower replicas**. A follower's only job is to keep asking the leader "anything new?" and copy what it gets, so it stays an exact copy.
+
+The first broker in `Replicas` is the **preferred leader**: the one Kafka picks when everything is healthy. Kafka chose a different one for each partition, so every broker leads one partition and follows the other two. The work stays shared. Your leaders may be in a different order.
+
+<PreferenceBlock for="reading-writing" title="Replication words">
+
+| Word                   | What it means                                                         |
+| ---------------------- | --------------------------------------------------------------------- |
+| **Replica**            | One copy of a partition, on one broker                                |
+| **Replication factor** | How many replicas each partition has                                  |
+| **Leader replica**     | The copy that every write and read goes to                            |
+| **Follower replica**   | A copy that keeps itself up to date from the leader                   |
+| **Preferred leader**   | The first broker in the `Replicas` list                               |
+| **ISR**                | The in-sync replicas: the copies that are fully caught up             |
+
+</PreferenceBlock>
+</Step>
+
+<Step id="in-sync-replicas" title="In-sync replicas">
+The last column, `Isr`, lists the **in-sync replicas**, or **ISR**: the replicas that are fully caught up with the leader. The leader always counts. A follower stays in the ISR as long as it keeps up. If it falls more than 30 seconds behind, or stops asking, the leader drops it from the list. Right now all three copies of every partition are in sync.
+
+Why does that matter? Because only an in-sync replica can safely become the next leader. It has every order that the leader confirmed, so nothing is lost when it takes over.
+
+The topic has one more setting, which you can see with `kafka-configs.sh`:
+
+```bash caption="Show the settings changed on the orders-placed topic"
+docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9092 --describe --entity-type topics --entity-name orders-placed
+```
+
+```text caption="Output of kafka-configs.sh --describe"
+Dynamic configs for topic orders-placed are:
+  min.insync.replicas=2 sensitive=false synonyms={DYNAMIC_TOPIC_CONFIG:min.insync.replicas=2, DYNAMIC_DEFAULT_BROKER_CONFIG:min.insync.replicas=1, DEFAULT_CONFIG:min.insync.replicas=1}
+```
+
+**`min.insync.replicas=2`** is a safety rule. The till asks Kafka to confirm an order only once every in-sync replica has it (its `acks` setting is `all`). With this rule, a write also needs **at least 2** in-sync replicas. So every confirmed order is on at least two brokers' disks. If the ISR ever shrinks to 1, Kafka refuses those writes rather than keep an order on just one broker. Lesson 7, Delivery Guarantees, explains `acks` properly. The `synonyms` show that Kafka's own default is 1, and this topic sets 2.
+
+**Why it matters:** the replication factor says how many copies exist; `min.insync.replicas` says how many must be up to date before a write counts. A common choice, used here, is 3 and 2: the topic keeps working with one broker down, and every confirmed write is on at least two disks.
+
+In this Terminal Lab you start the cluster, describe the orders topic, read its settings, and check that nothing is under-replicated while all three brokers are healthy.
+
+<TerminalLab id="read-the-replicas" />
+</Step>
+
+<Step id="stop-a-broker" title="Stop a broker">
+In a real cluster a broker might crash, lose power or be restarted for an upgrade. Here's what happens when `kafka-2`, the leader of partition 2, is stopped and the topic is described again:
+
+```bash caption="Stop kafka-2, then describe the orders-placed topic"
+docker compose --file compose.cluster.yaml stop kafka-2
+docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders-placed
+```
+
+```text caption="Output of kafka-topics.sh --describe with kafka-2 stopped (some columns left out)"
+Topic: orders-placed   TopicId: ZwEkJMenSve5YkQz1ke2TQ   PartitionCount: 3   ReplicationFactor: 3   Configs: min.insync.replicas=2
+    Topic: orders-placed   Partition: 0   Leader: 3   Replicas: 3,1,2   Isr: 3,1
+    Topic: orders-placed   Partition: 1   Leader: 1   Replicas: 1,2,3   Isr: 1,3
+    Topic: orders-placed   Partition: 2   Leader: 3   Replicas: 2,3,1   Isr: 3,1
+```
+
+Two things changed:
+
+- **Partition 2 has a new leader.** It was broker 2; now it's broker 3. The active controller noticed that broker 2 had gone and **elected** a new leader from the in-sync replicas. This is called **failover**.
+- **Broker 2 left every `Isr` list.** Each partition now has two in-sync copies instead of three. `Replicas` hasn't changed: broker 2 is still meant to hold a copy, it just doesn't right now.
+
+Meanwhile, the till and the kitchen carried on:
+
+```bash caption="Show what the till and the kitchen did in the last 15 seconds"
+docker compose --file compose.cluster.yaml logs --since 15s till
+docker compose --file compose.cluster.yaml logs --since 15s kitchen
+```
+
+```text caption="Part of the output of docker compose logs (your orders and timestamps will differ)"
+till-1  | ✓ order placed → orders-placed partition 2 offset 2
+till-1  | ✓ order placed → orders-placed partition 0 offset 3
+till-1  | %6|1796233163.284|FAIL|cafe-till#producer-1| [thrd:kafka-2:9092/2]: kafka-2:9092/2: Disconnected: connection closed by peer: receive 0 after POLLIN (after 13653ms in state UP)
+till-1  | ✓ order placed → orders-placed partition 0 offset 4
+till-1  | ✓ order placed → orders-placed partition 0 offset 5
+
+kitchen-1  | %6|1796233163.284|FAIL|rdkafka#consumer-1| [thrd:kafka-2:9092/2]: kafka-2:9092/2: Disconnected: connection closed by peer: receive 0 after POLLIN (after 11470ms in state UP)
+kitchen-1  | ☕ Eli ordered 2 × hot chocolate (partition 0, offset 5)
+kitchen-1  | ☕ Bea ordered 1 × coffee (partition 0, offset 6)
+kitchen-1  | ☕ Ali ordered 2 × hot chocolate (partition 2, offset 3)
+```
+
+Each one logged a `%6 … Disconnected` note when `kafka-2` went away, and then carried on. The kitchen even read an order from partition 2 straight after, from its new leader. Nobody had to change a setting: the till and the kitchen learned the new leader from the cluster's metadata, just as they learned the old one. That's **fault tolerance**: the café kept working while part of it was broken.
+
+<PreferenceBlock for="hands-on" title="Watch it happen live">
+
+Open a second terminal in `sample-app` and run `docker compose --file compose.cluster.yaml logs --follow kitchen`. Then, in the first terminal, `stop` and `start` a broker. The orders keep arriving the whole time. Press **Ctrl+C** to stop following the logs.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="under-replicated" title="Spot under-replicated partitions">
+The café works, but it's less safe than before. A partition with fewer in-sync replicas than its replication factor is **under-replicated**. It's the first thing to check when a cluster has a problem, and `kafka-topics.sh` can list just those partitions:
+
+```bash caption="List the under-replicated partitions of orders-placed"
+docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders-placed --under-replicated-partitions
+```
+
+```text caption="Output of kafka-topics.sh --under-replicated-partitions (some columns left out)"
+    Topic: orders-placed   Partition: 0   Leader: 3   Replicas: 3,1,2   Isr: 3,1
+    Topic: orders-placed   Partition: 1   Leader: 1   Replicas: 1,2,3   Isr: 1,3
+    Topic: orders-placed   Partition: 2   Leader: 3   Replicas: 2,3,1   Isr: 3,1
+```
+
+All three are under-replicated, because broker 2 held a copy of each. On a healthy cluster this list is empty. Leave out `--topic orders-placed` and it checks every topic, including Kafka's own. The cluster also knows that broker 2 is missing. In Lesson 3 every broker was `unfenced`:
+
+```bash caption="List every broker, including fenced ones"
+docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-cluster.sh list-endpoints --bootstrap-server localhost:9092 --include-fenced-brokers
+```
+
+```text caption="Output of kafka-cluster.sh list-endpoints --include-fenced-brokers"
+ID         HOST    PORT       RACK       STATE      ENDPOINT_TYPE
+1          kafka-1 9092       null       unfenced   broker
+2          kafka-2 9092       null       fenced     broker
+3          kafka-3 9092       null       unfenced   broker
+```
+
+Broker 2 is **fenced**: the controller has shut it out, so it can't lead any partition until it comes back and catches up.
+
+Each partition still has 2 in-sync replicas, which is enough for `min.insync.replicas=2`, so orders are still written safely. A second check, `--under-min-isr-partitions`, lists partitions that have dropped below that minimum. Right now it prints nothing. If another broker stopped, each partition would be down to 1 copy, and Kafka would no longer confirm the till's orders: it won't call an order safe while it's on just one disk. On this small cluster it would also lose its KRaft majority, as you saw in Lesson 3. So don't stop a second broker: one at a time is what this cluster can survive.
+</Step>
+
+<Step id="broker-comes-back" title="Bring the broker back">
+When `kafka-2` is started again, it needs about 10 seconds to catch up. Then the topic looks like this:
+
+```bash caption="Start kafka-2 again, then (after about 10 seconds) describe orders-placed"
+docker compose --file compose.cluster.yaml start kafka-2
+docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders-placed
+```
+
+```text caption="Output of kafka-topics.sh --describe after kafka-2 came back (some columns left out)"
+Topic: orders-placed   TopicId: ZwEkJMenSve5YkQz1ke2TQ   PartitionCount: 3   ReplicationFactor: 3   Configs: min.insync.replicas=2
+    Topic: orders-placed   Partition: 0   Leader: 3   Replicas: 3,1,2   Isr: 1,2,3
+    Topic: orders-placed   Partition: 1   Leader: 1   Replicas: 1,2,3   Isr: 1,2,3
+    Topic: orders-placed   Partition: 2   Leader: 3   Replicas: 2,3,1   Isr: 1,2,3
+```
+
+Broker 2 started as a follower, copied every order it missed from the leaders, and rejoined every ISR. `--under-replicated-partitions` now prints nothing. But look at partition 2: its leader is still broker 3, not its preferred leader, broker 2. Kafka doesn't swap leaders back the moment a broker returns. It checks every 5 minutes and then moves leadership back to the preferred leaders, so the work is shared out evenly again. You can also ask for that straight away with a **preferred leader election**:
+
+```bash caption="Move every partition's leadership back to its preferred leader"
+docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-leader-election.sh --bootstrap-server localhost:9092 --election-type preferred --all-topic-partitions
+```
+
+```text caption="Output of kafka-leader-election.sh (most of Kafka's own partitions left out)"
+Successfully completed leader election (PREFERRED) for partitions __consumer_offsets-48, __consumer_offsets-45, orders-placed-2, __consumer_offsets-8, __consumer_offsets-2
+```
+
+`orders-placed-2` is in the list, so broker 2 leads partition 2 again. (The `__consumer_offsets` partitions are Kafka's own topic, where it keeps each consumer group's place.) Describe the topic again and you'll see `Leader: 2` for partition 2.
+
+Finally, the kitchen's consumer group shows whether it missed anything:
+
+```bash caption="Show how far the kitchen has read"
+docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group kitchen
+```
+
+```text caption="Output of kafka-consumer-groups.sh --describe (the consumer and host columns left out)"
+GROUP           TOPIC           PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG
+kitchen         orders-placed   0          19              20              1
+kitchen         orders-placed   1          -               0               -
+kitchen         orders-placed   2          12              13              1
+```
+
+A `LAG` of 1 just means an order arrived a moment before you looked. The kitchen has read everything else, through a broker failure and back. (Partition 1 is empty because none of the five customers' names lands on it.) Your numbers will differ.
+
+In this Terminal Lab you carry on from the first one: stop a broker, watch failover, find the under-replicated partitions and the fenced broker, bring the broker back, and hand leadership back to it. The last command tidies the cluster away.
+
+<TerminalLab id="lose-a-broker" />
+
+**What's next?** You've seen `acks` and `min.insync.replicas` work together to keep every confirmed order on two brokers. Lesson 7, Delivery Guarantees, looks closer at what "confirmed" means, and at how the till makes sure an order is written once, and only once.
+</Step>
+
+<KeyPoints>
+- A topic's replication factor is how many copies (replicas) of each partition Kafka keeps, each on a different broker.
+- Each partition has one leader replica that takes every write and read; the followers copy from it to stay up to date.
+- The in-sync replicas (ISR) are the copies that are fully caught up. When a leader's broker stops, the controller elects a new leader from the ISR, and apps follow it by themselves.
+- A partition with fewer in-sync replicas than its replication factor is under-replicated; `min.insync.replicas` sets how few the ISR can drop to before Kafka refuses writes with `acks=all`.
+- A returning broker catches up and rejoins the ISR; leadership moves back to the preferred leaders within about 5 minutes, or at once with a preferred leader election.
+</KeyPoints>

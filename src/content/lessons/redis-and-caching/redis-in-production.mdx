@@ -1,0 +1,239 @@
+---
+title: Redis in Production
+description: Keep Redis running when a server fails with replication, Sentinel and Cluster, compare managed Redis services at a concept level, run it safely, and choose between Redis and Valkey, which take the same commands.
+estimatedMinutes: 30
+recommendedLessons:
+  - redis-and-caching/persistence-durability
+  - redis-and-caching/why-cache
+  - kubernetes-fundamentals/storage
+  - observability/metrics
+  - redis-and-caching/caching-patterns
+relatedCheatsheets:
+  - redis-cli-essentials
+  - caching-patterns-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Redis: '8.12.0'
+    Valkey: '9.2.1'
+    redis-cli: '8.12.0'
+    curl: '8.7.1'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+So far the café has run one Redis server, on one computer. That's fine for learning, but in production one server is a risk. If it crashes, or the computer it's on needs an update, every request that needs Redis fails or falls back to the slow kitchen at once. And one server only has so much memory: one day the café's data won't fit.
+
+This Lesson is about the three ways Redis deals with that. **Replication** keeps live copies of the data on other servers. **Sentinel** watches those servers and, if the main one fails, promotes a copy in its place by itself. **Cluster** splits the data across several servers, so it can grow beyond one computer's memory. You'll also see what **managed** Redis services from cloud providers do for you, and what they leave to you, and the settings every production Redis needs, such as a password and a memory limit.
+
+Lesson 1 told the story of Redis's licence and **Valkey**, the open-source fork that takes the same commands. Here you'll compare them properly and learn how to choose between them.
+
+In three Terminal Labs you'll start a replica of the café's Redis and watch it copy every change, play the part of Sentinel by promoting the replica when the main server stops, and swap the café's Redis for Valkey without changing a single command. By the end you'll be able to explain replication, Sentinel and Cluster, compare managed options, and choose between Redis and Valkey.
+</Overview>
+
+<Step id="one-redis-is-a-risk" title="One Redis is a risk">
+Think about what happens if the café's only Redis server stops at lunchtime:
+
+- **Every cache miss.** The menu service finds nothing in Redis, so every request goes to the kitchen, which answers one a second. The café slows to a crawl.
+- **Lost data.** Counters, streams and anything else kept only in Redis are gone until it comes back, and maybe for good (Persistence & Durability).
+- **No room to grow.** One server has one computer's memory. When the data outgrows it, there's nowhere to put more.
+
+A single thing that takes everything down when it fails is a **single point of failure**. Production systems avoid them. Redis gives you three tools, which build on each other:
+
+| Tool            | What it gives you                                              | Café example                               |
+| --------------- | -------------------------------------------------------------- | ------------------------------------------ |
+| **Replication** | Live copies of the data on other servers                       | A second Redis with the same menu cache    |
+| **Sentinel**    | Automatic failover: a copy takes over when the main one fails  | Lunchtime carries on when a server dies    |
+| **Cluster**     | The data split across several servers, each with copies        | Room for far more data than one server     |
+</Step>
+
+<Step id="replication" title="Replication">
+With **replication**, one Redis server is the **primary** (Redis's own commands and output still call it the **master**), and one or more others are **replicas** (older output says **slave**). Every write goes to the primary. The primary sends each change on to its replicas, which apply it, so they hold the same data a moment later.
+
+- **A replica starts with a full copy.** When it first connects, the primary sends it a snapshot of everything, then streams every change after that. In the café this first copy takes about five seconds.
+- **Replicas are read-only.** Writing to one fails with `READONLY`. Clients can **read** from replicas, which spreads the load, but every write must go to the primary.
+- **Replication is asynchronous.** The primary answers `OK` to the client **before** its replicas have the change. That keeps writes fast, but if the primary dies at the wrong moment, the newest writes may never reach a replica.
+
+One setting makes a server a replica:
+
+```yaml caption="The café's replica service in compose.yaml: the same Redis, told to copy the redis service"
+replica:
+  image: redis:8.12.0-trixie
+  command: [redis-server, /usr/local/etc/redis/redis.conf, --replicaof, redis, '6379']
+  profiles: [replica]
+```
+
+`--replicaof redis 6379` says "copy the server called `redis` on port 6379". `profiles: [replica]` means it only starts when you ask for that profile. `ROLE` and `INFO replication` show who is the primary and who is copying whom.
+
+In this Terminal Lab you'll start the replica, write to the primary, read the copy from the replica, and see the replica refuse a write.
+
+<TerminalLab id="start-a-replica" />
+</Step>
+
+<Step id="failover-by-hand" title="When the primary fails">
+A replica on its own doesn't save you when the primary dies. It still holds the data and answers reads, but it refuses every write, and it keeps trying to reconnect to a primary that isn't there.
+
+Someone has to **fail over**: turn a replica into the new primary, and send the clients to it. One command promotes a replica:
+
+```text caption="Promote a replica: stop copying anyone, and accept writes"
+REPLICAOF NO ONE
+```
+
+Failing over has three parts, and doing it by hand at 3 a.m. is slow and easy to get wrong:
+
+1. **Notice** that the primary has really failed, and isn't just slow for a moment.
+2. **Promote** the best replica with `REPLICAOF NO ONE`, and point any other replicas at it.
+3. **Tell the clients** the new primary's address, so writes go there.
+
+Because replication is asynchronous, any write the old primary said `OK` to but hadn't sent on yet is **lost** in a failover. For a cache that's fine. For data you can't lose, it's one more reason Redis shouldn't be the only copy.
+
+In this Terminal Lab you'll stop the primary, see the replica lose its link but keep serving reads, then promote it and write to it.
+
+<TerminalLab id="promote-a-replica" />
+</Step>
+
+<Step id="sentinel" title="Sentinel: automatic failover">
+**Redis Sentinel** does all three parts of a failover for you. Sentinels are small extra processes, usually **three or more** on different computers, that watch the primary and its replicas:
+
+- Each Sentinel pings the primary. If one gets no answer for `down-after-milliseconds`, it marks it **subjectively down** (`+sdown`): "I can't reach it".
+- If enough Sentinels agree, the **quorum**, it's **objectively down** (`+odown`): "we agree it's gone". Needing a vote stops one Sentinel with a bad network link from causing a failover.
+- The Sentinels pick a replica, promote it, and point the other replicas at it (`+switch-master`).
+- Clients ask the Sentinels "where is the primary called `cafe` now?" instead of using a fixed address, so they follow the failover.
+
+```text caption="A Sentinel's settings: watch the primary named cafe, at redis:6379, and fail over when 1 Sentinel agrees"
+port 26379
+sentinel monitor cafe redis 6379 1
+sentinel down-after-milliseconds cafe 5000
+```
+
+The `1` at the end of `sentinel monitor` is the quorum. Here there was one Sentinel, watching the café's Redis and its replica. When the primary was stopped, its log showed the whole failover, in well under a second once the 5 seconds were up:
+
+```text caption="The Sentinel's log as the primary stops: noticed, agreed, a replica chosen and promoted"
+# +sdown master cafe redis 6379
+# +odown master cafe redis 6379 #quorum 1/1
+# +try-failover master cafe redis 6379
+# +selected-slave slave 172.20.0.4:6379 172.20.0.4 6379 @ cafe redis 6379
+# +failover-end master cafe redis 6379
+# +switch-master cafe redis 6379 172.20.0.4 6379
+```
+
+In production, use at least three Sentinels with a quorum of 2, on different computers, so losing any one computer can't stop a failover or start a wrong one. Sentinel gives you **high availability**, but every server still holds **all** the data.
+</Step>
+
+<Step id="cluster" title="Cluster: splitting the data">
+When the data won't fit on one server, or one server can't handle all the writes, you **shard** it: split it across several servers, each holding part. **Redis Cluster** does this for you.
+
+- Every key belongs to one of **16,384 hash slots**. Redis works out the slot from the key's name, so the same key always lands in the same slot.
+- Each **primary** in the cluster owns a range of slots, such as 0–5460, and has its own replicas. If a primary fails, the cluster promotes one of its replicas, so Cluster needs no Sentinel.
+- If a client asks the wrong server, it answers `MOVED` with the right one. Cluster-aware clients (and `redis-cli -c`) follow it and remember the map.
+
+`CLUSTER KEYSLOT` shows which slot a key lands in. These are real answers from Redis 8.12.0 with Cluster turned on:
+
+```text caption="Two of the café's keys land in different slots, unless they share a hash tag"
+127.0.0.1:6379> CLUSTER KEYSLOT menu:all
+(integer) 15231
+127.0.0.1:6379> CLUSTER KEYSLOT menu:item:2
+(integer) 5875
+127.0.0.1:6379> MSET menu:all a menu:item:2 b
+(error) CROSSSLOT Keys in request don't hash to the same slot
+127.0.0.1:6379> CLUSTER KEYSLOT {menu}:all
+(integer) 5848
+127.0.0.1:6379> CLUSTER KEYSLOT {menu}:item:2
+(integer) 5848
+```
+
+That shows the catch: **a command that uses several keys only works if they're in the same slot**, because one server has to answer it. A **hash tag**, the part of the name in `{curly brackets}`, fixes it: only that part decides the slot, so `{menu}:all` and `{menu}:item:2` land together.
+
+The café's Redis has Cluster turned off, like most single servers: `CLUSTER KEYSLOT` there answers `ERR This instance has cluster support disabled`. Reach for Cluster only when one server (with replicas) really isn't enough: it adds moving parts, and the hash-tag rule shapes your key names.
+</Step>
+
+<Step id="managed-options" title="Managed Redis">
+Running replicas, Sentinels or a cluster yourself is real work: servers to patch, failovers to test, backups to check. A **managed** service does most of it for you. You ask a provider for "a Redis with two replicas", and they run it.
+
+Some you'll meet, as examples rather than a recommendation:
+
+| Provider              | Managed service (examples)                                  |
+| --------------------- | ----------------------------------------------------------- |
+| AWS                   | Amazon ElastiCache, and Amazon MemoryDB for durable data    |
+| Google Cloud          | Memorystore                                                 |
+| Microsoft Azure       | Azure Managed Redis                                         |
+| Redis Ltd.            | Redis Cloud                                                 |
+
+Many now offer **Valkey** as well as, or instead of, Redis. They differ in the details, but at a concept level they share the same split of jobs:
+
+| The provider does                                          | You still do                                                        |
+| ---------------------------------------------------------- | ------------------------------------------------------------------- |
+| Run, patch and upgrade the servers                         | Design keys, choose TTLs and an eviction policy                     |
+| Replicas and automatic failover across zones               | Choose the size, and pay for it                                     |
+| Snapshots and backups, on a schedule                       | Decide whether Redis may be the only copy of anything               |
+| Monitoring dashboards and alerts                           | Keep it private, and give clients a password and TLS                |
+| Scaling, sometimes automatically ("serverless")            | Handle a failover in your app: reconnect and retry                  |
+
+Some questions to ask when you compare them:
+
+- **Which engine and version?** Redis, Valkey, or both, and how soon do new versions arrive?
+- **How does it fail over, and how fast?** Across zones? What can a failover lose?
+- **What does it cost?** By the hour per server, or by data and requests (serverless)? Replicas cost extra.
+- **Is it durable?** Most are caches first. A few, such as MemoryDB, write every change to durable storage before answering.
+- **Can you get out?** Valkey and Redis take the same commands, so moving between providers is mostly about data and settings.
+</Step>
+
+<Step id="run-it-safely" title="Run it safely">
+Whoever runs it, a production Redis needs a few settings the café's practice Redis deliberately leaves out. Redis even warns about it when it starts: `Redis does not require authentication and is not protected by network restrictions`.
+
+| Setting or habit                  | Why                                                                                     |
+| --------------------------------- | --------------------------------------------------------------------------------------- |
+| **Keep it private**               | Never put port 6379 on the internet. Bots scan for open Redis servers within minutes     |
+| **A password, or ACL users**      | `requirepass`, or `ACL SETUSER` for a user per app with only the commands it needs       |
+| **TLS**                           | Encrypts traffic between your app and Redis, and between servers                        |
+| **`maxmemory` and a policy**      | Without a limit, Redis can use all the server's memory (Expiry & Eviction)               |
+| **Persistence on purpose**        | RDB, AOF, both or neither, chosen for the data (Persistence & Durability)               |
+| **No `KEYS` in code**             | Use `SCAN`; `KEYS` blocks everyone on a big server                                      |
+| **Watch it**                      | Memory, hit rate, evictions, clients, slow commands                                     |
+
+`INFO` gives you the numbers to watch. A few lines from the café's Redis after some use:
+
+```text caption="Lines from INFO memory and INFO stats worth watching"
+used_memory_human:2.78M
+maxmemory_human:10.00M
+maxmemory_policy:allkeys-lru
+expired_keys:1
+evicted_keys:0
+keyspace_hits:29
+keyspace_misses:6
+```
+
+The **hit rate** is hits ÷ (hits + misses): here 29 ÷ 35, about 83%. A falling hit rate, or `evicted_keys` climbing fast, usually means the cache is too small or the TTLs are wrong. `SLOWLOG GET` lists the slowest recent commands, and `ACL WHOAMI` shows which user you're connected as: on the café's Redis, `"default"`, with no password.
+</Step>
+
+<Step id="redis-or-valkey" title="Redis or Valkey?">
+Lesson 1 told the story: in 2024 Redis moved to source-available licences, and **Valkey** forked from Redis 7.2.4 under the open-source BSD licence, backed by the Linux Foundation. In 2025 Redis 8 added the open-source AGPLv3 as a third choice. Today both are active, and **both take the same commands**: everything in this Course works on either.
+
+|                          | Redis 8                                                        | Valkey 9                                                          |
+| ------------------------ | -------------------------------------------------------------- | ----------------------------------------------------------------- |
+| Licence                  | RSALv2, SSPLv1 or AGPLv3                                        | BSD 3-clause                                                      |
+| Run by                   | Redis Ltd., with contributors                                  | The Linux Foundation, with contributors from many companies       |
+| Commands and clients     | The same core commands; redis-py and other clients work        | The same; it still reports `redis_version:7.2.4` for old clients  |
+| Built in                 | Search, JSON, time series and probabilistic types              | Its own speed and memory work; JSON, search and Bloom filters as add-on modules |
+| Managed                  | Redis Cloud, and most cloud providers                          | Most cloud providers, often as their main option now              |
+
+How to choose:
+
+- **Your licence rules.** If your organisation only allows OSI-approved open-source licences, both now qualify: Valkey with BSD, Redis with AGPLv3. AGPLv3 has conditions if you change Redis and offer it to others over a network; BSD has almost none.
+- **The features you need.** If you want Redis's built-in search, JSON or time series, choose Redis. For caching, counters, queues and pub/sub, either does the job.
+- **Where you run it.** On a managed service, use what your provider offers and supports best. Many now lead with Valkey.
+- **Moving later.** Because the commands and data are the same, switching is mostly a matter of moving the data, so it's a choice you can revisit.
+
+In this Terminal Lab you'll swap the café's Redis for Valkey, check the menu service caches in it without any change, then swap back.
+
+<TerminalLab id="swap-in-valkey" />
+</Step>
+
+<KeyPoints>
+- Replication keeps live, read-only copies on replicas. It's asynchronous, so the primary says `OK` before replicas have the change, and a failover can lose the newest writes.
+- Failing over means noticing the primary is down, promoting a replica (`REPLICAOF NO ONE`) and telling clients. Sentinel does all three automatically, with a quorum of Sentinels voting so one bad link can't cause a failover.
+- Cluster shards keys across primaries by 16,384 hash slots, each primary with its own replicas. Commands that use several keys need them in one slot, which hash tags such as `{menu}` arrange.
+- Managed services run the servers, failover, backups and upgrades; you still own key design, TTLs, memory, security and cost. Every production Redis needs to be private, with a password or ACL users, TLS, `maxmemory` and monitoring.
+- Redis and Valkey take the same commands. Choose by licence, the features you need (Redis's built-in search and JSON) and what your platform supports best.
+</KeyPoints>

@@ -1,0 +1,314 @@
+# Terminal Labs for Networking for Developers › Debugging Connections.
+# Every output was captured from a real run of the learn-networking-practice café (setup.sh --force --lesson 10)
+# on 3 December 2026, with Docker Engine 29.10.1, Docker Compose 5.8.0, curl 8.23.0, nginx 1.30.8 and the
+# nicolaka/netshoot:v0.17 toolbox (DiG 9.20.30, OpenBSD netcat 1.234.1, OpenSSL 3.5.9). Dates and times, process
+# ids in nginx's log and the curl version in the access log will differ on a Learner's computer.
+labs:
+  - id: see-the-502
+    title: See the symptom
+    intro: You're Sam, in the `learn-networking-practice` folder, with the café running at `lesson-10-start`. The orders page is broken. Look at the symptom, compare it with a page that works, and ask the proxy what went wrong.
+    prompt: 'sam@laptop:~/learn-networking-practice$'
+    points: 30
+    steps:
+      - guide: "`curl -i` shows the response's status line and headers as well as its body, so you can see exactly what came back and who sent it."
+        task: Type `curl -i http://localhost:8080/orders/` and press Enter.
+        hint: '`curl -i`, then port 8080 and `/orders/`.'
+        accept:
+          - curl -i http://localhost:8080/orders/
+          - curl -i localhost:8080/orders/
+        output: |
+          HTTP/1.1 502 Bad Gateway
+          Server: nginx/1.30.8
+          Date: Thu, 03 Dec 2026 17:42:27 GMT
+          Content-Type: text/html
+          Content-Length: 157
+          Connection: keep-alive
+
+          <html>
+          <head><title>502 Bad Gateway</title></head>
+          <body>
+          <center><h1>502 Bad Gateway</h1></center>
+          <hr><center>nginx/1.30.8</center>
+          </body>
+          </html>
+        explain: "**502 Bad Gateway**, from `Server: nginx`, the proxy. Your laptop reached the proxy and got an HTTP answer, so the first hop works. The proxy is saying the service behind it didn't answer properly."
+
+      - guide: Compare it with a page that goes through the same proxy, on the same port, to a different service.
+        task: Type `curl http://localhost:8080/menu/` and press Enter.
+        hint: The same address with `/menu/` instead of `/orders/`, and no `-i`.
+        accept:
+          - curl http://localhost:8080/menu/
+          - curl localhost:8080/menu/
+          - curl -i http://localhost:8080/menu/
+        output: |
+          Learn Café menu (from menu-1)
+            Latte        £3.20
+            Flat white   £3.10
+            Tea          £2.00
+            Croissant    £2.60
+            Scone        £2.40
+        explain: The menu works. So your laptop, Docker's port forward and the proxy are all fine. The broken hop is the one from the proxy to the orders service.
+
+      - guide: The proxy is the computer that can't connect, so ask it. `docker compose logs proxy` prints nginx's log, and `grep orders` keeps only the lines that mention orders.
+        task: Type `docker compose logs proxy | grep orders` and press Enter.
+        hint: The logs command, a pipe `|`, then `grep orders`.
+        accept:
+          - docker compose logs proxy | grep orders
+          - docker compose logs proxy | grep /orders/
+          - docker compose logs proxy | grep -i orders
+        output: |
+          proxy-1  | 2026/12/03 17:42:27 [error] 20#20: *1 connect() failed (111: Connection refused) while connecting to upstream, client: 172.30.80.1, server: learn-cafe.test, request: "GET /orders/ HTTP/1.1", upstream: "http://172.30.80.20:8001/", host: "localhost:8080"
+          proxy-1  | 172.30.80.1 - - [03/Dec/2026:17:42:27 +0000] "GET /orders/ HTTP/1.1" 502 157 "-" "curl/8.23.0" "-"
+        explain: "Two lines. The second is the access log: your request, and the 502 it got. The first is the error log, and it's the clue: `connect() failed (111: Connection refused)`, trying to reach the **upstream** (the service behind the proxy) at `http://172.30.80.20:8001/`. Now you know the hop, the address and the port. Next, the method."
+
+  - id: four-checks
+    title: DNS, route, port and TLS from inside the café
+    intro: You're Sam, carrying on from the last Lab. The proxy can't connect to orders. Work through the first four checks from the toolbox, which is on the same café network as the proxy.
+    prompt: 'sam@laptop:~/learn-networking-practice$'
+    points: 30
+    steps:
+      - guide: Open a shell in the toolbox, a computer inside the café with every tool you need.
+        task: Type `docker compose exec toolbox bash` and press Enter.
+        hint: '`docker compose exec`, the service `toolbox`, then `bash`.'
+        accept:
+          - docker compose exec toolbox bash
+          - docker compose exec -it toolbox bash
+        output: ''
+        explain: The prompt is now `toolbox:~#`. You're inside the café, on the same network as the proxy and orders.
+        prompt: 'toolbox:~#'
+
+      - guide: "Check 1, **DNS**. `dig +short` asks DNS for a name's address and prints just the answer."
+        task: Type `dig +short orders` and press Enter.
+        hint: '`dig`, then `+short`, then the name `orders`.'
+        accept:
+          - dig +short orders
+          - dig orders +short
+        output: |
+          172.30.80.20
+        explain: The name `orders` gives `172.30.80.20`, the same address as in the proxy's log. DNS is fine.
+
+      - guide: 'Check 2, the **route**. `ping -c 2` sends two small packets and waits for each to echo back.'
+        task: Type `ping -c 2 orders` and press Enter.
+        hint: '`ping`, then `-c 2`, then the name.'
+        accept:
+          - ping -c 2 orders
+          - ping -c2 orders
+          - ping -c 2 172.30.80.20
+        output: |
+          PING orders (172.30.80.20) 56(84) bytes of data.
+          64 bytes from learn-cafe-orders-1.learn-cafe_cafe (172.30.80.20): icmp_seq=1 ttl=64 time=0.055 ms
+          64 bytes from learn-cafe-orders-1.learn-cafe_cafe (172.30.80.20): icmp_seq=2 ttl=64 time=0.048 ms
+
+          --- orders ping statistics ---
+          2 packets transmitted, 2 received, 0% packet loss, time 1022ms
+          rtt min/avg/max/mdev = 0.048/0.051/0.055/0.003 ms
+        explain: Two sent, two received, in a fraction of a millisecond. Packets get to orders and back, so the route is fine. (Your times will differ.)
+
+      - guide: "Check 3, the **port**. `nc -zv` tries to open a TCP connection without sending anything (`-z`) and says what happened (`-v`). Try the port from the proxy's log."
+        task: Type `nc -zv orders 8001` and press Enter.
+        hint: '`nc -zv`, the name, then the port.'
+        accept:
+          - nc -zv orders 8001
+          - nc -vz orders 8001
+          - nc -z -v orders 8001
+          - nc -zv 172.30.80.20 8001
+        output: |
+          nc: connect to orders (172.30.80.20) port 8001 (tcp) failed: Connection refused
+        explain: "**Connection refused**, straight away. The orders computer is there (it answered at once), but nothing is listening on port 8001. That's exactly the error in the proxy's log."
+
+      - guide: The orders service's own code says it listens on port 8002. Check that port too.
+        task: Type `nc -zv orders 8002` and press Enter.
+        hint: The same command with `8002`.
+        accept:
+          - nc -zv orders 8002
+          - nc -vz orders 8002
+          - nc -z -v orders 8002
+          - nc -zv 172.30.80.20 8002
+        output: |
+          Connection to orders (172.30.80.20) 8002 port [tcp/*] succeeded!
+        explain: Port 8002 is open. So orders is listening on 8002, and the proxy is knocking on 8001. You've found the problem, but keep going so you know the other layers are fine.
+
+      - guide: Ask the orders service directly on its real port, without the proxy in between.
+        task: Type `curl http://orders:8002/` and press Enter.
+        hint: '`curl`, then the name `orders`, port `8002` and a slash.'
+        accept:
+          - curl http://orders:8002/
+          - curl http://orders:8002
+          - curl orders:8002
+          - curl orders:8002/
+        output: |
+          Orders (orders):
+            1 latte
+            2 croissant
+        explain: The orders service itself is healthy and answers on 8002. The bug isn't in orders; it's in how the proxy reaches it.
+
+      - guide: "Check 4, **TLS**. The café's HTTPS is between clients and the proxy. `openssl s_client` does a TLS handshake: `-CAfile` trusts the café's own certificate authority, `-brief` keeps the report short, and `</dev/null` closes the connection after the handshake."
+        task: Type `openssl s_client -connect learn-cafe.test:443 -CAfile /certs/learn-cafe-ca.crt -brief </dev/null` and press Enter.
+        hint: '`-connect` takes the name and port joined by a colon. Keep `</dev/null` at the end.'
+        accept:
+          - openssl s_client -connect learn-cafe.test:443 -CAfile /certs/learn-cafe-ca.crt -brief </dev/null
+          - openssl s_client -connect learn-cafe.test:443 -CAfile /certs/learn-cafe-ca.crt -brief < /dev/null
+          - openssl s_client -brief -CAfile /certs/learn-cafe-ca.crt -connect learn-cafe.test:443 </dev/null
+        output: |
+          Connecting to 172.30.80.10
+          CONNECTION ESTABLISHED
+          Protocol version: TLSv1.3
+          Ciphersuite: TLS_AES_256_GCM_SHA384
+          Peer certificate: O=Learn Cafe, CN=learn-cafe.test
+          Hash used: SHA256
+          Signature type: rsa_pss_rsae_sha256
+          Verification: OK
+          Negotiated TLS1.3 group: X25519MLKEM768
+          DONE
+        explain: '`Verification: OK` for `CN=learn-cafe.test`, over TLS 1.3. The certificate is trusted and matches the name. TLS is fine, so the only layer left is the application.'
+
+      - guide: Leave the toolbox and go back to your laptop, where the café's files are.
+        task: Type `exit` and press Enter.
+        hint: Just the word `exit`.
+        accept:
+          - exit
+        output: |
+          exit
+        explain: You're back on your laptop, ready to fix the proxy's settings.
+        prompt: 'sam@laptop:~/learn-networking-practice$'
+
+    extras:
+      - accept: [traceroute orders]
+        output: |
+          traceroute to orders (172.30.80.20), 30 hops max, 46 byte packets
+           1  learn-cafe-orders-1.learn-cafe_cafe (172.30.80.20)  0.003 ms  0.004 ms  0.002 ms
+      - accept: [curl http://orders:8001/]
+        output: |
+          curl: (7) Failed to connect to orders:8001 after 0 ms: Could not connect to server
+      - accept: [dig +short learn-cafe.test]
+        output: |
+          172.30.80.10
+      - accept: [curl --cacert /certs/learn-cafe-ca.crt https://learn-cafe.test/orders/]
+        output: |
+          <html>
+          <head><title>502 Bad Gateway</title></head>
+          <body>
+          <center><h1>502 Bad Gateway</h1></center>
+          <hr><center>nginx/1.30.8</center>
+          </body>
+          </html>
+
+  - id: fix-the-route
+    title: Fix the orders route, and prove it
+    intro: You're Sam, back on your laptop. DNS, route and TLS are fine; the proxy sends `/orders/` to port 8001, but orders listens on 8002. This terminal has no editor, so you'll change the file with a one-line `sed` command. On your own computer you could make the same change in your editor.
+    prompt: 'sam@laptop:~/learn-networking-practice$'
+    points: 30
+    steps:
+      - guide: '`grep -n` prints the lines of a file that match, with their line numbers. Find every `proxy_pass` line, where the proxy says where each path goes.'
+        task: Type `grep -n proxy_pass proxy/conf.d/cafe.conf` and press Enter.
+        hint: '`grep -n`, the word `proxy_pass`, then the path to the file.'
+        accept:
+          - grep -n proxy_pass proxy/conf.d/cafe.conf
+        output: |
+          39:    location /menu/   { proxy_pass http://menu/; }
+          40:    location /orders/ { proxy_pass http://orders:8001/; }
+          46:        proxy_pass http://stock:8003/;
+        explain: Line 40 sends `/orders/` to `orders:8001`. That's the application-layer mistake behind the 502.
+
+      - guide: '`sed -i` edits the file in place. `s|OLD|NEW|` swaps OLD for NEW, using `|` to separate them because the text has slashes in it.'
+        task: "Type `sed -i 's|http://orders:8001/|http://orders:8002/|' proxy/conf.d/cafe.conf` and press Enter."
+        hint: Keep the single quotes around the whole `s|…|…|` part.
+        accept:
+          - "sed -i 's|http://orders:8001/|http://orders:8002/|' proxy/conf.d/cafe.conf"
+          - "sed -i 's|orders:8001|orders:8002|' proxy/conf.d/cafe.conf"
+          - "sed -i 's/orders:8001/orders:8002/' proxy/conf.d/cafe.conf"
+        output: ''
+        explain: No news is good news. Line 40 now says `orders:8002`. (On a Mac, use `sed -i ''` instead of `sed -i`.)
+
+      - guide: "`git diff` shows what you've changed since the last commit. Check that you changed exactly one thing."
+        task: Type `git diff` and press Enter.
+        hint: Just `git diff`.
+        accept:
+          - git diff
+          - git diff proxy/conf.d/cafe.conf
+        output: |
+          diff --git a/proxy/conf.d/cafe.conf b/proxy/conf.d/cafe.conf
+          index 754fa79..90f15ac 100644
+          --- a/proxy/conf.d/cafe.conf
+          +++ b/proxy/conf.d/cafe.conf
+          @@ -37,7 +37,7 @@ server {
+
+               # Each service, and where it listens.
+               location /menu/   { proxy_pass http://menu/; }
+          -    location /orders/ { proxy_pass http://orders:8001/; }
+          +    location /orders/ { proxy_pass http://orders:8002/; }
+
+               # The stock room, for café staff only: a firewall rule in nginx. Only the toolbox may ask.
+               location /stock/ {
+        explain: One line out (`-`), one line in (`+`). Only the port changed.
+
+      - guide: Before you reload a running proxy, check the new settings. `nginx -t` tests the files without changing anything, and `docker compose exec proxy` runs it inside the proxy.
+        task: Type `docker compose exec proxy nginx -t` and press Enter.
+        hint: '`docker compose exec proxy`, then `nginx -t`.'
+        accept:
+          - docker compose exec proxy nginx -t
+        output: |
+          nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+          nginx: configuration file /etc/nginx/nginx.conf test is successful
+        explain: The settings are valid. If you'd made a typo, nginx would say which line, and the running proxy would carry on with the old settings.
+
+      - guide: '`nginx -s reload` tells nginx to load the new settings. It starts fresh workers with them and lets the old ones finish their requests, so nobody is cut off.'
+        task: Type `docker compose exec proxy nginx -s reload` and press Enter.
+        hint: '`docker compose exec proxy`, then `nginx -s reload`.'
+        accept:
+          - docker compose exec proxy nginx -s reload
+        output: |
+          2026/12/03 17:42:42 [notice] 44#44: signal process started
+        explain: nginx has been told to reload. The date, time and process number will differ on your computer.
+
+      - guide: Prove it. Ask for the orders page again, with `-i` to see the status.
+        task: Type `curl -i http://localhost:8080/orders/` and press Enter.
+        hint: The very first command of this Lesson. Press the up arrow to find it.
+        accept:
+          - curl -i http://localhost:8080/orders/
+          - curl -i localhost:8080/orders/
+        output: |
+          HTTP/1.1 200 OK
+          Server: nginx/1.30.8
+          Date: Thu, 03 Dec 2026 17:42:54 GMT
+          Content-Type: text/plain; charset=utf-8
+          Content-Length: 41
+          Connection: keep-alive
+          X-Served-By: orders
+
+          Orders (orders):
+            1 latte
+            2 croissant
+        explain: "**200 OK**, and `X-Served-By: orders`. The proxy reaches orders on port 8002 now. If you still see 502, you were faster than nginx's reload: wait a second and try again."
+
+      - guide: Check HTTPS too, trusting the café's certificate authority with `--cacert`.
+        task: Type `curl --cacert certs/learn-cafe-ca.crt https://localhost:8443/orders/` and press Enter.
+        hint: "`--cacert`, the path to the café's CA certificate, then the `https://` address on port 8443."
+        accept:
+          - curl --cacert certs/learn-cafe-ca.crt https://localhost:8443/orders/
+          - curl --cacert ./certs/learn-cafe-ca.crt https://localhost:8443/orders/
+        output: |
+          Orders (orders):
+            1 latte
+            2 croissant
+        explain: The same answer over HTTPS. Both of the café's front doors lead to orders again.
+
+      - guide: Now place a real order. `-d item=latte` sends a POST request with `item=latte` as its body. Orders checks the stock room, on the kitchen network, before it says yes.
+        task: Type `curl -d item=latte http://localhost:8080/orders/` and press Enter.
+        hint: '`curl -d item=latte`, then the orders address.'
+        accept:
+          - curl -d item=latte http://localhost:8080/orders/
+          - curl -d item=latte localhost:8080/orders/
+          - curl -d 'item=latte' http://localhost:8080/orders/
+        output: |
+          Order 3: latte
+        explain: Order 3 is in. That one request crossed Docker's port forward, the proxy, the café network to orders, and the kitchen network to the stock room and back.
+
+      - guide: Last, compare your folder with the café's fixed version. `git diff --stat lesson-10-done` lists any file that's different from it.
+        task: Type `git diff --stat lesson-10-done` and press Enter.
+        hint: '`git diff --stat`, then the tag `lesson-10-done`.'
+        accept:
+          - git diff --stat lesson-10-done
+          - git diff lesson-10-done
+        output: ''
+        explain: Nothing at all, so your fix matches the café's fixed version exactly. DNS, route, port, TLS, then the application, and the broken route is fixed.

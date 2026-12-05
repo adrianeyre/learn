@@ -1,0 +1,173 @@
+---
+title: Following a Request Across Services
+description: Carry one order's trace from the Orders service into the Kitchen with the W3C traceparent header, so both services' spans join one trace, then put trace ids in the logs so a failed order's trace leads straight to the line that explains it.
+estimatedMinutes: 30
+recommendedLessons:
+  - observability/traces-and-spans
+  - observability/log-context-and-correlation-ids
+  - http-and-curl/headers-content-types
+  - event-driven-architecture/observing-and-debugging-event-driven-systems
+relatedCheatsheets:
+  - logs-metrics-and-traces-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    OpenTelemetry SDK: '1.45.3'
+    pytest: '9.2.0'
+    Git: '2.54'
+    curl: '8.7'
+---
+
+<Overview>
+In the last Lesson the Orders service learned to make **spans**, and every order became a **trace**: a waterfall of timed steps. It showed that slow oat-milk orders spend almost all their time in one span, `call kitchen`. But that's where the trace stops. The Kitchen is a separate program, so as far as the trace knows, `call kitchen` is a black box: something in there takes 400 ms, and the trace can't say what.
+
+This Lesson follows one order across the gap. The answer is **context propagation**: when Orders calls the Kitchen, it adds a small header to the request, `traceparent`, saying "this is part of trace so-and-so, and my span is your parent". The Kitchen reads the header and makes its own spans inside the same trace. One order, two programs, one waterfall, and the slow step inside the Kitchen stands out at once.
+
+This matters wherever software is split into services that call each other, which is most software today. Without propagation, every service has its own half of the story and someone has to stitch them together by guessing from timestamps. With it, a tool can draw the whole journey. The same trace id can go into every log line too, so the trace that shows **where** an order failed leads straight to the log line that says **why**.
+
+In the Terminal Labs you'll see the trace stop at `call kitchen`, bring in the tests and the code from `lesson-7-done`, and watch the trace grow to 8 spans across 2 services with `fetch oat milk` as the long bar. You'll send a `traceparent` header of your own to the Kitchen with `curl`, then use a failed order's trace id to find its `KeyError` in the Kitchen's log.
+</Overview>
+
+<Step id="where-the-trace-stops" title="Where the trace stops">
+A **trace** is the story of one request, made of **spans**: each span is one timed piece of work with a name, a start and an end. Every span in a trace shares one **trace id**, and each span except the first knows its **parent**, the span it happened inside. That's how a tool draws the waterfall, with children indented under their parents.
+
+At `lesson-7-start`, only the Orders service makes spans. An oat-milk order looks like this:
+
+| Span           | Inside        | Time   |
+| -------------- | ------------- | ------ |
+| `POST /orders` | (the root)    | 423 ms |
+| `take payment` | `POST /orders` | 10 ms  |
+| `call kitchen` | `POST /orders` | 412 ms |
+
+Nearly all the time is in `call kitchen`, which is Orders waiting for the Kitchen to answer. What the Kitchen did during those 412 ms is invisible. Was it the coffee? The milk? Waiting for the oven? The Kitchen could make spans of its own, but they would be in a **different trace**, with a different trace id, and nothing would connect the two.
+
+The problem is that the trace id and the current span live in the Orders program's memory. They don't travel with the HTTP request unless something puts them there.
+
+In this Terminal Lab you'll start Lesson 7, run the café's usual 20 orders and look at the slowest trace. Your trace ids and timings will be different from these; the shape won't.
+
+<TerminalLab id="where-the-trace-stops" />
+</Step>
+
+<Step id="the-traceparent-header" title="The traceparent header">
+To cross from one program to the next, the trace's details ride along in an HTTP header. There's a standard for it, **W3C Trace Context**, written by the World Wide Web Consortium so that every tool and language uses the same header. It's called `traceparent`, and it looks like this:
+
+```text caption="A traceparent header: four parts, separated by hyphens"
+traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+```
+
+It has four parts, separated by hyphens:
+
+| Part           | Example                            | What it means                                                                   |
+| -------------- | ---------------------------------- | ------------------------------------------------------------------------------- |
+| version        | `00`                               | which version of the format this is; `00` is the only one so far                |
+| trace id       | `4bf92f3577b34da6a3ce929d0e0e4736` | the whole trace's id: 32 hexadecimal characters, the same in every service      |
+| parent span id | `00f067aa0ba902b7`                 | the id of the caller's span, 16 characters, which becomes the parent of the next span |
+| flags          | `01`                               | options; `01` means **sampled**: this trace is being recorded, so record your part too |
+
+**Hexadecimal** means the digits 0 to 9 and the letters a to f, so each character stands for a number from 0 to 15. A trace id is random and so long that two traces never get the same one by accident.
+
+Notice what isn't in it: no customer, no order number, no card. The header only says **which trace** and **which span is the parent**. Anything else you want the next service to know belongs in the request itself.
+
+The same idea works beyond HTTP. A message on a queue can carry `traceparent` in its headers, so a trace can follow an order through a message broker as well as through a web request.
+</Step>
+
+<Step id="inject-and-extract" title="Inject on the way out, extract on the way in">
+Passing the trace along is called **context propagation**, and it takes two small jobs, one in each service.
+
+The **caller injects**. Just before Orders calls the Kitchen, OpenTelemetry's `propagate.inject` looks at the span that's running now, `call kitchen`, and writes a `traceparent` header for it into the request's headers:
+
+```python caption="Orders injects the trace context into the Kitchen call, in cafe/orders.py at lesson-7-done"
+with self.tracer.start_as_current_span("call kitchen", kind=SpanKind.CLIENT) as call:
+    headers = {context.HEADER: context.correlation_id.get()}  # so the Kitchen logs the same id
+    propagate.inject(headers)  # adds a traceparent header, so the Kitchen's spans join this trace
+    status, _ = web.post_json(
+        f"{self.kitchen_url}/tickets", {"order": order_id, "item": item, "milk": milk}, headers=headers
+    )
+```
+
+The **receiver extracts**. When a ticket arrives, the Kitchen's `propagate.extract` reads the header back into a **context**, a small object holding the caller's trace id and span id. Starting the Kitchen's request span with `context=caller` makes it a child of Orders' `call kitchen` span, in the same trace:
+
+```python caption="The Kitchen extracts the trace context from the request, in cafe/kitchen.py at lesson-7-done"
+# Carry on the caller's trace: the traceparent header says which trace, and which span is the parent.
+caller = propagate.extract(self.headers)
+with self.server.kitchen.tracer.start_as_current_span(
+    "POST /tickets", context=caller, kind=SpanKind.SERVER, attributes={"method": "POST", "path": "/tickets"}
+) as span:
+```
+
+The **span kinds** help tools draw the hop: Orders' `call kitchen` is a `CLIENT` span (it calls out) and the Kitchen's `POST /tickets` is a `SERVER` span (it answers). A parent in another program is called a **remote parent**.
+
+If the header is missing, `extract` finds nothing and the Kitchen simply starts a new trace of its own. Nothing breaks; the two halves just aren't joined. That's what was happening before this Lesson.
+
+You've seen this pattern before. In Log Context & Correlation IDs, Orders sent an `X-Correlation-ID` header so both services logged the same id. `traceparent` does the same job for traces, using a standard that every tracing tool understands, and it carries the parent span too, so the tool knows exactly where the Kitchen's work fits.
+
+<PreferenceBlock for="visual" title="Picture the hand-over">
+
+Draw two boxes side by side, **Orders** and **Kitchen**, with an arrow between them for the HTTP request. On the arrow, draw a luggage tag with four parts: `00`, a long trace id, `call kitchen`'s span id and `01`. In Orders write "inject: write the tag". In the Kitchen write "extract: read the tag, carry on the same trace". The tag is the only thing that connects the two waterfalls.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="a-span-for-each-kitchen-step" title="A span for each kitchen step">
+Joining the trace is only half the value. The Kitchen also needs to say what it did, so at `lesson-7-done` it starts a span for each step of each item: `grind beans`, `pull shot`, `fetch oat milk`, `steam milk` and so on.
+
+```python caption="A span for every step the Kitchen takes, in cafe/kitchen.py at lesson-7-done (shortened)"
+def do(self, step, item):
+    # A span for each step. If the step raises an exception, the span records it and is marked as an error.
+    with self.tracer.start_as_current_span(step) as span:
+        if step == "take from cabinet":
+            CABINET[item]  # find the cake's shelf
+        ...
+        time.sleep(STEP_SECONDS[step])
+```
+
+Because each step's span is started while `POST /tickets` is the current span, it becomes its child, which in turn is a child of Orders' `call kitchen`. One oat-milk order is now 8 spans across 2 services:
+
+- Orders: `POST /orders`, with `take payment` and `call kitchen` inside it;
+- Kitchen: `POST /tickets` inside `call kitchen`, with `grind beans`, `pull shot`, `fetch oat milk` and `steam milk` inside that.
+
+When a step raises an exception, as `take from cabinet` does for a blueberry muffin, `start_as_current_span` records it on the span as an **event** and marks the span as an error, so the waterfall shows exactly which step failed.
+
+The tests check all of this with OpenTelemetry's **in-memory exporter**, which keeps finished spans in a list instead of writing them to a file: that both services' spans share one trace id, that `POST /tickets` has a remote parent, that `fetch oat milk` is the slowest step, and that a `traceparent` header chooses the trace.
+
+In this Terminal Lab you'll bring in the tests and watch them fail, bring in the code and watch them pass, then run the café and draw the slowest order's trace again. Then you'll act as the caller yourself: `curl` the Kitchen directly with the `traceparent` header from the last Step, and draw the trace it chose.
+
+<TerminalLab id="join-the-kitchen" />
+</Step>
+
+<Step id="logs-that-lead-to-traces" title="Logs that lead to traces">
+Traces show **where** time went and **where** something failed. Logs say **what happened** in words: which item, which error, which line of code. The two are most useful together, and the link between them is the trace id.
+
+At `lesson-7-done`, `cafe/context.py` has a **logging filter**, a small class that every log record passes through before it's written. It asks OpenTelemetry for the span that's running right now and, if there is one, adds its trace id and span id to the record:
+
+```python caption="TraceFilter in cafe/context.py at lesson-7-done adds the current trace id to every log line"
+class TraceFilter(logging.Filter):
+    """Adds the current trace and span ids to every log record made inside a span, so a log line leads to its trace."""
+
+    def filter(self, record):
+        span = trace.get_current_span().get_span_context()
+        if span.is_valid:
+            record.trace_id = trace.format_trace_id(span.trace_id)
+            record.span_id = trace.format_span_id(span.span_id)
+        return True
+```
+
+Now every JSON log line written during a request carries `"trace_id"` and `"span_id"`. You can go both ways:
+
+- **from a trace to its logs**: a waterfall shows a failed order; search the logs for its trace id to read the error in full;
+- **from a log to its trace**: an error line in the Kitchen's log has a trace id; draw that trace to see the whole order around it.
+
+The correlation id from Lesson 3 is still there, and still useful for searching logs. The trace id adds the link to the waterfall, and because it's the standard id that tracing tools understand, many tools turn it into a clickable link from a log line to its trace.
+
+In this Terminal Lab the café is still running from the last Lab. You'll find the two failed orders, draw one, then use its trace id to find the `KeyError` in `telemetry/kitchen.log`, and find the log line for the ticket you sent with `curl` too.
+
+<TerminalLab id="logs-that-lead-to-traces" />
+</Step>
+
+<KeyPoints>
+- A trace can only cross from one service to another if its context travels with the request. Context propagation means the caller **injects** it into the request's headers and the receiver **extracts** it.
+- The W3C `traceparent` header has four parts: version (`00`), trace id (32 hex characters), parent span id (16 hex characters) and flags (`01` means sampled).
+- With the trace carried across and a span for each kitchen step, one order is one waterfall across both services, and the slow step (`fetch oat milk`) is the long bar.
+- Putting the trace id and span id in every log line links logs and traces: a failed order's trace id finds the log line with its error, and an error line leads back to its trace.
+</KeyPoints>

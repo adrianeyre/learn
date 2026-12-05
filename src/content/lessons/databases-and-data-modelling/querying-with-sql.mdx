@@ -1,0 +1,305 @@
+---
+title: Querying with SQL
+description: Ask the Learn Café's database real questions in SQL. Choose columns with SELECT, rows with WHERE and their order with ORDER BY; join orders, order lines and menu items with JOIN and LEFT JOIN; add things up with GROUP BY, count and sum; then write the café's reports, such as this week's best-selling drink, test-first in cafe/reports.py.
+estimatedMinutes: 30
+recommendedLessons:
+  - databases-and-data-modelling/modelling-the-cafe
+  - databases-and-data-modelling/tables-rows-and-keys
+  - secure-coding/injection
+  - tdd/red-green-refactor
+  - sql-and-postgresql/why-databases
+  - databases-and-data-modelling/indexes
+  - sql-and-postgresql/joins
+relatedCheatsheets:
+  - sql-at-a-glance
+  - data-modelling-and-normal-forms
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    SQLite: '3.54.1'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+The café's owner has questions. What was the best-selling drink this week? How much money came in each day? Who are the regulars, and has anyone signed up and never ordered? Which items on the menu does nobody buy? The answers are all in the database already. This Lesson teaches you to ask for them in **SQL**.
+
+You've already typed a few `SELECT ... WHERE` queries. Here you'll learn the parts of a query properly: `SELECT` to choose the columns, `WHERE` to choose the rows, and `ORDER BY` and `LIMIT` to sort and trim the answer. Then the two ideas that make a relational database so useful. **Joins** put rows from different tables back together along the foreign keys you designed in Modelling the Café, so an order can show its customer's name and its items' names. **Aggregates** with `GROUP BY` boil many rows down to one answer per group, such as cups sold per drink.
+
+Every report a business runs, from a till receipt to a yearly summary, is built from these few parts. They work the same way in every SQL database; this Lesson uses SQLite, and the SQL & PostgreSQL Course goes deeper with PostgreSQL.
+
+In four Terminal Labs you'll filter and sort the menu, join the café's tables (and find the customer and the drink a plain join leaves out), add up sales to find the best-selling drink, and then bring in tests for the five reports in `cafe/reports.py`, watch them fail, and make them pass.
+</Overview>
+
+<Step id="select-columns" title="SELECT: choose the columns">
+A query starts with **`SELECT`**, a list of what you want back, and **`FROM`**, the table to get it from:
+
+```sql caption="Two columns from every menu item"
+SELECT name, price_pence FROM menu_items;
+```
+
+`SELECT *` means "every column". It's handy for a quick look in the shell, but in code it's better to name the columns: the query says exactly what it needs, and it keeps working if someone adds a column later.
+
+A column in `SELECT` can also be a **calculation**, and **`AS`** gives any column a name of your choosing (an **alias**):
+
+```text caption="A Latte's price in pounds, worked out by the query"
+(.venv) you@laptop:~/learn-db-practice (lesson-4)$ python -m sqlite3 cafe.db "SELECT name AS item, price_pence / 100.0 AS pounds FROM menu_items WHERE id = 3"
+('Latte', 2.8)
+```
+
+Dividing by `100.0` (not `100`) gives a decimal answer; that's fine for showing a price, while the stored value stays exact whole pence. Every answer to a query is itself a small table, called the **result set**: here, one row with two columns, `item` and `pounds`. Python's shell prints each row as a tuple.
+
+SQL keywords are written in capitals by habit, so they stand out from table and column names, but `select` works just as well. End each statement in the shell with a semicolon.
+</Step>
+
+<Step id="where" title="WHERE: choose the rows">
+**`WHERE`** keeps only the rows for which a condition is true. You can compare with `=`, `<>` (not equal), `<`, `<=`, `>` and `>=`, and combine conditions with **`AND`**, **`OR`** and **`NOT`**:
+
+| Condition                                           | Keeps                                  |
+| --------------------------------------------------- | -------------------------------------- |
+| `category = 'drink'`                                | the eight drinks                       |
+| `price_pence >= 300`                                | items costing £3 or more               |
+| `category = 'food' AND price_pence < 300`           | the Croissant and the Blueberry Muffin |
+| `name IN ('Latte', 'Brownie')`                      | rows whose name is in the list         |
+| `placed_at >= '2026-04-20' AND placed_at < '2026-04-21'` | orders on Monday 20 April         |
+
+Text goes in **single quotes**; numbers don't. Text comparison is exact, so `name = 'latte'` finds nothing, because the menu says `Latte`.
+
+The last row shows a trick the café's times make possible. They're stored as `'YYYY-MM-DD HH:MM'` text, biggest part first, so comparing the text compares the times. "On or after the 20th, and before the 21st" finds every order that day, whatever its time. SQLite's `date()` function can do sums with dates too: `date('2026-04-20', '+7 days')` is `'2026-04-27'`, the next Monday.
+
+One special case: to find **missing** values, write `IS NULL` (or `IS NOT NULL`), never `= NULL`. `NULL` means "unknown", and comparing anything with an unknown gives "unknown", which `WHERE` treats as false. You'll need `IS NULL` for left joins in a moment.
+</Step>
+
+<Step id="order-by-and-limit" title="ORDER BY and LIMIT: sort and trim">
+Rows in a table have no order (Lesson 2), so a query without **`ORDER BY`** can come back in any order, and might change when the database does. If the order matters, say so:
+
+- `ORDER BY price_pence` sorts from smallest to largest (ascending, `ASC`, is the default).
+- `ORDER BY price_pence DESC` sorts largest first.
+- `ORDER BY price_pence, name` sorts by price, then by name **among items with the same price**. This second column is a **tie-breaker**, and it makes the order certain: the Espresso and the Peppermint Tea both cost 220.
+
+**`LIMIT n`** keeps just the first `n` rows of the sorted answer. `ORDER BY ... DESC LIMIT 1` is the usual way to ask "which is the most ...?". Without a tie-breaker, "the first row" among equals could be any of them, so tests that check a top answer need one.
+
+SQL is written in one order but worked out in another. The database finds the rows first and sorts last:
+
+| Written as  | Worked out | What it does                    |
+| ----------- | ---------- | ------------------------------- |
+| `SELECT`    | 5th        | picks and calculates columns    |
+| `FROM`/`JOIN` | 1st      | gathers the rows                |
+| `WHERE`     | 2nd        | keeps the rows that match       |
+| `GROUP BY`  | 3rd        | puts rows into groups           |
+| `HAVING`    | 4th        | keeps the groups that match     |
+| `ORDER BY`  | 6th        | sorts the answer                |
+| `LIMIT`     | 7th        | keeps the first few             |
+
+You'll meet `JOIN`, `GROUP BY` and `HAVING` in the next Steps. Knowing the order explains a lot, such as why `WHERE` can't filter on a count: when `WHERE` runs, the groups don't exist yet. That's what `HAVING` is for.
+
+In this Terminal Lab you'll start Lesson 4 and filter and sort the café's menu and orders.
+
+<TerminalLab id="filter-and-sort" />
+</Step>
+
+<Step id="inner-join" title="JOIN: put the tables back together">
+Modelling the Café split the café into tables, linked by foreign keys, so each fact is stored once. The price of that is that one table rarely answers a question by itself. Order 14 only knows it belongs to customer 5; the customer's name is in another table.
+
+A **join** puts the rows back together. `JOIN ... ON` pairs each row from one table with the rows from another where the condition is true, usually "this foreign key equals that primary key":
+
+```sql caption="Each order on Monday 20 April, with its customer's name"
+SELECT orders.id, customers.name, orders.placed_at
+FROM orders
+JOIN customers ON customers.id = orders.customer_id
+WHERE orders.placed_at >= '2026-04-20' AND orders.placed_at < '2026-04-21';
+```
+
+```text caption="The three orders, each paired with its customer"
+(12, 'Priya Shah', '2026-04-20 08:02')
+(13, 'Sam Lee', '2026-04-20 08:30')
+(14, 'Chris Patel', '2026-04-20 12:15')
+```
+
+Once there's more than one table, write **`table.column`** (such as `customers.name`), because both `customers` and `menu_items` have a column called `name`, and `id` is everywhere.
+
+You can keep joining, following one foreign key after another. To see what was on an order with its items' names, go from `orders` through the join table `order_lines` to `menu_items`, exactly the path the ER diagram draws.
+
+This kind of join, written `JOIN` or `INNER JOIN` (they're the same), keeps only rows that **have a match**. A row with no partner on the other side **falls away**. Usually that's what you want; sometimes it hides exactly the thing you were looking for.
+
+<PreferenceBlock for="visual" title="Picture two lists and some string">
+
+Picture the orders on the left and the customers on the right. For each order, tie a string from its `customer_id` to the customer with that `id`. A `JOIN` hands you one row for each string. A customer with no strings, like Zara, isn't in the answer at all.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="left-join" title="LEFT JOIN: keep every row on the left">
+"How many orders has each customer placed?" A plain join answers for seven customers. Zara Khan has no orders, so she has no match, and she falls away. But the owner wants to see her: a new customer who hasn't ordered yet is worth a welcome offer.
+
+**`LEFT JOIN`** keeps **every row from the table on the left** (the one after `FROM`), matched or not. Where there's no match, the columns from the right-hand table are filled with **`NULL`**, which Python shows as `None`:
+
+| Join          | Tom Hughes (3 orders) | Zara Khan (no orders)       |
+| ------------- | --------------------- | --------------------------- |
+| `JOIN`        | 3 rows                | no rows: she falls away     |
+| `LEFT JOIN`   | 3 rows                | 1 row, with `None` for the order |
+
+That gives a neat pattern for "**which X has no Y?**": left join, then keep only the rows where the right side is missing.
+
+```sql caption="Menu items that are on no order at all"
+SELECT menu_items.name
+FROM menu_items
+LEFT JOIN order_lines ON order_lines.menu_item_id = menu_items.id
+WHERE order_lines.order_id IS NULL;
+```
+
+Remember the working-out order: the join happens first, filling the gaps with `NULL`, and then `WHERE ... IS NULL` keeps only the gaps. The answer is the Peppermint Tea, which nobody has ordered. (There's also `RIGHT JOIN` and `FULL JOIN`, which keep the right side or both, but a `LEFT JOIN` with the tables swapped does almost every job.)
+
+In this Terminal Lab you'll join the café's tables, see Zara fall away and come back, and find the drink nobody orders.
+
+<TerminalLab id="join-the-tables" />
+</Step>
+
+<Step id="aggregates" title="Aggregates: count, sum, min, max and avg">
+So far every query has returned rows. An **aggregate function** squashes many rows into **one value**:
+
+| Function         | Gives                              | The café's order lines |
+| ---------------- | ---------------------------------- | ---------------------- |
+| `count(*)`       | how many rows                      | 46                     |
+| `count(column)`  | how many rows where it isn't `NULL` | 46                    |
+| `sum(column)`    | the total                          | `sum(quantity)` is 58  |
+| `min(column)`    | the smallest                       | cheapest price, 220    |
+| `max(column)`    | the largest                        | dearest price, 450     |
+| `avg(column)`    | the average                        | (see below)            |
+
+The value inside can be a calculation. The total of an order is the sum of quantity times price over its lines:
+
+```text caption="What order 14 cost: 2 Lattes at 280 and 2 Cheese Toasties at 450"
+(.venv) you@laptop:~/learn-db-practice (lesson-4)$ python -m sqlite3 cafe.db "SELECT sum(quantity * price_pence) FROM order_lines WHERE order_id = 14"
+(1460,)
+```
+
+`avg(price_pence)` over the drinks gives `262.5`: an average needn't be a whole number, even of whole pence.
+
+`count(*)` and `count(column)` differ only when there are `NULL`s, and a `LEFT JOIN` makes `NULL`s. That difference will matter for Zara.
+</Step>
+
+<Step id="group-by" title="GROUP BY: one answer for each group">
+"How many orders has **each** customer placed?" isn't one number; it's one number **per customer**. **`GROUP BY`** splits the rows into groups that share a value, and the aggregate then runs once for each group:
+
+```text caption="Orders per customer id: one row per group"
+(.venv) you@laptop:~/learn-db-practice (lesson-4)$ python -m sqlite3 cafe.db "SELECT customer_id, count(*) FROM orders GROUP BY customer_id"
+(1, 5)
+(2, 4)
+(3, 4)
+(4, 4)
+(5, 4)
+(6, 3)
+(7, 3)
+```
+
+The rule to remember: with `GROUP BY`, each column in `SELECT` should either be one you **grouped by** or be inside an **aggregate**. Asking for `placed_at` here makes no sense, because Priya's group has five different times. (SQLite quietly picks one of them; PostgreSQL refuses the query. Don't rely on SQLite's guess.)
+
+Now put everything together. **This week's best-selling drink**: join orders to their lines and items, keep this week's drinks, group by drink, add up the cups, sort the biggest first, and keep the top one:
+
+```sql caption="The best-selling drink in the week starting Monday 20 April"
+SELECT menu_items.name, sum(order_lines.quantity) AS cups
+FROM orders
+JOIN order_lines ON order_lines.order_id = orders.id
+JOIN menu_items ON menu_items.id = order_lines.menu_item_id
+WHERE menu_items.category = 'drink'
+  AND orders.placed_at >= '2026-04-20' AND orders.placed_at < date('2026-04-20', '+7 days')
+GROUP BY menu_items.name
+ORDER BY cups DESC, menu_items.name
+LIMIT 1;
+```
+
+The answer is the Latte, with 9 cups. `WHERE` filters **rows before** grouping; to filter **groups after**, such as "customers with fewer than 4 orders", use **`HAVING`**: `HAVING count(orders.id) < 4`.
+
+And Zara? Combine a `LEFT JOIN` with `GROUP BY`, and count **`orders.id`**, not `*`. Zara's one row has `NULL` for the order, so `count(*)` says 1 (there is a row) while `count(orders.id)` says 0 (there's no order). That's a classic bug, and you'll see it happen in the Lab.
+
+<PreferenceBlock for="hands-on" title="Ask your own question">
+
+Once you've done the Lab, open `python -m sqlite3 cafe.db` and answer one more question yourself: which food item sold the most portions in the week starting 20 April? Start from the best-selling drink query and change the category. (It's the Croissant, with 6. Try the week starting 13 April too: the Brownie and the Croissant tie on 3, so the tie-breaker decides.)
+
+</PreferenceBlock>
+
+In this Terminal Lab you'll count and add up the café's orders, find the best-selling drink in both weeks, and see `count(*)` miscount Zara.
+
+<TerminalLab id="group-and-count" />
+</Step>
+
+<Step id="reports-test-first" title="Write the café's reports, test-first">
+Typing queries in the shell is great for exploring. To answer the same question every week, the café keeps each query in a Python function in `cafe/reports.py`. At `lesson-4-start`, all five are stubs that raise `NotImplementedError`:
+
+| Function                                | Answers                                         | Uses                          |
+| --------------------------------------- | ----------------------------------------------- | ----------------------------- |
+| `menu(conn, category)`                  | the drinks or the food, cheapest first          | `WHERE`, `ORDER BY` with a tie-breaker |
+| `best_selling_drink(conn, week_starting)` | the drink with most cups that week            | `JOIN`, `GROUP BY`, `sum`, `LIMIT 1` |
+| `takings_by_day(conn, week_starting)`   | the money taken each day of the week            | `date()`, `GROUP BY`, `sum`   |
+| `orders_per_customer(conn)`             | every customer's number of orders, even Zara's  | `LEFT JOIN`, `count(orders.id)` |
+| `never_ordered(conn)`                   | menu items on no order                          | `LEFT JOIN ... IS NULL`       |
+
+`lesson-4-done` has the tests, in `tests/test_reports.py`, written from the answers the café already knows, such as:
+
+```python caption="Two of the tests in tests/test_reports.py"
+def test_the_best_selling_drink_this_week(db):
+    assert best_selling_drink(db, "2026-04-20") == ("Latte", 9)
+
+
+def test_the_best_selling_drink_last_week_was_different(db):
+    assert best_selling_drink(db, "2026-04-13") == ("Cappuccino", 5)
+```
+
+The second test is there on purpose. A function that ignored the week and always returned `('Latte', 9)` would pass the first; it can't pass both.
+
+The values in each query come in as **parameters**, never pasted into the SQL text. `?` is filled from a tuple, and `:monday` from a dictionary, by `sqlite3` itself, so a value can never be read as SQL (the Secure Coding Lesson Injection shows what goes wrong otherwise):
+
+```python caption="best_selling_drink in cafe/reports.py at lesson-4-done"
+# The orders placed in the week: on or after its Monday, and before the next Monday.
+IN_THE_WEEK = "orders.placed_at >= :monday AND orders.placed_at < date(:monday, '+7 days')"
+
+
+def best_selling_drink(conn, week_starting):
+    """(name, cups) of the drink with the most cups sold that week."""
+    return conn.execute(
+        f"""
+        SELECT menu_items.name, sum(order_lines.quantity) AS cups
+        FROM orders
+        JOIN order_lines ON order_lines.order_id = orders.id
+        JOIN menu_items ON menu_items.id = order_lines.menu_item_id
+        WHERE menu_items.category = 'drink' AND {IN_THE_WEEK}
+        GROUP BY menu_items.name
+        ORDER BY cups DESC, menu_items.name
+        LIMIT 1
+        """,
+        {"monday": week_starting},
+    ).fetchone()
+```
+
+The f-string only pastes in `IN_THE_WEEK`, a fixed piece of SQL the café wrote itself and shares with `takings_by_day`; the week still arrives as the `:monday` parameter. `fetchone()` returns the first row as a tuple, and `fetchall()` a list of them.
+
+**What about ORMs?** Many projects don't write SQL like this by hand. They use an **ORM** (object-relational mapper), such as SQLAlchemy or the Django ORM in Python, ActiveRecord in Rails or Hibernate in Java. An ORM maps each table to a class and each row to an object, so you write `order.customer.name` and the ORM writes the `JOIN` for you. It also fills in parameters for you, and many ORMs write migrations (Lesson 9) from changes to your classes.
+
+| An ORM helps you…                                    | …but watch out for                                                                                                      |
+| ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| work with objects instead of tuples                  | not seeing the SQL it sends, so a slow query is hard to spot                                                            |
+| skip the repetitive `INSERT` and `UPDATE` code        | the "N+1" problem: one query for 50 orders, then one more for each order's customer, where one `JOIN` would have done |
+| change database (SQLite to PostgreSQL) more easily   | questions like "the best-selling drink each week" that are clearer, and faster, as one SQL query                        |
+
+This Course writes the SQL itself, so you can see exactly what the database is asked to do. That's worth knowing even if you use an ORM every day: every ORM turns your code into the same `SELECT`, `JOIN` and `GROUP BY` you've met here, most let you print the SQL they send, and all of them let you drop down to plain SQL when a report needs it.
+
+<TryIt>
+
+Write the five queries yourself, one test at a time: run `python -m pytest -q tests/test_reports.py`, make the next failing test pass, and run it again. Every query you need is in this Lesson's Labs. Or bring in the finished file with `git checkout lesson-4-done -- cafe/reports.py`.
+
+</TryIt>
+
+In this Terminal Lab you'll bring in the tests, watch all seven fail, bring in the finished reports, and ask the café's code this week's question.
+
+<TerminalLab id="reports-test-first" />
+</Step>
+
+<KeyPoints>
+- `SELECT` chooses the columns (with calculations and `AS` names), `WHERE` chooses the rows, and `ORDER BY` sorts them, with a tie-breaker to make the order certain; `LIMIT` keeps the first few.
+- `JOIN ... ON` puts rows from different tables back together along their foreign keys, and drops rows with no match; `LEFT JOIN` keeps every row on the left, with `NULL` where nothing matched.
+- `LEFT JOIN ... WHERE ... IS NULL` finds things with nothing linked to them, such as the drink nobody has ordered.
+- Aggregates (`count`, `sum`, `min`, `max`, `avg`) squash rows into one value, and `GROUP BY` gives one per group. Count a column, such as `count(orders.id)`, after a `LEFT JOIN`, so that "none" counts as 0.
+- The café's reports live in `cafe/reports.py`, take their values as parameters (`?`, `:monday`), and are checked by tests written from answers the café already knows, such as the Latte selling 9 cups in the week of 20 April.
+</KeyPoints>

@@ -1,0 +1,102 @@
+---
+title: Agent Design Checklist
+description: How to design an agent that works. What makes an agent, the agent loop and its stop conditions, good tool names, inputs and errors, MCP's tools, resources and prompts, planning and re-planning, memory and working state, and when a fixed workflow or plain code is the better choice, with the Learn Café's commands.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    MCP Python SDK: '2.3.0'
+    Git: '2.54'
+---
+
+## What it is
+
+An **agent** is a language model with **tools** and a **loop**: it chooses a tool, the code runs it, the result goes back to the model, and it goes round again until the goal is done or a stop condition is met. The café's examples are from `main` in the Practice Repository.
+
+| Approach | Who decides the steps | In the café |
+| --- | --- | --- |
+| **One model call** | Nobody: one question, one answer, no tools | `python -m cafe ask` |
+| **Workflow** | Your code, in a fixed order; the model fills in a part | `python -m cafe note`: code checks stock, the model writes a note |
+| **Agent** | The model, one step at a time | `python -m cafe agent` |
+| **Plain code** | Your code, with no model at all | `python -m cafe reorder` |
+
+![The agent loop. A goal from a person goes into the model. The model either answers, which ends the run, or asks for a tool call; the loop runs the tool in code and sends the result back to the model, then goes round again. The loop stops when the model has answered, after 6 steps, after 5p of spend, after 30 seconds, or when an action needs a person's approval.](/cheatsheets/ai-agents-and-tool-use/the-agent-loop.svg)
+
+## The agent loop
+
+| ✓ | Check |
+| --- | --- |
+| ☐ | The loop is `for step in range(limit)`, never `while True`: a goal it can't reach must still stop |
+| ☐ | Every way it stops has a clear **stop reason**: answered, step limit, spend limit, time limit, needs approval |
+| ☐ | A stop that isn't an answer tells the person what happened, not just "error" |
+| ☐ | Every step is printed or traced: what the model asked for, and what came back |
+| ☐ | The whole conversation (goal, calls and results) is sent each step, so it grows: watch the context window |
+
+## Designing tools
+
+| ✓ | Check | Bad | Good |
+| --- | --- | --- | --- |
+| ☐ | A name that says what it does | `tables` | `find_table`, `book_table` |
+| ☐ | A description saying when to use it, and what it doesn't do | (none) | "Only looks: it doesn't book anything" |
+| ☐ | Inputs with clear names, types and formats | `t` | `time`: 24-hour `HH:MM` |
+| ☐ | Errors that say how to recover | `invalid input` | "time must be 24-hour HH:MM, such as 19:30" |
+| ☐ | Tools that change things say so, and are safe to retry | | `place_order(..., request_id)`: the same id never orders twice |
+| ☐ | Read-only tools kept apart from tools that act | one `tables` tool | `find_table` and `book_table` |
+| ☐ | Few tools, each doing one job: every description costs tokens on every call | | |
+
+```bash caption="See every tool, its inputs and its description, as the model sees them"
+python -m cafe tools
+```
+
+## The Model Context Protocol (MCP)
+
+**MCP** is an open standard for giving tools and data to any agent: write a **server** once, and any MCP **client** can use it. The café's server uses the official MCP Python SDK and talks over **stdio** (the client starts it as a child process; no network port).
+
+| Building block | Who uses it | In the café |
+| --- | --- | --- |
+| **Tools** | The model chooses to call them | `check_stock`, `find_table`, `book_table`, `place_order`… |
+| **Resources** | The app reads them, by URI | `cafe://menu`, `cafe://opening-hours` |
+| **Prompts** | The person picks them, as templates | `party_order(people, time)` |
+
+```bash caption="List the café server's tools, read a resource, and use the server from the agent"
+python -m cafe mcp tools
+python -m cafe mcp read cafe://opening-hours
+python -m cafe agent --mcp "Is there any lemon cake left?"
+```
+
+Only connect MCP servers you trust: a server's tool descriptions and results reach your model.
+
+## Planning
+
+| ✓ | Check |
+| --- | --- |
+| ☐ | For a job of several parts, plan **all** the steps first, before anything changes |
+| ☐ | Check first, act last: look-ups (`check_stock`, `find_table`) before actions (`book_table`, `place_order`) |
+| ☐ | Each step says what it needs, such as `need left ≥ 8`, and is checked when it runs |
+| ☐ | When a step fails, **re-plan** from there, rather than carrying on or leaving the job half done |
+| ☐ | The plan is structured output (JSON) your code can check, not prose |
+
+```bash caption="Plan the party order, check each step, and re-plan when lemon cake runs short"
+python -m cafe agent --plan "Organise a party for 8 today at 13:00: 8 cheese toasties, 8 hot chocolates, 8 slices of lemon cake and a table"
+```
+
+## Memory and state
+
+| Kind | What it is | In the café |
+| --- | --- | --- |
+| **Short-term** (the conversation) | Every message so far, sent on each call | Older turns summarised past 900 tokens, keeping the latest |
+| **Working state** | Facts about this job, kept by code | `{"booking": "T1 for 2 at 12:30", "orders": ["O-1101"]}` |
+| **Long-term** | What's kept between visits | `memory/C-1004.json`: "Sam always has oat milk" |
+
+Never keep card numbers, passwords or anything a customer didn't ask you to remember. The café's long-term memory refuses card details.
+
+## When not to use an agent
+
+| Use plain code or a workflow when… | Use an agent when… |
+| --- | --- |
+| The steps are known and the same every time | The steps depend on what the person asks |
+| It must give the same result every run | Some variety is fine, and a person checks the result |
+| It runs often and every penny counts | It's rarer, and worth the cost |
+| A mistake would be costly or hard to undo | Mistakes are cheap, or a person approves them first |
+
+The café's reorder job: the agent took **5 model calls, 7,986 tokens and 2.501p**, and at a higher temperature it sometimes missed the scones or added hot chocolate. `python -m cafe reorder` does it with **0 model calls**, the same way every time. Start with the simplest thing that works, and add an agent only when you need its flexibility.

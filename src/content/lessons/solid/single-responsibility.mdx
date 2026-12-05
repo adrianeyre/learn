@@ -1,0 +1,138 @@
+---
+title: Single Responsibility
+description: Learn the Single Responsibility Principle by splitting the café's do-everything OrderSystem into parts that each have one reason to change.
+estimatedMinutes: 18
+recommendedLessons:
+  - solid/why-design-principles-matter
+  - solid/open-closed
+relatedCheatsheets:
+  - solid-at-a-glance
+  - code-smells-and-fixes
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+The **Single Responsibility Principle** is the S in SOLID. It says a part of your code, such as a class or a module, should have **one reason to change**. Put another way: it should answer to one group of people. If the menu manager, the owner who sets discounts and the person who designs receipts all ask for changes to the same class, that class has three responsibilities, and their changes will keep getting in each other's way.
+
+You meet this every day in real projects. A class called `Manager`, `Helper` or `System` that grows and grows, a file everyone edits and everyone is scared of, a test that breaks for reasons nothing to do with what it tests: these are signs that one piece of code is doing several people's jobs. Splitting it up so each part has one job is often the first, and most useful, refactoring a team does.
+
+This Lesson picks up where Why Design Principles Matter left off. The café's `OrderSystem` does four jobs in one method, so a receipt change broke the pricing tests. You'll find the jobs, see how the café's code was split into a `Menu`, a `PriceCalculator`, a receipt layout and an `OrderService` that coordinates them, and then try the same receipt change again. The next Lesson, Open/Closed, carries on with the `PriceCalculator` you meet here.
+
+In the two Terminal Labs you'll find the four jobs in `OrderSystem`, compare it with the split version, run the new tests, and watch the receipt change break only the receipt test.
+</Overview>
+
+<Step id="one-reason-to-change" title="One reason to change">
+Think about who might ask for a change to the café's till:
+
+- the **menu manager** adds a flat white or changes the price of tea;
+- the **owner** invents a new discount for students;
+- the **marketing team** wants receipts to say `TOTAL` in capitals.
+
+In the café's first version, every one of those requests means editing `OrderSystem.place_order`. Three different people, three different reasons to change, one method. Each change risks breaking the others, which is exactly what happened when the receipt change broke the pricing tests.
+
+The Single Responsibility Principle says: **gather together the things that change for the same reason, and separate the things that change for different reasons**. Each part of the code then has one reason to change, so each request lands in one place, and only that place's tests can break.
+
+"One responsibility" doesn't mean "one method" or "one line". A `Menu` class can have several methods and still have one responsibility: knowing what the café sells. The question to ask is "who would ask me to change this?", and the answer should be one person or one group.
+</Step>
+
+<Step id="find-the-jobs" title="Find the jobs in OrderSystem">
+A quick way to find a class's jobs is to read it and name each chunk. In `OrderSystem`, the author has already done that with comments: one comment for each job.
+
+Comments like these, splitting one long method into labelled sections, are a common clue. So are names with "and" in them (`check_menu_and_price`), and class names like `Manager` or `System` that could mean anything.
+
+In this Terminal Lab you'll start Lesson 2's branch, list the comments in `cafe/order_system.py` to find the jobs, and then see which files changed when the café's developers split it up.
+
+<TerminalLab id="find-the-jobs" />
+</Step>
+
+<Step id="split-the-class" title="Split it into parts with one job each">
+At `lesson-2-done`, `OrderSystem` is gone. Each job lives in its own module, named after what it does:
+
+| File               | Its one job                              | Who asks for changes |
+| ------------------ | ---------------------------------------- | -------------------- |
+| `cafe/menu.py`     | What the café sells and what it costs    | The menu manager     |
+| `cafe/pricing.py`  | Working out the price, with any discount | The owner            |
+| `cafe/receipts.py` | Laying out and printing receipts         | Marketing            |
+| `cafe/orders.py`   | Taking an order from start to finish     | The till's workflow  |
+
+Here is the new `PriceCalculator`. It only works out prices: it doesn't print anything or take payment, and it returns plain numbers in a small `Price` record.
+
+```python caption="pricing.py: PriceCalculator only works out what an order costs"
+class PriceCalculator:
+    def __init__(self, menu):
+        self.menu = menu
+
+    def price(self, items, discount_code=None):
+        menu_items = [self.menu.find(item) for item in items]
+        subtotal = sum(item.price for item in menu_items)
+        if discount_code is None:
+            discount = 0
+        elif discount_code == "STAFF":
+            discount = subtotal * 20 // 100
+        elif discount_code == "HAPPYHOUR":
+            discount = 50 * len([item for item in menu_items if item.kind == "drink"])
+        else:
+            raise ValueError(f"{discount_code} is not a discount code")
+        return Price(subtotal, discount, subtotal - discount)
+```
+
+`OrderService` still takes an order from start to finish, but it no longer does each job itself. It asks each part to do its job, in order. Coordinating is its one responsibility.
+
+```python caption="orders.py: OrderService coordinates the parts, one job each"
+class OrderService:
+    def __init__(self):
+        self.menu = Menu()
+        self.pricing = PriceCalculator(self.menu)
+        self.printer = ReceiptPrinter()
+
+    def place_order(self, items, discount_code, payment):
+        price = self.pricing.price(items, discount_code)
+        result = payment.pay(price.total)
+        if not result.approved:
+            raise ValueError(f"payment declined: {result.message}")
+        menu_items = [self.menu.find(item) for item in items]
+        receipt = format_receipt(menu_items, price, discount_code, result.message)
+        self.printer.print(receipt)
+        return receipt
+```
+
+Notice what didn't change: the café still behaves exactly the same. Splitting a class like this is a **refactoring**: changing how code is arranged without changing what it does.
+</Step>
+
+<Step id="test-each-part" title="Test each part on its own">
+Splitting the class also makes the tests simpler and more honest. A pricing test no longer has to place a whole order and search the receipt for a line of text. It asks `PriceCalculator` for a price and checks the number:
+
+```python caption="tests/test_pricing.py: the staff discount test checks a number, not a receipt"
+def test_staff_get_20_percent_off():
+    assert price(["latte", "scone"], "STAFF").total == 432
+```
+
+Receipt layout now has its own tests in `tests/test_receipts.py`, which check the exact lines of a receipt. Those are the only tests that should care how a receipt looks.
+
+In this Terminal Lab you'll look at the split version of the café, run its tests, then switch to `receipt-change-split`: the same one-word `TOTAL` change, made on the split code. Count the failures this time.
+
+<TerminalLab id="split-and-change" />
+
+One receipt test failed, and it's the right one: it checks the receipt's layout, and the layout really did change. Updating it is part of making the change. The pricing tests didn't notice at all.
+</Step>
+
+<Step id="how-big-is-one-job" title="How big is one job?">
+It's possible to split too far. If every function becomes its own class, you get dozens of tiny files and have to open ten of them to follow one order. That's not what the principle asks for.
+
+Use the "who asks for changes?" question to decide where to cut. Things that always change together, for the same person, belong together, even if that's several methods. Things that change for different people belong apart. This is sometimes called **cohesion**: a cohesive class is one whose parts all belong together.
+
+The split café isn't perfect yet. `PriceCalculator` still has an `if`/`elif` chain, so every new discount means editing it. That's the next Lesson, Open/Closed. And `OrderService` builds its own receipt printer, which causes trouble for the tests; you'll fix that in Dependency Inversion.
+</Step>
+
+<KeyPoints>
+- The Single Responsibility Principle: a class or module should have one reason to change.
+- Ask "who would ask me to change this?"; if the answer is several different people, split it.
+- Comments that label sections of a long method, and names like Manager or System, are clues to too many jobs.
+- After splitting, each change lands in one place, and only that part's tests can break.
+- Don't split too far: keep together the things that change for the same reason.
+</KeyPoints>

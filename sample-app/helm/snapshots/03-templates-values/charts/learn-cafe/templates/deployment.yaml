@@ -1,0 +1,90 @@
+# Runs the café: the same settings as sample-app/k8s/deployment.yaml, with the parts that change between
+# environments taken from values.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "learn-cafe.fullname" . }}
+  labels:
+    {{- include "learn-cafe.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "learn-cafe.selectorLabels" . | nindent 6 }}
+  # A rollout that makes no progress for 2 minutes (say, an image that can't be pulled) is marked as failed,
+  # so `helm upgrade --wait` and Argo CD report it as failed, or Degraded, instead of waiting for 10 minutes.
+  progressDeadlineSeconds: 120
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        {{- include "learn-cafe.selectorLabels" . | nindent 8 }}
+      annotations:
+        # These change whenever the ConfigMap or Secret changes, so the Pods restart and read the new settings.
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cafe
+          image: {{ include "learn-cafe.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: {{ include "learn-cafe.fullname" . }}-config
+          env:
+            - name: ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "learn-cafe.fullname" . }}-secret
+                  key: ADMIN_TOKEN
+            - name: DATA_DIR
+              value: /data
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            # The root filesystem is read-only, so gunicorn gets a writable /tmp.
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ['ALL']
+      volumes:
+        - name: data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "learn-cafe.fullname" . }}-data
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: tmp
+          emptyDir: {}

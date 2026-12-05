@@ -1,0 +1,445 @@
+# Terminal Labs for Nginx & HTTPS › Load Balancing & Health Checks.
+# Every output was captured from a real run of sample-app/compose.nginx.yaml (nginx 1.30.8, curl 8.23.0, jq 1.8.2,
+# Docker 29.10.1, Docker Compose 5.8.1), starting from `scripts/nginx-lesson.sh 7`. curl and jq ran in the tools shell,
+# whose prompt starts with the Nginx container's id. Times, dates, process numbers, container ids, IP addresses in the
+# error log and how long containers have been up change between runs. Which copy answers first can change too: each
+# of Nginx's two workers takes its own turns, and which copy stored an order depends on the turn it arrived on.
+labs:
+  - id: share-the-work
+    title: Watch requests take turns
+    intro: Put this Lesson's end config in place, with both copies of the café in an upstream block, then ask for the café's home page six times and see which copy answers each time.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 30
+    steps:
+      - guide: The end config adds `upstream cafe` with both copies, and points both `proxy_pass` lines at it. Copy it over yours.
+        task: Type `cp nginx/lessons/07-load-balancing-health-checks/end/default.conf nginx/conf.d/default.conf` and press Enter.
+        hint: "`cp`, the end config's path, then your config's path."
+        accept:
+          - cp nginx/lessons/07-load-balancing-health-checks/end/default.conf nginx/conf.d/default.conf
+          - cp nginx/lessons/07-load-balancing-health-checks/end/default.conf nginx/conf.d/
+          - cp nginx/lessons/07-load-balancing-health-checks/end/default.conf nginx/conf.d
+        output: ''
+        explain: Saved. Test it before you load it.
+
+      - guide: Test the config. Nginx also checks it can find `cafe-1` and `cafe-2` on Docker's network.
+        task: Type `docker compose -f compose.nginx.yaml exec nginx nginx -t` and press Enter.
+        hint: '`exec nginx nginx -t`.'
+        accept:
+          - docker compose -f compose.nginx.yaml exec nginx nginx -t
+          - docker compose --file compose.nginx.yaml exec nginx nginx -t
+        output: |
+          nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+          nginx: configuration file /etc/nginx/nginx.conf test is successful
+        explain: All good. Nginx looks up each `server` name in the `upstream` when it reads the config, so a name it can't find would fail here.
+
+      - guide: Load it.
+        task: Type `docker compose -f compose.nginx.yaml exec nginx nginx -s reload` and press Enter.
+        hint: '`-s reload`.'
+        accept:
+          - docker compose -f compose.nginx.yaml exec nginx nginx -s reload
+          - docker compose --file compose.nginx.yaml exec nginx nginx -s reload
+        output: |
+          2026/12/04 15:00:06 [notice] 453#453: signal process started
+        explain: The new workers now share requests between both copies.
+
+      - guide: Open the tools shell, which has curl and `jq`.
+        task: Type `docker compose -f compose.nginx.yaml run --rm tools` and press Enter.
+        hint: '`run --rm tools`.'
+        accept:
+          - docker compose -f compose.nginx.yaml run --rm tools
+          - docker compose --file compose.nginx.yaml run --rm tools
+        output: |2
+           Container learn-cafe-nginx-nginx-1 Healthy
+           Container learn-cafe-nginx-cafe-1-1 Healthy
+           Container learn-cafe-nginx-cafe-2-1 Healthy
+           Container learn-cafe-nginx-tools-run-aa1133e7ed45 Created
+        explain: You're in the tools shell, in `nginx/`.
+        prompt: 'a10455c40062:/work#'
+
+      - guide: Ask for the café app's own home page, at `/cafe/`, over HTTPS.
+        task: Type `curl --cacert certs/ca.crt https://localhost:8443/cafe/` and press Enter.
+        hint: '`--cacert certs/ca.crt`, then `https://localhost:8443/cafe/`.'
+        accept:
+          - curl --cacert certs/ca.crt https://localhost:8443/cafe/
+          - curl -s --cacert certs/ca.crt https://localhost:8443/cafe/
+        output: |
+          {"cafe":"Learn Café","menu":["coffee","tea","hot chocolate","cake","toast"],"message":"Welcome to the Learn Café!","served_by":"cafe-1"}
+        explain: '`"served_by":"cafe-1"`: this time Nginx picked `cafe-1`. (`é` is how JSON can write é.)'
+
+      - guide: "Ask six times in a row. `for i in 1 2 3 4 5 6; do … done` runs the command six times, `-s` hides curl's progress, and `jq -r .served_by` prints just the `served_by` value."
+        task: 'Type `for i in 1 2 3 4 5 6; do curl -s --cacert certs/ca.crt https://localhost:8443/cafe/ | jq -r .served_by; done` and press Enter.'
+        hint: The curl from before with `-s`, then `| jq -r .served_by`, inside `for i in 1 2 3 4 5 6; do … ; done`.
+        accept:
+          - 'for i in 1 2 3 4 5 6; do curl -s --cacert certs/ca.crt https://localhost:8443/cafe/ | jq -r .served_by; done'
+          - 'for i in 1 2 3 4 5 6; do curl -s --cacert certs/ca.crt https://localhost:8443/cafe/ | jq -r ".served_by"; done'
+          - "for i in 1 2 3 4 5 6; do curl -s --cacert certs/ca.crt https://localhost:8443/cafe/ | jq -r '.served_by'; done"
+        output: |
+          cafe-1
+          cafe-2
+          cafe-1
+          cafe-2
+          cafe-1
+          cafe-2
+        explain: "Round robin: the two copies take turns. This run started on `cafe-1` even though the last request also went there, because each of Nginx's two workers keeps its own turn, and each new curl may reach either worker. Over many requests, each copy gets half."
+
+      - guide: Leave the tools shell.
+        task: Type `exit` and press Enter.
+        hint: Just `exit`.
+        accept:
+          - exit
+        output: |
+          exit
+        explain: Back on your computer.
+        prompt: 'you@laptop:~/learn/sample-app$'
+
+  - id: stop-a-copy
+    title: Stop a copy and watch Nginx route around it
+    intro: Stop cafe-2, as if it had crashed. Watch every request go to cafe-1, find the failure in Nginx's error log, then start cafe-2 again and watch it rejoin.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: "`docker compose stop cafe-2` stops one service's container, as a crash would, without touching the others."
+        task: Type `docker compose -f compose.nginx.yaml stop cafe-2` and press Enter.
+        hint: '`stop`, then the service name `cafe-2`.'
+        accept:
+          - docker compose -f compose.nginx.yaml stop cafe-2
+          - docker compose --file compose.nginx.yaml stop cafe-2
+        output: |2
+           Container learn-cafe-nginx-cafe-2-1 Stopped
+        explain: "`cafe-2` has stopped. Nginx doesn't know yet: it only finds out when it next sends `cafe-2` a request."
+
+      - guide: Check what's running.
+        task: 'Type `docker compose -f compose.nginx.yaml ps --format "table {{.Service}}\t{{.Status}}"` and press Enter.'
+        hint: The `ps --format` from Lesson 1, with just the service and its status.
+        accept:
+          - 'docker compose -f compose.nginx.yaml ps --format "table {{.Service}}\t{{.Status}}"'
+          - "docker compose -f compose.nginx.yaml ps --format 'table {{.Service}}\t{{.Status}}'"
+          - docker compose -f compose.nginx.yaml ps
+        output: |
+          SERVICE   STATUS
+          cafe-1    Up 15 seconds (healthy)
+          nginx     Up 5 minutes (healthy)
+        explain: Only `cafe-1` and Nginx. `ps` lists running containers, so `cafe-2` isn't there at all.
+
+      - guide: 'Open the tools shell with `--no-deps`. Normally `run` starts everything the tools service depends on, which would start `cafe-2` again; `--no-deps` leaves it stopped.'
+        task: Type `docker compose -f compose.nginx.yaml run --rm --no-deps tools` and press Enter.
+        hint: '`--no-deps` goes between `--rm` and `tools`.'
+        accept:
+          - docker compose -f compose.nginx.yaml run --rm --no-deps tools
+          - docker compose -f compose.nginx.yaml run --no-deps --rm tools
+        output: |2
+           Container learn-cafe-nginx-tools-run-9aabec0d1ead Created
+        explain: Only the tools container was created; nothing else was started.
+        prompt: 'a10455c40062:/work#'
+
+      - guide: Ask six times again, as before. Watch how long it takes as well as what it prints.
+        task: 'Type `for i in 1 2 3 4 5 6; do curl -s --cacert certs/ca.crt https://localhost:8443/cafe/ | jq -r .served_by; done` and press Enter.'
+        hint: The same loop as in the last Lab. The up arrow won't find it, because this is a new tools shell.
+        accept:
+          - 'for i in 1 2 3 4 5 6; do curl -s --cacert certs/ca.crt https://localhost:8443/cafe/ | jq -r .served_by; done'
+          - 'for i in 1 2 3 4 5 6; do curl -s --cacert certs/ca.crt https://localhost:8443/cafe/ | jq -r ".served_by"; done'
+          - "for i in 1 2 3 4 5 6; do curl -s --cacert certs/ca.crt https://localhost:8443/cafe/ | jq -r '.served_by'; done"
+        output: |
+          cafe-1
+          cafe-1
+          cafe-1
+          cafe-1
+          cafe-1
+          cafe-1
+        explain: 'Every request worked, all answered by `cafe-1`: no errors reached you. But the loop paused twice, for about 2 seconds each (4 seconds in all, against a few hundredths before). Those were the turns that went to `cafe-2`: Nginx waited `proxy_connect_timeout 2s` for it, gave up, and retried on `cafe-1`. After the second failure, `max_fails=2` was reached and Nginx stopped trying `cafe-2`.'
+
+      - guide: Leave the tools shell, to read Nginx's log on your computer.
+        task: Type `exit` and press Enter.
+        hint: Just `exit`.
+        accept:
+          - exit
+        output: |
+          exit
+        explain: Back on your computer.
+        prompt: 'you@laptop:~/learn/sample-app$'
+
+      - guide: Nginx writes upstream problems to its error log, which `docker compose logs nginx` shows with the access log. `| grep upstream` keeps the lines about the upstream.
+        task: Type `docker compose -f compose.nginx.yaml logs nginx | grep upstream` and press Enter.
+        hint: '`logs nginx`, then `| grep upstream`.'
+        accept:
+          - docker compose -f compose.nginx.yaml logs nginx | grep upstream
+          - docker compose -f compose.nginx.yaml logs nginx | grep 'upstream'
+          - docker compose -f compose.nginx.yaml logs | grep upstream
+        output: |
+          nginx-1  | 2026/12/04 15:02:16 [error] 735#735: *253 upstream timed out (110: Operation timed out) while connecting to upstream, client: 127.0.0.1, server: localhost, request: "GET /cafe/ HTTP/2.0", upstream: "http://172.20.0.2:8000/", host: "localhost:8443"
+          nginx-1  | 2026/12/04 15:02:18 [warn] 735#735: *259 upstream server temporarily disabled while connecting to upstream, client: 127.0.0.1, server: localhost, request: "GET /cafe/ HTTP/2.0", upstream: "http://172.20.0.2:8000/", host: "localhost:8443"
+          nginx-1  | 2026/12/04 15:02:18 [error] 735#735: *259 upstream timed out (110: Operation timed out) while connecting to upstream, client: 127.0.0.1, server: localhost, request: "GET /cafe/ HTTP/2.0", upstream: "http://172.20.0.2:8000/", host: "localhost:8443"
+        explain: 'Two failures, two seconds apart: `upstream timed out … while connecting to upstream` at `172.20.0.2:8000`, the address `cafe-2` had (yours may differ). The `[warn]` line is the passive health check at work: `upstream server temporarily disabled`, because `max_fails=2` was reached. For the next `fail_timeout=10s`, Nginx leaves `cafe-2` out.'
+
+      - guide: Start `cafe-2` again, as if it had been fixed.
+        task: Type `docker compose -f compose.nginx.yaml start cafe-2` and press Enter.
+        hint: '`start cafe-2`.'
+        accept:
+          - docker compose -f compose.nginx.yaml start cafe-2
+          - docker compose --file compose.nginx.yaml start cafe-2
+        output: |2
+           Container learn-cafe-nginx-cafe-2-1 Started
+        explain: '`cafe-2` is back. Once its 10 seconds out are up, Nginx sends it one real request to try it; if that works, it rejoins.'
+
+      - guide: Wait a few seconds for `cafe-2` to start, then open the tools shell. Without `--no-deps` is fine now.
+        task: Type `docker compose -f compose.nginx.yaml run --rm tools` and press Enter.
+        hint: '`run --rm tools`.'
+        accept:
+          - docker compose -f compose.nginx.yaml run --rm tools
+          - docker compose -f compose.nginx.yaml run --rm --no-deps tools
+        output: |2
+           Container learn-cafe-nginx-nginx-1 Healthy
+           Container learn-cafe-nginx-cafe-1-1 Healthy
+           Container learn-cafe-nginx-cafe-2-1 Healthy
+           Container learn-cafe-nginx-tools-run-aa1133e7ed45 Created
+        explain: Both copies are healthy.
+        prompt: 'a10455c40062:/work#'
+
+      - guide: Ask six times once more.
+        task: 'Type `for i in 1 2 3 4 5 6; do curl -s --cacert certs/ca.crt https://localhost:8443/cafe/ | jq -r .served_by; done` and press Enter.'
+        hint: The same loop.
+        accept:
+          - 'for i in 1 2 3 4 5 6; do curl -s --cacert certs/ca.crt https://localhost:8443/cafe/ | jq -r .served_by; done'
+          - 'for i in 1 2 3 4 5 6; do curl -s --cacert certs/ca.crt https://localhost:8443/cafe/ | jq -r ".served_by"; done'
+          - "for i in 1 2 3 4 5 6; do curl -s --cacert certs/ca.crt https://localhost:8443/cafe/ | jq -r '.served_by'; done"
+        output: |
+          cafe-1
+          cafe-2
+          cafe-1
+          cafe-2
+          cafe-1
+          cafe-2
+        explain: "`cafe-2` is back in the turns, and you changed nothing in Nginx: the passive health check let it back in by itself. If you still see only `cafe-1`, the 10 seconds weren't up yet; try again."
+
+      - guide: Leave the tools shell.
+        task: Type `exit` and press Enter.
+        hint: Just `exit`.
+        accept:
+          - exit
+        output: |
+          exit
+        explain: Back on your computer.
+        prompt: 'you@laptop:~/learn/sample-app$'
+
+  - id: orders-on-two-copies
+    title: Place an order, then lose it
+    intro: Place an order through Nginx, then ask for it four times. Each copy of the café keeps its own orders, so watch the status codes.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 30
+    steps:
+      - guide: Open the tools shell.
+        task: Type `docker compose -f compose.nginx.yaml run --rm tools` and press Enter.
+        hint: '`run --rm tools`.'
+        accept:
+          - docker compose -f compose.nginx.yaml run --rm tools
+          - docker compose --file compose.nginx.yaml run --rm tools
+        output: |2
+           Container learn-cafe-nginx-nginx-1 Healthy
+           Container learn-cafe-nginx-cafe-1-1 Healthy
+           Container learn-cafe-nginx-cafe-2-1 Healthy
+           Container learn-cafe-nginx-tools-run-aa1133e7ed45 Created
+        explain: You're in the tools shell.
+        prompt: 'a10455c40062:/work#'
+
+      - guide: "Start both copies with no orders. The café's `POST /api/reset` empties the copy that gets it. Giving curl the address twice sends two requests on one connection, so they reach one Nginx worker, which takes turns: one goes to each copy. `-w '%{http_code}\\n'` prints each status code."
+        task: "Type `curl --cacert certs/ca.crt -X POST -w '%{http_code}\\n' https://localhost:8443/api/reset https://localhost:8443/api/reset` and press Enter."
+        hint: The address twice, after `-X POST` and `-w '%{http_code}\n'`.
+        accept:
+          - "curl --cacert certs/ca.crt -X POST -w '%{http_code}\\n' https://localhost:8443/api/reset https://localhost:8443/api/reset"
+          - curl --cacert certs/ca.crt -X POST -w "%{http_code}\n" https://localhost:8443/api/reset https://localhost:8443/api/reset
+        output: |
+          204
+          204
+        explain: Two `204 No Content` answers, one from each copy. Both now have no orders.
+
+      - guide: Place an order for Sam. `--json` sends the JSON body as a `POST`, with the right headers.
+        task: 'Type `curl --cacert certs/ca.crt --json ''{"item": "flat-white", "customer": "Sam"}'' https://localhost:8443/api/orders` and press Enter.'
+        hint: Put the JSON in single quotes.
+        accept:
+          - 'curl --cacert certs/ca.crt --json ''{"item": "flat-white", "customer": "Sam"}'' https://localhost:8443/api/orders'
+          - 'curl --cacert certs/ca.crt --json ''{"item":"flat-white","customer":"Sam"}'' https://localhost:8443/api/orders'
+        output: |
+          {
+            "id": 1,
+            "item": "flat-white",
+            "quantity": 1,
+            "customer": "Sam",
+            "status": "placed",
+            "total_pence": 320
+          }
+        explain: Order 1, placed. It's stored on whichever copy took this request; the answer doesn't say which.
+
+      - guide: Ask for order 1 four times, printing just the status code each time.
+        task: "Type `for i in 1 2 3 4; do curl -s --cacert certs/ca.crt -o /dev/null -w '%{http_code}\\n' https://localhost:8443/api/orders/1; done` and press Enter."
+        hint: '`-o /dev/null` throws the body away, and `-w ''%{http_code}\n''` prints the status.'
+        accept:
+          - "for i in 1 2 3 4; do curl -s --cacert certs/ca.crt -o /dev/null -w '%{http_code}\\n' https://localhost:8443/api/orders/1; done"
+          - for i in 1 2 3 4; do curl -s --cacert certs/ca.crt -o /dev/null -w "%{http_code}\n" https://localhost:8443/api/orders/1; done
+        output: |
+          200
+          404
+          200
+          404
+        explain: "Found, not found, found, not found. Round robin sends every other request to the copy that has never heard of order 1, which answers `404`. To Sam it looks as if the café keeps losing the order. That's the problem sticky sessions, and better, shared state, solve."
+        featured: true
+
+      - guide: Leave the tools shell.
+        task: Type `exit` and press Enter.
+        hint: Just `exit`.
+        accept:
+          - exit
+        output: |
+          exit
+        explain: Back on your computer.
+        prompt: 'you@laptop:~/learn/sample-app$'
+
+  - id: try-ip-hash
+    title: Try ip_hash
+    intro: Add ip_hash to the upstream with a one-line change, see every request from you go to one copy, find Sam's order every time, then put the end config back.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: "`sed -i` changes a file in place. Run in the Nginx container (so it's the same `sed` on every computer), it turns the line `upstream cafe {` into `upstream cafe { ip_hash;`. Nginx doesn't mind both on one line."
+        task: "Type `docker compose -f compose.nginx.yaml exec nginx sed -i 's/^upstream cafe {$/upstream cafe { ip_hash;/' /etc/nginx/conf.d/default.conf` and press Enter."
+        hint: Copy it carefully, in single quotes; `^` and `$` mean the start and end of the line.
+        accept:
+          - "docker compose -f compose.nginx.yaml exec nginx sed -i 's/^upstream cafe {$/upstream cafe { ip_hash;/' /etc/nginx/conf.d/default.conf"
+          - "docker compose --file compose.nginx.yaml exec nginx sed -i 's/^upstream cafe {$/upstream cafe { ip_hash;/' /etc/nginx/conf.d/default.conf"
+        output: ''
+        explain: '`/etc/nginx/conf.d/default.conf` in the container is your `nginx/conf.d/default.conf`, so the change is in your file too.'
+
+      - guide: Check the change. `grep -A3` prints the matching line and the 3 after it.
+        task: "Type `grep -A3 '^upstream' nginx/conf.d/default.conf` and press Enter."
+        hint: "`-A3`, the pattern in quotes, then your config's path."
+        accept:
+          - "grep -A3 '^upstream' nginx/conf.d/default.conf"
+          - grep -A3 "^upstream" nginx/conf.d/default.conf
+          - grep -A 3 '^upstream' nginx/conf.d/default.conf
+        output: |
+          upstream cafe { ip_hash;
+              server cafe-1:8000 max_fails=2 fail_timeout=10s;
+              server cafe-2:8000 max_fails=2 fail_timeout=10s;
+          }
+        explain: '`ip_hash;` is the first thing inside `upstream cafe`, where a method goes.'
+
+      - guide: Test it.
+        task: Type `docker compose -f compose.nginx.yaml exec nginx nginx -t` and press Enter.
+        hint: '`exec nginx nginx -t`.'
+        accept:
+          - docker compose -f compose.nginx.yaml exec nginx nginx -t
+          - docker compose --file compose.nginx.yaml exec nginx nginx -t
+        output: |
+          nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+          nginx: configuration file /etc/nginx/nginx.conf test is successful
+        explain: All good.
+
+      - guide: Load it.
+        task: Type `docker compose -f compose.nginx.yaml exec nginx nginx -s reload` and press Enter.
+        hint: '`-s reload`.'
+        accept:
+          - docker compose -f compose.nginx.yaml exec nginx nginx -s reload
+          - docker compose --file compose.nginx.yaml exec nginx nginx -s reload
+        output: |
+          2026/12/04 15:03:37 [notice] 963#963: signal process started
+        explain: Nginx now picks a copy from each client's IP address.
+
+      - guide: Open the tools shell.
+        task: Type `docker compose -f compose.nginx.yaml run --rm tools` and press Enter.
+        hint: '`run --rm tools`.'
+        accept:
+          - docker compose -f compose.nginx.yaml run --rm tools
+          - docker compose --file compose.nginx.yaml run --rm tools
+        output: |2
+           Container learn-cafe-nginx-nginx-1 Healthy
+           Container learn-cafe-nginx-cafe-1-1 Healthy
+           Container learn-cafe-nginx-cafe-2-1 Healthy
+           Container learn-cafe-nginx-tools-run-aa1133e7ed45 Created
+        explain: You're in the tools shell.
+        prompt: 'a10455c40062:/work#'
+
+      - guide: Ask for `/cafe/` six times.
+        task: 'Type `for i in 1 2 3 4 5 6; do curl -s --cacert certs/ca.crt https://localhost:8443/cafe/ | jq -r .served_by; done` and press Enter.'
+        hint: The same loop as before.
+        accept:
+          - 'for i in 1 2 3 4 5 6; do curl -s --cacert certs/ca.crt https://localhost:8443/cafe/ | jq -r .served_by; done'
+          - 'for i in 1 2 3 4 5 6; do curl -s --cacert certs/ca.crt https://localhost:8443/cafe/ | jq -r ".served_by"; done'
+          - "for i in 1 2 3 4 5 6; do curl -s --cacert certs/ca.crt https://localhost:8443/cafe/ | jq -r '.served_by'; done"
+        output: |
+          cafe-1
+          cafe-1
+          cafe-1
+          cafe-1
+          cafe-1
+          cafe-1
+        explain: "Always `cafe-1`. Every request comes from the same address, `127.0.0.1`, so it always hashes to the same copy. `cafe-2` gets nothing from you at all: that's the uneven load sticky sessions can cause."
+
+      - guide: Ask for Sam's order four times again.
+        task: "Type `for i in 1 2 3 4; do curl -s --cacert certs/ca.crt -o /dev/null -w '%{http_code}\\n' https://localhost:8443/api/orders/1; done` and press Enter."
+        hint: The status-code loop from the last Lab.
+        accept:
+          - "for i in 1 2 3 4; do curl -s --cacert certs/ca.crt -o /dev/null -w '%{http_code}\\n' https://localhost:8443/api/orders/1; done"
+          - for i in 1 2 3 4; do curl -s --cacert certs/ca.crt -o /dev/null -w "%{http_code}\n" https://localhost:8443/api/orders/1; done
+        output: |
+          200
+          200
+          200
+          200
+        explain: "Found every time: Sam's order was on `cafe-1`, the copy you're stuck to now. If in your run it went to `cafe-2`, you'll see four `404`s instead: the order you placed before switching to `ip_hash` is stranded on the other copy. Sticky sessions only help from the moment you're stuck."
+
+      - guide: Place an order for Mei. With `ip_hash`, it goes to the copy you're stuck to.
+        task: 'Type `curl --cacert certs/ca.crt --json ''{"item": "tea", "customer": "Mei"}'' https://localhost:8443/api/orders` and press Enter.'
+        hint: Like Sam's order, with `tea` and `Mei`.
+        accept:
+          - 'curl --cacert certs/ca.crt --json ''{"item": "tea", "customer": "Mei"}'' https://localhost:8443/api/orders'
+          - 'curl --cacert certs/ca.crt --json ''{"item":"tea","customer":"Mei"}'' https://localhost:8443/api/orders'
+        output: |
+          {
+            "id": 2,
+            "item": "tea",
+            "quantity": 1,
+            "customer": "Mei",
+            "status": "placed",
+            "total_pence": 250
+          }
+        explain: "Order 2 on `cafe-1`, after Sam's. Every later request from you finds it. But if `cafe-1` stopped, Nginx would move you to `cafe-2`, and both orders would be gone for you. The real fix is shared state: one database both copies use."
+
+      - guide: Leave the tools shell.
+        task: Type `exit` and press Enter.
+        hint: Just `exit`.
+        accept:
+          - exit
+        output: |
+          exit
+        explain: Back on your computer.
+        prompt: 'you@laptop:~/learn/sample-app$'
+
+      - guide: The café uses round robin. Put the end config back.
+        task: Type `cp nginx/lessons/07-load-balancing-health-checks/end/default.conf nginx/conf.d/default.conf` and press Enter.
+        hint: The same `cp` as at the start of the Lesson.
+        accept:
+          - cp nginx/lessons/07-load-balancing-health-checks/end/default.conf nginx/conf.d/default.conf
+          - cp nginx/lessons/07-load-balancing-health-checks/end/default.conf nginx/conf.d/
+          - cp nginx/lessons/07-load-balancing-health-checks/end/default.conf nginx/conf.d
+        output: ''
+        explain: '`ip_hash;` is gone from your file.'
+
+      - guide: Test it.
+        task: Type `docker compose -f compose.nginx.yaml exec nginx nginx -t` and press Enter.
+        hint: '`exec nginx nginx -t`.'
+        accept:
+          - docker compose -f compose.nginx.yaml exec nginx nginx -t
+          - docker compose --file compose.nginx.yaml exec nginx nginx -t
+        output: |
+          nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+          nginx: configuration file /etc/nginx/nginx.conf test is successful
+        explain: All good.
+
+      - guide: Load it.
+        task: Type `docker compose -f compose.nginx.yaml exec nginx nginx -s reload` and press Enter.
+        hint: '`-s reload`.'
+        accept:
+          - docker compose -f compose.nginx.yaml exec nginx nginx -s reload
+          - docker compose --file compose.nginx.yaml exec nginx nginx -s reload
+        output: |
+          2026/12/04 15:03:46 [notice] 989#989: signal process started
+        explain: Round robin again. You're at this Lesson's end point, ready for Caching & Compression.

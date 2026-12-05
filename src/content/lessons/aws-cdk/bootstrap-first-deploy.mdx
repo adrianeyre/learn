@@ -1,0 +1,235 @@
+---
+title: Bootstrap & First Deploy
+description: Sign in to AWS, bootstrap your account and Region, deploy the café's S3 menu bucket, read cdk diff before a change, learn why a destroyed stack can leave a bucket behind, and delete everything you made.
+estimatedMinutes: 25
+recommendedLessons:
+  - terraform/terraform-in-the-cloud
+  - terraform/plan-apply
+  - kubernetes-cloud/cloud-identity-and-access
+lastVerified:
+  date: 2026-12-05
+  tools:
+    aws-cdk-lib: '2.278.0'
+    AWS CDK CLI: '2.1149.0'
+    Node.js: '26.14.0'
+    TypeScript: '7.0.2'
+    AWS CLI: '2.39'
+    Git: '2.54'
+cloud: true
+---
+
+<CostCallout>
+
+This Lesson creates real things in AWS: the **CDKToolkit** bootstrap stack (an S3 bucket, an empty container repository, some IAM roles and a setting), the café's **S3 bucket** with one small file (the menu, 290 bytes), and two small **Lambda functions** that run for a few seconds while you deploy and destroy. None of them is charged by the hour. You pay for what's stored and for each request, so the likely cost is **well under 1p**, even if you forget the Clean-up Step for a few days.
+
+The **AWS Free Tier** covers all of it: new accounts get Free Tier credits, and Lambda's always-free allowance includes a million requests a month. Prices change, so check the [S3 pricing page](https://aws.amazon.com/s3/pricing/), the [Lambda pricing page](https://aws.amazon.com/lambda/pricing/) and the [AWS Free Tier page](https://aws.amazon.com/free/). Always finish with the Clean-up Step. The Terminal Labs cost nothing, so you can practise there first, or only there.
+
+</CostCallout>
+
+<Overview>
+So far the café has only lived on your computer: `cdk synth` turned your TypeScript into a CloudFormation template, and nothing went near AWS. In this Lesson it goes to AWS for real. You'll **deploy**: hand the template to CloudFormation, which makes the bucket in your account.
+
+Before the CDK can deploy anything, your account needs a little set-up of its own, called **bootstrapping**. You'll sign in with the AWS CLI, choose the London Region, and run `cdk bootstrap` once. Then you'll deploy the `Cafe` stack, change it, and learn the habit that matters most: running **`cdk diff`** to read exactly what will change before you deploy it.
+
+You'll also meet a surprise on purpose. When you destroy the stack, the menu bucket stays behind, because the CDK keeps buckets by default so you can't lose data by accident. You'll see why, tidy it up, and then change the bucket's **RemovalPolicy** so it goes with the stack. This is one of only two Lessons in the Course that use AWS; the other is The Café in the Cloud.
+
+There are seven Terminal Labs: sign in, bootstrap, deploy, destroy and find what's left, deploy again and read the fix, read a diff and deploy the change, and finally clean up everything. If you have an AWS account, each Step also has the real commands to run.
+</Overview>
+
+<Step id="sign-in" title="Sign in to AWS, in London">
+`cdk synth` never talks to AWS, so it has worked without an account. `cdk deploy` does: it has to upload files and ask CloudFormation to make things in your account. For that the CDK needs **credentials**, something that proves who you are.
+
+The CDK looks for credentials in the same places as the **AWS CLI**, `aws`, AWS's command-line tool. So once the AWS CLI is signed in, the CDK is too. You need the AWS CLI installed ([AWS CLI install guide](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html)) and an AWS account. Then:
+
+- **`aws configure set region eu-west-2`** chooses the **Region**, the group of AWS data centres your things are made in. `eu-west-2` is London. Use it for this Course: The Café in the Cloud expects it.
+- **`aws login`** signs you in through your web browser, with the user name and password you use for the AWS website, and keeps short-lived credentials for the CLI. At work you're more likely to use **`aws configure sso`** and then `aws sso login`, which signs in through your company's IAM Identity Center.
+- **`aws sts get-caller-identity`** asks AWS who you're signed in as. Run it before you deploy, every time, so you know which account you're about to change.
+
+Your credentials stay in your home folder, never in the café's code. The CDK app itself says nothing about which account to use: the `Cafe` stack is **environment-agnostic**, so it deploys to whatever account and Region you're signed in to.
+
+<TerminalLab id="sign-in" />
+
+<TryIt title="Run it in your own AWS account">
+
+```bash caption="Start the Lesson, choose London, sign in in your browser, and check who you are"
+git switch --create lesson-3 lesson-3-start
+aws configure set region eu-west-2
+aws login
+aws sts get-caller-identity
+```
+
+</TryIt>
+</Step>
+
+<Step id="bootstrap" title="Bootstrap once per account and Region">
+A CDK app is more than a template. Later in this Lesson the café uploads its menu page, and in Lesson 5 it gets a Lambda function's code. CloudFormation can't take those files from your laptop, so the CDK first uploads them to AWS, then points the template at them. That needs somewhere to put them, and permission to do it.
+
+**Bootstrapping** makes that place. `cdk bootstrap` deploys a CloudFormation stack called **`CDKToolkit`** containing:
+
+- a **staging bucket**, `cdk-hnb659fds-assets-<account>-<region>`, where the CDK uploads templates and files (called **assets**);
+- an **ECR repository** for container images, empty unless an app builds one;
+- **IAM roles** the CDK uses to upload assets, look things up and deploy, and the role CloudFormation uses to make your resources;
+- an **SSM parameter**, `/cdk-bootstrap/hnb659fds/version`, recording which version of all this is installed. Every template the CDK makes checks it before deploying.
+
+`hnb659fds` is the default **qualifier**, the same everywhere, so every CDK app in an account shares one bootstrap. You bootstrap once for each **environment** (an account and a Region together, such as `aws://123456789012/eu-west-2`), not once per app or per deploy. If you deploy to an environment that hasn't been bootstrapped, the deploy stops and asks you to run `cdk bootstrap`.
+
+<TerminalLab id="bootstrap" />
+
+<TryIt title="Run it in your own AWS account">
+
+```bash caption="See what bootstrapping makes, bootstrap, then check the version and the staging bucket"
+npx cdk bootstrap --show-template | grep "Type: AWS::"
+npx cdk bootstrap
+aws ssm get-parameter --name /cdk-bootstrap/hnb659fds/version --query Parameter.Value --output text
+aws s3 ls
+```
+
+</TryIt>
+</Step>
+
+<Step id="first-deploy" title="Deploy the café's menu bucket">
+At `lesson-3-start` the app is exactly as Apps, Stacks & Constructs left it: one stack, `Cafe`, holding one S3 bucket, `MenuBucket`, with `enforceSSL` turned on. Deploying it takes one command, `npx cdk deploy`, which does four things:
+
+1. **Synthesises** the app again, so you always deploy what your code says now.
+2. **Publishes the assets**: uploads the template (and any files) to the staging bucket.
+3. Asks CloudFormation to make a **change set**: the list of what it will create, change or delete.
+4. **Runs the change set** and waits, showing a progress bar, until every resource is made.
+
+You didn't give the bucket a name, so CloudFormation makes one from the stack name, the bucket's logical ID and a random ending. That's usually what you want: bucket names must be unique across every AWS account in the world, so a fixed name like `cafe-menu` would clash with someone else's.
+
+<TerminalLab id="first-deploy" />
+
+<TryIt title="Run it in your own AWS account">
+
+```bash caption="Check the app synthesises, deploy it, and find the bucket"
+npx cdk synth --quiet
+npx cdk deploy
+aws s3 ls
+```
+
+</TryIt>
+</Step>
+
+<Step id="removal-policy" title="Destroy, and see what's left behind">
+`npx cdk destroy` deletes a stack: CloudFormation deletes every resource in it. Every resource, that is, except the ones it has been told to keep.
+
+Each resource in a template can have a **DeletionPolicy**. `Delete` means "delete it with the stack". `Retain` means "leave it in the account, and just stop managing it". In the CDK you set this with **`removalPolicy`**, and for anything that holds data, such as an S3 bucket or a database table, the default is **`RemovalPolicy.RETAIN`**. It's a safety net: deleting a stack should never quietly delete your customers' orders.
+
+The cost is that a destroyed stack can leave things behind. The bucket keeps existing, but no stack owns it any more: it's **orphaned**. Nothing will ever delete it unless you do, and if it holds files, you keep paying for them. Watch it happen:
+
+<TerminalLab id="destroy-keeps-bucket" />
+
+<TryIt title="Run it in your own AWS account">
+
+```bash caption="Find Retain in the template, destroy the stack, and delete the bucket it left behind"
+grep -n Retain cdk.out/Cafe.template.json
+npx cdk destroy
+aws s3 ls
+aws s3 rb s3://<your-bucket-name>
+```
+
+</TryIt>
+</Step>
+
+<Step id="delete-with-the-stack" title="Let the bucket go with the stack">
+For the café's menu, `RETAIN` is the wrong choice: the page lives in Git, so it can be uploaded again at any time. `lesson-3-done` changes the bucket in three ways:
+
+```ts caption="The menu bucket at lesson-3-done, in lib/cafe-stack.ts"
+const menuBucket = new s3.Bucket(this, 'MenuBucket', {
+  enforceSSL: true,
+  removalPolicy: cdk.RemovalPolicy.DESTROY,
+  autoDeleteObjects: true,
+});
+
+new s3deploy.BucketDeployment(this, 'MenuDeployment', {
+  sources: [s3deploy.Source.asset('menu')],
+  destinationBucket: menuBucket,
+});
+```
+
+- **`removalPolicy: cdk.RemovalPolicy.DESTROY`** sets the DeletionPolicy to `Delete`, so the bucket goes with the stack.
+- **`autoDeleteObjects: true`** empties the bucket first. AWS refuses to delete a bucket with files in it, so without this the destroy would fail. The CDK adds a small Lambda function that does the emptying.
+- **`BucketDeployment`** uploads everything in the `menu` folder to the bucket on every deploy, using another small Lambda function. `Source.asset('menu')` makes the folder an asset, like the template.
+
+Choose `DESTROY` only for things you can make again. For real data, keep `RETAIN`, and delete it by hand when you're sure.
+
+First put the café back in AWS as it was, so there's a deployed stack to change:
+
+<TerminalLab id="delete-with-the-stack" />
+
+<TryIt title="Run it in your own AWS account">
+
+```bash caption="Deploy lesson-3-start again, then jump to how the Lesson ends"
+npx cdk deploy
+git switch --detach lesson-3-done
+cat lib/cafe-stack.ts
+```
+
+</TryIt>
+</Step>
+
+<Step id="read-the-diff" title="Read the diff before you deploy">
+Never deploy a change you haven't read. **`npx cdk diff`** synthesises your app, fetches the template that's deployed, and lists every difference, without changing anything:
+
+- **`[+]`** a resource will be added, **`[-]`** removed, and **`[~]`** changed. Under a `[~]`, it shows each property's old (`[-]`) and new (`[+]`) value.
+- **IAM Statement Changes** and **IAM Policy Changes** tables list every permission that's added or removed. Read these carefully: they decide who and what can touch your data.
+- Watch for a resource that **must be replaced** or is destroyed. For a bucket or a table, that can mean losing everything in it.
+
+`cdk deploy` checks too. By default, when a change **broadens** permissions it shows the same IAM tables and asks "Do you wish to deploy these changes?" before going on. That's the `--require-approval broadening` setting.
+
+<TerminalLab id="diff-then-deploy" />
+
+<TryIt title="Run it in your own AWS account">
+
+```bash caption="Read the diff, deploy the change, and read the menu back from the bucket"
+npx cdk diff
+npx cdk deploy
+aws s3 ls s3://<your-bucket-name>
+aws s3 cp s3://<your-bucket-name>/index.html -
+```
+
+</TryIt>
+
+<PreferenceBlock for="hands-on" title="Change the menu and diff again">
+
+Add a line to `menu/index.html`, such as `<li>Flat white: £3.30</li>`, then run `npx cdk diff`. Only `MenuDeployment/CustomResource` changes: the menu folder is a new asset with a new hash. Deploy it and read the file back with `aws s3 cp`. Put the file back with `git restore menu/index.html` before you clean up.
+
+</PreferenceBlock>
+</Step>
+
+<CleanUpStep id="clean-up" title="Clean up everything">
+If you only did the Labs, there's nothing to clean up. If you ran the commands in your own account, delete everything now. `npx cdk destroy` deletes the `Cafe` stack, and this time `autoDeleteObjects` empties the bucket and `DESTROY` lets it go.
+
+Then **check for yourself**, because some things outlive their stack. A Lambda function writes its logs to a CloudWatch **log group**. `BucketDeployment`'s log group is in the template with `DeletionPolicy: Retain`, and the empty-the-bucket function's log group is made by Lambda itself when it first runs, so CloudFormation never knew about it. Find them and delete them:
+
+<TerminalLab id="clean-up-aws" />
+
+<TryIt title="Run it in your own AWS account">
+
+```bash caption="Destroy the stack, then find and delete the log groups it left behind"
+npx cdk destroy
+aws s3 ls
+aws logs describe-log-groups --log-group-name-prefix /aws/lambda/Cafe- --query "logGroups[].logGroupName" --output text
+aws logs describe-log-groups --log-group-name-prefix /aws/lambda/Cafe- --query "logGroups[].logGroupName" --output text | xargs -n 1 aws logs delete-log-group --log-group-name
+```
+
+</TryIt>
+
+That leaves the **`CDKToolkit`** stack from bootstrapping. It costs almost nothing while it sits there (a few KB in the staging bucket), and **The Café in the Cloud** (Lesson 11) needs it, so you can keep it. If you won't come back, delete it too. Its staging bucket is kept on purpose (`Retain`) and keeps every version of every file, so empty it first with the **Empty** button in the S3 console, which removes every version:
+
+```bash caption="Delete the bootstrap stack, then its staging bucket once you've emptied it in the S3 console"
+aws cloudformation delete-stack --stack-name CDKToolkit
+aws cloudformation wait stack-delete-complete --stack-name CDKToolkit
+aws s3 rb s3://cdk-hnb659fds-assets-<your-account-id>-eu-west-2
+```
+
+When `aws s3 ls` and the log group check come back empty (or show only the staging bucket you chose to keep), nothing from the café is left, and nothing more can be charged.
+</CleanUpStep>
+
+<KeyPoints>
+- Sign in with the AWS CLI (`aws login`, Region `eu-west-2`) and check the account with `aws sts get-caller-identity`; the CDK uses the same credentials, and none go in your code.
+- `cdk bootstrap` makes the `CDKToolkit` stack, a staging bucket, an ECR repository, IAM roles and a version parameter, once for each account and Region, so the CDK has somewhere to upload assets and permission to deploy.
+- `cdk deploy` synthesises, publishes assets, and runs a CloudFormation change set; run `cdk diff` first and read every `[+]`, `[-]`, `[~]` and IAM change.
+- Buckets and tables default to `RemovalPolicy.RETAIN`, so `cdk destroy` leaves them behind, orphaned; use `DESTROY` with `autoDeleteObjects` only for things you can make again.
+- Clean up with `cdk destroy`, then check with the AWS CLI for anything left, such as retained log groups, and delete it.
+</KeyPoints>

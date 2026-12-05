@@ -1,0 +1,54 @@
+# The Learn Café's database: PostgreSQL with the café's data in a database called cafe. Start it with:
+#   docker compose up --detach --wait
+#   docker compose exec db psql            psql, connected to cafe (type \q to leave)
+#   ./reset.sh --lesson N                  put everything back as Lesson N starts
+#   docker compose down                    stop it (your data is kept; add --volumes to throw it away)
+#
+# No port is published: you reach PostgreSQL through `docker compose exec`, so nothing else on your computer
+# or your network can, and there's nothing to install but Docker.
+name: learn-sql
+
+services:
+  # The café's PostgreSQL server. The first start builds the cafe database from db/ (about 10 seconds).
+  db:
+    image: postgres:19.0-trixie
+    command:
+      - postgres
+      # Loads pg_stat_statements, so EXPLAIN & Indexes can find slow queries (it still needs CREATE EXTENSION).
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      # ANALYZE reads every row rather than a random sample, so EXPLAIN's estimates are the same everywhere.
+      - -c
+      - default_statistics_target=1000
+    environment:
+      POSTGRES_PASSWORD: learn-cafe # only for connections over the network; none come from outside
+      PGUSER: postgres # psql, pg_dump and the rest connect as postgres, to cafe, unless you say otherwise
+      PGDATABASE: cafe
+      PSQL_PAGER: '' # no pager: answers print straight to the terminal (Ctrl+C stops a long one)
+    volumes:
+      - cafe-data:/var/lib/postgresql
+      - ./db:/learn-cafe:ro
+      - ./db/initdb.sh:/docker-entrypoint-initdb.d/initdb.sh:ro
+    # Ready once it answers over TCP, which only opens after the first start has built the café's database.
+    healthcheck: &ready
+      test: ['CMD', 'pg_isready', '--host', '127.0.0.1', '--quiet']
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 120s
+      start_interval: 1s
+
+  # An empty second server, for restoring a backup into (Backup & Restore). Not started with the café:
+  #   docker compose up --detach --wait fresh
+  fresh:
+    image: postgres:19.0-trixie
+    environment:
+      POSTGRES_PASSWORD: learn-cafe
+      PGUSER: postgres
+      PGDATABASE: cafe
+      PSQL_PAGER: ''
+    healthcheck: *ready
+    profiles: [restore]
+
+volumes:
+  cafe-data:

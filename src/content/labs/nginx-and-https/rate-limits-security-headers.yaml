@@ -1,0 +1,285 @@
+# Terminal Labs for Nginx & HTTPS › Rate Limits & Security Headers.
+# Every output was captured from a real run of sample-app/compose.nginx.yaml (nginx 1.30.8, curl 8.23.0, Docker
+# 29.10.1, Docker Compose 5.8.1), starting from `scripts/nginx-lesson.sh 9`. curl ran in the tools container, so its
+# version matches. Times, dates, container ids and the pictures' Last-Modified dates and ETags (taken from the files
+# on your computer) change between runs. `docker compose run` is trimmed to the lines about the tools container.
+labs:
+  - id: rate-limit-orders
+    title: Send orders too fast
+    intro: Put this Lesson's finished config in place and load it. Then, in the tools shell, send ten requests for the orders as fast as you can, see which get through, and try again slowly.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: "This Lesson's end config is your config with the rate limit, the security headers, `server_tokens off` and the body size limits added. `cp` copies it over your config."
+        task: Type `cp nginx/lessons/09-rate-limits-security-headers/end/default.conf nginx/conf.d/default.conf` and press Enter.
+        hint: "`cp`, the end config's path, then your config's path."
+        accept:
+          - cp nginx/lessons/09-rate-limits-security-headers/end/default.conf nginx/conf.d/default.conf
+          - cp nginx/lessons/09-rate-limits-security-headers/end/default.conf nginx/conf.d/
+          - cp nginx/lessons/09-rate-limits-security-headers/end/default.conf nginx/conf.d
+        output: ''
+        explain: The new config is in place, but Nginx won't use it until you test it and reload.
+
+      - guide: Test the config first.
+        task: Type `docker compose -f compose.nginx.yaml exec nginx nginx -t` and press Enter.
+        hint: '`exec nginx nginx -t`.'
+        accept:
+          - docker compose -f compose.nginx.yaml exec nginx nginx -t
+          - docker compose --file compose.nginx.yaml exec nginx nginx -t
+        output: |
+          nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+          nginx: configuration file /etc/nginx/nginx.conf test is successful
+        explain: The config is good, including the new `limit_req_zone` outside the server blocks.
+
+      - guide: Load it.
+        task: Type `docker compose -f compose.nginx.yaml exec nginx nginx -s reload` and press Enter.
+        hint: '`-s`, a space, then `reload`.'
+        accept:
+          - docker compose -f compose.nginx.yaml exec nginx nginx -s reload
+          - docker compose --file compose.nginx.yaml exec nginx nginx -s reload
+        output: |
+          2026/12/04 15:06:17 [notice] 922#922: signal process started
+        explain: The new workers have the rate limit.
+
+      - guide: Open the tools shell, with curl 8.23.0 on Nginx's network.
+        task: Type `docker compose -f compose.nginx.yaml run --rm tools` and press Enter.
+        hint: '`run --rm tools`.'
+        accept:
+          - docker compose -f compose.nginx.yaml run --rm tools
+          - docker compose --file compose.nginx.yaml run --rm tools
+        output: |2
+           Container learn-cafe-nginx-tools-run-60408be7ba97 Creating
+           Container learn-cafe-nginx-tools-run-60408be7ba97 Created
+        explain: "You're in the tools shell, in `/work`, the `sample-app/nginx/` folder."
+
+      - prompt: '35d5862d38cc:/work#'
+        guide: "A shell loop runs curl ten times, as fast as it can. `$(seq 1 10)` counts 1 to 10. Each curl throws the body away (`-o /dev/null`) and prints only the status code (`-w '%{http_code}\\n'`)."
+        task: "Type `for i in $(seq 1 10); do curl -s -o /dev/null -w '%{http_code}\\n' --cacert certs/ca.crt https://localhost:8443/api/orders; done` and press Enter."
+        hint: "`for i in $(seq 1 10); do` … `; done`, with the curl in the middle and `%{http_code}\\n` in single quotes."
+        accept:
+          - "for i in $(seq 1 10); do curl -s -o /dev/null -w '%{http_code}\\n' --cacert certs/ca.crt https://localhost:8443/api/orders; done"
+          - "for i in $(seq 10); do curl -s -o /dev/null -w '%{http_code}\\n' --cacert certs/ca.crt https://localhost:8443/api/orders; done"
+          - "for i in 1 2 3 4 5 6 7 8 9 10; do curl -s -o /dev/null -w '%{http_code}\\n' --cacert certs/ca.crt https://localhost:8443/api/orders; done"
+        output: |
+          200
+          200
+          200
+          200
+          200
+          200
+          429
+          429
+          429
+          429
+        explain: 'Six 200s: the first request, plus the burst of 5, sent straight on because of `nodelay`. The loop took a fraction of a second, too quick for a slot to free up, so the other four got `429 Too Many Requests` from Nginx and never reached the app.'
+        featured: true
+
+      - guide: 'Look at a 429 in full. `-i` shows the status line and headers before the body.'
+        task: Type `curl -i --cacert certs/ca.crt https://localhost:8443/api/orders` and press Enter.
+        hint: '`curl -i --cacert certs/ca.crt`, then the address.'
+        accept:
+          - curl -i --cacert certs/ca.crt https://localhost:8443/api/orders
+          - curl --cacert certs/ca.crt -i https://localhost:8443/api/orders
+          - curl --include --cacert certs/ca.crt https://localhost:8443/api/orders
+        output: |
+          HTTP/2 429
+          server: nginx
+          date: Fri, 04 Dec 2026 15:06:33 GMT
+          content-type: text/html; charset=utf-8
+          content-length: 162
+          strict-transport-security: max-age=300
+          content-security-policy: default-src 'self'; frame-ancestors 'self'
+          x-content-type-options: nosniff
+          referrer-policy: strict-origin-when-cross-origin
+
+          <html>
+          <head><title>429 Too Many Requests</title></head>
+          <body>
+          <center><h1>429 Too Many Requests</h1></center>
+          <hr><center>nginx</center>
+          </body>
+          </html>
+        explain: "Still too fast, so another 429. It's Nginx's own error page, and it says `nginx`, not `nginx/1.30.8`: that's `server_tokens off`. The security headers are on it too, because of `always`. You'll look at them in the next Lab."
+
+      - guide: "Now go slowly. The same loop, five times, with `sleep 1` after each request: one a second, the rate the zone allows. If you've only just sent the last request, wait a few seconds first so the burst slots are free."
+        task: "Type `for i in $(seq 1 5); do curl -s -o /dev/null -w '%{http_code}\\n' --cacert certs/ca.crt https://localhost:8443/api/orders; sleep 1; done` and press Enter."
+        hint: The loop from before, with `seq 1 5` and `; sleep 1` after the curl.
+        accept:
+          - "for i in $(seq 1 5); do curl -s -o /dev/null -w '%{http_code}\\n' --cacert certs/ca.crt https://localhost:8443/api/orders; sleep 1; done"
+          - "for i in $(seq 5); do curl -s -o /dev/null -w '%{http_code}\\n' --cacert certs/ca.crt https://localhost:8443/api/orders; sleep 1; done"
+          - "for i in 1 2 3 4 5; do curl -s -o /dev/null -w '%{http_code}\\n' --cacert certs/ca.crt https://localhost:8443/api/orders; sleep 1; done"
+        output: |
+          200
+          200
+          200
+          200
+          200
+        explain: "All 200s. A client that keeps to one request a second is never limited, so honest customers don't notice the limit at all. Stay in the tools shell for the next Lab."
+
+  - id: check-the-headers
+    title: Read the security headers
+    intro: You're still in the tools shell (if not, run docker compose -f compose.nginx.yaml run --rm tools). Read the headers on a page, on the API and on a picture.
+    prompt: '35d5862d38cc:/work#'
+    points: 30
+    steps:
+      - guide: Ask for the home page's headers.
+        task: Type `curl -I --cacert certs/ca.crt https://localhost:8443/` and press Enter.
+        hint: '`curl -I --cacert certs/ca.crt`, then the address ending in `/`.'
+        accept:
+          - curl -I --cacert certs/ca.crt https://localhost:8443/
+          - curl --cacert certs/ca.crt -I https://localhost:8443/
+          - curl --head --cacert certs/ca.crt https://localhost:8443/
+        output: |
+          HTTP/2 200
+          server: nginx
+          date: Fri, 04 Dec 2026 15:06:45 GMT
+          content-type: text/html; charset=utf-8
+          content-length: 636
+          last-modified: Fri, 04 Dec 2026 14:55:53 GMT
+          vary: Accept-Encoding
+          etag: "6b12d479-27c"
+          strict-transport-security: max-age=300
+          content-security-policy: default-src 'self'; frame-ancestors 'self'
+          x-content-type-options: nosniff
+          referrer-policy: strict-origin-when-cross-origin
+          accept-ranges: bytes
+        explain: 'All four security headers: HSTS from Lesson 6, then `content-security-policy`, `x-content-type-options: nosniff` and `referrer-policy`. And `server: nginx`, with no version.'
+        featured: true
+
+      - guide: Now the menu, which comes from the app through Nginx's cache.
+        task: Type `curl -I --cacert certs/ca.crt https://localhost:8443/api/menu` and press Enter.
+        hint: The same command, ending in `/api/menu`.
+        accept:
+          - curl -I --cacert certs/ca.crt https://localhost:8443/api/menu
+          - curl --cacert certs/ca.crt -I https://localhost:8443/api/menu
+          - curl --head --cacert certs/ca.crt https://localhost:8443/api/menu
+        output: |
+          HTTP/2 200
+          server: nginx
+          date: Fri, 04 Dec 2026 15:08:44 GMT
+          content-type: application/json
+          content-length: 897
+          vary: Accept-Encoding
+          cache-control: public, max-age=300
+          expires: Fri, 04 Dec 2026 15:09:46 GMT
+          last-modified: Tue, 01 Dec 2026 09:00:00 GMT
+          etag: "682f40b31d37f9fb"
+          vary: Accept, Origin
+          strict-transport-security: max-age=300
+          x-cache-status: HIT
+          content-security-policy: default-src 'self'; frame-ancestors 'self'
+          x-content-type-options: nosniff
+          referrer-policy: strict-origin-when-cross-origin
+        explain: "The app's own headers, then Nginx's: HSTS, `x-cache-status` and the three security headers. The app didn't change at all; Nginx added them on the way out. Your `x-cache-status` may say MISS, if the menu wasn't in the cache yet."
+
+      - guide: Last, the latte picture. Its `location` has `expires 7d`, but no `add_header` of its own.
+        task: Type `curl -I --cacert certs/ca.crt https://localhost:8443/images/latte.jpg` and press Enter.
+        hint: The same command, ending in `/images/latte.jpg`.
+        accept:
+          - curl -I --cacert certs/ca.crt https://localhost:8443/images/latte.jpg
+          - curl --cacert certs/ca.crt -I https://localhost:8443/images/latte.jpg
+          - curl --head --cacert certs/ca.crt https://localhost:8443/images/latte.jpg
+        output: |
+          HTTP/2 200
+          server: nginx
+          date: Fri, 04 Dec 2026 15:08:44 GMT
+          content-type: image/jpeg
+          content-length: 11087
+          last-modified: Fri, 04 Dec 2026 14:55:53 GMT
+          etag: "6b12d479-2b4f"
+          expires: Fri, 11 Dec 2026 15:08:44 GMT
+          cache-control: max-age=604800
+          strict-transport-security: max-age=300
+          content-security-policy: default-src 'self'; frame-ancestors 'self'
+          x-content-type-options: nosniff
+          referrer-policy: strict-origin-when-cross-origin
+          accept-ranges: bytes
+        explain: "Every security header is here. `expires` isn't an `add_header`, so this `location` still inherits the server's headers. A `location` with an `add_header` of its own would lose them all, as the next Step shows."
+
+  - id: limit-the-body
+    title: Send a photo that's too big
+    intro: Still in the tools shell, post feedback with the 11 KB latte photo, which is over the 8 KB limit, then with the café's small logo.
+    prompt: '35d5862d38cc:/work#'
+    points: 30
+    steps:
+      - guide: "Check the sizes of the two pictures first. `ls -l` lists files with their size in bytes. The pictures are in `html/images/`, because you're in the `nginx/` folder."
+        task: Type `ls -l html/images/latte.jpg html/images/logo.svg` and press Enter.
+        hint: '`ls -l`, then the two paths.'
+        accept:
+          - ls -l html/images/latte.jpg html/images/logo.svg
+          - ls -l html/images/
+          - ls -l html/images
+        output: |
+          -rw-r--r--    1 root     root         11087 Dec  4 14:55 html/images/latte.jpg
+          -rw-r--r--    1 root     root           310 Dec  4 14:55 html/images/logo.svg
+        explain: The latte photo is 11,087 bytes, about 11 KB, more than the 8 KB the feedback `location` allows. The logo is only 310 bytes.
+
+      - guide: 'Post feedback as a form. `-F message=Lovely` adds a text field, and `-F photo=@html/images/latte.jpg` attaches the file (the `@` means "read this file"). `-i` shows the headers.'
+        task: Type `curl -i --cacert certs/ca.crt -F message=Lovely -F photo=@html/images/latte.jpg https://localhost:8443/api/feedback` and press Enter.
+        hint: Two `-F` options, one for the message and one for the photo, with `@` before the photo's path.
+        accept:
+          - curl -i --cacert certs/ca.crt -F message=Lovely -F photo=@html/images/latte.jpg https://localhost:8443/api/feedback
+          - curl -i --cacert certs/ca.crt -F 'message=Lovely' -F 'photo=@html/images/latte.jpg' https://localhost:8443/api/feedback
+          - curl --include --cacert certs/ca.crt -F message=Lovely -F photo=@html/images/latte.jpg https://localhost:8443/api/feedback
+        output: |
+          HTTP/2 413
+          server: nginx
+          date: Fri, 04 Dec 2026 15:06:45 GMT
+          content-type: text/html; charset=utf-8
+          content-length: 176
+          strict-transport-security: max-age=300
+          content-security-policy: default-src 'self'; frame-ancestors 'self'
+          x-content-type-options: nosniff
+          referrer-policy: strict-origin-when-cross-origin
+
+          <html>
+          <head><title>413 Request Entity Too Large</title></head>
+          <body>
+          <center><h1>413 Request Entity Too Large</h1></center>
+          <hr><center>nginx</center>
+          </body>
+          </html>
+        explain: "`413 Request Entity Too Large`, Nginx's own page (it says `nginx` at the bottom, not the café's JSON). The body was over `client_max_body_size 8k`, so Nginx refused it without passing it on: the app never saw this request."
+        featured: true
+
+      - guide: Now the same form with the small logo instead.
+        task: Type `curl -i --cacert certs/ca.crt -F message=Lovely -F photo=@html/images/logo.svg https://localhost:8443/api/feedback` and press Enter.
+        hint: The same command, with `logo.svg` instead of `latte.jpg`.
+        accept:
+          - curl -i --cacert certs/ca.crt -F message=Lovely -F photo=@html/images/logo.svg https://localhost:8443/api/feedback
+          - curl -i --cacert certs/ca.crt -F 'message=Lovely' -F 'photo=@html/images/logo.svg' https://localhost:8443/api/feedback
+          - curl --include --cacert certs/ca.crt -F message=Lovely -F photo=@html/images/logo.svg https://localhost:8443/api/feedback
+        output: |
+          HTTP/2 201
+          server: nginx
+          date: Fri, 04 Dec 2026 15:06:45 GMT
+          content-type: application/json
+          content-length: 155
+          location: /api/feedback/1
+          vary: Origin
+          strict-transport-security: max-age=300
+          content-security-policy: default-src 'self'; frame-ancestors 'self'
+          x-content-type-options: nosniff
+          referrer-policy: strict-origin-when-cross-origin
+
+          {
+            "id": 1,
+            "message": "Lovely",
+            "rating": null,
+            "photo": {
+              "filename": "logo.svg",
+              "content_type": "image/svg+xml",
+              "bytes": 310
+            }
+          }
+        explain: "`201 Created`, with the app's JSON: the body was under 8 KB, so Nginx passed it on. Each copy of the café keeps its own feedback, so your `id` may be 1 or 2."
+
+      - guide: You've finished with the tools shell.
+        task: Type `exit` and press Enter.
+        hint: Just `exit`.
+        accept:
+          - exit
+          - logout
+        output: |
+          exit
+        explain: "You're back on your own computer. You're at this Lesson's end point, ready for Logs & Troubleshooting."

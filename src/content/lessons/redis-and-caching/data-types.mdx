@@ -1,0 +1,258 @@
+---
+title: Data Types
+description: Store the Learn Café's data in the right Redis type, using strings for counters, hashes for menu items, lists for the order queue, sets for tags and sorted sets for the loyalty leaderboard, with the core commands for each.
+estimatedMinutes: 30
+recommendedLessons:
+  - redis-and-caching/redis-basics
+  - data-structures-and-algorithms/choosing-the-right-structure
+  - data-structures-and-algorithms/stacks-and-queues
+  - data-structures-and-algorithms/dictionaries-sets-and-hashing
+  - databases-and-data-modelling/sql-or-nosql
+  - redis-and-caching/rate-limiting-counters
+  - redis-and-caching/pub-sub-streams
+relatedCheatsheets:
+  - redis-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Redis: '8.12.0'
+    redis-cli: '8.12.0'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+So far every value you've stored in Redis has been a **string**: one piece of text under one key. That's enough for a cached menu, but the café has other data with other shapes. A menu item has a name, a price and a category. Orders wait in a queue, oldest first. Some drinks are vegan, some are hot, and some are both. Loyal customers collect points, and the café wants to show who has the most.
+
+Redis has a **data type** for each of those shapes. As well as strings, there are **hashes** (a key holding several named fields), **lists** (values in order), **sets** (values with no repeats) and **sorted sets** (values kept in order by a score). Each type has its own commands, and Redis does the work for you: it adds points, keeps the queue in order and finds the drinks that are vegan and hot, all on the server, in one quick command.
+
+Picking the right type is most of the skill. The right one makes your code short and fast. The wrong one means reading everything back into your program, changing it and writing it all again, while someone else might be doing the same.
+
+In three Terminal Labs you'll count orders and store a menu item as a hash, run the café's order queue and tag its drinks with sets, then build a loyalty leaderboard with a sorted set and see what happens when you use the wrong command for a key's type. By the end you'll know which type fits which job, and the core commands for each.
+</Overview>
+
+<Step id="value-types" title="Values have types">
+In Redis Basics, every key held a string. But a key's value can be one of several **data types**, and the type decides which commands work on it.
+
+| Type           | What the value is                                  | A café example                                       |
+| -------------- | -------------------------------------------------- | ---------------------------------------------------- |
+| **String**     | One piece of text or a number                      | The next order number: `orders:next-id` → `106`     |
+| **Hash**       | Named fields, each with a value                    | A menu item: `name`, `price` and `category`          |
+| **List**       | Values in order, which can repeat                  | The order queue: `order:42`, `order:43`, `order:44`  |
+| **Set**        | Values with no order and no repeats                | The vegan drinks                                     |
+| **Sorted set** | Values with no repeats, kept in order by a score   | The loyalty leaderboard: customers by points         |
+
+You never declare a type. A key gets its type from the first command that creates it: `SET` makes a string, `HSET` a hash, `RPUSH` a list, `SADD` a set and `ZADD` a sorted set. The first letter of most commands tells you the type they work on: **H** for hash, **L** or **R** for list (left and right), **S** for set and **Z** for sorted set.
+
+**`TYPE key`** tells you a key's type. It answers `string`, `hash`, `list`, `set` or `zset` (sorted sets were called "zsets" inside Redis), or `none` if there's no such key.
+
+Redis has more types, such as streams (in Pub/Sub & Streams), JSON documents and vector sets, but these five are the ones almost every Redis user needs.
+</Step>
+
+<Step id="strings-and-counters" title="Strings and counters">
+A **string** is the simplest type: one value under one key, up to 512 MB. It can hold text, a number, or a whole menu turned into JSON, which is how the menu service will cache the menu in Caching Patterns.
+
+Strings have a trick you haven't seen yet. If the value looks like a whole number, Redis can do sums with it:
+
+| Command              | What it does                                       |
+| -------------------- | -------------------------------------------------- |
+| `INCR key`           | Adds 1 and answers with the new value              |
+| `INCRBY key 5`       | Adds 5 (or any whole number)                       |
+| `DECR`, `DECRBY`     | Takes away instead                                 |
+| `MSET`, `MGET`       | Set or get several strings in one command          |
+
+```text caption="Hand out order numbers with INCR"
+127.0.0.1:6379> SET orders:next-id 100
+OK
+127.0.0.1:6379> INCR orders:next-id
+(integer) 101
+127.0.0.1:6379> INCRBY orders:next-id 5
+(integer) 106
+```
+
+Why not just `GET` the number, add 1 in your program and `SET` it back? Because two tills could do it at the same moment: both read 100, both write 101, and two customers get order 101. **`INCR` is atomic**: Redis does the read, the sum and the write as one step that nothing can get in the middle of, so every till gets a different number. Rate Limiting & Counters builds on exactly this.
+
+If the value isn't a whole number, `INCR` refuses with `(error) ERR value is not an integer or out of range`, and changes nothing.
+</Step>
+
+<Step id="hashes" title="Hashes: one key, many fields">
+A menu item has several parts. With strings you'd need a key for each: `menu:item:2:name`, `menu:item:2:price`, `menu:item:2:category`. A **hash** keeps them together under one key, as **fields** with values, like a small table with one row:
+
+```text caption="Menu item 2 as one hash"
+menu:item:2
+  name      →  Flat white
+  price     →  3.20
+  category  →  coffee
+```
+
+| Command                      | What it does                                                   |
+| ---------------------------- | -------------------------------------------------------------- |
+| `HSET key field value …`     | Sets one or more fields; answers how many fields were **new**  |
+| `HGET key field`             | Reads one field                                                |
+| `HMGET key field field …`    | Reads several fields                                           |
+| `HGETALL key`                | Reads every field and value                                    |
+| `HDEL key field`             | Removes a field                                                |
+| `HINCRBY key field 1`        | Adds to a number in one field                                  |
+
+```text caption="Store the flat white, then read one field"
+127.0.0.1:6379> HSET menu:item:2 name "Flat white" price 3.20 category coffee
+(integer) 3
+127.0.0.1:6379> HGET menu:item:2 price
+"3.20"
+```
+
+A hash fits anything that's like an object or a row: one thing with named parts. You can change one field, the price, without reading or rewriting the others, and one `DEL menu:item:2` removes the whole item. `HGETALL` answers with a flat list, field then value, field then value; your Redis library turns that back into a dictionary for you.
+
+In this Terminal Lab you'll start Lesson 3's café, hand out order numbers with `INCR`, and store and change the flat white as a hash.
+
+<TerminalLab id="strings-and-hashes" />
+</Step>
+
+<Step id="lists" title="Lists: the order queue">
+When a customer pays, their order joins the back of a queue, and the barista takes the oldest order from the front. A **list** is made for this. It keeps values in the order you added them, and you can add or take from either end: the **left** (the front) or the **right** (the back).
+
+| Command                   | What it does                                                    |
+| ------------------------- | --------------------------------------------------------------- |
+| `RPUSH key value …`       | Adds to the right (the back); answers the new length            |
+| `LPUSH key value …`       | Adds to the left (the front)                                    |
+| `LPOP key`, `RPOP key`    | Takes one value off the left or the right, and answers with it  |
+| `LRANGE key 0 -1`         | Reads values by position, without removing them                 |
+| `LLEN key`                | Counts the values                                               |
+
+Positions start at 0, and negative positions count from the end, so `LRANGE key 0 -1` means "from the first to the last": the whole list.
+
+```text caption="Three orders join the queue, and the barista takes the oldest"
+127.0.0.1:6379> RPUSH orders:queue order:41 order:42 order:43
+(integer) 3
+127.0.0.1:6379> LPOP orders:queue
+"order:41"
+```
+
+`RPUSH` and `LPOP` together make a **queue**: first in, first out. `LPUSH` and `LPOP` together make a **stack**: last in, first out. Lists can hold the same value twice, and they're quick to add to or take from at the ends, even with millions of values. They're slow to search through the middle, so if you need to ask "is this value in here?", you want a set.
+
+`BLPOP` is `LPOP` that waits until there's something to take, which is how a simple worker waits for jobs. For a queue where nothing may ever be lost, Pub/Sub & Streams shows a better tool.
+</Step>
+
+<Step id="sets" title="Sets: tags with no repeats">
+The café wants to mark which drinks are vegan, and which are hot. A **set** is a collection of values with **no repeats** and **no order**. Add the same value twice and it's still in once. That makes a set perfect for tags, for "who has seen this?", and for anything where you only care whether something is in or out.
+
+| Command                       | What it does                                                  |
+| ----------------------------- | ------------------------------------------------------------- |
+| `SADD key value …`            | Adds values; answers how many were **new**                    |
+| `SMEMBERS key`                | Lists every value                                             |
+| `SISMEMBER key value`         | Is it in the set? `1` for yes, `0` for no                     |
+| `SCARD key`                   | Counts the values                                             |
+| `SREM key value`              | Removes a value                                               |
+| `SINTER key key …`            | The values in **all** the sets (both vegan **and** hot)       |
+| `SUNION key key …`            | The values in **any** of the sets                             |
+
+```text caption="Espresso is added twice, but only counted once"
+127.0.0.1:6379> SADD menu:vegan Espresso "Oat latte" "English breakfast tea" Espresso
+(integer) 3
+127.0.0.1:6379> SISMEMBER menu:vegan "Flat white"
+(integer) 0
+```
+
+`SISMEMBER` is quick however big the set is, because Redis doesn't look through the values one by one; it finds the value straight away, like a dictionary does. And `SINTER` does on the server what would otherwise mean fetching two whole lists and comparing them in your program.
+
+Don't rely on the order `SMEMBERS` gives you. Small sets often come back in the order you added them, but Redis doesn't promise it. If order matters, you want a list, or a sorted set.
+
+In this Terminal Lab you'll run the order queue with a list, then tag the café's drinks with sets and find the ones that are vegan and hot.
+
+<TerminalLab id="queue-and-tags" />
+</Step>
+
+<Step id="sorted-sets" title="Sorted sets: the loyalty leaderboard">
+Customers earn loyalty points, and the café's app shows the top three. A **sorted set** is a set where every value, called a **member**, has a number, its **score**. Members don't repeat, and Redis always keeps them in order by score, so "who's top?" is answered at once, without sorting anything.
+
+| Command                                | What it does                                                         |
+| -------------------------------------- | -------------------------------------------------------------------- |
+| `ZADD key score member …`              | Adds members with scores (or replaces a member's score)              |
+| `ZINCRBY key 35 member`                | Adds to a member's score, and answers with the new score             |
+| `ZRANGE key 0 2 REV WITHSCORES`        | The first three, highest score first, with their scores              |
+| `ZSCORE key member`                    | One member's score                                                   |
+| `ZREVRANK key member`                  | One member's place, counting from 0 at the top                       |
+| `ZREM key member`                      | Removes a member                                                     |
+
+```text caption="Priya earns 35 points, then the top three"
+127.0.0.1:6379> ZADD loyalty:points 120 sam 340 alex 90 priya
+(integer) 3
+127.0.0.1:6379> ZINCRBY loyalty:points 35 priya
+"125"
+127.0.0.1:6379> ZRANGE loyalty:points 0 2 REV WITHSCORES
+1) "alex"
+2) "340"
+3) "priya"
+4) "125"
+5) "sam"
+6) "120"
+```
+
+Notice the order of a `ZADD`: the **score comes before** the member. `ZRANGE` normally lists the lowest scores first; **`REV`** turns it round so the highest come first. (Older code uses `ZREVRANGE key 0 2 WITHSCORES`, which does the same.) Like `INCR`, `ZINCRBY` is atomic, so two tills adding points at once never lose any.
+
+Sorted sets are also good for anything ordered by time, using the time as the score: the last ten orders, or, as Rate Limiting & Counters shows, the requests a customer made in the last ten seconds.
+</Step>
+
+<Step id="one-key-one-type" title="One key, one type">
+A key has **one type** for as long as it exists. If you use a command for the wrong type, Redis refuses and changes nothing:
+
+```text caption="A list command on a sorted set"
+127.0.0.1:6379> LPUSH loyalty:points sam
+(error) WRONGTYPE Operation against a key holding the wrong kind of value
+```
+
+The same happens if you `GET` a hash, or `HGET` a string. It usually means two parts of a program are using the same key name for different things, which is one more reason to name keys carefully, as in Redis Basics. A common habit is to put the type in the name when it isn't obvious, such as `orders:queue` or `loyalty:points`.
+
+When you meet a key you don't know, ask Redis what it is with **`TYPE`**, then use that type's commands to read it. `SCAN` can even look for keys of one type: `SCAN 0 TYPE zset` finds every sorted set.
+
+To change a key's type, delete it and create it again with the new type's command. `SET` is the one exception: it replaces any key, whatever its type, with a string. That's handy, and also a way to wipe out a hash by mistake.
+
+In this Terminal Lab you'll build the loyalty leaderboard, then try the wrong command on purpose and use `TYPE` and `SCAN` to find out what each key is.
+
+<TerminalLab id="loyalty-leaderboard" />
+</Step>
+
+<Step id="choosing-a-type" title="Choose the right type">
+To choose a type, ask what you'll **do** with the data most often, not just what it looks like:
+
+| You want to…                                          | Use              | Café example                      |
+| ----------------------------------------------------- | ---------------- | --------------------------------- |
+| Store one value, or a whole JSON answer, and read it  | String           | `menu:all`, the cached menu       |
+| Count, atomically                                     | String + `INCR`  | `orders:next-id`                  |
+| Store an object and change one field at a time        | Hash             | `menu:item:2`                     |
+| Keep things in the order they arrived, take the oldest | List            | `orders:queue`                    |
+| Ask "is it in?" quickly, or combine groups            | Set              | `menu:vegan`, `menu:hot`          |
+| Keep things ranked, or ordered by time                | Sorted set       | `loyalty:points`                  |
+
+Two questions settle most cases:
+
+- **Does order matter?** No: a set. The order they arrived: a list. Ordered by a number: a sorted set.
+- **Is it one thing with parts?** Store it as a hash if you'll change single parts, or as one JSON string if you always read and write it whole, as a cache usually does.
+
+Whatever you choose, let Redis do the work on the server. One `ZINCRBY` is quicker and safer than reading the whole leaderboard, adding points in your program and writing it back.
+
+<PreferenceBlock for="reading-writing" title="Choose types for your own app">
+
+Pick five pieces of data from an app you know: a basket, a feed, a list of followers, a high-score table, a user's profile. For each, write which Redis type you'd use and the one command you'd run most often. Then compare your answers with the table above.
+
+</PreferenceBlock>
+
+<TryIt>
+
+```bash caption="Reset Redis for Lesson 3, then store a menu item as a hash from your own terminal"
+./reset.sh --lesson 3
+docker compose exec redis redis-cli HSET menu:item:7 name Croissant price 2.60 category bakery
+docker compose exec redis redis-cli HGETALL menu:item:7
+docker compose exec redis redis-cli TYPE menu:item:7
+```
+
+</TryIt>
+</Step>
+
+<KeyPoints>
+- A key's value has a type, set by the command that creates it, and `TYPE` tells you which: `string`, `hash`, `list`, `set` or `zset`. Using another type's command answers `WRONGTYPE` and changes nothing.
+- Strings hold one value, such as a cached JSON menu; `INCR` and `INCRBY` count atomically, so two tills never get the same order number. Hashes hold an object's fields: `HSET`, `HGET`, `HGETALL`.
+- Lists keep values in order: `RPUSH` to join the queue, `LPOP` to take the oldest, `LRANGE key 0 -1` to see them all. Sets hold values with no repeats: `SADD`, `SISMEMBER`, `SINTER`.
+- Sorted sets keep members ranked by score: `ZADD key score member`, `ZINCRBY` to add points, and `ZRANGE … REV WITHSCORES` for a leaderboard.
+- Choose a type by what you'll do with the data most often, and let Redis do the work on the server in one command.
+</KeyPoints>

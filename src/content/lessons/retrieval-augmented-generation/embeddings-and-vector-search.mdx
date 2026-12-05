@@ -1,0 +1,205 @@
+---
+title: Embeddings & Vector Search
+description: Find chunks by meaning, not just matching words. Embed the café's chunks with the Practice Model, build a small vector index by hand and find the top-k nearest chunks with cosine similarity, then see vector search find "milk" for "dairy", and rank the wrong cake first.
+estimatedMinutes: 30
+recommendedLessons:
+  - how-llms-work/embeddings-and-meaning
+  - retrieval-augmented-generation/chunking-documents
+  - retrieval-augmented-generation/building-the-retrieval-pipeline
+  - retrieval-augmented-generation/hybrid-search-and-re-ranking
+  - retrieval-augmented-generation/measuring-retrieval-quality
+  - databases-and-data-modelling/indexes
+  - data-structures-and-algorithms/big-o-in-plain-english
+relatedCheatsheets:
+  - rag-pipeline-at-a-glance
+  - rag-debugging-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.54.0'
+---
+
+<Overview>
+Ask the Café now chunks its documents well, but it still finds chunks by counting the words they share with the question. Customers don't use the café's words. They ask about "dairy" when the allergen sheet says "milk", and about a "latte without dairy" when the menu says "oat milk and soya milk are free". Word search finds nothing useful for either, however good the chunks are.
+
+This Lesson replaces word search with **vector search**. An **embedding model** turns each chunk into a list of numbers, a **vector**, so that texts with similar meanings get similar numbers. The question gets a vector too, and retrieval finds the chunks whose vectors are **nearest** the question's. How LLMs Work's [Embeddings & Meaning](/courses/how-llms-work/embeddings-and-meaning/) Lesson explains what embeddings are and how models learn them; this Lesson is about searching them.
+
+In the Terminal Labs you'll embed a question and a chunk with the Practice Model's embedding model, measure how close two texts are with **cosine similarity**, and build a small vector index by hand, then search it for the 3 nearest chunks. Then you'll bring in the café's own index, built by `python -m cafe ingest`, and see vector search find "milk" for "dairy". Finally you'll see it rank the chocolate brownie above the orange cake for a question about the orange cake, and learn why the nearest chunk isn't always the right one.
+</Overview>
+
+<Step id="searching-by-meaning" title="Search by meaning, not by words">
+Word search, the café's retrieval so far, scores each chunk by how many of the question's words it contains. It's simple and quick, and it works when the customer uses the document's words. When they don't, it fails quietly:
+
+```text caption="Word search at this Lesson's start: nothing about milk"
+(.venv) you@laptop:~/learn-rag-practice (lesson-3)$ python -m cafe search "Is there anything for a dairy allergy?"
+word search, top 3
+1   1  allergens#allergen-sheet            Allergen sheet This sheet lists the allergens in …
+2   1  allergens#chocolate-brownie         Chocolate brownie Contains wheat (gluten), egg an…
+3   1  suppliers#milk                      Milk Hill Farm Dairy delivers whole milk every mo…
+```
+
+Each chunk shares one word with the question, "allergy" or "dairy", and none of them says which bakes and drinks contain milk. The allergen sheet never uses the word "dairy".
+
+| Customer asks about | Documents say | Word search |
+| --- | --- | --- |
+| dairy | milk, butter, cream | misses |
+| a latte without dairy | oat milk and soya milk are free | finds "without" in the orange cake |
+| a nut allergy | hazelnuts, ground almonds | misses "hazelnuts", as it isn't the word "nut" |
+
+What you want is search by **meaning**: "dairy" should find "milk" because they're about the same thing. That's what embeddings give you. An embedding model reads some text and returns a fixed-length list of numbers. Texts about similar things get similar lists, whatever words they use. Retrieval then becomes geometry: put every chunk at a point in space, put the question there too, and pick the nearest points.
+</Step>
+
+<Step id="embedding-chunks" title="Embed every chunk">
+Real embedding models return hundreds or thousands of numbers for every text, learned from billions of words, and nobody can say what any one number means. The Practice Model's embedding model, `practice-embed-1`, is a stand-in with just **20 dimensions**, written by hand so you can read them: 16 are ideas from the café's world (nuts, milk, gluten, coffee, opening hours and so on) and 4 are catch-alls for every other word.
+
+Each word adds to the ideas it's about, and then the numbers are scaled so the whole vector has a length of 1. So "dairy" and "milk" both land on the milk dimension, and a question and a chunk about the same ideas point the same way, however long each one is.
+
+```text caption="The Practice Model's embedding of a question"
+(.venv) you@laptop:~/learn-rag-practice (lesson-3)$ python -m cafe embed "Is there anything for a dairy allergy?"
+practice-embed-1, 20 dimensions (the ones that aren't 0)
+  milk         0.67
+  allergy      0.67
+  other-3      0.33
+```
+
+A RAG system embeds **every chunk once**, ahead of time, and keeps the vectors. At question time it only embeds the question, which is quick. The model that embeds the chunks must be the same model that embeds the questions: vectors from two different models are in different spaces, and comparing them is meaningless. Keeping the Index Fresh shows what to do when you change model.
+
+The Practice Model's embeddings are simple on purpose. Real ones capture far more (word order, negation, context), but they make the same kind of mistakes, less predictably, as you'll see later in this Lesson.
+
+In this Terminal Lab you'll start Lesson 3, see word search miss the dairy question, then embed the question, a word and a whole chunk.
+
+<TerminalLab id="embed-chunks" />
+</Step>
+
+<Step id="cosine-similarity" title="How close? Cosine similarity">
+To find the nearest chunks, you need a way to say how close two vectors are. The usual measure for embeddings is **cosine similarity**: how closely two vectors point the same way, ignoring how long they are.
+
+| Cosine similarity | Means | Café example |
+| --- | --- | --- |
+| 1 | The same direction: the same ideas | "dairy" and "milk" |
+| Between 0 and 1 | Some ideas in common | "nut allergy" and "made with hazelnuts": 0.632 |
+| 0 | Nothing in common | "nut allergy" and "open on Sunday" |
+
+To work it out, multiply the two vectors number by number and add it all up (the **dot product**), then divide by the two vectors' lengths:
+
+```python caption="cafe/vectors.py at lesson-3-done: cosine similarity"
+def cosine(a: list[float], b: list[float]) -> float:
+    """How closely two vectors point the same way: 1 is the same direction, 0 is unrelated."""
+    dot = sum(x * y for x, y in zip(a, b))
+    lengths = math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b))
+    return dot / lengths if lengths else 0.0
+```
+
+Every Practice Model vector already has a length of 1, so dividing by the lengths changes nothing, and cosine similarity is just the dot product. Many real embedding models return vectors of length 1 too, for the same reason: the dot product is quicker. (With some models the numbers can be negative, so cosine similarity runs from -1 to 1; the Practice Model's never are.)
+
+Why direction, not distance? A long chunk and a short question about the same thing should count as close. Scaling every vector to length 1 makes length irrelevant, so only the mix of ideas matters.
+</Step>
+
+<Step id="a-vector-index-by-hand" title="Build a vector index by hand">
+A **vector index** is every chunk's id with its vector, kept so you can search them. At its simplest it's a dictionary, and searching it is a loop:
+
+1. **Build it once.** Chunk every document, embed every chunk, store `{chunk id: vector}`.
+2. **For each question,** embed the question.
+3. **Score every chunk** by its cosine similarity with the question.
+4. **Keep the top k**: sort by score, highest first, and take the first k. This is **top-k nearest-neighbour search**, and k is how many chunks go into the prompt (3 for Ask the Café).
+
+That's all a vector index does. Everything else, in the products you may have heard of, is about doing it quickly for millions of vectors.
+
+You'll build one now, with nothing but `python -c` one-liners, the Practice Model's `embed` and the café's `chunk`. A `python -c '…'` command runs the Python in the quotes, with `;` between statements, so you can try code without writing a file.
+
+In this Terminal Lab you'll measure cosine similarity between a few pairs of texts, embed all 28 of the café's chunks into an index file, and find the 3 chunks nearest the dairy question.
+
+<TerminalLab id="index-by-hand" />
+
+<PreferenceBlock for="hands-on" title="Search your own index">
+
+In your own copy of the practice repository, before you bring in this Lesson's change, build `my-index.json` again and search it for "Does anything contain lupin?" and "Can I bring my dog?". The Practice Model doesn't know "lupin", so it lands in a catch-all dimension: does the right chunk still come first? Change `[:3]` to `[:5]` and see what comes next.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="ingest-and-vector-search" title="Ingest once, search every time">
+The café's own version splits what you just did into the two halves every RAG system has:
+
+| Half | When it runs | Café command | What it does |
+| --- | --- | --- | --- |
+| **Ingest** | Once, and again when the documents change | `python -m cafe ingest` | Chunk every document, embed every chunk, save chunks and vectors in `index.json` |
+| **Query** | For every question | `python -m cafe search` and `ask` | Embed the question, find the top 3 chunks by cosine similarity, send them to the model |
+
+`cafe/vectors.py` holds `cosine` and `top_k`, the sums you typed by hand. `cafe/index.py` saves and loads `index.json`, recording which embedding model made the vectors. `cafe/ingest.py` does the chunking and embedding. Building the Retrieval Pipeline follows a question through every step and adds what each chunk needs to carry with it.
+
+With vector search, the dairy question finds the chunks about milk, and the latte question finds the menu's line about oat and soya milk:
+
+```text caption="Vector search finds the latte chunk; word search put the orange cake first"
+(.venv) you@laptop:~/learn-rag-practice (lesson-3)$ python -m cafe search "Can I have a latte without dairy?"
+vector search, top 3
+1   0.796  menu#coffee                         Coffee Espresso £2.40, americano £2.80, flat whit…
+2   0.612  suppliers#coffee                    Coffee Northside Roasters deliver beans every Tue…
+3   0.511  suppliers#milk                      Milk Hill Farm Dairy delivers whole milk every mo…
+```
+
+Vector search isn't better at everything. It's weak at exact terms: a product code, a name it has never seen, or an allergen like "lupin" that the embedding model doesn't know. Word search is good at exactly those. Hybrid Search & Re-Ranking puts the two together.
+
+In this Terminal Lab you'll bring in this Lesson's change, build the index with `ingest`, and search for the dairy and latte questions.
+
+<TerminalLab id="vector-search" />
+</Step>
+
+<Step id="nearest-isnt-right" title="The nearest chunk isn't always the right one">
+Vector search finds the chunks whose **meaning** is closest to the question's. That isn't the same as the chunk that **answers** it. Ask about the orange cake:
+
+```text caption="The brownie ranks above the orange cake, for a question about the orange cake"
+(.venv) you@laptop:~/learn-rag-practice (lesson-3)$ python -m cafe search "Is the gluten-free orange cake safe for a nut allergy?"
+vector search, top 3
+1   0.912  allergens#chocolate-brownie         Chocolate brownie Contains wheat (gluten), egg an…
+2   0.868  allergens#gluten-free-orange-cake   Gluten-free orange cake Made without wheat, so it…
+3   0.758  faq#are-your-bakes-nut-free         Are your bakes nut-free? No. Our kitchen uses nut…
+```
+
+The question is mostly about **nut allergies**, and the brownie chunk talks about nuts and allergies more than the orange cake chunk does: "contains nuts and is not safe for anyone with a nut allergy". The few words that pick out **which** cake, "orange" and "gluten-free", count for little in the vector. So the brownie is nearer, though it's the wrong cake.
+
+This happens with real embedding models too, for the same reasons:
+
+- **Embeddings capture topic, not identity.** Two chunks about nut allergies in bakes are close, whichever bake they're about. Names, numbers and codes carry little weight.
+- **Similar isn't relevant.** A chunk can be about the same thing as the question without answering it, such as the FAQ's "Are your bakes nut-free?" here.
+- **Negation is easy to miss.** "Contains nuts" and "contains no nuts" are about the same ideas, so their vectors are close.
+
+What helps:
+
+| Fix | How it helps | Where in this Course |
+| --- | --- | --- |
+| Retrieve more than one chunk | The right chunk is second here, so top 3 still includes it | This Lesson: Ask the Café sends 3 |
+| Make chunks name their subject | Heading chunks start "Gluten-free orange cake…", which gives the name some weight | Chunking Documents |
+| Add word search and re-rank | Exact words like "orange" count again, and a re-ranker reads question and chunk together | Hybrid Search & Re-Ranking |
+| Measure it | Find out how often the right chunk is in the top k, over many questions | Measuring Retrieval Quality |
+
+With the top 3, the orange cake chunk still reaches the model, and the Practice Model answers correctly. It always picks the chunk that holds the whole fact. A real model handed the brownie chunk first might mix the two cakes up, so getting the order right matters.
+
+In this Terminal Lab you'll search for the orange cake question, see why its vector is closer to the brownie's, see what top 1 would have sent, and ask the question.
+
+<TerminalLab id="nearest-isnt-right" />
+
+<PreferenceBlock for="visual" title="Picture the nearest points">
+
+Picture the café's 28 chunks as points scattered through a room, and the question as one more point. Chunks about nuts and allergies cluster in one corner, opening hours in another, coffee in a third. The question lands in the nut-allergy corner, and the three nearest points light up. The brownie is a fraction closer than the orange cake: both are in the right corner, but nearest isn't the same as right.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="vector-databases" title="From a list to a vector database">
+Ask the Café compares the question with every one of its 28 chunks. That's quick for 28, and for a few thousand. But the work grows with the number of chunks: twice as many chunks, twice as many comparisons, for every question. With millions of chunks, comparing with every one is too slow. Data Structures & Algorithms' Big O in Plain English explains this kind of growth, and why a search that checks every item is called **linear**.
+
+**Vector databases** solve this. pgvector (an extension for PostgreSQL), Qdrant, Pinecone, Weaviate, Chroma and others store vectors and search them quickly. Most use **approximate nearest-neighbour (ANN) search**: an index structure that finds vectors very close to the nearest without comparing the question with every one, trading a little accuracy (it may occasionally miss the true nearest chunk) for a great deal of speed. It's the same idea as an index in a database, which Databases & Data Modelling's Indexes Lesson explains: extra structure, built ahead of time, so a query doesn't read every row.
+
+You don't need one to learn RAG, or for a few thousand chunks. When you do, the ideas stay the same: chunks, embeddings from one model, cosine similarity and the top k. Choose a vector database the way you'd choose any database: by how much data you have, what you already run and what it costs. This Course doesn't need or teach any of them.
+</Step>
+
+<KeyPoints>
+- An embedding model turns text into a vector so that texts with similar meanings get similar numbers; embed every chunk once at ingest, and each question when it's asked, with the same model.
+- Cosine similarity measures how closely two vectors point the same way, from 1 (the same ideas) to 0 (nothing in common); for vectors of length 1 it's just the dot product.
+- A vector index is every chunk's id and vector; vector search embeds the question, scores every chunk by cosine similarity and keeps the top k.
+- Vector search finds meaning that word search misses, such as "milk" for "dairy", but the nearest chunk isn't always the right one: the brownie outranks the orange cake for an orange cake question, so retrieve more than one chunk, and re-rank and measure.
+- Vector databases such as pgvector, Qdrant and Pinecone do the same job for millions of vectors, using approximate nearest-neighbour search to avoid comparing the question with every chunk.
+</KeyPoints>

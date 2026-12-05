@@ -1,0 +1,253 @@
+---
+title: Authentication on the Wire
+description: See exactly what an API key, Basic auth and a Bearer token look like in an HTTP request, call the café's partner, staff and kitchen routes with each using curl, read 401 and 403 answers, learn why every one of them needs HTTPS, and see where OAuth 2.0 fits without building it.
+estimatedMinutes: 30
+recommendedLessons:
+  - http-and-curl/headers-content-types
+  - http-and-curl/cors
+  - networking-for-developers/tls-https
+  - secure-coding/passwords-and-authentication
+  - secure-coding/secrets-and-configuration
+  - secure-coding/access-control
+  - http-and-curl/cookies-sessions
+relatedCheatsheets:
+  - curl-essentials
+  - http-headers-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    curl: '8.23.0'
+    jq: '1.8.2'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+Most APIs don't answer just anyone. Before the café's API shows the takings, it needs to know **who is asking**, and HTTP has no memory of who asked last time. So the proof has to travel **with every request**, usually in a header. This Lesson shows you what that proof looks like on the wire, byte for byte, for the three kinds you'll meet most: **API keys**, **Basic auth** and **Bearer tokens**.
+
+The café uses all three. Its delivery partner collects ready orders with an **API key** in an `X-API-Key` header. Staff see the rota and the takings with a user name and password, sent as **Basic auth**. And the kitchen screen shows the orders still to make with a **Bearer token**. You'll call each one with `curl`, get it wrong on purpose, and read the `401 Unauthorized` and `403 Forbidden` answers the café sends back, including the `WWW-Authenticate` header that says how to get it right.
+
+Seeing them on the wire teaches the most important lesson of all: none of these is secret by itself. A key or token is copied as it is, and Basic auth's jumbled-looking text decodes back to the password with one command. Anyone who can read the request can use what's in it. That's why every one of them needs **HTTPS**, and you'll see exactly what someone listening would see without it. Last, you'll see where **OAuth 2.0** fits: the standard way for an app to get a Bearer token without ever seeing your password. You'll learn its parts and its flow, without building it.
+
+In three Terminal Labs you'll call the partner route with an API key, the staff routes with Basic auth and the kitchen queue with a Bearer token. Start the café first: in the `sample-app` folder, run `docker compose -f compose.http.yaml up --detach --build --wait`. The passwords, key and token in this Lesson are public practice values set in `compose.http.yaml`: never use them anywhere real.
+</Overview>
+
+<Step id="who-is-asking" title="Proving who's asking, on every request">
+Two words sound alike but mean different things:
+
+- **Authentication** answers "**who** are you?" A password, a key or a token proves it.
+- **Authorisation** answers "what are you **allowed** to do?" The manager may see the takings; a barista may not.
+
+In How the Web Talks you saw that HTTP is **stateless**: each request stands alone, and the café doesn't remember the one before. So the proof of who you are can't be shown once at the door. It has to travel **with every request**. On the wire, that means a header. For the café's three kinds of caller:
+
+| Who's calling            | What they want              | How they prove it        | The header on the wire                          |
+| ------------------------ | --------------------------- | ------------------------ | ----------------------------------------------- |
+| The delivery partner app | `/api/partner/orders`       | An **API key**           | `X-API-Key: partner-key-123`                    |
+| A barista or the manager | `/api/staff/rota`, `/takings` | **Basic auth**         | `Authorization: Basic YmFyaXN0YTplc3ByZXNzbw==` |
+| The kitchen screen       | `/api/kitchen/queue`        | A **Bearer token**       | `Authorization: Bearer kitchen-token-456`       |
+
+(The loyalty scheme uses a fourth way, a **session cookie**, which the browser sends back for you. That's the Cookies & Sessions Lesson.)
+
+When the proof is missing or wrong, the café answers with one of two status codes, and they mean different things:
+
+| Status              | Means                                                       | What to do                  |
+| ------------------- | ----------------------------------------------------------- | --------------------------- |
+| `401 Unauthorized`  | "I don't know who you are": no proof, or proof that's wrong | Send the right credentials  |
+| `403 Forbidden`     | "I know who you are, but you're not allowed"               | Sending it again won't help |
+
+Yes, `401` is called "Unauthorized" even though it's about **authentication**. It's a famous naming mistake in HTTP, and it's too late to change it. A `401` always comes with a **`WWW-Authenticate`** header, the **challenge**, which says how the server wants you to prove who you are, such as `Basic realm="Learn Cafe staff"`.
+</Step>
+
+<Step id="api-keys" title="API keys: a long password for a program">
+An **API key** is a long secret string that a service gives to a **program**, not a person. The café gave its delivery partner `partner-key-123` (a real one would be much longer and random). The partner's app sends it with every request, and the café looks it up to see who's calling.
+
+There's no single standard for API keys, so each API picks its own way to send one. You'll see all of these:
+
+| Where the key goes   | Example                                   | Good idea?                                                  |
+| -------------------- | ----------------------------------------- | ----------------------------------------------------------- |
+| A custom header      | `X-API-Key: partner-key-123`              | Yes: the café's choice                                      |
+| The `Authorization` header | `Authorization: ApiKey partner-key-123` | Yes                                                     |
+| The query string     | `/api/partner/orders?api_key=partner-key-123` | No: URLs end up in server logs, browser history and proxies |
+
+Because there's no standard scheme, the café's `401` invents one in its challenge, `ApiKey realm="Learn Cafe partners", header="X-API-Key"`, to tell you which header to use. Its partner route is also **rate limited**: 5 requests every 30 seconds per key, counted down in `X-RateLimit-Remaining`. An API key identifies a program, so the café can tell which partner is making too many calls. (Calling APIs from the Shell shows what happens when you go over.)
+
+An API key is like a door code for the café's back door: anyone who knows it can get in, and it doesn't say **which person** is using it. If it leaks, the only fix is to change it, and give the new one to everyone who should have it.
+
+In this Terminal Lab you'll place an order, then ask for the ready orders as the delivery partner: with no key, a wrong key and the right one.
+
+<TerminalLab id="call-with-an-api-key" />
+</Step>
+
+<Step id="basic-auth" title="Basic auth: a name and password in every request">
+**Basic auth** is the oldest way to sign in over HTTP. It sends a **user name and password** with every request, in the `Authorization` header. To build the header, the client:
+
+1. joins the name and password with a colon: `barista:espresso`;
+2. encodes that in **Base64**, a way of writing any bytes as plain letters and digits: `YmFyaXN0YTplc3ByZXNzbw==`;
+3. puts the word `Basic` in front: `Authorization: Basic YmFyaXN0YTplc3ByZXNzbw==`.
+
+You never do that by hand: `curl -u barista:espresso` builds the header for you.
+
+The important word in step 2 is **encodes**. Base64 is not encryption. There's no key and no secret; it's a public rule that anyone can reverse with one command. It only exists so that a password with odd characters in it can travel safely in a header. To anyone who sees the header, `YmFyaXN0YTplc3ByZXNzbw==` **is** the password.
+
+The café's staff routes show both kinds of "no". `/api/staff/rota` lets in any member of staff. `/api/staff/takings` is for the manager only: a barista with the right password is **authenticated** but not **authorised**, and gets `403 Forbidden`.
+
+| Request                                             | The café says                      |
+| --------------------------------------------------- | ---------------------------------- |
+| `/api/staff/rota` with no `-u`                      | `401` and a `Basic` challenge      |
+| `/api/staff/rota` as `barista:espresso`             | `200` and the rota                 |
+| `/api/staff/takings` as `barista:espresso`          | `403`: known, but not allowed      |
+| `/api/staff/takings` as `manager:latte` (wrong)     | `401`: wrong password              |
+| `/api/staff/takings` as `manager:flat-white`        | `200` and the takings              |
+
+A browser that gets a `401` with a `Basic` challenge shows its own sign-in box, then sends the header on every request to that site until you close it. There's no proper way to sign out, which is one reason Basic auth is mostly used for simple internal tools and scripts.
+
+In this Terminal Lab you'll sign in as the barista and the manager, see the header curl builds, and decode it.
+
+<TerminalLab id="call-with-basic-auth" />
+</Step>
+
+<Step id="bearer-tokens" title="Bearer tokens: whoever holds it">
+A **Bearer token** is a string that a server **gave out** earlier, usually after someone signed in, and that the client sends back as proof. It goes in the `Authorization` header with the word `Bearer`:
+
+```text caption="A Bearer token on the wire"
+Authorization: Bearer kitchen-token-456
+```
+
+"Bearer" means "whoever carries it". The café doesn't ask who you are: anyone who **holds** the token can use it, like cash, or a cinema ticket. That makes tokens simple to use, and makes a stolen token as good as the real thing.
+
+So why not just use a password? Because a token can be much safer than one, if it's made well:
+
+| A good token...                      | Why it helps                                                   |
+| ------------------------------------ | -------------------------------------------------------------- |
+| **expires**, often within an hour    | A stolen token stops working soon                              |
+| has a **scope**, such as "read the queue" | A stolen token can only do a little                       |
+| can be **revoked**                   | You can cancel one token without changing anyone's password    |
+| isn't the password                   | The app holding it never learns the password                   |
+
+Tokens come in two kinds. Some are **opaque**: random strings like the kitchen's, which mean nothing until the server looks them up. Others are **JWTs** (JSON Web Tokens): three Base64 parts joined by dots, holding facts such as who it's for and when it expires, plus a signature that proves the server made it. A JWT's contents can be read by anyone, just like Basic auth's, so never put a secret inside one.
+
+`curl` has two ways to send a Bearer token: write the header with `-H 'Authorization: Bearer …'`, or use `--oauth2-bearer`, which writes it for you. When a token is wrong, the café's challenge adds `error="invalid_token"`, the standard way (RFC 6750) to say "that token is no good".
+
+In this Terminal Lab you'll show the kitchen screen's queue with its token, get it wrong, and let `jq` turn the queue into one line per order.
+
+<TerminalLab id="call-with-a-bearer-token" />
+
+<PreferenceBlock for="hands-on" title="Keep the token out of your history">
+
+Typing a token into a command leaves it in your shell's history. Put it in a variable instead, and use the variable in the header. Double quotes let the shell fill it in:
+
+```text caption="The kitchen's token from a variable, and jq printing one line per order"
+you@laptop:~/learn/sample-app$ export KITCHEN_TOKEN=kitchen-token-456
+you@laptop:~/learn/sample-app$ curl -s -H "Authorization: Bearer $KITCHEN_TOKEN" http://localhost:8000/api/kitchen/queue | jq -r '.queue[] | "\(.id): \(.quantity) x \(.item) for \(.customer)"'
+1: 2 x flat-white for Sam
+```
+
+In real work, the variable is filled from a password manager or a secrets store, not typed at all.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="why-https" title="Why every one of them needs HTTPS">
+All three schemes have the same weakness: **the secret is in the request**. Plain HTTP sends every request as readable text. Anyone who can see the traffic, such as someone on the café's free Wi-Fi, a badly run router, or a company proxy, can read it, copy it, and use it.
+
+`curl --trace-ascii -` prints exactly the bytes curl sends, which is what someone listening on the network would see. Here's the barista checking the rota over plain HTTP:
+
+```text caption="The exact bytes of a Basic auth request, as an eavesdropper would see them"
+you@laptop:~/learn/sample-app$ curl -s --trace-ascii - -o /dev/null -u barista:espresso http://localhost:8000/api/staff/rota
+...
+* Server auth using Basic with user 'barista'
+=> Send header, 139 bytes (0x8b)
+0000: GET /api/staff/rota HTTP/1.1
+001e: Host: localhost:8000
+0034: Authorization: Basic YmFyaXN0YTplc3ByZXNzbw==
+0063: User-Agent: curl/8.23.0
+007c: Accept: */*
+0089:
+* Request completely sent off
+...
+```
+
+The `...` stand for curl's lines about connecting and the answer. Line `0034` is the whole password, one `base64 -d` away. Here's what each scheme gives away on plain HTTP:
+
+| Scheme       | What someone listening gets                     | What they can do with it                                  |
+| ------------ | ----------------------------------------------- | --------------------------------------------------------- |
+| API key      | The key, exactly as it is                       | Call the API as the partner until the key is changed      |
+| Basic auth   | The Base64 text, which decodes to the password  | Sign in as that person, here **and** anywhere they reuse the password |
+| Bearer token | The token, exactly as it is                     | Call the API as the kitchen until the token expires or is revoked |
+
+**HTTPS** (HTTP over TLS, from the Networking for Developers Course) encrypts the **whole request**: the path, every header, including `Authorization` and `X-API-Key`, and the body. Someone listening sees only which server you connected to, and how much data went back and forth. It also proves you're talking to the real server, so you don't hand your password to an impostor.
+
+Some rules follow:
+
+- **Never send credentials over plain `http://`** to anything other than your own computer. The café's practice API is plain HTTP only because it runs on `localhost`, so the traffic never leaves your laptop.
+- **Keep secrets out of URLs**, even with HTTPS: the URL is encrypted on the wire, but it's saved in logs and browser history at both ends.
+- **Don't switch off certificate checks** (`curl -k`) to make an error go away. That throws away the "real server" half of HTTPS.
+</Step>
+
+<Step id="where-oauth-fits" title="Where OAuth 2.0 fits">
+Imagine a delivery app, Speedy Bikes, that wants to show Sam's café basket so it can bring it to her. The bad way would be to ask Sam for her café PIN and sign in as her. Then Speedy Bikes could do **everything** Sam can, forever, and the only way to stop it would be for Sam to change her PIN.
+
+**OAuth 2.0** is the standard way to do this properly. It's a framework for **delegated access**: Sam lets an app do one thing on her behalf, without giving it her password. At the end, the app holds a **Bearer token** with a limited **scope**, exactly like the kitchen screen's. OAuth is about how the app **gets** that token; using it is the same `Authorization: Bearer` header you've already sent.
+
+OAuth names four parts:
+
+| Part                     | In the café's story                                               |
+| ------------------------ | ----------------------------------------------------------------- |
+| **Resource owner**       | Sam, whose basket it is                                           |
+| **Client**               | Speedy Bikes, the app that wants access                          |
+| **Authorisation server** | The café's sign-in service, which checks Sam and gives out tokens |
+| **Resource server**      | The café's API, which holds the basket and checks the token       |
+
+The most common flow, the **authorisation code flow**, goes like this:
+
+1. Speedy Bikes sends Sam to the café's own sign-in page, asking for the scope `basket:read`.
+2. Sam signs in **on the café's page**, not Speedy Bikes', and agrees: "Speedy Bikes may read my basket".
+3. The café sends Sam's browser back to Speedy Bikes with a short-lived, one-time **code**.
+4. Speedy Bikes swaps the code for an **access token** at the café's authorisation server, over HTTPS.
+5. Speedy Bikes calls the café's API with `Authorization: Bearer <access token>`.
+
+Speedy Bikes never sees Sam's PIN. Its token only reads the basket, and runs out soon. It may also get a **refresh token**, to ask for a new access token later without bothering Sam. And Sam can cancel its access at any time, without changing her PIN.
+
+You'll often meet **OpenID Connect** too: a layer on top of OAuth 2.0 that adds "**who** signed in" (an ID token), which is what "Sign in with…" buttons use. OAuth itself is about **access**, not about who you are.
+
+Building OAuth is a big job, and you should almost never build the authorisation server yourself: use a well-tested service or library. For this Course, what matters is where it fits: OAuth is how a token is **issued**, and on the wire you only ever see the result, a Bearer token in a header, over HTTPS.
+
+<PreferenceBlock for="visual" title="Picture the valet key">
+
+Picture Sam's café account as a car. Giving Speedy Bikes her PIN is like handing over the car keys and the house keys on one ring. An OAuth token is a valet key: it only opens what it was made for, the basket, it stops working after a while, and Sam can cancel it without changing her own key.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="choosing-a-scheme" title="Which to use, and keeping secrets safe">
+Each scheme fits a different kind of caller. Here they are side by side, with the café's examples:
+
+| Scheme       | Best for                                       | Who it identifies       | If it leaks                                  |
+| ------------ | ---------------------------------------------- | ----------------------- | -------------------------------------------- |
+| API key      | A program calling a service, like the delivery partner | A program or account | Works until it's changed                     |
+| Basic auth   | Simple internal tools and scripts, like the staff routes | A person          | The password leaks, and works anywhere it's reused |
+| Bearer token | Apps acting for a user, like the kitchen screen or Speedy Bikes | Whoever holds it | Works until it expires or is revoked         |
+
+Whichever you use, the same habits keep credentials safe:
+
+- **Always HTTPS**, every time, as you saw in the last Step.
+- **Keep secrets out of code.** Never commit a key, password or token to Git. Read it from an environment variable or a secrets store instead, as the café does with `CAFE_API_KEY` and `CAFE_KITCHEN_TOKEN`.
+- **Keep them out of logs and URLs.** Logging every header logs every `Authorization` header too.
+- **Give each caller its own**, with the least access it needs, so you can cancel one without breaking the rest.
+- **Prefer short-lived tokens** over long-lived passwords and keys where you can.
+
+Two last tips for working with `curl`. `curl -u barista`, with no password, makes curl **ask** for it, so it isn't saved in your shell history. And `-v` and `--trace-ascii` print the `Authorization` header in full, so be careful where you paste their output.
+
+<PreferenceBlock for="reading-writing" title="Write the header for each caller">
+
+For each caller, write the exact header it sends: the delivery partner with key `partner-key-123`; the manager with password `flat-white`; the kitchen screen with token `kitchen-token-456`. Use `echo -n 'manager:flat-white' | base64` for the second. Then, next to each one, write one sentence on what an eavesdropper could do with it on plain HTTP. (The manager's is `Authorization: Basic bWFuYWdlcjpmbGF0LXdoaXRl`.)
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- HTTP is stateless, so proof of who you are travels with every request, in a header. `401 Unauthorized` (with a `WWW-Authenticate` challenge) means "I don't know who you are"; `403 Forbidden` means "I know you, but you're not allowed".
+- An API key goes in a header such as `X-API-Key`; Basic auth sends `Authorization: Basic` and Base64 of `user:password` (`curl -u`); a Bearer token sends `Authorization: Bearer <token>` (`-H` or `--oauth2-bearer`).
+- None of them is secret on the wire: keys and tokens are sent as they are, and Base64 is an encoding, not encryption. So each needs HTTPS, which encrypts every header and the body.
+- OAuth 2.0 is how an app gets a scoped, short-lived Bearer token on a user's behalf without seeing their password. On the wire you only see the token it produces.
+</KeyPoints>

@@ -1,0 +1,150 @@
+# Question Pool for SQL & PostgreSQL › EXPLAIN & Indexes in PostgreSQL (PRD §5.7).
+questions:
+  - prompt: What's the difference between `EXPLAIN` and `EXPLAIN ANALYZE` in PostgreSQL?
+    options:
+      - text: '`EXPLAIN` only shows the planned steps and their estimates; `EXPLAIN ANALYZE` runs the query and adds what really happened'
+        correct: true
+      - text: '`EXPLAIN` runs the query; `EXPLAIN ANALYZE` only plans it'
+      - text: "`EXPLAIN ANALYZE` refreshes the table's statistics, and shows nothing else"
+      - text: They're the same; `ANALYZE` only makes the output longer
+    explanation: '`EXPLAIN` asks the planner for its plan, with guessed costs and rows, and never runs the query. `EXPLAIN ANALYZE` plans **and runs** it, adding actual time, rows, loops and buffers to each step. Refreshing statistics is the separate `ANALYZE` command.'
+
+  - prompt: |
+      In this line from a café query plan, what does `rows=44` tell you?
+
+      ```text
+      Seq Scan on orders  (cost=0.00..2142.71 rows=44 width=39)
+      ```
+    options:
+      - text: The planner expects this step to produce 44 rows
+        correct: true
+      - text: The step read 44 rows of the table
+      - text: The query took 44 milliseconds
+      - text: The table has 44 pages
+    explanation: 'Without `ANALYZE`, every number in brackets is a guess: `rows` is how many rows the step should produce, `cost` its estimated work in made-up units, and `width` the bytes per row. A Seq Scan reads every row of the table, all 99,977, to produce those 44.'
+
+  - prompt: "`EXPLAIN ANALYZE` on customer 42's orders says `Rows Removed by Filter: 99933` on a `Seq Scan`. What does that suggest?"
+    options:
+      - text: PostgreSQL read almost the whole table to keep 44 rows, so an index on `customer_id` would probably help
+        correct: true
+      - text: 99,933 orders were deleted while the query ran
+      - text: The query returned 99,933 rows
+      - text: The table's statistics are out of date and need `ANALYZE`
+    explanation: 'The filter threw away 99,933 of the rows it read and kept 44. A filter that removes almost everything is the classic sign of a missing index. Nothing was deleted, and the estimate of 44 rows was right, so the statistics are fine.'
+
+  - prompt: You run the same `EXPLAIN ANALYZE` twice and get `Execution Time` 3.051 ms, then 2.819 ms. What should you make of it?
+    options:
+      - text: Times vary from run to run, so compare the plans, rows and buffers before and after a change, not single timings
+        correct: true
+      - text: The second run used an index that the first didn't
+      - text: Something is wrong with the server, because times should match exactly
+      - text: The query returned fewer rows the second time
+    explanation: "Timings depend on what else the computer is doing and what's already in memory, so they're never exactly the same. A plan that reads 893 pages instead of 41 is slow everywhere; the difference between 3.0 and 2.8 ms tells you nothing. The plan didn't change, and neither did the rows."
+
+  - prompt: How do you see the plan of an `UPDATE` on `menu_items` with real timings, without keeping its changes?
+    options:
+      - text: '`BEGIN;`, then `EXPLAIN ANALYZE UPDATE …;`, then `ROLLBACK;`'
+        correct: true
+      - text: '`EXPLAIN ANALYZE UPDATE …;` on its own, because `EXPLAIN` never changes data'
+      - text: '`EXPLAIN UPDATE …;`, which shows real timings without running it'
+      - text: You can't; `EXPLAIN ANALYZE` only works on `SELECT`
+    explanation: '`EXPLAIN ANALYZE` really runs the statement, so an `UPDATE` really changes rows. Inside a transaction you can undo it with `ROLLBACK`. Plain `EXPLAIN` is safe but has no real timings, and `EXPLAIN ANALYZE` works on `INSERT`, `UPDATE` and `DELETE` too.'
+
+  - prompt: Which plan node answers a query from an index alone, without reading the table?
+    options:
+      - text: Index Only Scan
+        correct: true
+      - text: Bitmap Heap Scan
+      - text: Seq Scan
+      - text: Index Scan
+    explanation: "An Index Only Scan finds everything the query needs in the index, like counting a day's orders straight from the `ordered_at` index (`Heap Fetches: 0`). An Index Scan looks values up in the index, then fetches each row from the table; a Bitmap Heap Scan fetches the table's pages that a Bitmap Index Scan marked; a Seq Scan reads the whole table."
+
+  - prompt: The café's server has an index on `orders.customer_id`, but `EXPLAIN SELECT * FROM orders WHERE customer_id > 100` shows a Seq Scan. Why?
+    options:
+      - text: About 73,000 of the 99,977 orders match, and reading the whole table is cheaper than jumping through the index for that many
+        correct: true
+      - text: B-tree indexes can't help with `>`
+      - text: The index is broken and should be rebuilt
+      - text: PostgreSQL only uses an index for primary keys
+    explanation: 'The planner compares costs. For a few rows, an index wins; for most of the table, reading it from start to end is faster. B-trees do help with `>`, the same index is used for `customer_id = 42` and `IS NULL`, and any index can be used, not just primary keys.'
+
+  - prompt: Which indexes does PostgreSQL create for the café's tables by itself?
+    options:
+      - text: One for every primary key and every `UNIQUE` column, but none for foreign keys
+        correct: true
+      - text: One for every column
+      - text: One for every primary key and every foreign key
+      - text: None; every index must be made with `CREATE INDEX`
+    explanation: 'PostgreSQL needs an index to enforce a primary key or `UNIQUE` rule, so it makes those (`orders_pkey`, `customers_email_key` and so on). It never indexes a foreign key, which is why `orders.customer_id` and `order_lines.order_id` had none until you added them.'
+
+  - prompt: Which statement adds a B-tree index on the foreign key `order_lines.order_id`?
+    options:
+      - text: '`CREATE INDEX order_lines_order_id_idx ON order_lines (order_id);`'
+        correct: true
+      - text: '`CREATE INDEX order_lines_order_id_idx ON order_lines USING gin (order_id);`'
+      - text: '`ALTER TABLE order_lines ADD FOREIGN KEY (order_id) REFERENCES orders;`'
+      - text: '`EXPLAIN INDEX order_lines (order_id);`'
+    explanation: "`CREATE INDEX name ON table (column)` makes a B-tree, PostgreSQL's default kind. `USING gin` asks for a GIN index, which is for what's inside JSONB, arrays and text, not plain numbers. Adding a foreign key doesn't add an index, and `EXPLAIN INDEX` isn't a command."
+
+  - prompt: After indexing both foreign keys, customer 42's join plan changes from a Hash Join over a Seq Scan of `order_lines` to a Nested Loop. What does `loops=44` on its Index Scan mean?
+    options:
+      - text: The index was searched once for each of customer 42's 44 orders
+        correct: true
+      - text: The query ran 44 times
+      - text: The index has 44 levels
+      - text: PostgreSQL gave up after 44 tries and read the table instead
+    explanation: 'A Nested Loop takes each row from its first step, here 44 orders, and runs its second step once for each. So the Index Scan on `order_lines_order_id_idx` ran 44 times, finding about 1.89 lines each time, instead of reading all 163,769 lines once.'
+
+  - prompt: The café adds `CREATE INDEX ON orders (customer_id, ordered_at)`. Which query can it **not** help?
+    options:
+      - text: "`SELECT * FROM orders WHERE ordered_at >= '2026-06-30'`"
+        correct: true
+      - text: '`SELECT * FROM orders WHERE customer_id = 42`'
+      - text: '`SELECT * FROM orders WHERE customer_id = 42 ORDER BY ordered_at DESC LIMIT 5`'
+      - text: "`SELECT * FROM orders WHERE customer_id = 42 AND ordered_at >= '2026-06-01'`"
+    explanation: 'A composite index is sorted by its first column, then its second, so it helps searches that start with `customer_id`. A search on `ordered_at` alone is like looking for everyone called Sam in a phone book sorted by surname: the plan in the Lesson was a Seq Scan.'
+
+  - prompt: Why can't a B-tree index on `options` find the order lines with a lavender syrup, when a GIN index can?
+    options:
+      - text: A B-tree sorts whole values, but GIN keeps a list of rows for each key and value inside each JSONB document
+        correct: true
+      - text: B-tree indexes can't be made on JSONB columns at all
+      - text: GIN indexes are just faster B-trees
+      - text: The B-tree would work, but only after `ANALYZE`
+    explanation: '`options @> ''{"syrup": "lavender"}''` asks what''s **inside** each document. GIN (Generalized Inverted Index) takes each document apart and lists the rows for every key and value, so it''s one lookup. A B-tree on `options` sorts whole documents, which can''t answer that. GIN is a different structure, not a faster B-tree.'
+
+  - prompt: What does `pg_stat_statements` record?
+    options:
+      - text: For each different query, how many times it ran and how long it took altogether and on average
+        correct: true
+      - text: The plan of every query, as `EXPLAIN` would show it
+      - text: Every row each query returned
+      - text: Only the queries that failed with an error
+    explanation: "It keeps running totals per query, with values replaced by `$1`, so `customer_id = 42` and `customer_id = 7` count together. Columns such as `calls`, `total_exec_time` and `mean_exec_time` show where the time goes. It doesn't store plans, rows or errors; you take the worst query to `EXPLAIN ANALYZE` yourself."
+
+  - prompt: "`pg_stat_statements` shows `SELECT count(*) FROM orders WHERE ordered_at::date = $1` as the café's slowest query. An index on `ordered_at` alone doesn't help it. Why?"
+    options:
+      - text: "`::date` changes every value before comparing, so the index, sorted by the time itself, can't be used; ask for a range of times instead"
+        correct: true
+      - text: Indexes never help `count(*)`
+      - text: '`pg_stat_statements` stops queries from using indexes'
+      - text: Dates can only be indexed with GIN
+    explanation: "An index on `ordered_at` is sorted by the timestamps themselves. Wrapping the column in a cast hides it from the index, but `ordered_at >= '2026-03-14' AND ordered_at < '2026-03-15'` leaves it alone, and the plan becomes an Index Only Scan. Indexes help `count(*)` fine, `pg_stat_statements` only watches, and dates use B-trees."
+
+  - prompt: Adding two indexes to `order_lines` made copying 163,769 lines take about 527 ms instead of 338 ms. Why?
+    options:
+      - text: Every new row must also be added to every index on the table
+        correct: true
+      - text: Indexes lock the table so nothing else can read it
+      - text: The insert had to read the indexes to check for duplicates in every column
+      - text: It's a coincidence; indexes only affect `SELECT`
+    explanation: "Each index is a separate structure that's kept up to date on every `INSERT`, `UPDATE` and `DELETE`, so more indexes mean more work per write, and more space. Reads aren't blocked by indexes, and only `UNIQUE` indexes check for duplicates."
+
+  - prompt: "`pg_stat_user_indexes` shows an index on the café's `orders` with `idx_scan` still 0 after a month of normal use. What should you do?"
+    options:
+      - text: Drop it; it slows every write and takes space but helps no query
+        correct: true
+      - text: Keep it; unused indexes cost nothing
+      - text: Run `EXPLAIN` on every query until it gets used
+      - text: Rebuild it, because 0 means it's broken
+    explanation: "`idx_scan` counts how often queries used the index. At 0 after weeks of real use, it only costs you: space, and extra work on every insert, update and delete. Unused indexes aren't free, plain `EXPLAIN` doesn't count as a use, and 0 doesn't mean broken."

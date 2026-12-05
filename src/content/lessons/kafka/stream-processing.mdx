@@ -1,0 +1,230 @@
+---
+title: Stream Processing
+description: Turn streams of events into answers as they happen. Run the Kafka Streams examples that ship with Kafka to count words and find the hottest moment in each time window, and see how state stores, changelog topics, KStreams, KTables and joins fit together.
+estimatedMinutes: 20
+recommendedLessons:
+  - kafka/kafka-connect
+  - kafka/consumers-and-consumer-groups
+  - docker/docker-compose
+relatedCheatsheets:
+  - kafka-concepts-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    Docker Compose: '5.8'
+    Apache Kafka: '4.4'
+---
+
+<Overview>
+So far the café's events have been moved and stored: the till writes orders, the kitchen reads them, and Kafka Connect copies them into files. **Stream processing** does something more. A stream processing app reads events as they arrive, works something out from them, and writes the answers to another topic, all the time. How many coffees have we sold? Was the kitchen too hot this afternoon? The answer is always up to date, without waiting for a nightly report.
+
+You meet stream processing wherever answers need to be fresh: live dashboards, fraud checks on card payments, stock levels that update with every sale, and alerts when a sensor goes out of range. **Kafka Streams**, a Java library that's part of Apache Kafka, is one of the most common ways to build these apps, and the same ideas carry over to ksqlDB and Apache Flink.
+
+This Lesson ties together much of the Course. A Kafka Streams app is a producer and a consumer in one, in a consumer group of its own. It uses exactly-once transactions from Delivery Guarantees with a single setting, and its results are just topics that Kafka Connect could copy anywhere. After this Lesson, Managed Kafka in the Cloud looks at how all of this runs when someone else looks after the brokers.
+
+You'll run two example apps that ship with Kafka. In the first Terminal Lab you'll create topics, start the word count app, type some words and read the running counts. In the second you'll find the topics the app made for itself, replace its container, and prove that it rebuilt its memory from Kafka. Then you'll try a time window with a pretend kitchen thermometer.
+</Overview>
+
+<Step id="what-is-stream-processing" title="Answers while the events flow">
+The café's manager keeps asking questions. How many coffees have we sold? Was the café too hot at any point this afternoon? You could save every event in a database and ask it later. But **stream processing** answers questions **while the events flow**: a program reads events from a topic, works something out, and writes the answers to another topic, all the time.
+
+**Kafka Streams** is a library, part of Apache Kafka, for writing these programs in Java. There's no extra server to run. A Kafka Streams app is a normal program that reads from topics and writes to topics. Kafka comes with some small example apps, and this Lesson runs two of them.
+
+Kafka Streams keeps some of its work on disk with a tool called RocksDB. The `apache/kafka` image leaves out a library RocksDB needs, so the Sample App's `compose.streams.yaml` builds a slightly bigger image, `learn-cafe-streams:1.0`, for the examples. From the `sample-app` folder, start Kafka on its own, and build that image once:
+
+<TryIt>
+
+```bash caption="Start Kafka on its own, and build the image for the example apps"
+docker compose --file compose.streams.yaml up --detach --wait kafka
+docker compose --file compose.streams.yaml build wordcount
+```
+
+</TryIt>
+
+The first example is **WordCountDemo**. It reads lines of text from a topic called `streams-plaintext-input`, counts how many times each word has appeared, and writes the counts to `streams-wordcount-output`. Kafka Streams expects its input and output topics to exist already, so you'll create them first, in the Lab.
+</Step>
+
+<Step id="stateless-transforms" title="Stateless steps: one event at a time">
+A Kafka Streams app is built from small steps joined into a chain, called a **topology**. Some steps look at **one event at a time** and forget it straight away. They're **stateless**:
+
+- **filter** keeps only some events, such as orders for coffee;
+- **map** changes each event, such as turning a price in pence into pounds;
+- **flatMap** turns one event into several, such as splitting a sentence into words.
+
+Here is the heart of the word count app, from Kafka's own source code. Each line of text is split into words (a stateless step), then the words are grouped and counted:
+
+```java caption="The topology of WordCountDemo, from the Apache Kafka source code"
+final KStream<String, String> source = builder.stream(INPUT_TOPIC);
+
+final KTable<String, Long> counts = source
+    .flatMapValues(value -> Arrays.asList(value.toLowerCase(Locale.getDefault()).split("\\W+")))
+    .groupBy((key, value) -> value)
+    .count();
+
+// need to override value serde to Long type
+counts.toStream().to(OUTPUT_TOPIC, Produced.with(Serdes.String(), Serdes.Long()));
+```
+
+You don't need to read Java to follow this Lesson. Read it as a recipe: take each line, split it into lowercase words, group the same words together, and count each group. The first step is stateless. The last two are not, as the next Step explains.
+
+Watch the **key**. The lines arrive with no key, and `groupBy` makes each word the new key. When the key changes, Kafka Streams must send events to the partition for their new key before it can count them, which costs an extra trip through Kafka. That's why `flatMapValues` (which keeps the key) is better than `flatMap` (which may change it) when you can use it. You'll see the extra trip as a topic of its own later.
+</Step>
+
+<Step id="counting" title="Stateful steps: counting">
+Counting is different. To know that this is the third coffee, the app must remember the first two. A step that remembers is **stateful**. Counting, adding up (**aggregating**) and joining are all stateful.
+
+To feed the app, you'll pipe two lines into Kafka's console producer, `coffee tea coffee` and `cake coffee`. `printf` prints them, and `|` sends them to the producer, so you don't have to type into it. Each count is then a number stored as 8 bytes, a **Long**, so the console consumer needs to be told to read the value as a Long, or it prints unreadable bytes.
+
+In this Lab you'll create the two topics, start the app, send the two lines and read the counts:
+
+<TerminalLab id="word-count" />
+
+Each time a word arrives, the app adds one to that word's count and sends the new count. `coffee` was counted three times, so it appears three times, going up each time. The app keeps going until you stop it, so new lines update the counts within moments.
+</Step>
+
+<Step id="kstream-and-ktable" title="KStream and KTable">
+Look at `coffee 1`, `coffee 2`, `coffee 3` again. There are two ways to read that list.
+
+- As a **KStream**: a stream of separate events. Each one is a new fact, like orders at the till. Three coffee orders are three coffees.
+- As a **KTable**: a table holding the **latest value for each key**. Each new event replaces the last one for its key. `coffee 3` replaces `coffee 2`, so the table says just "coffee: 3".
+
+The input lines are a KStream. The counts are a KTable: the code calls `count()` and gets back a `KTable<String, Long>`. The output topic is the KTable's changes, written out as a stream. That's why you made it a **compacted** topic (`cleanup.policy=compact`): over time, Kafka throws away older values for each key and keeps the latest one, just like the table.
+
+<PreferenceBlock for="reading-writing" title="KStream or KTable?">
+
+| Question                     | KStream                               | KTable                                    |
+| ---------------------------- | ------------------------------------- | ----------------------------------------- |
+| What is each event?          | A new fact that adds to the story     | An update that replaces the last value    |
+| Two events with the same key | Both count                            | Only the latest counts                    |
+| Café example                 | Orders placed at the till             | Each customer's loyalty points right now  |
+| Good topic setting           | Normal retention (keep for some time) | `cleanup.policy=compact` (keep latest)    |
+
+</PreferenceBlock>
+</Step>
+
+<Step id="state-stores-and-changelogs" title="State stores and changelog topics">
+Where does the app keep its counts? In a **state store**: a small local database inside the app, in RocksDB here. Reading it is fast, because it's on the app's own disk. But if the app's container is replaced, that disk is gone. So Kafka Streams also writes every change to the store into a **changelog topic** in Kafka.
+
+The app makes topics of its own, and their names start with its **application id**, `streams-wordcount`, which is also its consumer group:
+
+- the **changelog** topic is the state store's backup. It's compacted, so it keeps the latest count for each word;
+- the **repartition** topic moves each word to the partition for that word, so one copy of the app counts every `coffee`, whatever partition the line arrived on.
+
+When a new copy of the app starts with an empty disk, it reads the changelog topic back into a fresh state store before it carries on. In this Lab you'll find those topics, then replace the app's container so its local store is lost, and check the counts carry on from where they were:
+
+<TerminalLab id="rebuild-the-counts" />
+
+Restoring takes longer the bigger the store. Real apps keep standby copies of busy stores on other machines, with the `num.standby.replicas` setting, so a replacement can take over almost at once.
+</Step>
+
+<Step id="windowing" title="Windows: answers for each slice of time">
+Some questions are about time: "How many orders in the last 5 minutes?" A **window** cuts the stream into slices of time, and the app works out one answer per slice.
+
+- A **tumbling window** has a fixed size, and the windows sit end to end without overlapping: 12:00–12:05, 12:05–12:10, and so on. Each event is in exactly one window.
+- A **hopping window** has a fixed size, but a new one starts more often than that, so windows overlap. A 5-minute window that hops every minute gives 12:00–12:05, 12:01–12:06, … Each event can be in several windows.
+
+The second example app, `TemperatureDemo`, reads temperatures from `iot-temperature`. It uses a tumbling window of **5 seconds**, keeps the highest reading in each window, and passes on only those above **20 °C**. Think of it as a thermometer in the café's kitchen. Make its topics, stop the word count app and start the temperature app:
+
+<TryIt>
+
+```bash caption="Create the temperature app's input topic"
+docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic iot-temperature
+```
+
+```bash caption="Create its output topic"
+docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic iot-temperature-max
+```
+
+```bash caption="Stop the word count app and start the temperature app"
+docker compose --file compose.streams.yaml stop wordcount
+docker compose --file compose.streams.yaml up --detach temperature
+```
+
+</TryIt>
+
+Open a console producer on `iot-temperature`. Type `18`, `22` and `19` quickly, one per line. Wait about 10 seconds and type `17`. Wait another 10 seconds and type `25` and `21`. Then press Ctrl+C:
+
+<TryIt>
+
+```bash caption="Open a console producer for temperature readings"
+docker compose exec kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic iot-temperature
+```
+
+</TryIt>
+
+The answers have a **windowed key**: the key plus the window's start and end. To show it, the consumer needs Kafka Streams' own deserializer:
+
+<TryIt>
+
+```bash caption="Read the hottest reading in each window, with the window in the key"
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic iot-temperature-max --from-beginning --max-messages 4 --formatter-property print.key=true --formatter-property key.deserializer=org.apache.kafka.streams.kstream.TimeWindowedDeserializer --formatter-property 'key.deserializer.windowed.inner.deserializer.class=org.apache.kafka.common.serialization.Serdes$StringSerde' --formatter-property key.deserializer.window.size.ms=5000
+```
+
+</TryIt>
+
+```text caption="Output of kafka-console-consumer, after a note about the new consumer rebalance protocol (your window times will differ)"
+[temp@1796233495000/1796233500000]	22
+[temp@1796233495000/1796233500000]	22
+[temp@1796233505000/1796233510000]	25
+[temp@1796233505000/1796233510000]	25
+Processed a total of 4 messages
+```
+
+Each key reads `[temp@start/end]`, with times in milliseconds since 1 January 1970; each window is 5,000 ms long. In the first window, the highest of 18, 22 and 19 was 22. The `17` window is missing, because 17 isn't above 20. Each answer appears twice because the app sends an update every time a reading arrives: after `19`, the highest in its window was still 22. If you typed slowly, your readings may have fallen into different windows.
+</Step>
+
+<Step id="joins-and-other-tools" title="Joins, and other stream processors">
+A **join** puts two sets of data together by key. A common one is a **stream–table join**: for each event in a KStream, look up the latest value for the same key in a KTable. For the café, imagine a KTable of customers, keyed by name, holding each customer's loyalty level. Joining the `orders-placed` stream (also keyed by customer) with it turns `Bea: tea` into `Bea: tea, gold member`. Each order is matched with the customer's level **at the moment the order arrived**. The table updates as customers change, and the stream just looks up the latest.
+
+Kafka Streams isn't the only stream processor. Two others you'll hear about:
+
+- **ksqlDB**, from Confluent, lets you write stream processing as SQL, the language of databases, for example `SELECT item, COUNT(*) FROM orders GROUP BY item`. Under the hood it runs Kafka Streams.
+- **Apache Flink** is a separate system with its own cluster. It reads from Kafka and many other sources, and suits very large or complex jobs. Cloud providers offer it as a managed service.
+
+All three share the ideas in this Lesson: stateless and stateful steps, state that must be backed up, windows and joins.
+
+<PreferenceBlock for="visual" title="The join as a picture">
+
+```text caption="A stream–table join: each order looks up its customer's latest loyalty level"
+orders-placed (KStream)     look up in customers (KTable)     result
+  Bea: tea      ──────────►   Bea → gold      ──────────►   Bea: tea, gold
+  Ali: coffee   ──────────►   Ali → silver    ──────────►   Ali: coffee, silver
+  Cam: toast    ──────────►   Cam → bronze    ──────────►   Cam: toast, bronze
+```
+
+</PreferenceBlock>
+</Step>
+
+<Step id="tidy-up" title="Tidy up">
+Stop Kafka and the example apps, and delete their data. Use the same file you started with, so the example apps are removed too:
+
+<TryIt>
+
+```bash caption="Stop everything and delete the data"
+docker compose --file compose.streams.yaml down --volumes
+```
+
+</TryIt>
+
+```text caption="The last lines of the output"
+ Network learn-cafe_default Removing
+ Volume learn-cafe_kafka-data Removing
+ Volume learn-cafe_kafka-data Removed
+ Network learn-cafe_default Removed
+```
+
+<PreferenceBlock for="listening" title="In one sentence">
+
+Stream processing is a kitchen assistant who never stops: as each event goes by, they filter it, count it or match it with what they already know, write the answer down, and keep a copy of their notes in Kafka in case they're replaced.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Stream processing works out answers while events flow, reading from topics and writing results back to topics; Kafka Streams is a Java library for it, with no extra server.
+- Stateless steps (filter, map, flatMap) look at one event at a time; stateful steps (count, aggregate, join) remember, using a local state store.
+- Every state store is backed up to a changelog topic in Kafka, so a replaced app rebuilds its state and carries on.
+- A KStream is a stream of separate facts; a KTable holds the latest value for each key, like the word counts.
+- Windows answer questions per slice of time: tumbling windows sit end to end, and hopping windows overlap.
+</KeyPoints>

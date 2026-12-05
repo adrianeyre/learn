@@ -1,0 +1,215 @@
+---
+title: Processes & Jobs
+description: List running programs with ps and top, stop them with kill and know what SIGTERM and SIGKILL do, and run, pause, background and foreground jobs with &, Ctrl+Z, jobs, fg and bg, using the café's pretend till.
+estimatedMinutes: 30
+recommendedLessons:
+  - command-line/reading-files
+  - command-line/permissions-ownership
+  - docker/running-containers
+relatedCheatsheets:
+  - shell-everyday-commands
+lastVerified:
+  date: 2026-12-05
+  tools:
+    bash: '5.2'
+    GNU coreutils: '9.7'
+    procps-ng: '4.0.4'
+---
+
+<Overview>
+Every program that is running on a computer is a **process**. Your web browser is a process, the shell you type into is a process, and every command you run starts at least one more. Most finish in a moment, like `ls`, but some keep going until somebody stops them: web servers, database servers, build tools that watch your files, and the Learn Café's pretend till, which writes a new order to a log every two seconds, for ever.
+
+This Lesson teaches you to see those processes and take charge of them. You'll list them with `ps` and watch them with `top`, find one by name, and stop it with `kill`. You'll learn what **signals** are, the short messages `kill` sends, and the difference between politely asking a program to stop (SIGTERM) and stopping it dead (SIGKILL). Then you'll learn **job control**: running a program in the background with `&` so you can keep typing, pausing it with Ctrl+Z, and moving it between the background and the foreground with `bg` and `fg`.
+
+It matters because sooner or later every developer has a program that won't stop, a terminal stuck running something, or a port that's "already in use" because an old server is still running somewhere. Knowing `ps`, `kill`, Ctrl+C and Ctrl+Z turns those moments from "close the window and hope" into a calm, ten-second fix. It's also how Docker, Kubernetes and servers think about stopping programs, so it helps in those Courses too.
+
+In the three Terminal Labs you'll start the café's till in the background, find it with `ps` and `pgrep`, and stop it properly with `kill`. Then you'll see what happens when you force it with `kill -9`, take a snapshot with `top`, and finally pause the till with Ctrl+Z, send it to the background, bring it back and stop it with Ctrl+C.
+</Overview>
+
+<Step id="what-is-a-process" title="What a process is">
+A **program** is a file on disk, such as `/usr/bin/ls` or the café's `scripts/open-till.sh`. A **process** is a program while it's running. Run the same program twice and you get two processes. Each process gets a number, its **PID** (process ID), which is how you point at it when you want to stop it.
+
+`ps` (for **process status**) lists processes. On its own, it shows just the ones started from this terminal:
+
+```console caption="Only two processes belong to this terminal"
+sam@laptop:~/learn-cli-practice$ ps
+    PID TTY          TIME CMD
+    203 pts/0    00:00:00 bash
+    205 pts/0    00:00:00 ps
+```
+
+There's the shell, `bash`, waiting for your commands, and `ps` itself, caught in the moment it was running. The columns are:
+
+- `PID`: the process ID. Your numbers will be different; they're handed out as programs start.
+- `TTY`: the terminal the process belongs to (`pts/0` is this terminal window).
+- `TIME`: how much processor time it has used so far. Short commands use almost none.
+- `CMD`: the command that started it.
+
+The café's till is a script that never finishes on its own. It writes an order to `logs/live.log` every two seconds until it's told to stop. That makes it perfect for practising: it's a process you have to find and stop yourself. The script isn't executable in a fresh copy of the café's files (the Permissions & Ownership Lesson shows why), so this Lesson starts it with `bash scripts/open-till.sh`, which works either way.
+</Step>
+
+<Step id="ps-aux-and-pgrep" title="Find any process with ps aux and pgrep">
+Plain `ps` only shows your terminal's processes. To see **every** process on the computer, use `ps aux`. The letters are old options with no hyphen: `a` and `x` mean "everyone's processes, including ones with no terminal", and `u` means "show the user and more columns". `ps -ef` is another common way to ask for the same list, in a slightly different layout.
+
+```console caption="Every process on the Lab's computer"
+sam@laptop:~/learn-cli-practice$ ps aux
+USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND
+sam            1  0.0  0.0    872   508 ?        Ss   17:11   0:00 /sbin/docker-
+sam            7  0.0  0.0   2788  1848 ?        S    17:11   0:00 script -qfec
+sam          203  0.0  0.0   4608  3716 pts/0    Ss   17:11   0:00 bash -i
+sam          206  0.0  0.0   6412  3496 pts/0    R+   17:11   0:00 ps aux
+```
+
+The Lab's computer is tiny: the first two processes are just what started its terminal. On your own laptop, `ps aux` prints hundreds of lines, starting with `systemd` on Linux or `launchd` on a Mac. The useful new columns are `USER` (who's running it), `%CPU` and `%MEM` (how much of the processor and memory it's using), and `STAT`, its state: `R` running, `S` sleeping (waiting for something), `T` stopped.
+
+With hundreds of lines, you don't read `ps aux`; you search it. Here, Sam has started the till with `bash scripts/open-till.sh &` (the `&` lets it run in the background while Sam keeps typing; more on that later), then piped `ps aux` into `grep`, from the Searching Lesson:
+
+```console caption="Find the till among all the processes"
+sam@laptop:~/learn-cli-practice$ ps aux | grep open-till
+sam          207  0.0  0.0   4344  3204 pts/0    S    17:11   0:00 bash scripts/open-till.sh
+sam          215  0.0  0.0   3672  1772 pts/0    S+   17:11   0:00 grep open-till
+```
+
+The till is PID 207. The second line is `grep` finding itself, because its own command line contains `open-till`. `pgrep` avoids that: it prints just the matching PIDs. `-f` means "match against the whole command line", not just the program's name (which here is `bash`):
+
+```console caption="pgrep prints only the PID"
+sam@laptop:~/learn-cli-practice$ pgrep -f open-till
+207
+```
+</Step>
+
+<Step id="watch-with-top" title="Watch processes live with top">
+`ps` is a snapshot of one moment. `top` is a live view: it fills the terminal, sorts the busiest processes to the top, and updates every few seconds until you press `q` to quit. It's the first thing to run when a computer feels slow: the culprit is usually at the top of the list.
+
+To show you what it looks like here, the Lab ran it in **batch mode**: `-b` prints plain text instead of a live screen, `-n 1` takes one snapshot, and `head -12` keeps the first twelve lines:
+
+```console caption="One snapshot of top"
+sam@laptop:~/learn-cli-practice$ top -b -n 1 | head -12
+top - 16:56:42 up 26 min,  0 users,  load average: 1.08, 1.65, 1.14
+Tasks:   5 total,   1 running,   4 sleeping,   0 stopped,   0 zombie
+%Cpu(s):  0.0 us,  0.5 sy,  0.0 ni, 99.5 id,  0.0 wa,  0.0 hi,  0.0 si,  0.0 st
+MiB Mem :   7931.9 total,   4290.5 free,    914.3 used,   2926.1 buff/cache
+MiB Swap:   1024.0 total,   1024.0 free,      0.0 used.   7017.6 avail Mem
+
+    PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+      1 sam       20   0     872    504    460 S   0.0   0.0   0:00.00 docker-+
+      7 sam       20   0    2788   1836   1712 S   0.0   0.0   0:00.00 script
+    203 sam       20   0    5124   4228   3160 S   0.0   0.1   0:00.00 bash
+    213 sam       20   0    7320   4484   2560 R   0.0   0.1   0:00.00 top
+    214 sam       20   0    2756   1604   1500 S   0.0   0.0   0:00.00 head
+```
+
+The top five lines are a summary of the whole computer: how long it's been up, how many processes there are (`Tasks`), how busy the processor is (`99.5 id` means 99.5% idle) and how much memory is used. Below them is the process list, with the same `PID`, `%CPU`, `%MEM` and state columns as `ps aux`.
+
+When you run plain `top` in your own terminal, a few keys help: `q` quits, `M` sorts by memory, `P` sorts by processor, and `k` asks for a PID to kill. macOS has its own `top`, which looks different and sorts differently (`top -o cpu` sorts by processor), but the idea is the same. Many people install `htop`, a friendlier, colourful version.
+</Step>
+
+<Step id="signals-and-kill" title="Stop a process politely with kill">
+You stop a process by sending it a **signal**: a short message from the operating system, with a name and a number. Despite its name, `kill` just sends signals. Give it a PID and, unless you say otherwise, it sends **SIGTERM** (signal 15, "terminate"), which politely asks the program to stop.
+
+"Politely" matters. A program can **catch** SIGTERM and tidy up before it exits: finish writing a file, close a database connection, say goodbye. The café's till does exactly that. Its script has this line:
+
+```bash caption="From scripts/open-till.sh: what the till does when it's asked to stop"
+trap 'echo "Till closed."; exit 0' TERM INT
+```
+
+`trap` means "when one of these signals arrives, run this first". So when the till gets SIGTERM (or SIGINT, which you'll meet with Ctrl+C), it prints `Till closed.` and exits cleanly. Real programs, like web servers and databases, use the same trick to finish what they're doing before they stop.
+
+With the till running in the background as PID 207 (from the last Step), stopping it takes one command:
+
+```console caption="kill sends SIGTERM, and the till says goodbye"
+sam@laptop:~/learn-cli-practice$ kill 207
+sam@laptop:~/learn-cli-practice$ Till closed.
+jobs
+[1]+  Done                    bash scripts/open-till.sh
+```
+
+`kill` printed nothing, and the prompt came straight back. Then `Till closed.` turned up after the prompt, because a background program can still print to your terminal, wherever the cursor happens to be. It can take up to two seconds, because the till finishes its current two-second wait before it handles the signal. `jobs` (which you'll meet properly later) confirms the till is `Done`.
+
+In the Lab, you'll do the whole routine: start the till in the background (the `&` at the end of the command, explained later in this Lesson), find its PID and stop it. Your PIDs will be different from the ones in this Lesson, because they're handed out as programs start; always use the number your own `pgrep` prints.
+
+<TerminalLab id="find-and-stop-the-till" />
+</Step>
+
+<Step id="sigkill" title="When polite doesn't work: kill -9">
+Sometimes a program is stuck and ignores SIGTERM. Then you can send **SIGKILL** (signal 9) with `kill -9 PID` (or `kill -KILL PID`). A program can't catch, block or ignore SIGKILL: the operating system just removes it, straight away.
+
+That's also its problem. The program gets no chance to tidy up, so it can leave half-written files, temporary files, or a "lock" that stops it starting again. Watch what the till does when it's killed this way:
+
+```console caption="kill -9: no goodbye"
+sam@laptop:~/learn-cli-practice$ kill -9 205
+sam@laptop:~/learn-cli-practice$ jobs
+[1]+  Killed                  bash scripts/open-till.sh
+```
+
+No `Till closed.` this time: the `trap` never ran. So the rule is: **always try plain `kill` first**, give the program a few seconds, and only use `kill -9` if it's still running.
+
+There are many signals. `kill -l` lists them all, with their numbers. The ones worth knowing are below. The numbers are Linux's; a Mac uses the same names, and the same numbers for the first three, but different ones for SIGTSTP and SIGCONT, so use the names when you can.
+
+| Signal  | Number | Sent by           | Means                                              |
+| ------- | ------ | ----------------- | -------------------------------------------------- |
+| SIGINT  | 2      | Ctrl+C            | interrupt: please stop (can be caught)             |
+| SIGTERM | 15     | `kill` (default)  | terminate: please stop and tidy up (can be caught) |
+| SIGKILL | 9      | `kill -9`         | stop now, no tidying up (can't be caught)          |
+| SIGTSTP | 20     | Ctrl+Z            | pause from the keyboard (can be caught)            |
+| SIGCONT | 18     | `fg`, `bg`        | carry on after a pause                             |
+
+You can only signal your own processes. Stopping another user's process needs `sudo`, with all the care from the Permissions & Ownership Lesson. `pkill -f open-till` finds and signals by name in one go, like `pgrep` and `kill` together; check with `pgrep` first, so you know what it will hit.
+
+<TerminalLab id="top-and-kill-9" />
+</Step>
+
+<Step id="ctrl-c-and-ctrl-z" title="Ctrl+C stops, Ctrl+Z pauses">
+When you run a program normally, without `&`, it runs in the **foreground**: it has the keyboard, and you don't get a prompt back until it finishes. The till never finishes, so you need a way out. Two key presses send signals to whatever is in the foreground:
+
+- **Ctrl+C** sends **SIGINT** (interrupt). It means "stop": most programs exit, and the till runs its `trap` and says goodbye.
+- **Ctrl+Z** sends **SIGTSTP** (terminal stop). It means "pause": the program is frozen, not ended, and the shell gives you the prompt back.
+
+```console caption="Ctrl+C stops the till"
+sam@laptop:~/learn-cli-practice$ bash scripts/open-till.sh
+Till open. Writing orders to logs/live.log (stop with Ctrl+C)
+^CTill closed.
+sam@laptop:~/learn-cli-practice$
+```
+
+```console caption="Ctrl+Z pauses it instead"
+sam@laptop:~/learn-cli-practice$ bash scripts/open-till.sh
+Till open. Writing orders to logs/live.log (stop with Ctrl+C)
+^Z
+[1]+  Stopped                 bash scripts/open-till.sh
+sam@laptop:~/learn-cli-practice$
+```
+
+The terminal shows `^C` and `^Z` where you pressed the keys. After Ctrl+Z, the shell says the till is `Stopped`, which in shell language means **paused**: it's still there, holding its place, but it isn't writing orders. A common mistake is to think Ctrl+Z quit a program. It didn't. Paused programs pile up, still using memory, and bash warns `There are stopped jobs.` if you try to `exit`.
+
+Ctrl+C is also the answer when you've typed a command wrong and want to throw the whole line away, or when something is printing far too much. (On a Mac, it's still Ctrl, not Cmd.)
+</Step>
+
+<Step id="jobs-fg-bg" title="Background and foreground: &, jobs, fg and bg">
+A **job** is a command you started from this shell. The shell keeps a numbered list of them, and these tools move them around:
+
+- `command &` starts a job in the **background**. You get the prompt back straight away, and the shell prints the job number in brackets and the PID: `[1] 207`.
+- `jobs` lists this shell's jobs and whether each is `Running` or `Stopped`. The `+` marks the current job, the one `fg` and `bg` use if you don't say which.
+- `bg` lets a paused job carry on, in the background.
+- `fg` brings a job to the foreground, so it has the keyboard again (and Ctrl+C reaches it).
+
+You can name a job with `%` and its number: `fg %1`, `bg %2`, even `kill %1`, which is handy because you don't need to look up the PID. Job numbers belong to this one shell, so another terminal window has its own list.
+
+So when you started something in the foreground and wish you hadn't, the fix is **Ctrl+Z, then `bg`**. The program carries on in the background and your prompt is free. When you want it back, `fg`. In the Lab, the pause and the stop are done for you, because a pretend terminal can't take Ctrl+Z and Ctrl+C; on your own computer you press them yourself.
+
+<TerminalLab id="pause-and-resume" />
+
+<PreferenceBlock for="hands-on" title="Try it on your own computer">
+
+In your own copy of the café's files, run `bash scripts/open-till.sh`, press Ctrl+Z, then `bg`. Open a second terminal window and run `tail -f logs/live.log` to watch the orders arrive. Back in the first window, `fg`, then Ctrl+C. Background jobs end when you close their terminal window, so a program that must keep running after you log out needs `nohup`, or better, a proper service manager.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A process is a running program with a PID: `ps` lists this terminal's processes, `ps aux` (or `ps -ef`) lists them all, and `pgrep -f open-till` finds one by name.
+- `top` shows a live, sorted view of processes and how busy the computer is; press `q` to quit.
+- `kill PID` sends SIGTERM, which asks a program to stop and lets it tidy up; `kill -9 PID` sends SIGKILL, which stops it at once with no tidying, so use it last.
+- Ctrl+C sends SIGINT to stop the foreground program, and Ctrl+Z sends SIGTSTP to pause it, which doesn't end it.
+- `command &` runs a job in the background, `jobs` lists jobs, `bg` resumes a paused job in the background and `fg` brings it to the foreground.
+</KeyPoints>

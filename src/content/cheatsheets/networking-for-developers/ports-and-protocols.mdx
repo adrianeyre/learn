@@ -1,0 +1,103 @@
+---
+title: Ports & Protocols
+description: The four layers a request travels through, TCP and UDP side by side, the common ports a developer meets, and which layer each protocol sits at, with the Learn Café's own ports.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    OpenBSD netcat: '1.234.1'
+    iproute2 (ss): '7.0.0'
+    curl: '8.23.0'
+    Docker Compose: '5.8.1'
+---
+
+## The layers
+
+A request is wrapped in layers, like a letter in an envelope in a parcel. Each layer does one job and only talks to the layers just above and below it. Developers use four; the numbers in brackets are from the seven-layer **OSI model**, which is where names like "layer 4 load balancer" and "layer 7 proxy" come from.
+
+| Layer                  | Its job                                                 | Protocols               | Addresses it uses          |
+| ---------------------- | ------------------------------------------------------- | ----------------------- | -------------------------- |
+| **Application** (L7)   | What the programs say to each other                     | HTTP, DNS, SSH, SMTP    | names and URLs             |
+| **Transport** (L4)     | Which program on the computer, and how carefully        | TCP, UDP                | **ports**, such as 443      |
+| **IP**, or network (L3) | Which computer, across many networks                    | IPv4, IPv6, ICMP        | **IP addresses**, such as 172.30.80.10 |
+| **Link** (L2)          | The next hop on this one network                        | Ethernet, Wi-Fi, ARP    | **MAC addresses**          |
+
+**TLS** sits between transport and application: it runs on top of TCP and keeps what the application says private, so HTTPS is HTTP inside TLS inside TCP inside IP.
+
+![An HTTPS request to the Learn Café, wrapped in layers. Outermost, the link layer: an Ethernet frame from the toolbox's MAC address to the proxy's. Inside it, the IP layer: a packet from 172.30.80.100 to 172.30.80.10. Inside that, the transport layer: a TCP segment from port 41966 to port 443. Inside that, TLS, which encrypts what it carries. Innermost, the application layer: the HTTP request GET /menu/ with Host learn-cafe.test.](/cheatsheets/networking-for-developers/https-request-layers.svg)
+
+## Ports
+
+An IP address finds the computer; a **port** (a number from 0 to 65535) finds the program on it. A connection is known by four things: the client's address and port, and the server's address and port. The server listens on a fixed, well-known port; the client gets a random **ephemeral** port, such as `41966`, for each connection.
+
+| Range         | What it's for                                                                 |
+| ------------- | ----------------------------------------------------------------------------- |
+| 0–1023        | **Well-known** ports for standard services (on Linux, usually only root may listen on them) |
+| 1024–49151    | **Registered** ports for particular programs, such as 5432 for PostgreSQL     |
+| 49152–65535   | **Ephemeral** ports, given to clients (Linux uses 32768–60999)               |
+
+## TCP or UDP
+
+| What                | **TCP**                                            | **UDP**                                     |
+| ------------------- | -------------------------------------------------- | ------------------------------------------- |
+| Starts with         | A three-way handshake: SYN, SYN-ACK, ACK           | Nothing: the first message is the data      |
+| Delivery            | Every byte arrives, in order, or you get an error  | Each message arrives once, or not at all    |
+| Lost data           | Sent again automatically                           | Lost, unless the program sends it again     |
+| Speed               | A round trip before any data; slows down when busy | No wait; less overhead                      |
+| Shape               | One stream of bytes                                | Separate messages (datagrams)               |
+| Used by             | HTTP/1.1, HTTP/2, TLS, SSH, databases, SMTP        | DNS, DHCP, NTP, video calls, QUIC (HTTP/3)  |
+
+A closed TCP port answers straight away (`Connection refused`). A closed UDP port often says nothing, so a UDP check can't always tell "closed" from "dropped".
+
+## Common ports
+
+| Port      | Protocol (transport)              | Layer and what it's for                          |
+| --------- | --------------------------------- | ------------------------------------------------ |
+| 22        | SSH (TCP)                         | Application: log in to another computer, `git` over SSH |
+| 25, 587   | SMTP (TCP)                        | Application: send email (587 for apps sending mail) |
+| 53        | DNS (UDP, and TCP for big answers) | Application: names to addresses                  |
+| 67, 68    | DHCP (UDP)                        | Application: hand out IP addresses on a network  |
+| 80        | HTTP (TCP)                        | Application: web pages and APIs, not encrypted   |
+| 123       | NTP (UDP)                         | Application: set the clock                       |
+| 443       | HTTPS (TCP); HTTP/3 (UDP, QUIC)   | Application, inside TLS: encrypted web           |
+| 853       | DNS over TLS (TCP)                | Application, inside TLS: private DNS             |
+| 3306      | MySQL (TCP)                       | Application: database                            |
+| 5432      | PostgreSQL (TCP)                  | Application: database                            |
+| 6379      | Redis (TCP)                       | Application: cache                               |
+| 9092      | Kafka (TCP)                       | Application: event streaming                     |
+| 27017     | MongoDB (TCP)                     | Application: database                            |
+| 3000, 5173, 8000, 8080 | HTTP (TCP)           | Application: common ports for development servers |
+| none      | ICMP                              | IP layer: `ping` and `traceroute` messages; ICMP has no ports |
+| none      | ARP                               | Link layer: which MAC address has this IP address |
+
+On Linux, `/etc/services` lists the well-known names: `grep -w 443/tcp /etc/services` finds the `https` line.
+
+## The Learn Café's ports
+
+| Service        | Listens on (inside the café)  | From your computer             |
+| -------------- | ----------------------------- | ------------------------------ |
+| `proxy` (nginx) | 80 (HTTP), 443 (HTTPS), TCP  | `localhost:8080`, `localhost:8443` |
+| `menu-1`, `menu-2` | 8001, TCP                 | not published                  |
+| `orders`       | 8002, TCP                     | not published                  |
+| `stock`        | 8003, TCP (kitchen network only) | not published               |
+| `dns` (CoreDNS) | 53, UDP and TCP              | `127.0.0.1:8053`               |
+
+A **published** port, such as `'8080:80'` in `compose.yaml`, forwards a port on your computer to a port in a container: host port first, container port second.
+
+## Check a port
+
+Run these in the toolbox: `docker compose exec toolbox bash`.
+
+```text caption="nc -zv orders 8002, then nc -zvu dns 53: a TCP port and a UDP port"
+Connection to orders (172.30.80.20) 8002 port [tcp/*] succeeded!
+Connection to dns (172.30.80.53) 53 port [udp/domain] succeeded!
+```
+
+| Command                    | What it tells you                                               |
+| -------------------------- | --------------------------------------------------------------- |
+| `nc -zv HOST PORT`         | Is a TCP port open? `succeeded!`, `Connection refused` or `timed out` |
+| `nc -zvu HOST PORT`        | Does a UDP port say no? (silence counts as "succeeded")         |
+| `ss -ltn` / `ss -lun`      | Which TCP / UDP ports this computer listens on                  |
+| `ss -tn`                   | This computer's TCP connections, with both ends' addresses and ports |
+| `curl -v http://HOST:PORT/` | Is it really HTTP on that port, and what does it answer?       |
+
+`ss -tn` in the toolbox after a few requests shows each connection's two ends, the client's ephemeral port first: `TIME-WAIT 0 0 172.30.80.100:41966 172.30.80.10:80`. `TIME-WAIT` is a closed TCP connection the computer remembers for a minute, so late packets aren't mistaken for a new one.

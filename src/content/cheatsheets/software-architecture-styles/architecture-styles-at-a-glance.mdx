@@ -1,0 +1,118 @@
+---
+title: Architecture Styles at a Glance
+description: Every architecture style in the Course on one sheet. Layers, the monolith, the modular monolith and microservices, how services talk, who owns the data and the strangler fig, with when to choose each, what it costs, the warning signs and the quality attributes you are trading.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    import-linter: '2.17'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+## What architecture is
+
+**Software architecture** is the set of decisions that are hard to change later: how a system is split into parts, how the parts talk, where the data lives and what runs where. They are a building's **load-bearing walls**; everything else is **furniture** you can move any day. No style is best. Choose the trade-offs on purpose, for what matters most to _this_ system, and write down why (see Writing an ADR).
+
+## Quality attributes
+
+A **quality attribute** is how well a system does its job, not what the job is. Improving one often costs another, so rank them (the café's ranking is in `docs/quality-attributes.md`). When two pull against each other, the higher one wins.
+
+| Attribute | It asks | Café rank |
+| --- | --- | --- |
+| **Correctness** | Are the answers right? | 1: the price on the board |
+| **Maintainability** | Is it easy and safe to change? | 2: one developer |
+| **Availability** | Is it up when it's needed? | 3: busy at 8 am |
+| **Cost** | What does it cost to build and run? | 4: one small server |
+| **Performance** | How quickly does it answer? | 5: 300 orders a day |
+| **Scalability** | Can it handle more by adding more? | 6: one café, for now |
+| **Security** | Can only the right people see and change things? | Never traded |
+
+## Common trade-offs
+
+| You gain | You pay with |
+| --- | --- |
+| Performance, from a cache | Correctness: `python -m cafe bench --cache-menu 60` reads the database once, not 1,000 times, but 0 of 10 requests see a new price |
+| Independent deploys and scaling, from services | Availability and cost: network failures, more to run, no single transaction |
+| Independence, from copying data | Correctness for a moment: a copy can be stale |
+
+## From one file to services
+
+![The Learn Café's app in four shapes. 1, one tangled file: cafe/app.py mixes HTTP, SQL, prices, stamps and stock, with one database. 2, layers: presentation, application, domain and data, calls going only downwards. 3, a modular monolith: one process holding Ordering, Loyalty and Supplies, with the lines between them checked by lint-imports, still one database. 4, services and a strangler fig: a router on port 8000 sends requests to cafe (Ordering and Supplies), loyalty or the new stock service, each with a database of its own.](/cheatsheets/software-architecture-styles/from-one-file-to-services.svg)
+
+## The styles
+
+| Style | Choose it when | Benefits | Costs |
+| --- | --- | --- | --- |
+| **Layered**: presentation, application, domain, data; calls only go down | A small app, or inside one module | Each kind of code has one home | One feature touches every layer (`oat-milk`) |
+| **Monolith**: one codebase, run as one process | A new product or a small team (**monolith first**) | One deploy, simple tests, easy refactoring, one transaction | It ships and scales as one; it tangles as it grows |
+| **Modular monolith**: modules by business area, each with a public interface | It's growing; you may split later | Simple, with clear lines; cheap to split later | Needs a checker (`lint-imports`); still one deploy |
+| **Microservices**: small services, each with its own data and deploys | Teams block each other; parts scale differently | Deploy, scale and own each part alone | Network failures, split data, more to run and watch |
+
+## Warning signs
+
+| You see | It usually means |
+| --- | --- |
+| One small feature changes every layer, or layers only pass calls on | Layers by technical job: group by business area |
+| Teams queue to release | The monolith has outgrown one deploy: go modular first |
+| A module imports another's insides | Lost boundaries: add import contracts |
+| Services must be released together | A **distributed monolith**: all the costs, none of the benefits |
+| A service reads another's tables | A shared database: one rename breaks both |
+| One service down breaks every request | Too long a chain of synchronous calls |
+| "Rewrite it all, then switch over" | A **big-bang rewrite**: it rarely works, because the old system keeps changing and nothing is proven until the switch. Strangle it instead |
+
+## How services talk
+
+| Compare | Synchronous: request and response | Asynchronous: messages and events |
+| --- | --- | --- |
+| **How** | The caller waits for the answer (an HTTP call) | The sender carries on; the receiver handles it in its own time |
+| **Use it for** | Answers you need now: "how many stamps?" | Telling others something happened: `order-placed` |
+| **Risk** | A slow or broken service makes its callers slow or broken: a **cascade** | Others catch up later (**eventual consistency**); a message can arrive late or twice |
+
+Protect every synchronous call, as the café's `LoyaltyClient` does from `lesson-7-done`:
+
+- **Timeout**: wait at most 1 second for an answer.
+- **Retry with backoff**: try twice more, after 0.2 s and then 0.4 s.
+- **Idempotency**: Loyalty remembers which orders it has stamped, so a retry never adds stamps twice.
+- **Fallback**: still place the order, with `"stamps": "pending"`; `python -m cafe send-pending` sends them later.
+
+For asynchronous patterns, see the Event-Driven Architecture Course.
+
+## Data ownership
+
+- Each service **owns** its data: only it reads and writes its tables. Others ask it through its API, or keep their own copy, kept in step with events.
+- A **shared database** ties services together, and no import checker sees it. On the `rename-kind` branch, Ordering renames `menu.kind`: 7 tests fail with `no such column: kind`, yet `lint-imports` passes.
+- To split one, give the service its own store (`data/loyalty.db`) and keep a copy of what it needs (`drinks`), updated by events (`menu-item-changed`). Copies can be briefly stale, and no transaction spans two services.
+
+## Strangler fig
+
+Replace an old part bit by bit while it keeps running, like a fig that grows round a tree:
+
+1. **Shadow**: run the new service beside the old part, fed by the same events. Nobody asks it anything yet.
+2. **Compare**: check they agree (`python -m cafe compare`: Stock against Supplies).
+3. **Route**: send one endpoint to the new service. Rolling back is the same one-line change.
+4. **Remove** the old code once the new service has proven itself.
+
+```diff caption="git diff lesson-9-shadow lesson-9-done -- cafe/router.py (hunk header trimmed)"
+ ROUTES = [
+     ("GET", "/loyalty/", "loyalty"),
++    ("GET", "/stock", "stock"),  # the new Stock service has taken over GET /stock from the Supplies module
+     ("*", "/", "cafe"),
+ ]
+```
+
+## Check the boundaries
+
+Make module boundaries a test with `import-linter`, run in CI next to `pytest`:
+
+```ini caption=".importlinter on main: one of its three contracts"
+[importlinter:contract:independent]
+name = Loyalty, Supplies and Stock don't use each other
+type = independence
+modules =
+    cafe.loyalty
+    cafe.supplies
+    cafe.stock
+```
+
+On `main`, `lint-imports` ends `Contracts: 3 kept, 0 broken.` On the `forbidden-import` branch every test passes, but it fails with `cafe.ordering is not allowed to import cafe.loyalty.store`.

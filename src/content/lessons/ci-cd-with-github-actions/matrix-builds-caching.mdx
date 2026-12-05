@@ -1,0 +1,263 @@
+---
+title: Matrix Builds & Caching
+description: Test the Learn Café on Python 3.13, 3.14 and 3.15 at once with a build matrix, update the required checks to match, then cache pip's downloads with actions/setup-python and see a re-run get faster.
+estimatedMinutes: 30
+recommendedLessons:
+  - ci-cd-with-github-actions/running-tests-on-every-push
+  - ci-cd-with-github-actions/triggers-events
+  - redis-and-caching/why-cache
+  - docker/images-and-layers
+  - ci-cd-with-github-actions/artifacts-reusable-workflows
+relatedCheatsheets:
+  - workflow-syntax
+  - common-workflow-recipes
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Git: '2.47'
+    GitHub CLI: '2.103.3'
+    actions/checkout: 'v7.0.1'
+    actions/setup-python: 'v7.1.0'
+    Python: '3.13.18, 3.14.10 and 3.15.2'
+    pytest: '9.2.0'
+    ruff: '0.17.6'
+---
+
+<Overview>
+The café's **Test** job runs on one Python: 3.15, the version in `.python-version`. But the café is a project other people use, and not everyone has upgraded. A change that works on 3.15 can break on 3.13, for example by using a feature that 3.13 doesn't have, and today nothing would notice. In this Lesson you'll test on **three** Python versions at once, without copying the Test job three times.
+
+The tool is a **build matrix**. You give a job a list of values, such as `['3.13', '3.14', '3.15']`, and GitHub runs one copy of the job for each value, side by side, each on its own runner. One block of YAML becomes three jobs. You'll also see what changes around it: each copy needs a name of its own, you choose whether one failure should stop the others, and the **required checks** from the last Lesson need updating to the new names.
+
+More jobs means more waiting, and every job starts by downloading the same packages from scratch, because every runner starts empty. **Caching** fixes the repetition. `actions/setup-python` can save pip's download folder at the end of a job and restore it at the start of the next one, so pip installs from the copy on the runner instead of the internet. You'll learn how a cache's **key** decides when the saved copy is still good, and when it must be thrown away.
+
+In two Terminal Labs you'll add the matrix on a branch, watch three Test jobs pass, and find out why the pull request still can't merge until you update the ruleset. Then you'll turn on caching, re-run the pull request's checks, and compare the two attempts' times and logs to see the cache at work.
+</Overview>
+
+<Step id="why-several-pythons" title="Why test on more than one Python?">
+The café's code runs in more places than your laptop: on teammates' computers, on servers, and in the Docker image. They don't all have the same Python, and Python changes between versions. Each new version adds features, and sometimes removes old ones.
+
+Here's how a version problem sneaks in. Python 3.14 added a feature, and Ali uses it in the café's code. Ali's laptop has 3.15, the tests pass, CI passes on 3.15, and everything looks green. The first person to find out is someone running the café on 3.13, when it crashes.
+
+| Tested on | Ali's change |
+| --------- | ------------ |
+| 3.15 only | Green. The problem ships |
+| 3.13, 3.14 and 3.15 | Red on 3.13, green on 3.14 and 3.15. The problem is caught on the pull request |
+
+The café supports the three newest Pythons, so CI should test all three. The `.python-version` file still says 3.15: that's the version you develop on, and the one the Lint job and the Docker image use. The matrix adds the **older** versions you promise still work.
+
+The same idea works for anything a project must support: several operating systems (`ubuntu-latest`, `windows-latest`, `macos-latest`), several databases, or several versions of a library.
+</Step>
+
+<Step id="strategy-matrix" title="A matrix: one job, many copies">
+A matrix lives under a job's **`strategy`** key:
+
+```yaml caption="The Test job with a matrix of three Python versions"
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ['3.13', '3.14', '3.15']
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+```
+
+| Part | What it does |
+| ---- | ------------ |
+| `matrix:` | Lists one or more **variables** and the values to try |
+| `python-version:` | A variable you name yourself. It isn't special to GitHub; `py` would work too |
+| `['3.13', '3.14', '3.15']` | Its values: one job is made for each |
+| `${{ matrix.python-version }}` | Inside the job, the value for **this** copy |
+
+GitHub turns this into three jobs that run at the same time, each on its own runner. The steps are the same in each, but `${{ matrix.python-version }}` is `3.13` in the first, `3.14` in the second and `3.15` in the third. So `setup-python` installs a different Python in each, and the same `python -m pytest` tests the café on each.
+
+**Quote the versions.** Unquoted, YAML reads `3.10` as the number 3.1, and `setup-python` would install Python 3.1, which doesn't exist. Quoting them all keeps the list safe as versions change.
+
+With two variables, the matrix makes one job for every **combination**. This would make 2 × 3 = 6 jobs:
+
+```yaml caption="Two variables: every Python on two operating systems"
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ['3.13', '3.14', '3.15']
+    runs-on: ${{ matrix.os }}
+```
+
+Use them carefully: matrix jobs multiply quickly, and each one uses Actions minutes.
+</Step>
+
+<Step id="matrix-names-and-fail-fast" title="Names and fail-fast">
+Two settings finish the café's matrix.
+
+**A name for each copy.** Without its own name, every copy of the job shows up with the matrix values tacked on. Put the value in the name instead, and each one reads clearly in `gh run watch` and on the pull request:
+
+```yaml caption="Each copy of the job gets its own name"
+  test:
+    name: Test (Python ${{ matrix.python-version }})
+```
+
+The three jobs, and their checks, are now called **Test (Python 3.13)**, **Test (Python 3.14)** and **Test (Python 3.15)**.
+
+**fail-fast.** By default, if one matrix job fails, GitHub **cancels** the others still running. That saves minutes, but it hides information: if 3.13 fails first, you never learn whether 3.14 and 3.15 would have passed. The café turns it off:
+
+```yaml caption="Let every version finish, even when one fails"
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.13', '3.14', '3.15']
+```
+
+| `fail-fast: true` (the default) | `fail-fast: false` |
+| ------------------------------- | ------------------ |
+| The first failure cancels the other matrix jobs | Every job runs to the end |
+| Saves minutes when something is badly broken | Shows exactly which versions fail |
+| "3.13 failed; 3.14 and 3.15 were cancelled" | "3.13 failed; 3.14 and 3.15 passed" |
+
+Two more you'll meet: `max-parallel: 2` limits how many copies run at once, and `include` / `exclude` add or remove single combinations from the matrix.
+
+The new names matter for the ruleset. **Test** no longer exists, so a pull request would wait for it forever. When you add a matrix, replace the required check **Test** with the three new names.
+</Step>
+
+<Step id="add-the-matrix" title="Add the matrix">
+Here's the café's Test job with its matrix. The Lint job doesn't change: linting the code once, on 3.15, is enough.
+
+```yaml caption="The new test job in .github/workflows/ci.yml"
+  test:
+    name: Test (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      # Let every version finish, so one failure shows which versions are affected.
+      fail-fast: false
+      matrix:
+        python-version: ['3.13', '3.14', '3.15']
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install the dependencies
+        run: pip install -r requirements-dev.txt
+      - name: Run the tests
+        run: python -m pytest
+```
+
+Since the last Lesson, `main` is protected, so this change goes through a pull request like every other. In this Terminal Lab you've made the branch's change in your editor. Commit it, open the pull request and watch the three Test jobs. Then you'll see why it still can't merge, fix the ruleset in your browser, and merge it:
+
+1. In your repository, open **Settings**, **Rules**, **Rulesets**, and the `Protect main` ruleset.
+2. Under **Require status checks to pass**, remove **Test** with its bin icon.
+3. Choose **Add checks**, and add **Test (Python 3.13)**, **Test (Python 3.14)** and **Test (Python 3.15)**. Keep **Lint**. Choose **Save changes**.
+
+<TerminalLab id="add-the-matrix" />
+</Step>
+
+<Step id="why-cache" title="Why cache? Every runner starts empty">
+Look at what each job does before its real work: it installs the café's packages. A runner starts empty every time, so every job, in every run, downloads Flask, pytest, ruff and the rest again from the Python Package Index, the same files as last time.
+
+With the matrix, that's four downloads per run: one for Lint and one for each Test job. On a laptop, installing the café's packages took **4.3 seconds** with pip's download folder empty, and **2.9 seconds** with the files already in it. That's per job, per run, every time anyone pushes.
+
+A **cache** keeps a copy of a folder from one run to the next:
+
+1. At the **end** of a job, GitHub saves the folder, labelled with a **key**.
+2. At the **start** of a later job, if a saved copy with the same key exists, GitHub puts it back.
+3. The job's own steps then find the files already there and skip the slow part.
+
+For Python, the folder worth keeping is **pip's cache**, where pip keeps the packages it downloaded (on the runner, `~/.cache/pip`). With it restored, `pip install` still installs every package, but from files on the runner rather than the internet.
+
+The café's packages are small, so the cache saves seconds. A project with big packages, such as data-science libraries, can save minutes per job. Either way, the run gets faster and depends less on the internet being quick and up that day.
+
+<PreferenceBlock for="visual" title="Picture the café's store cupboard">
+
+Picture each job as a cook who arrives at an empty kitchen. Without a cache, the cook drives to the market for flour every single morning. With a cache, yesterday's cook leaves a labelled sack of flour in a cupboard at closing time, and today's cook takes it straight off the shelf. The label is the key: if the recipe changes, the label no longer matches, and the cook goes to the market once more.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="cache-keys" title="Cache keys: when is a copy still good?">
+`actions/setup-python` has caching built in. Two inputs turn it on:
+
+```yaml caption="Cache pip's downloads, keyed on the requirements files"
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+```
+
+| Input | What it does |
+| ----- | ------------ |
+| `cache: pip` | Saves pip's cache folder at the end of the job, and restores it at the start of the next |
+| `cache-dependency-path: requirements*.txt` | The files the key is made from. Both `requirements.txt` and `requirements-dev.txt` match |
+
+The cache **key** is built from everything that should make a saved copy out of date:
+
+```text caption="One of the café's cache keys, in four parts"
+setup-python-Linux-x64-24.04-Ubuntu-python-3.15.2-pip-d57d5242e77a2c22d4d44d56612e511156b14274109028f492db7d0da195ad85
+```
+
+| Part | Why it's in the key |
+| ---- | ------------------- |
+| `Linux-x64-24.04-Ubuntu` | Packages built for one operating system don't suit another |
+| `python-3.15.2` | Each Python version gets its own copy, so the three matrix jobs each have one |
+| `pip` | The package manager |
+| `d57d5242…` | A **hash** (a fingerprint) of the requirements files' contents |
+
+The hash is the clever part. Change one character in `requirements-dev.txt`, such as a new pytest version, and the fingerprint changes, so the key changes. No saved copy matches, the job downloads the new packages, and at the end a new copy is saved under the new key. You never have to clear a stale cache by hand.
+
+A few rules about where caches can be used:
+
+- A cache saved on `main` can be restored by any branch and pull request. A cache saved by a pull request can only be restored by that same pull request.
+- A repository can keep 10 GB of caches. GitHub deletes the oldest when it's full, and deletes any cache not used for 7 days.
+- `gh cache list` shows your caches, and `gh cache delete` removes one.
+
+For anything that isn't a package manager `setup-python` knows, the general **`actions/cache`** action does the same job, with a `path` to save and a `key` you write yourself, usually with `hashFiles()`.
+</Step>
+
+<Step id="see-it-get-faster" title="See it get faster">
+The second Lab turns caching on, in both jobs, on a branch called `cache-pip`. Here's the change:
+
+```yaml caption="The Lint job's setup-python step, with caching on (the Test job gets the same two lines)"
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version-file: .python-version
+          # Keep pip's downloads between runs. The key changes when a requirements file changes.
+          cache: pip
+          cache-dependency-path: requirements*.txt
+```
+
+To see the difference, you need two runs of the same code: the first, which finds no cache and saves one, and a second, which restores it. `gh run rerun` starts the same run again on the same commit, as a new **attempt**:
+
+| Command | What it does |
+| ------- | ------------ |
+| `gh run rerun RUN-ID` | Runs every job in a run again. `--failed` re-runs only the failed jobs |
+| `gh run view RUN-ID --attempt 1` | Shows the first attempt of a run that has been re-run |
+| `gh run view RUN-ID` | Shows the latest attempt |
+| `gh cache list` | Lists the repository's caches, with their keys and sizes |
+
+In this Terminal Lab, open the pull request, re-run its checks once they've passed, and compare the two attempts.
+
+<TerminalLab id="see-it-get-faster" />
+
+<TryIt>
+
+```bash caption="List your repository's caches, biggest first"
+gh cache list --sort size_in_bytes
+```
+
+</TryIt>
+</Step>
+
+<KeyPoints>
+- A `strategy.matrix` runs one copy of a job for each value, side by side: `python-version: ['3.13', '3.14', '3.15']` makes three Test jobs, each reading its value as `${{ matrix.python-version }}`. Quote version numbers.
+- Give matrix jobs a name that includes the value, such as `Test (Python ${{ matrix.python-version }})`, and set `fail-fast: false` to let every version finish and show which ones fail.
+- Required checks match by job name, so after adding a matrix, replace the required check **Test** with **Test (Python 3.13)**, **Test (Python 3.14)** and **Test (Python 3.15)**.
+- `cache: pip` with `cache-dependency-path: requirements*.txt` in `actions/setup-python` saves pip's downloads at the end of a job and restores them in the next, so installs come from the runner instead of the internet.
+- A cache key includes the operating system, the Python version and a hash of the requirements files, so changing a pin makes a new key and a fresh cache; `gh run rerun` and `gh run view --attempt` show the second run getting faster.
+</KeyPoints>

@@ -1,0 +1,233 @@
+---
+title: Cache Invalidation
+description: See why a cache shows stale data, choose between letting copies expire with a TTL and deleting them when the data changes, and stop a cache stampede with a lock made from SET NX EX.
+estimatedMinutes: 30
+recommendedLessons:
+  - redis-and-caching/why-cache
+  - redis-and-caching/redis-basics
+  - http-and-curl/caching-conditional-requests
+  - event-driven-architecture/event-notification-vs-event-carried-state-transfer
+  - redis-and-caching/caching-patterns
+  - redis-and-caching/expiry-eviction
+relatedCheatsheets:
+  - caching-patterns-at-a-glance
+  - redis-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Redis: '8.12.0'
+    redis-cli: '8.12.0'
+    Python: '3.15.2'
+    redis-py: '8.2.0'
+    curl: '8.7.1'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+In the last Lesson, the café's menu service learned **cache-aside**: look in Redis first, and only ask the slow kitchen when the copy isn't there. The menu went from a second to a few milliseconds. But a cache is a copy, and a copy can be wrong. When the chef changes a price, Redis doesn't know. Until something throws the old copy away, customers see the old price. That's called **stale data**, and keeping it under control is what this Lesson is about.
+
+There are two ways to throw a copy away. You can let it **expire by itself** after a set time, its TTL, and accept that it may be out of date until then. Or you can **delete it on purpose** the moment the data changes, which is called **explicit invalidation**. You'll learn what each one costs, why most teams use both, and why it's easy to forget a copy you didn't know about.
+
+Throwing copies away brings its own problem. When a popular key disappears, every request that wanted it misses at the same moment, and they all run to the kitchen together. That's a **cache stampede**, and it can knock over the very database the cache was protecting. You'll see one happen, then stop it with a short-lived lock made from `SET … NX EX`, and meet two other ways to soften it.
+
+In three Terminal Labs you'll catch the café showing a stale price, switch to code that deletes cached copies when a price changes, and send ten requests at a cold cache before and after adding the lock.
+</Overview>
+
+<Step id="stale-data" title="Stale data">
+A cache keeps a **copy**. The real menu lives in the kitchen's database; Redis holds a copy of it, so the menu service doesn't have to ask the kitchen every time.
+
+A copy is only right while the thing it was copied from stays the same. When the chef changes the flat white from £3.20 to £3.40, the kitchen has the new price straight away. Redis still has the old copy, and it has no way of knowing it's out of date. Nothing tells it. Until that copy goes, every customer who asks gets £3.20. That's **stale data**: a copy that no longer matches the source.
+
+Stale data happens because of three things together:
+
+1. **The cache is a separate copy.** Writing to the kitchen doesn't touch Redis.
+2. **The read path trusts the copy.** Cache-aside only asks the kitchen on a miss. A hit never checks whether the copy is still right, because checking would mean asking the kitchen, which is exactly what the cache is there to avoid.
+3. **Nothing removes the copy when the data changes**, so it stays until it expires.
+
+Think of the menu board behind the counter. The chef changes the price on the order screen, but nobody wipes the board. Customers keep reading the old price off the board until someone rubs it out.
+
+In this Terminal Lab you'll start the café at Lesson 6's starting point, which has the cache-aside code from the last Lesson, change a price, and catch Redis serving the old one.
+
+<TerminalLab id="see-a-stale-price" />
+</Step>
+
+<Step id="ttl-invalidation" title="Let it expire: TTL-based invalidation">
+The simplest way to get rid of stale copies is to give every copy a **TTL**, a time to live, and let Redis delete it when the time is up. The café already does this: `cache.set(key, …, ex=CACHE_SECONDS)` keeps each copy for 60 seconds.
+
+```python caption="TTL-based invalidation in the café's cache_aside (menu/app.py)"
+CACHE_SECONDS = 60  # how long a copy of the menu stays in the cache
+
+cache.set(key, json.dumps(value), ex=CACHE_SECONDS)
+```
+
+The TTL puts a **limit on how stale a copy can be**. If the price changes just after a copy was made, customers see the old price for up to 60 seconds, then the copy expires, the next request misses, and the kitchen hands over the new price.
+
+| TTL            | Good                                                         | Bad                                                          |
+| -------------- | ------------------------------------------------------------ | ------------------------------------------------------------ |
+| Short (5 s)    | Stale for 5 seconds at most                                  | Many more misses, so the kitchen gets asked much more often  |
+| Long (1 hour)  | Very few misses: the kitchen barely notices the traffic      | A changed price can be wrong for up to an hour               |
+
+Choosing a TTL is a **trade-off** between how fresh the data is and how much work the cache saves. Ask: "how long could this be wrong before anyone minds?" The café's opening hours could be cached for a day. Its menu for a minute. A customer's loyalty points maybe for a few seconds.
+
+TTLs have one big advantage: **they need nothing else**. No code has to remember to clean up, and a copy can never stay wrong forever, even if every other plan fails. That's why almost every cache has one.
+</Step>
+
+<Step id="explicit-invalidation" title="Delete it when it changes: explicit invalidation">
+If you know the moment the data changes, you don't have to wait for the TTL. The code that changes the price can **delete the cached copy** straight away. That's **explicit invalidation**.
+
+```python caption="change_price at lesson-6-done: change the kitchen, then delete the copies"
+def change_price(item_id, price):
+    """Changes an item's price in the kitchen, and returns the changed item (None if there's no such item)."""
+    item = kitchen.update_price(item_id, price)
+    # Explicit invalidation: delete the copies that are now out of date, so the next read gets the new price.
+    cache.delete("menu:all", f"menu:item:{item_id}")
+    return item
+```
+
+The order matters: **change the source first, then delete the copy.** If you deleted first, another request could miss in the gap, read the old price from the kitchen and put a fresh stale copy straight back.
+
+Why **delete** the copy rather than write the new price into it? Because deleting is simple and hard to get wrong:
+
+- The next read misses and fetches the real value from the kitchen, so the copy is built by exactly the same code as always.
+- If two price changes race each other, writing copies could leave the older one in Redis last. A delete can't leave a wrong value behind; at worst it causes one extra miss.
+- `DEL` on a key that isn't there just answers `(integer) 0`, so it's safe to run every time.
+
+In this Terminal Lab you'll switch the café to `lesson-6-done`, which has this `change_price`, and watch the copies disappear the moment the price changes.
+
+<TerminalLab id="delete-on-write" />
+</Step>
+
+<Step id="every-copy" title="Find every copy">
+Explicit invalidation only works if you delete **every** copy that holds the changed data. That's the hard part, and the reason for the old joke that cache invalidation is one of the two hard things in computing.
+
+At the café, the flat white's price lives in two cached keys:
+
+```text caption="The café's cached keys that contain item 2's price"
+menu:item:2    just the flat white
+menu:all       the whole menu, flat white included
+```
+
+Forget `menu:all`, and the item page shows £3.40 while the full menu still says £3.20. That kind of mismatch confuses customers more than a page that's simply a little behind.
+
+A few habits help:
+
+- **Keep a list of what each change affects**, next to the code that makes the change. `change_price` knows the price is in `menu:item:<id>` and `menu:all`, so it deletes both.
+- **Use key names with a shared prefix**, as in Redis Basics, so you can find related keys with `SCAN MATCH menu:*` if you ever need to clear a whole family.
+- **Don't cache the same data in too many shapes.** Every extra copy is another key you must remember to delete.
+- **Keep a TTL as a safety net**, so any copy you forget still goes in the end.
+
+When several services hold copies, the service that changes the data can't reach into everyone else's cache. It can **announce** the change instead, and each service deletes its own copies when it hears. The next Lesson, Pub/Sub & Streams, shows how Redis carries those announcements.
+</Step>
+
+<Step id="choose" title="TTL, explicit, or both?">
+You now have two tools. Here's how they compare:
+
+| Question                              | TTL only                                   | Explicit invalidation                                    |
+| ------------------------------------- | ------------------------------------------ | -------------------------------------------------------- |
+| How stale can a copy get?             | Up to the TTL                              | Hardly at all, once every copy is deleted                |
+| What does your code have to do?       | Nothing, after setting the TTL             | Delete the right keys on every change                    |
+| What if you forget a copy?            | Can't forget: every copy expires           | It stays stale until something else removes it           |
+| Do you need to know when data changes?| No                                         | Yes: the change has to go through code you control       |
+
+Choose by asking two questions:
+
+1. **Do you control every change?** If prices only ever change through the café's own `PUT /menu/<id>`, you can delete copies there. If someone also edits the kitchen's database by hand, or another company's system changes data you cache, you won't hear about it, so a **TTL is all you've got**.
+2. **How long can it be wrong?** If a few minutes is fine, such as the café's opening hours, a TTL on its own is simple and enough. If a wrong price is a real problem, add **explicit invalidation**.
+
+Most real caches use **both**: delete copies when you know about a change, and keep a TTL so anything you missed fixes itself. That's exactly what `lesson-6-done` does: `change_price` deletes the copies, and every copy still has its 60-second TTL.
+
+<PreferenceBlock for="reading-writing" title="One sentence to remember">
+
+TTL limits how long a copy can be wrong; explicit invalidation makes it right straight away; using both means a forgotten copy still fixes itself.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="cache-stampede" title="The cache stampede">
+Deleting copies and letting them expire both leave a key **cold**: not in the cache. The next request misses and asks the kitchen. That's fine for one request. But the menu is the café's busiest key.
+
+Picture lunchtime. Fifty people open the app at the same second, just after `menu:all` expired. Every one of them looks in Redis, every one misses, and every one asks the kitchen for the same menu. The kitchen, which normally answers one question a minute, suddenly gets fifty at once. It slows down, so the requests take even longer, and more people arrive while it's busy. That pile-up is a **cache stampede**, also called a thundering herd or dog-piling.
+
+```text caption="Ten requests for a cold menu, without protection"
+request 1  → Redis: miss → kitchen ─┐
+request 2  → Redis: miss → kitchen  │  ten identical questions,
+  …                                 │  all at the same moment
+request 10 → Redis: miss → kitchen ─┘
+```
+
+A stampede is worst when the key is **popular** (lots of requests), **slow to build** (the kitchen takes a second) and goes cold **all at once** (it expires, or a price change deletes it). The café's `menu:all` is all three. In a real system, a stampede can overload a database badly enough that it stops answering, so the cache that was meant to protect it is what takes it down.
+</Step>
+
+<Step id="stampede-lock" title="Stop a stampede with a lock">
+The fix is to let **only one request** rebuild a cold key, while the others wait a moment for its copy. Redis can do that with a **lock**: a key that only one request can create.
+
+`SET` with `NX` only sets a key if it doesn't exist yet, as you saw in Redis Basics. So when ten requests all try `SET lock:menu:all 1 NX`, exactly one gets `OK`. The other nine get `(nil)`. Add `EX 5`, and the lock deletes itself after 5 seconds, even if the request holding it crashes.
+
+```text caption="The first SET … NX wins the lock; the second is refused"
+127.0.0.1:6379> SET lock:menu:all 1 NX EX 5
+OK
+127.0.0.1:6379> SET lock:menu:all 1 NX EX 5
+(nil)
+127.0.0.1:6379> TTL lock:menu:all
+(integer) 5
+```
+
+Here's how the café's `cache_aside` uses it at `lesson-6-done`:
+
+```python caption="cache_aside with a stampede lock (menu/app.py at lesson-6-done)"
+lock = f"lock:{key}"
+if cache.set(lock, "1", nx=True, ex=5):
+    try:
+        value = load()
+        if value is not None:
+            cache.set(key, json.dumps(value), ex=CACHE_SECONDS)
+        return value, "kitchen"
+    finally:
+        cache.delete(lock)
+# Everyone else waits for that copy, checking every 0.1 seconds, while the lock is still there.
+while cache.exists(lock):
+    time.sleep(0.1)
+    cached = cache.get(key)
+    if cached is not None:
+        return json.loads(cached), "cache"
+return load(), "kitchen"
+```
+
+- The request that wins the lock asks the kitchen, stores the copy, then deletes the lock (in `finally`, so it happens even after an error).
+- Everyone else checks for the copy every 0.1 seconds. As soon as it appears, they answer from the cache.
+- If the lock disappears without a copy (the winner crashed, and the 5-second expiry kicked in), a waiting request asks the kitchen itself, so nobody waits forever.
+
+In this Terminal Lab you'll send ten requests at once to a cold menu, first with `lesson-6-start` and then with the lock at `lesson-6-done`, and count how often the kitchen was asked.
+
+<TerminalLab id="stop-a-stampede" />
+</Step>
+
+<Step id="other-ways" title="Other ways to soften a stampede">
+A lock is one way. Two more are worth knowing, and they work well together with it.
+
+**Add jitter to TTLs.** If you cache a hundred menu items at the same moment, all with a 60-second TTL, they all expire at the same moment too, and you get a hundred small stampedes at once. Adding a little randomness, called **jitter**, spreads the expiries out:
+
+```python caption="A TTL between 54 and 66 seconds, so copies don't all expire together"
+import random
+
+cache.set(key, json.dumps(value), ex=CACHE_SECONDS + random.randint(-6, 6))
+```
+
+**Refresh early, or serve stale while refreshing.** Instead of waiting for a copy to vanish, rebuild it a little before it expires. One way: when a request sees that a popular key's TTL is nearly up (say, under 5 seconds left), it takes the lock and rebuilds the copy, while every other request keeps getting the old copy. Customers never see a miss at all; the price might be a few seconds older, which the TTL already allowed.
+
+| Way                   | Stops                                          | Costs                                                      |
+| --------------------- | ---------------------------------------------- | ---------------------------------------------------------- |
+| Lock (`SET NX EX`)    | Many requests rebuilding the same key at once  | The others wait a moment for the copy                      |
+| Jitter on TTLs        | Lots of keys expiring at the same moment       | Nothing much: TTLs are a little less exact                 |
+| Refresh early         | Anyone missing on a popular key                | More code; copies can be slightly older                    |
+
+For the café, the lock is enough: one second of waiting at lunchtime, once a minute, and the kitchen is asked once instead of fifty times.
+</Step>
+
+<KeyPoints>
+- A cache holds a copy. When the source changes, nothing tells the copy, so it goes **stale** until it expires or is deleted.
+- **TTL-based invalidation** puts a limit on how stale a copy can get and needs no extra code; **explicit invalidation** deletes the copies (change the source first, then `DEL`) so the new data shows at once, but only if you find every copy. Most caches use both.
+- Use a TTL alone when you can't see every change or a little staleness is fine; add explicit invalidation when wrong data is a real problem and the changes go through your code.
+- A **cache stampede** is many requests missing on the same cold key at once and all hitting the database. A lock made with `SET lock:<key> 1 NX EX 5` lets one request rebuild it while the others wait; jittered TTLs and early refresh soften it too.
+</KeyPoints>

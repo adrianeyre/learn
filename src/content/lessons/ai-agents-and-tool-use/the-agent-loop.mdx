@@ -1,0 +1,182 @@
+---
+title: The Agent Loop
+description: Learn how an agent's loop works, the model decides, a tool acts and the result comes back, and why it must always stop. Watch the café's agent run 51 steps and fill its context window, then give the loop a step limit and clear stop conditions.
+estimatedMinutes: 20
+recommendedLessons:
+  - ai-agents-and-tool-use/what-makes-an-agent
+  - ai-agents-and-tool-use/designing-good-tools
+  - ai-agents-and-tool-use/guardrails-and-human-approval
+  - git/undoing-things
+relatedCheatsheets:
+  - agent-design-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    MCP Python SDK: '2.3.0'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+At the heart of every agent is a short piece of ordinary code: the **agent loop**. It sends the conversation to the model. If the model asks for a tool, the loop runs it and adds the result to the conversation, then goes round again. When the model answers instead, the loop stops. The model decides, a tool acts, the result comes back, over and over.
+
+That "over and over" is the problem. The loop only stops when the model chooses to stop, and a model can get stuck: trying the same thing again and again, chasing a goal it can't reach. Every time round costs a model call, which with a real model means time and money, and the conversation grows each time, until it no longer fits in the model's **context window**, the most it can read at once. A loop that might never end is a bug, however clever the model is.
+
+In this Lesson a customer asks "Ask the Café" to book a table for 12 people tonight. The café's biggest table seats 8, so the agent tries one time after another, and never gives up. You'll read the loop's code, watch it run 51 steps until the Practice Model refuses the request, then give the loop a **step limit** and clear **stop conditions** so it always ends, and ends clearly.
+
+In the Terminal Labs you'll use `grep` to find the loop, run the agent with `python -m cafe agent`, bring in the next Lesson's tests and code with `git checkout`, run them with `python -m pytest`, and try the new `--max-steps` option.
+</Overview>
+
+<Step id="round-and-round" title="The model decides, a tool acts, the result comes back">
+In Lesson 1 you met the agent: a model, tools and a loop. Now look at the loop itself, one turn at a time. Say a customer asks "Is there any lemon cake left?".
+
+1. **The model decides.** The loop sends the model the whole **conversation** so far: the system prompt, the customer's goal and every earlier result, along with the list of tools. The model replies with one of two things: an **answer**, or one or more **tool calls**, such as `stock` with the input `{"item": "lemon cake"}`.
+2. **A tool acts.** If the model asked for a tool, the loop's code runs it. The model never runs anything itself, so your code is always the one taking the action, and it can check or refuse each one.
+3. **The result comes back.** The loop adds the model's request and the tool's result, `{"item": "lemon cake", "left": 3}`, to the end of the conversation, and goes back to step 1.
+
+Each time round is one **step**. On the next step, the model reads the result and decides again: another tool, or an answer. Here, it answers: "Yes! There are 3 slices of lemon cake left today." No tool calls means the model is done, and the loop stops.
+
+Notice the conversation only ever grows. Every step adds the model's reply and the tool's result to the end, and the whole thing is sent to the model again next time. The model has no memory of its own between calls: the conversation **is** its memory.
+
+<PreferenceBlock for="listening" title="Say the loop out loud">
+
+Read this aloud, as the agent would think it: "Here's everything so far. What next? Check the stock of lemon cake. Done: 3 left. Here's everything so far, now with that result. What next? Answer: yes, there are 3." Each "Here's everything so far" is one step. Then try it with a question that needs two tools.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="the-loop-in-code" title="The loop in code">
+Here's the café's loop as it is at the start of this Lesson. Read it alongside the three parts of a step: the model decides (`model.chat`), a tool acts (`self._call`), the result comes back (`messages.append`).
+
+```python caption="The agent loop with no limit, in Agent.run in cafe/agent.py at lesson-2-start"
+step = 0
+while True:  # until the model answers
+    step += 1
+    reply = model.chat(messages, defs, temperature=self.temperature, seed=self.seed)
+    message = reply["choices"][0]["message"]
+    messages.append(message)
+    calls = message.get("tool_calls") or []
+    if not calls:  # no tool calls: the model has answered
+        self.show(f"[{step}] model → answer")
+        return Result(message["content"], "answered", step, messages)
+
+    for tool_call in calls:
+        name = tool_call["function"]["name"]
+        args = json.loads(tool_call["function"]["arguments"] or "{}")
+        self.show(f"[{step}] model → {name} {json.dumps(args, ensure_ascii=False)}")
+        tool = tools.BY_NAME.get(name)
+        if name not in allowed or tool is None:
+            result = {"error": f"{name} isn't one of this agent's tools"}
+            self.show(f"[{step}] {name} ✗ blocked: not one of this agent's tools")
+        else:
+            result = self._call(tool, args)
+            self.show(f"[{step}] {name} ← {json.dumps(result, ensure_ascii=False)}")
+        messages.append({"role": "tool", "tool_call_id": tool_call["id"], "content": json.dumps(result)})
+```
+
+A few things to spot:
+
+- `messages` is the conversation. The model's reply is added to it, and so is each tool's result, as a message with the role `tool` and the `tool_call_id` that says which request it answers.
+- The model can ask for several tools in one step, so the loop runs each one in turn.
+- If the model asks for a tool the agent doesn't have, the loop doesn't run anything: it sends back an error instead. The model only ever **asks**; the code decides what actually happens.
+- There's exactly one way out: `return`, when the model sends no tool calls. Nothing else stops `while True`.
+
+That last point is the bug. The loop trusts the model to finish. If the model never answers, the loop never ends.
+</Step>
+
+<Step id="without-a-limit" title="What goes wrong without a limit">
+A customer asks: "Book a table for 12 people tonight". The café's biggest table seats 8, so there's no table for 12 at any time. But the `tables` tool only says `{"error": "No table."}`. It doesn't say why, so the model does what seems sensible: it tries a later time, then a later one, then wraps round and tries them all again.
+
+With a `while True` loop, nothing stops it. Here's what that costs:
+
+- **Money and time.** Every step is a model call. With a real model you pay for each one, and each takes a second or more, while the customer waits.
+- **A growing conversation.** Each step adds two more messages, and the whole conversation is sent every time, so each call is bigger, slower and dearer than the last. Eventually it's bigger than the model's **context window**, and the model refuses it with an error.
+- **Repeated actions.** Here the agent is only finding tables. If it were **booking** them, or placing orders, a runaway loop would do it over and over.
+- **No useful answer.** After all that, the customer gets an error, not "Sorry, we can't seat 12: please phone us".
+
+In this Terminal Lab you'll start Lesson 2, find the `while True` in the code, and watch the agent try. Its output is long, so you'll pipe it through `tail` to see only the end.
+
+<TerminalLab id="a-loop-with-no-limit" />
+
+51 steps and 51 model calls, and the customer got an error message. A real model wouldn't get stuck in exactly the same way every time, but it can and does get stuck, so the loop must never depend on the model to stop it.
+</Step>
+
+<Step id="add-a-step-limit" title="Give the loop a step limit">
+The fix is a **step limit**: the loop goes round at most a set number of times, then stops whatever the model wants. In Python, swap `while True` for a `for` loop over a fixed range. The café's agent gets a new setting, `max_steps`, which is 6 unless you choose otherwise:
+
+```python caption="The agent loop with a step limit, in Agent.run in cafe/agent.py at lesson-2-done"
+for step in range(1, self.max_steps + 1):
+    reply = model.chat(messages, defs, temperature=self.temperature, seed=self.seed)
+    message = reply["choices"][0]["message"]
+    messages.append(message)
+    calls = message.get("tool_calls") or []
+    if not calls:  # no tool calls: the model has answered
+        self.show(f"[{step}] model → answer")
+        return Result(message["content"], "answered", step, messages)
+
+    for tool_call in calls:
+        ...  # run each tool and add its result, exactly as before
+
+return Result(None, "step limit", self.max_steps, messages)
+```
+
+Two things changed. `range(1, self.max_steps + 1)` counts the steps 1 to 6, and the loop can't go round a seventh time. And after the loop, a new `return` says **why** it stopped: `"step limit"`, with no answer. The `Result` always records the reason in `stopped`, so the code that called the agent can tell "the model answered" from "we gave up".
+
+The command line gets a matching option, `--max-steps`, with a default of 6:
+
+```python caption="The --max-steps option, in main in cafe/__main__.py at lesson-2-done"
+p.add_argument("--max-steps", type=int, default=6)
+```
+
+The Lesson's two new tests check both: that the loop stops at the limit with no answer, and that the limit is 6 unless you choose.
+
+```python caption="The step limit's tests, in tests/test_agent.py at lesson-2-done"
+def test_the_loop_stops_at_the_step_limit():
+    result = quiet(max_steps=3).run(BIG_GROUP)
+    assert result.stopped == "step limit"
+    assert result.steps == 3
+    assert result.answer is None
+
+
+def test_the_step_limit_is_six_unless_you_choose():
+    assert quiet().run(BIG_GROUP).steps == 6
+```
+
+In this Terminal Lab you'll bring in the tests first and watch them fail, then bring in the new code and watch them pass.
+
+<TerminalLab id="add-a-step-limit" />
+</Step>
+
+<Step id="clear-stop-conditions" title="Clear stop conditions">
+A good agent loop has **stop conditions**: a short list of every way it can end, each one deliberate and each one reported. The café's loop now has two:
+
+| Stop condition | What happens | What the customer sees |
+| --- | --- | --- |
+| **The model answers** (no tool calls) | Return the answer, `stopped="answered"` | The answer |
+| **The step limit is reached** | Return no answer, `stopped="step limit"` | "Stopped: reached the step limit before an answer." |
+
+Errors are a third way to stop. If a model call fails, as when the conversation is too big for the context window, the loop doesn't swallow it: the error goes back to the caller, which says what went wrong. Later Lessons add more stop conditions: a limit on **spend** and on **time** in Lesson 7, and a stop for actions that need a person to say yes.
+
+**Choosing the limit.** Pick a step limit a little above what your normal tasks need. The café's questions take 2 steps, so 6 leaves room for a few more tool calls without letting a stuck loop run for long. Too low and good tasks get cut off; too high and a stuck agent burns time and money before it stops. Watch real runs, and change it if real tasks hit it.
+
+A step limit is a safety net, not a fix. It stops the agent wasting 51 calls, but the customer still doesn't learn that the café can't seat 12. The real fix is a tool that says why it failed and what to do instead, such as "our biggest table seats 8: ask them to phone the café". That's Lesson 3.
+
+In this Terminal Lab you'll run the big booking again with the default limit and with your own, and check that a normal question still answers.
+
+<TerminalLab id="watch-it-stop" />
+
+<PreferenceBlock for="hands-on" title="Find the smallest limit that still answers">
+
+Try `python -m cafe agent --max-steps 1 "Is there any lemon cake left?"`, then `--max-steps 2`. How many steps does the agent need to answer? Then try the two-tool question from Lesson 1 with `--max-steps 1`. What does that tell you about setting a limit too low?
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- The agent loop goes round in steps: the model decides, a tool acts, and the result is added to the conversation and sent back to the model, until the model answers.
+- Without a limit, a stuck model can loop forever: each step costs a model call, the conversation grows until it overflows the context window, and actions may be repeated.
+- Write the loop as `for step in range(1, max_steps + 1)`, not `while True`, so it can never go round more than the step limit.
+- Give the loop clear stop conditions, such as "answered" and "step limit", and always report which one ended the run.
+- Set the step limit a little above what normal tasks need; it's a safety net, and tools that explain their errors are the real fix.
+</KeyPoints>

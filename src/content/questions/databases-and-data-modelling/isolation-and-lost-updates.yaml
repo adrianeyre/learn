@@ -1,0 +1,91 @@
+# Question Pool for Databases & Data Modelling › Isolation & Lost Updates (PRD §5.7).
+questions:
+  - prompt: "`python -m cafe.two_tills` starts with 10 Brownies. Both tills read the count, then both write the count minus one. What's left, and why?"
+    options:
+      - text: 9, because both tills worked out 10 - 1 from the same old count, so the second write overwrote the first
+        correct: true
+      - text: 8, because each till took one off
+      - text: 10, because the two writes cancelled each other out
+      - text: An error, because two tills can't write to the same row
+    explanation: "Both read 10 before either wrote, so both wrote 9. Till 2's 9 replaced Till 1's 9, and Till 1's sale was lost. Nothing cancels out, and SQLite happily runs the two writes one after the other, so there's no error: that's what makes a lost update so hard to spot."
+
+  - prompt: What is a lost update?
+    options:
+      - text: Two connections each read a value, change it in their code and write it back, so the second write overwrites the first
+        correct: true
+      - text: A transaction that rolls back after an error
+      - text: An UPDATE with no WHERE, which changes every row
+      - text: A change that's lost because the power went off before COMMIT
+    explanation: 'A lost update comes from overlapping read-modify-write cycles: the second write is based on an out-of-date read. A rollback throws changes away on purpose, a missing `WHERE` is a different bug, and losing uncommitted work in a power cut is expected; committed work is kept by durability.'
+
+  - prompt: Why can't `UPDATE stock SET on_hand = on_hand - 1 WHERE menu_item_id = 12` lose a sale, even when two tills run it at once?
+    options:
+      - text: The database works out on_hand - 1 from the count as it is when the statement runs, so there's no gap between reading and writing
+        correct: true
+      - text: Because it has a WHERE
+      - text: Because Python checks the number before sending it
+      - text: Because SQLite runs only one connection's statements per second
+    explanation: "One statement reads and writes in a single atomic step, so the second till's `UPDATE` sees the first till's 9 and writes 8. The `WHERE` only picks the row, Python never sees the number, and SQLite has no once-a-second rule."
+
+  - prompt: 'You run `UPDATE stock SET on_hand = on_hand - 11 WHERE menu_item_id = 12 AND on_hand >= 11;` when 9 Brownies are left. What happens?'
+    options:
+      - text: No rows change and there's no error; `SELECT changes()` (or `cursor.rowcount`) is 0, which tells the code the café has run out
+        correct: true
+      - text: The count becomes -2
+      - text: A CHECK constraint error
+      - text: The count becomes 0, selling all 9
+    explanation: "`on_hand >= 11` is false, so the `WHERE` matches nothing and nothing changes. That isn't an error, so the code checks how many rows changed. The count never reaches -2, the `CHECK` is never tested because nothing is written, and SQL never sells fewer than you asked for."
+
+  - prompt: What does `BEGIN IMMEDIATE` do in SQLite that a plain `BEGIN` doesn't?
+    options:
+      - text: It takes the database's write lock straight away, before you read, so another till that wants to write must wait until you commit
+        correct: true
+      - text: It commits each statement immediately
+      - text: It stops every other connection reading the database
+      - text: It makes the transaction run faster
+    explanation: "A plain (deferred) `BEGIN` takes the write lock only at the first write, so two tills can both read 10 first. `IMMEDIATE` takes it at once, so Till 2 waits, then reads 9. It doesn't commit anything early, other connections can still read, and it's about safety, not speed."
+
+  - prompt: In `python -m cafe.two_tills --immediate`, Till 2's `BEGIN IMMEDIATE` fails with `database is locked`. In the café's real code, which connects with `connect()`, what would happen instead?
+    options:
+      - text: Till 2 would wait, up to 5 seconds, for Till 1 to commit, then begin and read the new count
+        correct: true
+      - text: Till 2 would sell from its own copy of the database
+      - text: Till 1's transaction would be rolled back so Till 2 can go first
+      - text: Both tills would write at the same time
+    explanation: "`connect()` sets a 5-second timeout, so SQLite keeps trying to get the lock instead of failing at once; `two_tills` uses a timeout of 0 only to show the moment it would wait. There are no copies, the first transaction isn't cancelled, and SQLite never lets two connections write at once."
+
+  - prompt: "SQLite's transactions are serializable, the strongest isolation level. So why did `stock.sell` at `lesson-8-start` lose a sale?"
+    options:
+      - text: Its read and its write were two separate statements with no BEGIN, so they were two transactions, and isolation can't protect a gap between transactions
+        correct: true
+      - text: Because SQLite isn't really serializable
+      - text: Because foreign keys were off
+      - text: Because the stock table has no primary key
+    explanation: 'With `autocommit=True` each statement is its own transaction. Isolation covers what happens inside one transaction, so the gap between the read and the write was unprotected. SQLite is serializable, foreign keys are on and unrelated, and `stock` has a primary key, `menu_item_id`.'
+
+  - prompt: Which isolation level is PostgreSQL's default, and what does it stop?
+    options:
+      - text: Read committed, which stops dirty reads but still lets a read-then-write in two transactions lose an update
+        correct: true
+      - text: Serializable, which stops every anomaly
+      - text: Read uncommitted, which stops nothing
+      - text: Repeatable read, which stops every anomaly except dirty reads
+    explanation: "PostgreSQL starts at read committed: you never see uncommitted data, but two transactions can still read the same old value and both write. Serializable is SQLite's only level, PostgreSQL treats read uncommitted as read committed, and repeatable read stops dirty reads too."
+
+  - prompt: Two managers edit the same menu item on the café's website, each taking a few minutes before pressing Save. Which fix suits this best?
+    options:
+      - text: An optimistic check with a version column, so the second Save changes no rows and the manager is told someone else changed it
+        correct: true
+      - text: BEGIN IMMEDIATE when the page opens, committing when Save is pressed
+      - text: Nothing; the second Save should simply win
+      - text: Raise the isolation level to read uncommitted
+    explanation: "When a person takes minutes between reading and writing, you can't hold a lock that long: it would stop every other write to the database. A version check holds no lock and catches the clash at Save time. Letting the last Save win is the lost update itself, and read uncommitted is weaker, not stronger."
+
+  - prompt: The café wants to add up sales in Python using several threads in one program, and wonders about locks and `asyncio`. Where are those taught?
+    options:
+      - text: In the Concurrency & Async Course; this Lesson sticks to database transactions and isolation
+        correct: true
+      - text: In this Lesson, Isolation & Lost Updates
+      - text: In Transactions & ACID
+      - text: Nowhere; threads never need locks
+    explanation: "Threads, locks inside one program and `asyncio` belong to the Concurrency & Async Course. This Lesson is about separate connections sharing one database, where the database's transactions and locks keep them in step. Threads that share data do need care, which is why that Course exists."

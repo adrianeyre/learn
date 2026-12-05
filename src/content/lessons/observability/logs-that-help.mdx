@@ -1,0 +1,198 @@
+---
+title: Logs That Help
+description: Turn the café's free-text print lines into structured JSON logs with Python's logging module, with log levels, extra fields and logger.exception. Learn what to log and what never to log, then filter the logs to find one failing order.
+estimatedMinutes: 25
+recommendedLessons:
+  - observability/why-observability
+  - observability/log-context-and-correlation-ids
+  - secure-coding/secrets-and-configuration
+  - command-line/searching
+  - debugging-and-troubleshooting/print-debugging-and-logging
+  - command-line/pipes-redirection
+relatedCheatsheets:
+  - logs-metrics-and-traces-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    OpenTelemetry SDK: '1.45.3'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+In Lesson 1 the café's logs let you down. The Kitchen said "something went wrong" and nothing else, the Orders service couldn't say which order had failed, and every order's card number was sitting in the log for anyone to read. Those logs were written for a person watching the screen, one line at a time. Real logs are read by programs, searched across thousands of lines, and kept for months.
+
+This Lesson makes the café's logs useful. You'll switch from `print` to Python's **`logging`** module, and make every log line a **structured log**: one JSON object, with named fields such as `level`, `order_id` and `item`, instead of a sentence. You'll use **log levels** to say how serious each line is, **`extra`** to add fields, and **`logger.exception`** to record what went wrong and exactly where in the code.
+
+You'll also learn what never to put in a log: secrets such as passwords, tokens and card numbers, and personal data such as names and email addresses. A log is one of the easiest places for private data to leak from, because so many people and tools can read it.
+
+In the Terminal Labs you'll bring in the new tests from `lesson-2-done` and watch them fail, bring in the café's new JSON logging and watch them pass, then run the café, filter the logs for errors, follow one failing order through both services and prove there are no card numbers left.
+</Overview>
+
+<Step id="a-wall-of-text" title="A wall of text">
+Here is part of the Kitchen's log from Lesson 1, while four orders were being made at once:
+
+```text caption="Part of telemetry/kitchen.log at lesson-1-start: free-text lines from print"
+kitchen: making blueberry muffin
+kitchen: something went wrong
+127.0.0.1 - - [03/Dec/2026 19:18:47] "POST /tickets HTTP/1.1" 500 -
+kitchen: making cappuccino
+kitchen: done
+127.0.0.1 - - [03/Dec/2026 19:18:47] "POST /tickets HTTP/1.1" 200 -
+kitchen: making cheese toastie
+kitchen: done
+```
+
+These are **free-text logs**: each line is whatever sentence the programmer typed into a `print`. They're easy to write and easy for a person to read one at a time. But try to answer a question with them:
+
+- **Which order** was the muffin? The line doesn't say.
+- **Which "done"** goes with which "making"? With four orders at once, you can't tell.
+- **What went wrong?** The error was caught and thrown away.
+- **Show me only the problems.** There's no way to pick the failures out from the successes, except by guessing which words to search for.
+
+Every line has a different shape, so a program can't reliably pull it apart. With 20 orders that's annoying. With 20,000 orders an hour, across many services, it's hopeless.
+</Step>
+
+<Step id="one-json-object-per-line" title="One JSON object per line">
+A **structured log** writes each event as data, not a sentence. The café's new logs write every line as one **JSON** object: the format of `{"name": "value"}` pairs that almost every program and tool can read. Here's the Kitchen's line for the failed muffin, after this Lesson:
+
+```json caption="One line from telemetry/kitchen.log at lesson-2-done: a structured log"
+{"time": "2026-12-03T19:25:27.533Z", "level": "ERROR", "service": "kitchen", "message": "ticket failed", "order_id": 9, "item": "blueberry muffin", "milk": null, "error": "KeyError: 'blueberry muffin'", "where": "cafe/kitchen.py:48 in do"}
+```
+
+Every line has the same four fields first: the `time` (in **UTC**, the world's shared clock, which is what the `Z` means), the `level`, the `service` that wrote it and a short `message`. Then come the fields about **this** event: the order, the item, the error and where it happened. Because every field has a name, a program can ask "show me every line where `level` is `ERROR`" or "everything about `order_id` 9" and get exactly those lines.
+
+The café does this with Python's built-in **`logging`** module, plus one small file, `cafe/logs.py`, that holds a **formatter**: the piece of code that turns each log record into a line of text. This one turns it into JSON:
+
+```python caption="The JSON formatter in cafe/logs.py at lesson-2-done"
+class JsonFormatter(logging.Formatter):
+    def __init__(self, service):
+        super().__init__()
+        self.service = service
+
+    def format(self, record):
+        entry = {
+            "time": datetime.fromtimestamp(record.created, timezone.utc).isoformat(timespec="milliseconds")[:-6] + "Z",
+            "level": record.levelname,
+            "service": self.service,
+            "message": record.getMessage(),
+        }
+        entry.update({key: value for key, value in vars(record).items() if key not in _STANDARD})
+        if record.exc_info:
+            kind, error, trace = record.exc_info
+            frame = traceback.extract_tb(trace)[-1]
+            entry["error"] = f"{kind.__name__}: {error}"
+            entry["where"] = f"{short(frame.filename)}:{frame.lineno} in {frame.name}"
+        return json.dumps(entry, default=str)
+```
+
+The `entry.update(...)` line copies in any fields the code added itself (`_STANDARD` is the list of fields every log record has anyway). `json.dumps` turns the whole thing into one line of JSON. Each service calls `logs.setup("orders")` or `logs.setup("kitchen")` once when it starts, and from then on every log line in that service comes out this way.
+
+<PreferenceBlock for="reading-writing" title="Why keep the message short?">
+
+Notice that the `message` is just `ticket failed`, not "ticket 9 for a blueberry muffin failed". The details go in their own fields instead. That way every failed ticket has **exactly the same message**, so you can count them, group them and search for them, and the details can still be searched one by one. Write the message as a short, fixed name for the event, and put everything that changes into fields.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="levels-and-fields" title="Log levels and extra fields">
+Every `logging` call has a **log level**, a word for how serious the event is. Python has five, from least to most serious:
+
+| Level      | Use it for                                         | In the café                                   |
+| ---------- | -------------------------------------------------- | --------------------------------------------- |
+| `DEBUG`    | Fine detail, only switched on while investigating  | `http.server`'s line for every request        |
+| `INFO`     | Normal things that happened                        | `order placed`, `ticket made`, `listening`    |
+| `WARNING`  | Something odd, but handled                         | `order turned away`: not on the menu          |
+| `ERROR`    | Something failed                                   | `kitchen couldn't make the order`             |
+| `CRITICAL` | The whole service can't carry on                   | (the café doesn't need one)                   |
+
+You choose the level by the method you call: `logger.info(...)`, `logger.warning(...)`, `logger.error(...)`. The café's logs show `INFO` and above, so the `DEBUG` lines are skipped unless you turn them on. That's why `http.server`'s own free-text line for each request, which you saw in Lesson 1, has gone: the café now logs it at `DEBUG`.
+
+To add fields to a line, pass them in **`extra`**, a dictionary of names and values. Here is how the Orders service logs a placed order:
+
+```python caption="Logging a placed order with extra fields, in cafe/orders.py at lesson-2-done"
+logger.info(
+    "order placed",
+    extra={"order_id": order_id, "item": item, "milk": order["milk"], "total_pence": pence, "duration_ms": since(started)},
+)
+```
+
+`logger` is made once at the top of the file with `logging.getLogger("cafe.orders")`. The fields become part of the JSON line. Use the **same field names** everywhere, `order_id` in both services rather than `order` in one and `id` in the other, and you can follow an order from one service's logs to the other's.
+</Step>
+
+<Step id="log-the-exception" title="Say what went wrong, and where">
+An **exception** is how Python reports an error: it stops what it was doing and passes the error up until some code catches it. In Lesson 1, the Kitchen caught the error and printed "something went wrong", throwing the useful part away.
+
+`logger.exception` keeps it. Call it inside an `except` block and it logs at `ERROR` level and attaches the exception itself, which the café's formatter turns into two fields: `error`, the kind of error and its message, and `where`, the file, line and function it came from. Here is the change to the Kitchen:
+
+```python caption="The Kitchen's ticket handler in cafe/kitchen.py at lesson-2-done"
+ticket = self.read_json()
+about = {"order_id": ticket.get("order"), "item": ticket.get("item"), "milk": ticket.get("milk")}
+started = time.perf_counter()
+try:
+    self.server.kitchen.make(ticket["item"], ticket.get("milk") or "dairy")
+except Exception:
+    logger.exception("ticket failed", extra=about)
+    return self.send_json(500, {"error": "something went wrong"})
+logger.info("ticket made", extra={**about, "duration_ms": round((time.perf_counter() - started) * 1000, 1)})
+```
+
+The failed muffin now logs `"error": "KeyError: 'blueberry muffin'"` and `"where": "cafe/kitchen.py:48 in do"`. A **`KeyError`** means Python looked something up in a dictionary and it wasn't there. Line 48 is where the Kitchen looks the item up in its cake cabinet, `CABINET[item]`, and the cabinet calls it `"muffin"` while the menu calls it `"blueberry muffin"`. In Lesson 1 that took guesswork. Now the log says it outright.
+
+Notice the customer still gets a plain `"something went wrong"`. The details are for the café's team, in the logs, not for the customer.
+
+In this Terminal Lab you'll bring in the tests that describe the new logs and watch them fail, look at the change to the Kitchen, bring in the new code and watch every test pass.
+
+<TerminalLab id="switch-to-json-logs" />
+</Step>
+
+<Step id="what-never-to-log" title="What to log, and what never to log">
+A log line should help someone who wasn't there understand what happened. Good things to log are:
+
+- **What happened**: a short, fixed message such as `order placed` or `ticket failed`.
+- **Which thing it happened to**: ids such as `order_id`, and the item.
+- **How it went**: the result, a status code, how long it took (`duration_ms`).
+- **What went wrong and where**: the exception, through `logger.exception`.
+
+Just as important is what you must **never** log, because logs are copied to other systems, kept for months and read by many people:
+
+- **Secrets**: passwords, **tokens** (the strings that prove who you are), API keys and card numbers. Anyone who reads them could use them.
+- **Personal data**: names, email addresses, phone numbers, home addresses. Laws such as the UK GDPR limit where personal data may go, and a log is somewhere it's very hard to take back from.
+
+In Lesson 1 the Orders service printed every order as it arrived, card number and all. The new code doesn't log the request at all: it logs only the fields it chose, and the card isn't one of them. A test, `test_card_numbers_never_reach_the_logs`, places orders with the test card and checks no log line contains it. **Choosing fields one by one** is the safest habit: if you log a whole request, anything a customer or another program adds to it later ends up in your logs too.
+
+The café's customers are already **pseudonymous**: `C-1004` is an id that means nothing outside the café's own systems, not a name. That's the most a log line should ever say about a customer, and the café's logs at this point don't include even that.
+
+<PreferenceBlock for="listening" title="Ask yourself before you log">
+
+Before you add a field to a log line, ask: "Would I be happy for this to be read by everyone in the company, copied to another supplier's system, and kept for a year?" If the answer is no, leave it out, or log an id that points to it instead.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="filter-the-logs" title="Filter the logs to find one failing order">
+Now the logs are data, you can ask them questions. A **filter** keeps only the lines that match: every error, or everything about one order. You'll use `grep`, which prints the lines of a file that contain some text. Because every line has the same shape, searching for `"level": "ERROR"` (with the quotes and the space, exactly as the JSON writes it) finds every error line and nothing else.
+
+```bash caption="Find every error line in both services' logs"
+grep '"level": "ERROR"' telemetry/*.log
+```
+
+The single quotes around the pattern keep the double quotes inside it. `telemetry/*.log` means "every file in `telemetry/` whose name ends in `.log`", so one command searches both services. Once you've found a failing order, search for its `order_id` to see everything both services said about it.
+
+`grep` is enough for a laptop. Real teams send their logs to a log store that does the same filtering across every service at once, such as Elasticsearch, Loki or a cloud provider's own. It works because the logs are structured: the same questions work there, just faster.
+
+In this Terminal Lab you'll run the café, send it the usual 20 orders, then filter the logs: first for errors, then for order 9, then check there isn't a card number left.
+
+<TerminalLab id="filter-the-logs" />
+
+Order 9 took two log lines to explain: the Orders service says the Kitchen couldn't make it, and the Kitchen says why, down to the line of code. But you found the Kitchen's line by its `order_id`, which only works because Orders happens to pass the order number on. Lesson 3 gives every request its own **correlation ID**, so you can always find all its lines, in every service.
+</Step>
+
+<KeyPoints>
+- A structured log writes each event as one JSON object with named fields, so programs can filter and search it; free-text lines can't be reliably pulled apart.
+- Use `logging`, not `print`: choose a level (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`), keep the message short and fixed, and put the details in `extra` fields.
+- Call `logger.exception` inside `except` to record what went wrong and where, such as `KeyError: 'blueberry muffin'` at `cafe/kitchen.py:48`.
+- Never log secrets (passwords, tokens, card numbers) or personal data (names, emails); a pseudonymous customer id is the most a log should say about a customer.
+- With structured logs, `grep '"level": "ERROR"' telemetry/*.log` finds every failure, and an `order_id` finds everything about one order.
+</KeyPoints>

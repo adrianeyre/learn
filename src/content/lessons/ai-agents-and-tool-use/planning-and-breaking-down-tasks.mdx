@@ -1,0 +1,186 @@
+---
+title: Planning & Breaking Down Tasks
+description: Watch the café's agent leave a party order half done by acting one step at a time, then make it plan first, check every step, and re-plan when the lemon cake runs short.
+estimatedMinutes: 20
+recommendedLessons:
+  - ai-agents-and-tool-use/the-agent-loop
+  - ai-agents-and-tool-use/designing-good-tools
+  - planning-and-delivering-work/breaking-work-down
+  - event-driven-architecture/idempotency-ordering-and-delivery
+relatedCheatsheets:
+  - agent-design-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    MCP Python SDK: '2.3.0'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+So far, the café's agent has done small jobs: check the stock of one cake, book one table. Each job took one or two tool calls, and the agent worked out the next step as it went. Now a customer asks "Ask the Café" to **organise a party** for 8 people: food, drinks, cake and a table, all at 13:00. That's a job of six or more steps, and some of them change things that are hard to undo.
+
+Acting one step at a time goes wrong here. The agent orders the toasties, then the hot chocolates, and only then finds there are just 3 slices of lemon cake. It stops with two orders placed, no cake and no table: a party **half done**. The fix is an old one that people use too: **make a plan first**, check everything you can before you change anything, and when a step fails, **re-plan** the rest instead of giving up.
+
+In this Lesson you'll compare acting step by step with planning first, see how a big job is broken into steps the agent can actually do, each with a check that says whether it worked, and see how the agent re-plans when an item is out of stock. You'll read the café's new `cafe/planner.py`, where the model writes the plan and plain code carries it out and checks it.
+
+In the Terminal Lab you'll start Lesson 5, run the party order the old way and see it left half done, bring in the planner and its tests, then run the same order with `--plan` and watch it check, fail, re-plan and finish.
+</Overview>
+
+<Step id="the-half-done-party" title="Acting one step at a time">
+Until now, the café's agent has worked like this: the model looks at the conversation, picks **one** tool call, sees the result, then picks the next. This is the agent loop from Lesson 2, and it's often called **acting step by step** (or "reason, then act", again and again). It's simple, and for small jobs it's the right choice. "Is there any lemon cake left?" needs one tool call, and there's nothing to plan.
+
+Here's what happens when a customer asks Ask the Café for something bigger:
+
+```text caption="The party order acted on step by step, at lesson-5-start"
+$ python -m cafe agent "Organise a party for 8 today at 13:00: 8 cheese toasties, 8 hot chocolates, 8 slices of lemon cake and a table"
+[1] model → check_stock {"item": "cheese toastie"}
+[1] check_stock ← {"item": "cheese toastie", "left": 10}
+[2] model → place_order {"customer": "Party at 13:00", "items": {"cheese toastie": 8}, "request_id": "party-cheese toastie"}
+[2] place_order ← {"order_id": "O-1101", "total_pence": 4400}
+[3] model → check_stock {"item": "hot chocolate"}
+[3] check_stock ← {"item": "hot chocolate", "left": 12}
+[4] model → place_order {"customer": "Party at 13:00", "items": {"hot chocolate": 8}, "request_id": "party-hot chocolate"}
+[4] place_order ← {"order_id": "O-1102", "total_pence": 2400}
+[5] model → check_stock {"item": "lemon cake"}
+[5] check_stock ← {"item": "lemon cake", "left": 3}
+[6] model → answer
+Ask the Café: Sorry, there are only 3 slices of lemon cake, so I couldn't finish the party. I've ordered the 8 cheese toasties (O-1101) and 8 hot chocolates (O-1102), but there's no cake and no table yet.
+  changed: order O-1101 for Party at 13:00: 8 × cheese toastie
+  changed: order O-1102 for Party at 13:00: 8 × hot chocolate
+```
+
+Every single step was sensible. The trouble is the **order** of the steps. The agent made a change (placing an order) as soon as it could, before it knew whether the rest of the job was possible. When the lemon cake came up short, two orders were already in the kitchen, and nobody had looked for a table at all. Now someone has to cancel those orders, or the customer gets half a party.
+
+Look at the step numbers too: the answer came at step 6, the last step the step limit from Lesson 2 allows. A job this size barely fits the way the agent is working, with one model call for every tool call.
+</Step>
+
+<Step id="plan-first-then-act" title="Plan first, then act">
+The other way is to **plan first, then act**. Before doing anything, the agent writes down every step of the job. Then it works through the list, checking each step as it goes.
+
+At the café, this is how the new planner works:
+
+1. The model is asked for the **whole plan** in one go, as JSON: a list of steps.
+2. **Plain code**, not the model, carries out the steps one by one, calling each tool.
+3. After each step, the code **checks** the result against what the plan said it needs.
+4. Only when every step has passed does the model write the answer for the customer.
+
+Here's how the two ways compare:
+
+|                           | Acting step by step                                | Planning first, then acting                                  |
+| ------------------------- | -------------------------------------------------- | ------------------------------------------------------------ |
+| **Who picks each step**   | The model, one step at a time                      | The model writes them all; code carries them out             |
+| **Good for**              | Short jobs, and jobs where each result changes what comes next | Bigger jobs with several steps that change things |
+| **Model calls**           | One for every step                                 | One for the plan, one for the answer, plus one per re-plan   |
+| **Can you see it first?** | No: you see each step after it's done              | Yes: the whole plan is printed before anything happens       |
+| **When a step fails**     | It's found out late, often after changes are made  | Checks come first, so it's found out before any change       |
+
+Planning isn't always better. A plan is a guess made before you know everything, so for a short job, or one where each answer decides the next question, step by step is simpler and just as good. Planning earns its keep when a job has many steps, and some of them **change things**: orders, bookings, refunds, emails.
+
+<PreferenceBlock for="reading-writing" title="Write the party plan yourself">
+
+Before reading on, write the steps you'd take to organise the party, as a numbered list, one tool call per line: `check_stock`, `find_table`, `book_table` and `place_order` are the tools you have. Next to each step, write what it must show to count as done. Then compare your list with the café's plan in the next Step.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="break-it-down" title="Break a big job into steps the agent can do">
+"Organise a party" isn't something the agent can do. No tool is called `organise_party`. So the plan has to **break the job down** until every step is something one tool can do in one call. Here's the plan the model writes for the party:
+
+```text caption="The party plan, printed before the agent does anything"
+Plan (6 steps):
+  1. check_stock {"item": "cheese toastie"}  need left ≥ 8
+  2. check_stock {"item": "hot chocolate"}  need left ≥ 8
+  3. check_stock {"item": "lemon cake"}  need left ≥ 8
+  4. find_table {"people": 8, "time": "13:00"}
+  5. book_table {"name": "Party", "people": 8, "time": "13:00"}
+  6. place_order {"customer": "Party at 13:00", "items": {"cheese toastie": 8, "hot chocolate": 8, "lemon cake": 8}, "request_id": "party-1300"}
+```
+
+A good breakdown follows a few rules, and this one keeps all of them:
+
+- **One tool call per step**, with every input filled in. Each step names a real tool and its arguments, so code can carry it out without asking the model anything.
+- **Each step says what "done" means.** `need left ≥ 8` is a **check**: the stock step only counts as done if at least 8 are left. Without it, "3 left" would look like success.
+- **Look before you change.** Steps 1 to 4 only read things. The changes, booking and ordering, come last, after every check has passed.
+- **Steps in an order that works.** You find a free table (step 4) before you book it (step 5).
+- **Fewer, bigger changes.** One order for the whole party, not three, with one `request_id`. From Lesson 3, that means that if the order is sent twice, it's still only placed once.
+
+The planner asks for the plan with this prompt. Notice it asks for JSON only, and for `need`:
+
+```python caption="The prompt that asks for a plan, in cafe/planner.py at lesson-5-done"
+PLAN = (
+    "Make a plan for: {goal}\nReply with JSON only: a list of steps, each with the tool to call, its args, and "
+    "'need', what the result must show for the step to count as done."
+)
+```
+
+Asking for **structured output**, such as JSON, matters: the plan is something code can read, loop over and check, not a paragraph of text. And if a step's inputs are wrong, the tool returns an error, so the step fails at once instead of something going quietly wrong.
+</Step>
+
+<Step id="re-plan-when-a-step-fails" title="Re-plan when a step fails">
+Plans meet the real world. At the café, step 3 finds only 3 slices of lemon cake, and the plan needs 8. This is the code that decides whether a step worked:
+
+```python caption="Checking a step's result against what the plan needs, in cafe/planner.py at lesson-5-done"
+def failed(step: dict, result: dict) -> str | None:
+    """Why a step didn't do what the plan needs, or None if it did."""
+    if "error" in result:
+        return result["error"]
+    for key, want in (step.get("need") or {}).items():
+        if result.get(key, 0) < want:
+            return f"{step['args'].get('item', key)}: {key} is {result.get(key)}, and the plan needs {want}"
+    return None
+```
+
+A step fails if the tool returns an error, or if the result doesn't meet the plan's `need`. Either way, the answer is a short reason in plain words, such as `lemon cake: left is 3, and the plan needs 8`.
+
+When a step fails, the agent doesn't give up, and it doesn't carry on with a broken plan. It **re-plans**: it tells the model which step failed, why, and which steps are already done, and asks for new steps for the rest of the job:
+
+```python caption="The re-plan prompt and its limit, in cafe/planner.py at lesson-5-done"
+REPLAN = "Re-plan: step {n} failed: {why}. Steps already done: {done}. Reply with JSON only: new steps for the rest."
+MAX_REPLANS = 2
+```
+
+Three things make re-planning safe:
+
+- **Keep what's done.** The toasties and hot chocolates have already been checked, so the new plan doesn't check them again. It only covers what's left.
+- **Give the reason.** "Left is 3, and the plan needs 8" lets the model choose a sensible fix: swap the lemon cake for chocolate cake, which has 12.
+- **Limit the re-plans.** `MAX_REPLANS = 2` means that if the job can't be done, the agent stops after two tries and says why: `Stopped: step failed after 2 re-plans`. Like the step limit in Lesson 2, it always stops.
+
+Because the plan looked before it changed anything, nothing needs undoing when step 3 fails. No orders were placed, and no table was booked. The new plan checks chocolate cake, books the table and places **one** order for the whole party, and the answer tells the customer about the swap.
+
+Swapping a cake is a small change, and here the agent makes it on its own. For a bigger change, such as a different time or a much higher price, the right re-plan is often to **ask the customer** first. You'll see how to make an agent wait for a person in the next Lessons.
+
+<TerminalLab id="plan-the-party" />
+
+<TryIt>
+
+```bash caption="Make a fresh copy of the Practice Repository at Lesson 5's start, then run the party order both ways"
+bash learn/src/practice/agents-practice/setup.sh --force --lesson 5
+cd learn-agents-practice
+python -m cafe agent "Organise a party for 8 today at 13:00: 8 cheese toasties, 8 hot chocolates, 8 slices of lemon cake and a table"
+git checkout lesson-5-done -- tests/ cafe/
+python -m cafe agent --plan "Organise a party for 8 today at 13:00: 8 cheese toasties, 8 hot chocolates, 8 slices of lemon cake and a table"
+```
+
+</TryIt>
+</Step>
+
+<Step id="when-to-plan" title="When to plan, and how much">
+You've now seen both ways of working. A few habits help you choose, and keep a plan useful:
+
+- **Small job, step by step.** "Is there any lemon cake left?" doesn't need a plan. Planning would just cost an extra model call.
+- **Many steps with changes, plan first.** A party, a week's stock order, moving a booking: anything where a half-done job leaves a mess.
+- **Check in code, not in the model's head.** The `need` checks are plain code, so they work the same every time. Don't ask the model "did that work?" when code can compare two numbers.
+- **Put changes last.** Read and check everything you can first. Then the changes happen together, at the end, when you know they'll all succeed.
+- **Keep plans short and limited.** A plan of 6 steps is easy to read and check. If a plan keeps growing, or keeps failing, stop and tell a person.
+
+Real agent tools work the same way. Many coding assistants, such as Claude Code or GitHub Copilot, show you a to-do list before they start, tick steps off as they go, and change the list when something surprises them. That's plan, check and re-plan, just as at the café.
+</Step>
+
+<KeyPoints>
+- Acting step by step lets the model pick one tool call at a time. It's simple and fine for small jobs, but on a big job it can make changes before finding out the rest can't be done, and leave the job half done.
+- Planning first means the model writes every step up front, and code carries them out and checks each one. You can read the whole plan before anything happens.
+- Break a big job into steps the agent can do: one tool call each, with every input filled in, a check that says what "done" means, reading and checking first, and changes last.
+- When a step fails, re-plan the rest: keep the steps already done, give the model the reason, and limit how many times it can re-plan, so it always stops.
+</KeyPoints>

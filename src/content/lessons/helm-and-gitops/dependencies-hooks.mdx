@@ -1,0 +1,249 @@
+---
+title: Dependencies & Hooks
+description: Add a ready-made Redis chart to the café's chart as a dependency, switched on only in prod, and add a hook that checks the café answers after every install and upgrade. Download the dependency, see which objects it adds, watch the hook run, and run the chart's test.
+estimatedMinutes: 30
+recommendedLessons:
+  - helm-and-gitops/templates-values
+  - helm-and-gitops/charts-releases-repositories
+  - redis-and-caching/why-cache
+  - helm-and-gitops/writing-your-first-chart
+relatedCheatsheets:
+  - chart-template-reference
+  - helm-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Helm: '4.3.2'
+    Redis chart (CloudPirates): '0.42.1'
+    Redis: '8.10.3'
+    kind: '0.33.0'
+    Kubernetes: '1.37.0'
+    kubectl: '1.36.1'
+    Git: '2.54'
+---
+
+<Overview>
+The café's chart now has templates and a values file for each environment. Two things are still missing before it's ready for real use. First, prod should get a **Redis** cache, a fast store ready for the café to keep popular answers in. Second, nobody knows for sure that an install or upgrade actually worked until somebody opens the café and looks.
+
+Helm has an answer to each. A **dependency** lets one chart include another chart, so the café's chart can pull in a ready-made Redis chart instead of you writing Redis's StatefulSet, Services and Secrets yourself. A **hook** is a template that Helm runs at a chosen moment in a release's life, such as before an install or after an upgrade. The café's hook is a small **smoke test**: a Job that asks the café "are you up?" straight after every install and upgrade, and fails the release if it never answers.
+
+These matter because real apps rarely stand alone. They need databases, caches and queues, and they often need a step run at the right moment: a database change before the new version starts, a check after it's running, a backup before it's deleted. Dependencies and hooks let one chart do all of that with one command.
+
+In four Terminal Labs you'll add the Redis dependency and download it, see that Redis appears in prod's objects but not dev's, install prod and talk to its Redis, watch the smoke-test hook run on an install and an upgrade, then run the chart's test and commit the finished chart.
+</Overview>
+
+<Step id="why-dependencies" title="Charts can use other charts">
+Prod's café is getting busy, and the team wants a **cache**: a fast store that keeps answers ready so the café doesn't work them out again for every customer. Redis is the usual choice.
+
+Running Redis on Kubernetes takes a StatefulSet, two Services, a ConfigMap, a Secret for its password, health checks and sensible security settings. You could write all of that into the café's chart, but you'd then have to keep it up to date for every new version of Redis, forever.
+
+Instead, the café's chart can **depend on** a Redis chart that somebody else looks after. A chart that another chart includes is called a **subchart**, and the chart that includes it is the **parent**. When you install the parent, Helm installs the subchart's objects too, in the same release:
+
+| Chart      | Who looks after it                            | What it makes                                 |
+| ---------- | --------------------------------------------- | --------------------------------------------- |
+| `learn-cafe` (parent) | The café's team                    | The café's Deployment, Service, ConfigMap...  |
+| `redis` (subchart)    | CloudPirates, who publish it       | Redis's StatefulSet, Services, Secret...      |
+
+It's the same idea as a Python project listing `requests` in `requirements.txt` rather than copying its code. You say **which chart** and **which version**, and Helm fetches it.
+
+To get the café's practice cluster and repository ready for this Lesson, run this in your home folder. If you followed Lesson 5 on your own computer, you can keep your `cafe-gitops` folder instead; `--force` replaces it.
+
+<TryIt>
+
+```bash caption="Get ready for Lesson 6: the chart with templates and values, but no Redis or hook yet"
+bash learn/sample-app/helm/start.sh 6 --force
+```
+
+</TryIt>
+</Step>
+
+<Step id="add-a-dependency" title="Add a dependency to Chart.yaml">
+A chart's dependencies are listed in its `Chart.yaml`, under `dependencies:`. Each one needs a **name**, a **version** and the **repository** it comes from. The Redis chart is published in an OCI registry, so its repository starts with `oci://`:
+
+```yaml caption="charts/learn-cafe/Chart.yaml with the Redis dependency"
+apiVersion: v2
+name: learn-cafe
+description: The Learn Café, a small web service that takes orders. The Sample App for Learn's Courses.
+type: application
+version: 0.3.0
+appVersion: '1.0'
+dependencies:
+  - name: redis
+    version: 0.42.1
+    repository: oci://registry-1.docker.io/cloudpirates
+    condition: redis.enabled
+```
+
+`condition: redis.enabled` means "only include this subchart when the value `redis.enabled` is true". The chart's own `version` goes up from `0.2.0` to `0.3.0` too, because adding something new is a MINOR change.
+
+Listing a dependency doesn't download it. Two commands do that:
+
+| Command                   | What it does                                                                                     |
+| ------------------------- | ------------------------------------------------------------------------------------------------ |
+| `helm dependency update`  | Finds each dependency, downloads it into the chart's `charts/` folder, and writes `Chart.lock`   |
+| `helm dependency build`   | Downloads exactly the versions already written in `Chart.lock`                                   |
+| `helm dependency list`    | Lists each dependency and whether it's downloaded (`ok`) or `missing`                            |
+
+**`Chart.lock`** records the exact version and a **digest** (a fingerprint) of every dependency. Commit it to Git, so everyone, and later Argo CD, builds the chart with exactly the same Redis. The downloaded `.tgz` files don't go in Git: the repository's `.gitignore` already leaves out `charts/*/charts/`, because anyone can download them again from `Chart.lock`.
+
+Rather than type the edits, you'll copy the finished chart from the tag `lesson-6-done` with `git restore`. It holds exactly the changes in this Lesson. Then you'll download the dependency.
+
+<TerminalLab id="add-the-redis-dependency" />
+</Step>
+
+<Step id="configure-a-subchart" title="Give the subchart its settings">
+A subchart has its own `values.yaml`, with its own defaults. To change them from the parent, put the settings under a key with the **subchart's name**. Everything under `redis:` in the café's values is handed to the Redis chart:
+
+```yaml caption="The redis section of charts/learn-cafe/values.yaml"
+redis:
+  enabled: false
+  architecture: standalone
+  auth:
+    password: practice-only-redis-password
+  persistence:
+    enabled: false
+  resources:
+    requests:
+      cpu: 20m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+```
+
+Each setting means something to the **Redis** chart, not the café's: `architecture: standalone` asks for one Redis server rather than a group of three, and `persistence.enabled: false` keeps its data in memory only, which is fine for a cache. The one setting both charts read is `enabled`, because the café's `Chart.yaml` uses it as the dependency's **condition**.
+
+The default is `enabled: false`, so dev has no Redis. Prod turns it on with two lines in its own values file:
+
+```yaml caption="The end of charts/learn-cafe/values-prod.yaml"
+redis:
+  enabled: true
+```
+
+Why a fixed password? Left empty, the Redis chart makes up a random one every time the chart is rendered. That's fine for `helm install`, but in Lesson 8 Argo CD renders the chart again every few minutes, and a new password each time would look like a change that never ends. This is a practice password: a real one belongs in a secret store, never in Git.
+
+`helm template` renders a chart without installing it, and every object it prints starts with a `# Source:` line naming the template it came from. In this Terminal Lab you'll use that to see Redis appear only in prod, then install prod and talk to its Redis.
+
+<TerminalLab id="redis-only-in-prod" />
+
+<PreferenceBlock for="hands-on" title="Read the subchart's settings">
+
+Before you move on, try `helm show values oci://registry-1.docker.io/cloudpirates/redis --version 0.42.1 | less` and find `architecture`, `auth` and `persistence`. Every setting listed there can go under `redis:` in the café's values.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="what-is-a-hook" title="Hooks: run something at the right moment">
+Normally, Helm sends all of a chart's objects to the cluster at once. A **hook** is a template that Helm holds back and runs at a particular moment instead. You turn any template into a hook with one annotation, `helm.sh/hook`, naming the moment:
+
+| Hook            | When Helm runs it                                         | A café example                                  |
+| --------------- | --------------------------------------------------------- | ----------------------------------------------- |
+| `pre-install`   | After rendering, before any of the release's objects are created | Check the database it needs is reachable  |
+| `post-install`  | After every object is created                             | Check the café answers                          |
+| `pre-upgrade`   | Before an upgrade changes anything                        | Back up the orders, or change the database's tables |
+| `post-upgrade`  | After an upgrade has changed everything                   | Check the café still answers                    |
+| `pre-delete`    | Before `helm uninstall` deletes anything                  | Save the orders somewhere safe                  |
+| `post-delete`   | After everything is deleted                               | Tell the team's chat the café is gone           |
+| `pre-rollback`, `post-rollback` | Before and after `helm rollback`          | The same as for an upgrade                      |
+| `test`          | Only when you run `helm test`                             | Fetch the café's front page                     |
+
+A hook is usually a **Job**: a Pod that runs a task once and stops. Helm waits for each hook to finish before it carries on. If a `pre-` hook fails, Helm stops and changes nothing else; if a `post-` hook fails, the release is marked `failed`. That's what makes hooks useful as safety checks.
+
+A pre-install hook looks like any other Job, with the annotation added. This one would wait for a database before the café is installed:
+
+```yaml caption="The metadata of a pre-install hook"
+metadata:
+  name: cafe-wait-for-database
+  annotations:
+    'helm.sh/hook': pre-install
+    'helm.sh/hook-weight': '0'
+    'helm.sh/hook-delete-policy': before-hook-creation,hook-succeeded
+```
+
+Two more annotations control the details. **`helm.sh/hook-weight`** orders several hooks at the same moment: lower numbers run first. **`helm.sh/hook-delete-policy`** says when Helm deletes the hook's Job. `before-hook-creation` deletes last time's Job before making a new one (two Jobs can't have the same name), and `hook-succeeded` deletes it as soon as it passes, so finished Jobs don't pile up.
+
+<PreferenceBlock for="visual" title="Picture the release's timeline">
+
+Draw a line from left to right: `helm install` starts on the left and ends on the right. Mark "objects created" in the middle. A `pre-install` hook sits just before that mark, and `post-install` just after it. An upgrade is a second line with the same shape: `pre-upgrade`, "objects changed", `post-upgrade`.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="smoke-test-hook" title="The café's smoke-test hook">
+The café's chart has one hook, a **smoke test**: a quick check, straight after a change, that the café is really answering. It runs after every install **and** every upgrade, so one template carries both names:
+
+```yaml caption="The top of charts/learn-cafe/templates/smoke-test.yaml"
+{{- if .Values.smokeTest.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "learn-cafe.fullname" . }}-smoke-test
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 180
+```
+
+The Job runs the café's own image, which already has Python, and asks `http://cafe:80/healthz` for an answer up to 30 times, two seconds apart. If an answer comes back, the Job succeeds and Helm reports the release as `deployed`. If none does, the Job fails, and so does the install or upgrade. `activeDeadlineSeconds: 180` stops it after three minutes, so a broken release never waits forever. A value, `smokeTest.enabled`, can switch it off.
+
+Because of `hook-succeeded`, a passing Job is deleted straight away, so `kubectl get jobs` shows nothing afterwards. The cluster's **events**, its log of what happened to each object, still show that it ran.
+
+In this Terminal Lab you'll install the café in dev, find the evidence that the hook ran, then upgrade and watch it run again.
+
+<TerminalLab id="watch-the-hook" />
+</Step>
+
+<Step id="helm-test" title="helm test: a check you run when you choose">
+A `post-install` hook runs every time, whether you ask or not. Sometimes you want a check you can run **whenever you like**: after a change to the cluster, before a demo, or as the last step in a pipeline. That's a **test** hook, `"helm.sh/hook": test`. Helm only runs it when you type `helm test RELEASE`.
+
+By habit, test templates live in the chart's `templates/tests/` folder. The café's test is a Pod that fetches the café's front page through its Service and prints it:
+
+```yaml caption="The annotations of charts/learn-cafe/templates/tests/test-connection.yaml"
+metadata:
+  name: {{ include "learn-cafe.fullname" . }}-test-connection
+  annotations:
+    "helm.sh/hook": test
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+```
+
+| | Smoke-test hook | Test hook |
+| --- | --- | --- |
+| **Annotation** | `post-install,post-upgrade` | `test` |
+| **Runs** | Every install and upgrade, by itself | Only when you run `helm test` |
+| **If it fails** | The release is marked `failed` | `helm test` reports a failure; the release isn't changed |
+| **Used for** | Stopping a broken release early | Checking a running release at any time |
+
+`helm test --logs` also prints what the test Pod wrote, so you see the café's answer. In this Terminal Lab you'll run the test, then commit the finished chart to Git: the café's chart is now ready for the GitOps Lessons.
+
+<TerminalLab id="test-and-commit" />
+</Step>
+
+<Step id="how-it-fits" title="How dependencies and hooks fit together">
+Here's what happens now when somebody installs or upgrades the café with prod's values:
+
+1. `Chart.yaml` lists the Redis chart, and `Chart.lock` pins its exact version. `helm dependency build` downloads it into `charts/learn-cafe/charts/`.
+2. Helm renders the café's templates **and** Redis's templates into one release. Redis's settings come from the `redis:` section of the values, and `redis.enabled` decides whether it's included at all.
+3. Helm creates or changes every ordinary object, the café's and Redis's.
+4. Then it runs the `post-install` or `post-upgrade` hook: the smoke test. Only when it passes is the release `deployed`.
+5. Later, whenever you like, `helm test` runs the test hook to check again.
+
+| Part              | Lives in                                     | Does                                              |
+| ----------------- | -------------------------------------------- | ------------------------------------------------- |
+| **Dependency**    | `dependencies:` in `Chart.yaml`              | Includes another chart, such as Redis             |
+| **Chart.lock**    | Next to `Chart.yaml`, committed to Git       | Pins each dependency's exact version and digest   |
+| **Condition**     | `condition:` on the dependency               | Switches the subchart on or off with a value      |
+| **Subchart values** | Under the subchart's name, such as `redis:` | Passes settings to the subchart                   |
+| **Hook**          | A template with a `helm.sh/hook` annotation  | Runs at a set moment, such as after an upgrade    |
+| **Test**          | `templates/tests/`, with `"helm.sh/hook": test` | Runs only when you type `helm test`            |
+
+The chart is finished, and it's the version the GitOps Lessons deploy. In Lesson 8, Argo CD will install it from Git without making a Helm release. Argo CD understands Helm's hooks: it runs the smoke test as its own **PostSync** hook, after every sync, so the same safety check keeps working.
+</Step>
+
+<KeyPoints>
+- A dependency lets one chart include another, such as Redis, by listing its name, version and repository under `dependencies:` in `Chart.yaml`.
+- `helm dependency update` downloads dependencies and writes `Chart.lock`; commit the lock file, not the downloaded `.tgz` files, and use `helm dependency build` to download them again.
+- Settings under the subchart's name, such as `redis:`, go to the subchart, and a `condition` such as `redis.enabled` switches it on only where you want it, here in prod.
+- A hook is a template with a `helm.sh/hook` annotation, such as `pre-install` or `post-upgrade`, that Helm runs at that moment; if it fails, so does the release.
+- The café's `post-install,post-upgrade` smoke test checks every release automatically, and its `test` hook runs only when you type `helm test`.
+</KeyPoints>

@@ -1,0 +1,271 @@
+---
+title: SQL or NoSQL?
+description: Learn the three main ways to store data, relational tables, documents and key-value pairs, by keeping the Learn Café's orders all three ways. Store each order as a JSON document in SQLite and query inside it with ->> and json_each, build a key-value store for the tills' baskets on a Python dict, and then use a decision guide to choose the right model for a job.
+estimatedMinutes: 30
+recommendedLessons:
+  - databases-and-data-modelling/why-databases
+  - databases-and-data-modelling/tables-rows-and-keys
+  - databases-and-data-modelling/migrations
+  - data-structures-and-algorithms/dictionaries-sets-and-hashing
+  - ddd/aggregates-and-invariants
+  - api-design/request-and-response-shapes
+  - databases-and-data-modelling/normalisation
+  - databases-and-data-modelling/querying-with-sql
+  - sql-and-postgresql/jsonb-full-text-search
+relatedCheatsheets:
+  - sql-at-a-glance
+  - data-modelling-and-normal-forms
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    SQLite: '3.54.1'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+Everything in this Course so far has been **relational**: data in tables of rows and columns, each fact stored once, joined back together by keys when you ask a question. It's the most common way to keep data, and a very good default. But it isn't the only way. You'll often hear about **NoSQL** databases, a loose name for databases that don't keep data in related tables. Two of the most common kinds are **document** stores, such as MongoDB, and **key-value** stores, such as Redis.
+
+This Lesson takes one of the café's orders and keeps it three ways. As **related tables**, the way it already is. As a **document**: one piece of JSON holding the order, its customer and its lines together, like a receipt. And as a **key-value pair**: a value you can fetch only by its key, like a coat on a numbered peg. Each model makes some jobs quick and easy, and others slow or risky.
+
+This matters because picking a database is one of the hardest choices to undo. Teams sometimes pick a document store because it sounds modern, then spend years keeping copies of the same data in step; others squeeze a simple cache into tables it doesn't need. Knowing what each model is good at lets you choose for the job in front of you, and often the answer is "relational, with a little of the others".
+
+You won't install anything new. SQLite can store and query JSON documents, and a Python `dict` is a key-value store. In four Terminal Labs you'll add a table of order documents with a migration, query inside them with `->>` and `json_each`, see what happens when the same email is copied into five documents and then changes, and build the tills' baskets in a key-value store. Then a decision guide brings it together.
+</Overview>
+
+<Step id="three-ways" title="One order, three ways">
+Here is order 14: Chris Patel bought 2 Lattes and 2 Cheese Toasties on Monday 20 April at 12:15. These are three ways to store it.
+
+**Relational.** Split into tables, each fact stored once, linked by keys. To see the whole order you join four tables back together.
+
+| Table         | Row                                      |
+| ------------- | ---------------------------------------- |
+| `orders`      | `(14, 5, '2026-04-20 12:15')`            |
+| `customers`   | `(5, 'Chris Patel', 'chris@example.com')` |
+| `order_lines` | `(14, 3, 2, 280)` and `(14, 11, 2, 450)` |
+| `menu_items`  | `(3, 'Latte', ...)` and `(11, 'Cheese Toastie', ...)` |
+
+**Document.** The whole order in one piece of **JSON** (JavaScript Object Notation), the text format most web APIs use. Things that belong together are nested inside it, like the lines on a printed receipt:
+
+```json caption="Order 14 as one document"
+{
+  "id": 14,
+  "placed_at": "2026-04-20 12:15",
+  "customer": { "name": "Chris Patel", "email": "chris@example.com" },
+  "lines": [
+    { "item": "Latte", "quantity": 2, "price_pence": 280 },
+    { "item": "Cheese Toastie", "quantity": 2, "price_pence": 450 }
+  ]
+}
+```
+
+**Key-value.** A value stored under a **key**, a unique name, and fetched only by that key. The database doesn't know or care what's inside the value:
+
+```text caption="Order 14 as a key and a value"
+order:14  →  {"id": 14, "placed_at": "2026-04-20 12:15", "customer": {...}, "lines": [...]}
+```
+
+| Model      | Data is kept as                        | You find it by                          | Like                         |
+| ---------- | -------------------------------------- | --------------------------------------- | ---------------------------- |
+| Relational | Rows in tables, linked by keys         | Any column, with SQL and joins          | A set of linked filing drawers |
+| Document   | Self-contained JSON documents          | Its id, or fields inside the document   | A box of printed receipts    |
+| Key-value  | A value under a unique key             | The key, and only the key               | Numbered coat pegs           |
+
+<PreferenceBlock for="visual" title="Picture the three">
+
+Picture order 14 three times. On the left, four small linked tables with lines between their keys. In the middle, one receipt with everything printed on it, the lines nested under the header. On the right, a coat peg numbered `order:14` with a sealed bag hanging on it: you can fetch the bag by its number, but you can't see inside until you take it down.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="documents-in-sqlite" title="Documents: everything about one thing in one place">
+A **document database** keeps each record as a document, usually JSON. Documents of the same kind are grouped in a **collection** (the document world's word for a table), and each has an id. MongoDB is the best-known document database; Couchbase and Amazon's DocumentDB are others.
+
+Documents have two big draws:
+
+- **One read gets everything.** Order 14 with its customer and lines is one document, so showing a receipt needs no joins.
+- **No fixed columns.** Each document can have its own fields. An order with a note, such as "oat milk, please", just has a `note` field; the others don't. There's no `ALTER TABLE` to add it.
+
+You don't need MongoDB to try this. SQLite (like PostgreSQL and MySQL) can keep JSON in a column and query inside it. The café's migration 005 adds a table for order documents:
+
+```sql caption="migrations/005_order_documents.sql"
+-- Orders as documents (Lesson 10): each order, with its customer and lines, as one JSON text in one row.
+-- json_valid() makes sure only well-formed JSON goes in; SQLite's JSON functions query inside it.
+CREATE TABLE order_documents (
+  id   INTEGER PRIMARY KEY,
+  body TEXT    NOT NULL CHECK (json_valid(body))
+) STRICT;
+```
+
+The whole document goes in `body`, as text. The `CHECK (json_valid(body))` refuses anything that isn't well-formed JSON. That's the only rule: what fields the JSON has is up to whoever writes it.
+
+`cafe/documents.py` builds each document from the café's tables, with one join for the order and its customer and another for its lines, then saves it with `json.dumps`:
+
+```python caption="Saving a document, from cafe/documents.py"
+def save_document(conn, document):
+    """Store the document in order_documents, under its "id", as JSON text."""
+    conn.execute(
+        "INSERT OR REPLACE INTO order_documents (id, body) VALUES (?, ?)", (document["id"], json.dumps(document))
+    )
+```
+
+In this Terminal Lab you'll start Lesson 10, add migration 005 with the runner from the Migrations Lesson, and copy every order into a document.
+
+<TerminalLab id="orders-as-documents" />
+</Step>
+
+<Step id="query-documents" title="Querying inside a document">
+A document is only useful if you can ask questions of what's inside it. SQLite's JSON operators reach in using a **path**: `$` means "the whole document", a dot goes into a field, and `[0]` picks the first item of a list.
+
+| Path                    | In order 14's document              |
+| ----------------------- | ----------------------------------- |
+| `$.placed_at`           | `2026-04-20 12:15`                  |
+| `$.customer.name`       | `Chris Patel`                       |
+| `$.lines[1]`            | the second line, a whole object     |
+| `$.lines[1].item`       | `Cheese Toastie`                    |
+
+There are two arrows:
+
+- **`->>`** gives back a plain SQL value, such as the text `'Chris Patel'` or the number `2`. Use it to compare, sort or show a value.
+- **`->`** gives back a piece of JSON, such as a whole line `{"item":"Cheese Toastie",...}`. Use it to pass a part of a document on.
+
+So `body ->> '$.customer.name'` is "the customer's name, from inside `body`".
+
+A list inside a document, like `lines`, needs one more tool. **`json_each`** turns a list into rows, one per item, as if it were a little table. Joining each document to its own lines lets you ask "which orders had a Brownie?":
+
+```sql caption="Orders with a Brownie: documents (top) and tables (bottom) give the same answer"
+SELECT order_documents.id
+FROM order_documents, json_each(order_documents.body, '$.lines') AS line
+WHERE line.value ->> '$.item' = 'Brownie';
+
+SELECT order_lines.order_id
+FROM order_lines JOIN menu_items ON menu_items.id = order_lines.menu_item_id
+WHERE menu_items.name = 'Brownie';
+```
+
+Both say orders 6, 8, 16 and 23. Querying inside documents works, but notice the document query has to open every order and look through its lines. A real document database can **index** a field inside documents to make that fast, as you can in SQLite and PostgreSQL too; without one, it reads them all.
+
+In this Terminal Lab you'll ask the documents for names, times and lines, then find the Brownie orders both ways.
+
+<TerminalLab id="query-inside-documents" />
+</Step>
+
+<Step id="document-trade-offs" title="What documents cost: copies and no checks">
+Look again at order 14's document. Chris's name and email are **inside it**. They're also inside every other order Chris has placed. That's **denormalised** data: the same fact copied into many places, the opposite of what normalisation does with tables.
+
+For reading, that's the point: one document, no joins. For changing data, it's the same problem the café's old spreadsheet had. If Priya changes her email, the `customers` table changes in one row. Her five order documents each have their own copy, and none of them changes unless your code finds and updates every one. Miss one, and the café has two emails for Priya.
+
+| What you want                     | Relational tables                              | Documents                                                |
+| --------------------------------- | ---------------------------------------------- | -------------------------------------------------------- |
+| Show one order, all of it         | Join four tables                               | Read one document                                        |
+| Change a customer's email         | Update one row                                 | Update every document with a copy, or live with old ones |
+| Add a new field to some records   | A migration with `ALTER TABLE`                 | Just write it in the new documents                       |
+| Stop bad data getting in          | Types, `NOT NULL`, `CHECK`, foreign keys       | Only what your code (or a schema you add) checks         |
+| Ask a question nobody planned for | Any join, any `GROUP BY`                       | Easy if it's inside one document, harder across them     |
+
+The second half of that table is the catch with "no fixed columns": **the database no longer checks the shape for you.** The café's `json_valid` check stops text that isn't JSON at all, but a document with no email, or with `"quantity": "two"`, goes straight in. A document store moves the rules from the database into your code. (Some, including MongoDB, let you add a schema check back if you want one.)
+
+Documents fit best when the data is read and written **as one whole**, like a finished order, a blog post with its comments, or a product with its own set of details, and when the copies inside it are fine being a snapshot. A finished order's document showing the email Priya had **at the time** may be exactly what you want, like a printed receipt.
+
+In this Terminal Lab you'll change Priya's email and see which copies change, then try a bad document and a strange one.
+
+<TerminalLab id="documents-trade-offs" />
+</Step>
+
+<Step id="key-value" title="Key-value: one key, one value">
+A **key-value store** is the simplest database of all: it keeps each **value** under a unique **key**, and the only question you can ask is "what's under this key?". It's a Python `dict` that lives in a server. **Redis** is the best-known one; Memcached and Amazon's DynamoDB are others.
+
+The café's tills use one for **baskets**: what a customer is ordering right now, before they pay. Each till's basket lives under a key such as `basket:till-1`. Here's the whole store, in `cafe/kv.py`:
+
+```python caption="A key-value store on a Python dict, from cafe/kv.py"
+class KeyValueStore:
+    def __init__(self):
+        self._data = {}
+
+    def put(self, key, value):
+        """Keep `value` under `key`, replacing anything already there."""
+        self._data[key] = json.dumps(value)
+
+    def get(self, key, default=None):
+        """The value kept under `key`, or `default` if there's none."""
+        text = self._data.get(key)
+        return default if text is None else json.loads(text)
+
+    def delete(self, key):
+        """Forget `key` (it's fine if it isn't there)."""
+        self._data.pop(key, None)
+
+    def keys(self, prefix=""):
+        """Every key that starts with `prefix`, sorted."""
+        return sorted(key for key in self._data if key.startswith(prefix))
+```
+
+Values are stored as JSON text, as a real store sends them over the network, so `get` hands back a copy. Keys use a **prefix** with a colon, `basket:` or `session:`, a common habit that keeps different kinds of value apart in one store.
+
+What it's good at:
+
+- **Speed.** A `dict` finds a key in about the same time however many there are (the Data Structures & Algorithms Lesson on dictionaries explains why). Redis keeps everything in memory, so a `get` takes well under a millisecond.
+- **Simple, short-lived data**: baskets, login sessions, a cache of the menu, a counter of page visits. Redis can even forget a key by itself after a set time.
+
+What it can't do: **look inside the values**. "Which baskets have a Latte in them?" means fetching every value and checking it yourself. There are no joins, no `WHERE` on a field and no constraints.
+
+In this Terminal Lab you'll fill two baskets, fetch them by key, and see what it takes to search inside them.
+
+<TerminalLab id="key-value-baskets" />
+</Step>
+
+<Step id="decision-guide" title="Choosing: a decision guide">
+No model is best at everything. Start with the questions you'll ask of the data, and how much it must be kept right:
+
+| If your data…                                                                      | Choose     | Café example                       | Examples (names only)          |
+| ---------------------------------------------------------------------------------- | ---------- | ---------------------------------- | ------------------------------ |
+| Has many kinds of thing linked to each other, and must stay correct                | Relational | customers, orders, menu, stock     | SQLite, PostgreSQL, MySQL      |
+| Will be asked questions you can't predict yet (reports, totals, "who never...?")   | Relational | takings by day, best-selling drink | SQLite, PostgreSQL, MySQL      |
+| Is read and written as one whole, and its shape varies from record to record       | Document   | a finished order, as a receipt     | MongoDB, or JSON in PostgreSQL |
+| Is only ever looked up by one key, and needs to be very fast or can expire         | Key-value  | baskets, sessions, a menu cache    | Redis, Memcached               |
+
+A few more things to weigh:
+
+- **Start relational** if you're not sure. Tables with keys and constraints handle the widest range of questions and keep the data right, and a JSON column gives you documents inside a relational database when you need them, as the café did.
+- **Scale is rarely the reason.** Many NoSQL databases were built to spread data over many servers. That matters at a very large size; the café, and most apps, are nowhere near it. Relational databases handle far more than most people expect.
+- **Consistency.** Some stores spread across servers only promise that every copy will agree *eventually*, so a read just after a write may see old data. Know what your store promises before you keep money in it.
+- **The questions decide.** A document is shaped for the questions you know today. Tables can answer the ones you think of next year.
+
+<PreferenceBlock for="reading-writing" title="Choose for the café">
+
+For each of these, write which model you'd choose and one reason: the café's daily stock counts; the text of each day's specials board, which changes shape every day; a count of how many times the menu page has been viewed; staff rotas, linked to staff and shifts. (One answer: relational, because stock is linked to menu items and must stay right; document, because each board's shape differs and it's read whole; key-value, because it's one fast counter under one key; relational, because rotas link staff to shifts and you'll ask questions across them.)
+
+</PreferenceBlock>
+</Step>
+
+<Step id="use-more-than-one" title="Use more than one, for different jobs">
+Real systems often use more than one model, each for the job it's good at. That's called **polyglot persistence**. The café now does exactly this:
+
+| Data                  | Kept as          | Why                                                              |
+| --------------------- | ---------------- | ---------------------------------------------------------------- |
+| Customers, menu, orders, stock | Relational tables | The **source of truth**: linked, checked, any question answered |
+| Finished orders as receipts | Documents (`order_documents`) | A **copy** made from the tables, quick to show whole        |
+| Baskets being built at the tills | Key-value (`KeyValueStore`) | Short-lived, fetched by till, thrown away after paying |
+
+Two rules keep this from turning into a mess:
+
+1. **One source of truth.** Each fact has one home that's always right; the other copies are made from it. The café's documents are copied **from** the tables by `python -m cafe.documents`, never edited on their own. If they ever disagree, the tables win and the copies are made again.
+2. **Every extra store is extra work.** Another database is another thing to run, back up, secure and keep in step. Add one when it solves a real problem, not because it might.
+
+This also ends the Course where it began. A database is there to keep data **safe, correct and quick to find**. Tables, keys and constraints keep it correct; indexes make it quick; transactions keep it safe; migrations let it change. Documents and key-value stores trade some of that correctness for speed or flexibility, so choose them where that trade is worth it.
+
+<TryIt>
+
+On your `lesson-10` branch, run `python -m pytest -q` to see every test in the Course pass, then try your own JSON query, such as the total pence of order 14 worked out from its document with `json_each`.
+
+</TryIt>
+</Step>
+
+<KeyPoints>
+- The same data can be kept three ways: relational tables linked by keys, self-contained JSON documents, or values under unique keys. Each makes different questions easy.
+- SQLite keeps documents in a JSON column (`CHECK (json_valid(body))`) and queries inside them with `->>` for a value, `->` for a piece of JSON, and `json_each` to turn a list into rows.
+- Documents are read whole with no joins and need no fixed columns, but they copy data (Priya's email in every order) and the database stops checking its shape for you.
+- A key-value store, like a Python `dict`, finds a value by its key very quickly but can't search inside values: good for baskets, sessions and caches.
+- Start relational when you're unsure; choose documents for data read and written as one whole, and key-value for fast lookups by one key. Keep one source of truth when you use more than one.
+</KeyPoints>

@@ -1,0 +1,119 @@
+# Question Pool for Helm & GitOps › Rollbacks & Drift (PRD §5.7).
+# At least 8 Questions; each has 3–4 Options, exactly one `correct: true`, and an Explanation.
+questions:
+  - prompt: "A commit set `image.tag: '1.2'` in `values-dev.yaml`, but that image was never built. Argo CD has synced it. What does `argocd app get cafe-dev` show after a few minutes?"
+    options:
+      - text: Synced, but Degraded, because the Deployment can't make progress
+        correct: true
+      - text: OutOfSync and Healthy
+      - text: Synced and Healthy, because Argo CD only checks Git
+      - text: Missing, because Argo CD deletes Deployments that fail
+    explanation: The cluster matches Git, so it's Synced; Git just says the wrong thing. The new Pod can't pull its image, the rollout passes its 2-minute progress deadline, and the health turns Degraded. Argo CD doesn't delete anything because a rollout failed.
+
+  - prompt: During that bad release, can customers still reach the café in dev?
+    options:
+      - text: Yes; the rolling update keeps the old 1.1 Pod running until a new Pod is ready, which never happens
+        correct: true
+      - text: No; Kubernetes stops the old Pod first
+      - text: No; Argo CD scales the Deployment to zero
+      - text: Only if self-heal is turned on
+    explanation: The café's Deployment uses maxUnavailable 0, so the old Pod keeps serving until a new one passes its readiness check. The 1.2 Pod never starts, so the old one stays. Self-heal has nothing to do with rollouts.
+
+  - prompt: What does `git revert HEAD` do?
+    options:
+      - text: Makes a new commit that undoes the latest commit, keeping both in the history
+        correct: true
+      - text: Deletes the latest commit from the history
+      - text: Moves your files back without making a commit
+      - text: Resets the cluster to the previous sync
+    explanation: A revert adds a commit with the opposite change, so history only grows and it's safe to push to a shared branch. git reset is what deletes commits, and Git knows nothing about the cluster.
+
+  - prompt: Why is `git revert` better than `git reset` for rolling back a commit already pushed to `main`?
+    options:
+      - text: A revert only adds a commit, while a reset rewrites shared history and needs a force-push
+        correct: true
+      - text: A reset can't undo a change to a YAML file
+      - text: Argo CD only reads reverted commits
+      - text: A revert is the only command that pushes by itself
+    explanation: Other people and Argo CD already have the bad commit. Deleting it with reset rewrites history under them, and most teams block force-pushes to main. A revert is an ordinary new commit, and you still push it yourself.
+
+  - prompt: 'You pushed a revert of the bad release, but Argo CD still shows the bad commit with `Phase: Running`. Why?'
+    options:
+      - text: The sync of the bad commit is still running, waiting for health and retrying, and Argo CD runs one operation at a time
+        correct: true
+      - text: Argo CD never syncs reverts
+      - text: The revert didn't change any files
+      - text: Self-heal is turned off for dev
+    explanation: Argo CD waits for the Deployment to be healthy before running the PostSync smoke test, and automated sync retries the failed sync. While that operation runs, the new commit waits. Reverts sync like any commit, and dev does self-heal.
+
+  - prompt: What does `argocd app terminate-op cafe-dev` do?
+    options:
+      - text: Stops the sync operation that's running for cafe-dev, so Argo CD can start a new one
+        correct: true
+      - text: Deletes the cafe-dev Application and its objects
+      - text: Rolls cafe-dev back to the previous commit
+      - text: Turns off automated sync for cafe-dev
+    explanation: terminate-op only ends Argo CD's running operation; it never deletes anything in the cluster or changes the sync policy. With automated sync on, Argo CD then syncs the newest commit on main, which is your revert.
+
+  - prompt: What is drift?
+    options:
+      - text: A difference between the cluster and Git that nobody put in Git, such as a change made with kubectl
+        correct: true
+      - text: The time Argo CD takes to notice a new commit
+      - text: A commit that hasn't been reviewed yet
+      - text: Two branches that have both changed the same file
+    explanation: Drift means the live state has wandered from the desired state in Git, usually because of a change made by hand. Argo CD marks it OutOfSync. The other options are about Git and polling, not the cluster.
+
+  - prompt: 'Someone runs `kubectl scale deployment cafe -n cafe-dev --replicas=4`. The Application `cafe-dev` has `selfHeal: true`. What happens?'
+    options:
+      - text: Argo CD sees the drift and puts the Deployment back to 1 replica within seconds
+        correct: true
+      - text: Dev keeps 4 replicas until the next commit
+      - text: Argo CD writes replicas 4 into Git
+      - text: kubectl refuses, because Argo CD owns the Deployment
+    explanation: Self-heal syncs again as soon as the live state drifts, undoing the hand-made change. Argo CD never writes to Git, and kubectl doesn't know Argo CD exists, so it scales the Deployment until Argo CD puts it back.
+
+  - prompt: 'The same scale command runs against prod, where `selfHeal` is `false`. Which commands find and heal the drift?'
+    options:
+      - text: "`argocd app diff cafe-prod` to see it, then `argocd app sync cafe-prod` to put Git's version back"
+        correct: true
+      - text: '`git revert HEAD`, then `git push`'
+      - text: '`helm rollback cafe -n cafe-prod`'
+      - text: '`argocd app terminate-op cafe-prod`'
+    explanation: Git is right and the cluster drifted, so you sync the cluster to Git. diff shows the change (replicas 5 against 3), and sync undoes it. Reverting Git would undo a good commit, helm has no release to roll back, and terminate-op only stops a running sync.
+
+  - prompt: "Prod's Application has `automated` with `selfHeal: false`. What does it do on its own?"
+    options:
+      - text: Syncs every new commit, but leaves changes made to the cluster by hand as OutOfSync
+        correct: true
+      - text: Never syncs at all; you must sync every commit by hand
+      - text: Undoes changes made by hand, but ignores new commits
+      - text: Writes changes made by hand back into Git
+    explanation: automated is about new commits in Git; selfHeal is about changes to the cluster. With automated on and selfHeal off, commits deploy by themselves, while drift waits for a person to look at it and sync.
+
+  - prompt: After Argo CD deployed the café, `helm list -n cafe-dev` prints only its headings. Why?
+    options:
+      - text: Argo CD fills in the chart's templates itself and applies the YAML, so no Helm release is made
+        correct: true
+      - text: The release is in the argocd namespace instead
+      - text: Helm hides releases that Argo CD owns
+      - text: helm list only shows failed releases
+    explanation: Argo CD uses the chart but not helm install, so there are no Helm release Secrets in any namespace. That's why helm rollback has nothing to work with, and the history lives in Git and argocd app history instead.
+
+  - prompt: When is `helm rollback` the right tool?
+    options:
+      - text: When the release was installed and upgraded with Helm itself, for example by a pipeline running `helm upgrade`
+        correct: true
+      - text: Whenever Argo CD deploys a Helm chart
+      - text: Only for drift
+      - text: Never; it was removed in Helm 4
+    explanation: helm rollback works on the revisions Helm stored when it deployed the release. Roll back with the tool that deployed. When Argo CD deploys from Git, use git revert instead. helm rollback is still part of Helm 4.
+
+  - prompt: Why does `argocd app rollback cafe-dev` refuse to run for the café?
+    options:
+      - text: The Application has automated sync, which would undo the rollback at the next sync
+        correct: true
+      - text: argocd app rollback only works with Helm releases
+      - text: Dev has only ever had one sync
+      - text: You must run terminate-op first
+    explanation: An automated Application always follows Git, so going back to an older sync would be undone straight away. argocd app rollback is for Applications synced by hand, in an emergency, followed by a fix in Git.

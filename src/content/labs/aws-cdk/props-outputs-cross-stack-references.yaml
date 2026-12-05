@@ -1,0 +1,441 @@
+# Terminal Labs for AWS CDK in TypeScript › Props, Outputs & Cross-Stack References
+# Every output is copied exactly from a real run with no AWS account (aws-cdk-lib 2.278.0, AWS CDK CLI 2.1149.0,
+# Node.js 26.14.0, TypeScript 7.0.2, Git 2.54), at lesson-4-start with lesson-4-done merged in, in a clean environment
+# so the CLI prints no colours. Only the path in "Successfully synthesized to" is changed, to
+# /home/you/learn-cdk-practice. The missing `cafeName` line was deleted for real, type-checked and restored. The strong
+# references were synthesised for real with `-c @aws-cdk/core:defaultCrossStackReferences=strong`. Nothing here needs
+# AWS: `npx cdk deploy Cafe` stops, for real, at "Unable to resolve AWS account to use". Your synthesis time may differ.
+labs:
+  - id: read-the-props
+    title: Bring in the messaging stack, and read the props
+    intro: >-
+      You're in `learn-cdk-practice`, the café's Practice Repository. Start Lesson 4 on a branch of your own, bring in
+      the Lesson's code, and read how the café's stack now takes its settings.
+    prompt: 'you@laptop:~/learn-cdk-practice (main)$'
+    points: 30
+    steps:
+      - guide: >-
+          `git switch --create` makes a new branch from a tag and switches to it. `lesson-4-start` is the café as
+          Bootstrap & First Deploy left it: one stack, `Cafe`, with the menu bucket and its page.
+        task: Type `git switch --create lesson-4 lesson-4-start` and press Enter.
+        hint: '`-c` is the short form of `--create`. The branch name comes first, then the tag.'
+        accept:
+          - git switch --create lesson-4 lesson-4-start
+          - git switch -c lesson-4 lesson-4-start
+          - git checkout -b lesson-4 lesson-4-start
+        output: |
+          Switched to a new branch 'lesson-4'
+        prompt: 'you@laptop:~/learn-cdk-practice (lesson-4)$'
+        explain: You're on your own `lesson-4` branch. If you already have one, use `-C` to start it again.
+
+      - guide: "`git merge` brings in the Lesson's finished code from the tag `lesson-4-done`."
+        task: Type `git merge lesson-4-done` and press Enter.
+        hint: '`git merge`, a space, then the tag name.'
+        accept:
+          - git merge lesson-4-done
+        output: |
+          Updating 0b4d807..9d569d1
+          Fast-forward
+           bin/learn-cdk-practice.ts |  9 ++++++++-
+           lib/cafe-stack.ts         | 28 ++++++++++++++++++++++++----
+           lib/messaging-stack.ts    | 18 ++++++++++++++++++
+           3 files changed, 50 insertions(+), 5 deletions(-)
+           create mode 100644 lib/messaging-stack.ts
+        explain: >-
+          A fast-forward: your branch moved on to `lesson-4-done`. The app and the café stack changed, and
+          `lib/messaging-stack.ts` is new.
+
+      - guide: Start with the new stack. `lib/messaging-stack.ts` holds the café's "order placed" queue.
+        task: Type `cat lib/messaging-stack.ts` and press Enter.
+        hint: '`cat`, then the path `lib/messaging-stack.ts`.'
+        accept:
+          - cat lib/messaging-stack.ts
+          - cat ./lib/messaging-stack.ts
+        output: |
+          import * as cdk from 'aws-cdk-lib/core';
+          import * as sqs from 'aws-cdk-lib/aws-sqs';
+          import { Construct } from 'constructs';
+
+          // The café's messages, in a stack of their own so other teams (the kitchen, the loyalty scheme) can use them too.
+          export class MessagingStack extends cdk.Stack {
+            // public and readonly, so the app can hand the queue to other stacks, but nothing can swap it for another.
+            public readonly orderPlacedQueue: sqs.IQueue;
+
+            constructor(scope: Construct, id: string, props?: cdk.StackProps) {
+              super(scope, id, props);
+
+              // An "order placed" message goes here for every order, for the kitchen to pick up.
+              this.orderPlacedQueue = new sqs.Queue(this, 'OrderPlacedQueue', {
+                enforceSSL: true,
+              });
+            }
+          }
+        explain: >-
+          One SQS queue. The stack keeps it in a **property**, `orderPlacedQueue`, that's `public` (code outside the
+          class can read it) and `readonly` (nothing can change it afterwards). That's how one stack offers a
+          resource to another.
+
+      - guide: Now the café's stack. Look at the `CafeStackProps` interface at the top, and where the constructor uses `props`.
+        task: Type `cat lib/cafe-stack.ts` and press Enter.
+        hint: The folder is `lib`, then `cafe-stack.ts`.
+        accept:
+          - cat lib/cafe-stack.ts
+          - cat ./lib/cafe-stack.ts
+        output: |
+          import * as cdk from 'aws-cdk-lib/core';
+          import * as s3 from 'aws-cdk-lib/aws-s3';
+          import * as s3deploy from 'aws-cdk-lib/aws-s3-deployment';
+          import * as sqs from 'aws-cdk-lib/aws-sqs';
+          import { Construct } from 'constructs';
+
+          // The settings a CafeStack needs. It extends StackProps, so it also takes env, description and the rest.
+          export interface CafeStackProps extends cdk.StackProps {
+            // The café's name, shown in its tags.
+            readonly cafeName: string;
+            // The queue that gets an "order placed" message for every order. It lives in the MessagingStack.
+            readonly orderPlacedQueue: sqs.IQueue;
+          }
+
+          // The Learn Café on AWS: an S3 bucket holding the café's menu page.
+          export class CafeStack extends cdk.Stack {
+            constructor(scope: Construct, id: string, props: CafeStackProps) {
+              super(scope, id, props);
+
+              // Tags every resource in this stack that can be tagged.
+              cdk.Tags.of(this).add('Cafe', props.cafeName);
+
+              const menuBucket = new s3.Bucket(this, 'MenuBucket', {
+                enforceSSL: true,
+                removalPolicy: cdk.RemovalPolicy.DESTROY,
+                autoDeleteObjects: true,
+              });
+
+              new s3deploy.BucketDeployment(this, 'MenuDeployment', {
+                sources: [s3deploy.Source.asset('menu')],
+                destinationBucket: menuBucket,
+              });
+
+              // Outputs are printed by cdk deploy, and other stacks and tools can read them.
+              new cdk.CfnOutput(this, 'MenuBucketName', {
+                value: menuBucket.bucketName,
+                description: 'The S3 bucket that holds the menu page',
+              });
+              // The queue belongs to another stack, so CDK makes a cross-stack reference for this value.
+              new cdk.CfnOutput(this, 'OrderPlacedQueueUrl', {
+                value: props.orderPlacedQueue.queueUrl,
+                description: 'Where the kitchen reads "order placed" messages',
+              });
+            }
+          }
+        explain: >-
+          `CafeStackProps` **extends** `cdk.StackProps`, so it has every normal stack setting plus two of the café's
+          own: `cafeName`, a string, and `orderPlacedQueue`, a queue. The constructor now takes `props:
+          CafeStackProps`, with no `?`, so props must be given. It reads `props.cafeName` for a tag, and
+          `props.orderPlacedQueue` for an output.
+
+      - guide: The app in `bin/` makes both stacks, and hands the settings in.
+        task: Type `cat bin/learn-cdk-practice.ts` and press Enter.
+        hint: The folder is `bin` this time.
+        accept:
+          - cat bin/learn-cdk-practice.ts
+          - cat ./bin/learn-cdk-practice.ts
+        output: |
+          #!/usr/bin/env node
+          import * as cdk from 'aws-cdk-lib/core';
+          import { CafeStack } from '../lib/cafe-stack';
+          import { MessagingStack } from '../lib/messaging-stack';
+
+          // The App is the root of the construct tree. Every stack in it becomes one CloudFormation template.
+          const app = new cdk.App();
+
+          const messaging = new MessagingStack(app, 'CafeMessaging');
+          new CafeStack(app, 'Cafe', {
+            cafeName: 'Learn Café',
+            // Passing a resource from one stack to another makes a cross-stack reference.
+            orderPlacedQueue: messaging.orderPlacedQueue,
+          });
+        explain: >-
+          The messaging stack, `CafeMessaging`, is made first and kept in a variable. Then the café's stack gets its
+          props: the name `'Learn Café'`, and `messaging.orderPlacedQueue`, the queue from the other stack.
+
+      - guide: >-
+          Check the name reached the template. `npx cdk synth Cafe` prints the café stack's template, and `grep -c`
+          counts the lines that match instead of printing them.
+        task: "Type `npx cdk synth Cafe | grep -c 'Value: Learn Café'` and press Enter."
+        hint: "Put the pattern in single quotes, because it has a space in it: `'Value: Learn Café'`."
+        accept:
+          - "npx cdk synth Cafe | grep -c 'Value: Learn Café'"
+          - 'npx cdk synth Cafe | grep -c "Value: Learn Café"'
+          - "npx cdk synth Cafe | grep --count 'Value: Learn Café'"
+        output: |
+          1 feature flags are not configured. Run 'cdk flags --unstable=flags' to learn more.
+          4
+        explain: >-
+          Four resources carry the tag `Cafe: Learn Café`: the menu bucket, and the role, function and log group that
+          upload the menu. The value came from the props you passed in `bin/`, not from inside the stack. The note
+          about feature flags is just information.
+
+  - id: missing-prop
+    title: Let TypeScript catch a missing setting
+    intro: >-
+      You're on your `lesson-4` branch. In your editor, you've deleted the `cafeName: 'Learn Café',` line from
+      `bin/learn-cdk-practice.ts`, as if you'd forgotten it. See what TypeScript makes of that, then put it back.
+    prompt: 'you@laptop:~/learn-cdk-practice (lesson-4)$'
+    points: 30
+    steps:
+      - guide: "`git diff` shows what you've changed since the last commit. Lines starting with `-` were removed."
+        task: Type `git diff` and press Enter.
+        hint: Two words, `git` and `diff`.
+        accept:
+          - git diff
+          - git diff bin/learn-cdk-practice.ts
+        output: |
+          diff --git a/bin/learn-cdk-practice.ts b/bin/learn-cdk-practice.ts
+          index 8fdb423..e88e71d 100644
+          --- a/bin/learn-cdk-practice.ts
+          +++ b/bin/learn-cdk-practice.ts
+          @@ -8,7 +8,6 @@ const app = new cdk.App();
+
+           const messaging = new MessagingStack(app, 'CafeMessaging');
+           new CafeStack(app, 'Cafe', {
+          -  cafeName: 'Learn Café',
+             // Passing a resource from one stack to another makes a cross-stack reference.
+             orderPlacedQueue: messaging.orderPlacedQueue,
+           });
+        explain: One line gone. The café's stack is now made without a name.
+
+      - guide: >-
+          `npx tsc --noEmit` runs the TypeScript compiler to **type-check** every file, without writing any JavaScript.
+          `cdk synth` runs the same check first, so a mistake here stops a synth too.
+        task: Type `npx tsc --noEmit` and press Enter.
+        hint: '`npx tsc`, then two hyphens and `noEmit`, with a capital E.'
+        accept:
+          - npx tsc --noEmit
+        output: |
+          bin/learn-cdk-practice.ts(10,28): error TS2741: Property 'cafeName' is missing in type '{ orderPlacedQueue: IQueue; }' but required in type 'CafeStackProps'.
+        explain: >-
+          TypeScript names the file, the line and column (10, 28), and the problem: `cafeName` is **required** by
+          `CafeStackProps`, and you didn't give it. You found the mistake on your own computer, in a second, before
+          anything went near AWS.
+
+      - guide: '`git restore` puts a file back as it was at the last commit.'
+        task: Type `git restore bin/learn-cdk-practice.ts` and press Enter.
+        hint: "`git restore`, a space, then the file's path."
+        accept:
+          - git restore bin/learn-cdk-practice.ts
+          - git restore .
+          - git checkout -- bin/learn-cdk-practice.ts
+        output: ''
+        explain: Nothing printed, which means it worked. The `cafeName` line is back.
+
+      - guide: Type-check again.
+        task: Type `npx tsc --noEmit` and press Enter.
+        hint: The same command as before.
+        accept:
+          - npx tsc --noEmit
+        output: ''
+        explain: Silence from `tsc` means no errors. Every stack gets every setting it needs, of the right type.
+
+  - id: find-the-outputs
+    title: Find the café's outputs in the template
+    intro: >-
+      You're on your `lesson-4` branch, with both stacks in the app. Synthesise them, then find the two outputs the
+      café's stack publishes.
+    prompt: 'you@laptop:~/learn-cdk-practice (lesson-4)$'
+    points: 30
+    steps:
+      - guide: >-
+          `npx cdk synth --quiet` writes every stack's template to `cdk.out` without printing them. With more than one
+          stack, it tells you their names.
+        task: Type `npx cdk synth --quiet` and press Enter.
+        hint: Two hyphens before `quiet`. `-q` works too.
+        accept:
+          - npx cdk synth --quiet
+          - npx cdk synth -q
+        output: |
+          Successfully synthesized to /home/you/learn-cdk-practice/cdk.out
+          Supply a stack id (CafeMessaging, Cafe) to display its template.
+          1 feature flags are not configured. Run 'cdk flags --unstable=flags' to learn more.
+        explain: >-
+          Two stacks now, `CafeMessaging` and `Cafe`. The CDK can't print two templates at once, so it asks you to
+          name one if you want to see it.
+
+      - guide: '`ls` lists files. The `*` matches any name, so this lists every template in `cdk.out`.'
+        task: Type `ls cdk.out/*.template.json` and press Enter.
+        hint: '`ls`, then `cdk.out/`, a star, and `.template.json`.'
+        accept:
+          - ls cdk.out/*.template.json
+        output: |
+          cdk.out/Cafe.template.json
+          cdk.out/CafeMessaging.template.json
+        explain: >-
+          One template for each stack. Each is deployed as its own CloudFormation stack, which is why sharing the
+          queue between them takes a little extra work.
+
+      - guide: >-
+          Outputs live in their own section of a template, `Outputs:`. `grep -A 12` prints the matching line and the
+          12 lines after it.
+        task: "Type `npx cdk synth Cafe | grep -A 12 'Outputs:'` and press Enter."
+        hint: "`npx cdk synth Cafe`, a pipe `|`, then `grep -A 12 'Outputs:'`, with the colon."
+        accept:
+          - "npx cdk synth Cafe | grep -A 12 'Outputs:'"
+          - 'npx cdk synth Cafe | grep -A 12 Outputs:'
+          - "npx cdk synth Cafe | grep -A12 'Outputs:'"
+        output: |
+          1 feature flags are not configured. Run 'cdk flags --unstable=flags' to learn more.
+          Outputs:
+            MenuBucketName:
+              Description: The S3 bucket that holds the menu page
+              Value:
+                Ref: MenuBucketC8A69DE7
+            OrderPlacedQueueUrl:
+              Description: Where the kitchen reads "order placed" messages
+              Value:
+                Fn::GetStackOutput:
+                  StackName: CafeMessaging
+                  Region:
+                    Ref: AWS::Region
+                  OutputName: PublishOutputRefOrderPlacedQueue56ED05A507BE6F66
+        explain: >-
+          Each `CfnOutput` became one output, named by its id. `MenuBucketName`'s value is `Ref:
+          MenuBucketC8A69DE7`: CloudFormation fills in the bucket's real, random name when it makes the bucket, and
+          `cdk deploy` prints it at the end. `OrderPlacedQueueUrl` is different: it reads its value from **another
+          stack**, `CafeMessaging`. That's a cross-stack reference, and it's the next Step.
+
+  - id: follow-the-reference
+    title: Follow the queue from one stack to the other
+    intro: >-
+      You're on your `lesson-4` branch, and `cdk.out` has both templates. Find out how the café's stack gets the
+      queue's URL from the messaging stack, and what that means for deploying.
+    prompt: 'you@laptop:~/learn-cdk-practice (lesson-4)$'
+    points: 30
+    steps:
+      - guide: '`npx cdk ls --show-dependencies` lists every stack, and the stacks each one needs first.'
+        task: Type `npx cdk ls --show-dependencies` and press Enter.
+        hint: '`npx cdk ls`, then two hyphens and `show-dependencies`. `-d` is the short form.'
+        accept:
+          - npx cdk ls --show-dependencies
+          - npx cdk ls -d
+          - npx cdk list --show-dependencies
+        output: |
+          - id: CafeMessaging
+            dependencies: []
+          - id: Cafe
+            dependencies:
+              - id: CafeMessaging
+                dependencies: []
+        explain: >-
+          `CafeMessaging` depends on nothing. `Cafe` depends on `CafeMessaging`, because it uses the queue. The CDK
+          worked that out for itself when you passed the queue in.
+
+      - guide: >-
+          The producing side: when another stack uses one of its resources, the CDK adds an output to the stack that
+          owns it. Look at the messaging stack's outputs. You never wrote a `CfnOutput` there.
+        task: "Type `npx cdk synth CafeMessaging | grep -A 3 'Outputs:'` and press Enter."
+        hint: The same as before, with the stack `CafeMessaging` and `-A 3`.
+        accept:
+          - "npx cdk synth CafeMessaging | grep -A 3 'Outputs:'"
+          - 'npx cdk synth CafeMessaging | grep -A 3 Outputs:'
+          - "npx cdk synth CafeMessaging | grep -A3 'Outputs:'"
+        output: |
+          1 feature flags are not configured. Run 'cdk flags --unstable=flags' to learn more.
+          Outputs:
+            PublishOutputRefOrderPlacedQueue56ED05A507BE6F66:
+              Value:
+                Ref: OrderPlacedQueue56ED05A5
+        explain: >-
+          The CDK published the queue's `Ref` (for a queue, that's its URL) as an output with a made-up name. The
+          café's stack reads exactly this output with `Fn::GetStackOutput`, which you saw in its template.
+
+      - guide: >-
+          Which kind of reference the CDK makes is a setting in `cdk.json`. `grep` finds the line.
+        task: Type `grep CrossStackReferences cdk.json` and press Enter.
+        hint: '`grep`, the word `CrossStackReferences`, then the file `cdk.json`.'
+        accept:
+          - grep CrossStackReferences cdk.json
+          - grep defaultCrossStackReferences cdk.json
+        output: |2
+              "@aws-cdk/core:defaultCrossStackReferences": "weak",
+        explain: >-
+          `weak`, which `cdk init` sets for every new app. A **weak** reference reads the other stack's output
+          directly with `Fn::GetStackOutput`, and doesn't lock the two stacks together.
+
+      - guide: >-
+          Because `Cafe` depends on `CafeMessaging`, deploying `Cafe` deploys `CafeMessaging` first. Try it: with no
+          AWS account it stops before changing anything, so it's safe.
+        task: Type `npx cdk deploy Cafe` and press Enter.
+        hint: '`npx cdk deploy`, then the stack name `Cafe`.'
+        accept:
+          - npx cdk deploy Cafe
+        output: |
+          Including dependency stacks: CafeMessaging
+
+          ✨  Synthesis time: 1.78s
+
+          Unable to resolve AWS account to use. It must be either configured when you define your CDK Stack, or through the environment
+        explain: >-
+          "Including dependency stacks: CafeMessaging". You asked for one stack, and the CDK added the one it needs,
+          so the queue and its output exist before the café's stack reads them. Then it stopped, because there's no
+          AWS account to deploy to. (`--exclusively` deploys only the stack you name.)
+
+  - id: strong-reference
+    title: Make a strong reference, and compare
+    intro: >-
+      You're on your `lesson-4` branch, where references are weak. Synthesise the same app with strong references,
+      just for this one command, and see the Export and `Fn::ImportValue` they use instead.
+    prompt: 'you@laptop:~/learn-cdk-practice (lesson-4)$'
+    points: 30
+    steps:
+      - guide: >-
+          `-c` (short for `--context`) sets a context value for one command, overriding `cdk.json`. Set
+          `@aws-cdk/core:defaultCrossStackReferences` to `strong`, and look at the messaging stack's outputs.
+        task: "Type `npx cdk synth CafeMessaging -c @aws-cdk/core:defaultCrossStackReferences=strong | grep -A 5 'Outputs:'` and press Enter."
+        hint: "`-c`, a space, the setting's name, `=strong`, then pipe into `grep -A 5 'Outputs:'`."
+        accept:
+          - "npx cdk synth CafeMessaging -c @aws-cdk/core:defaultCrossStackReferences=strong | grep -A 5 'Outputs:'"
+          - "npx cdk synth CafeMessaging --context @aws-cdk/core:defaultCrossStackReferences=strong | grep -A 5 'Outputs:'"
+          - 'npx cdk synth CafeMessaging -c @aws-cdk/core:defaultCrossStackReferences=strong | grep -A 5 Outputs:'
+        output: |
+          1 feature flags are not configured. Run 'cdk flags --unstable=flags' to learn more.
+          Outputs:
+            ExportsOutputRefOrderPlacedQueue56ED05A52FD82BCF:
+              Value:
+                Ref: OrderPlacedQueue56ED05A5
+              Export:
+                Name: CafeMessaging:ExportsOutputRefOrderPlacedQueue56ED05A52FD82BCF
+        explain: >-
+          The output now has an **Export**: a name, unique in your account and Region, that any stack there can
+          import. The CDK made the name from the stack's name and the output's.
+
+      - guide: Now the consuming side, with the same setting. `grep -B 3` prints the 3 lines before the match.
+        task: "Type `npx cdk synth Cafe -c @aws-cdk/core:defaultCrossStackReferences=strong | grep -B 3 'Fn::ImportValue'` and press Enter."
+        hint: "The same `-c` setting, with the stack `Cafe`, then pipe into `grep -B 3 'Fn::ImportValue'`."
+        accept:
+          - "npx cdk synth Cafe -c @aws-cdk/core:defaultCrossStackReferences=strong | grep -B 3 'Fn::ImportValue'"
+          - "npx cdk synth Cafe --context @aws-cdk/core:defaultCrossStackReferences=strong | grep -B 3 'Fn::ImportValue'"
+          - npx cdk synth Cafe -c @aws-cdk/core:defaultCrossStackReferences=strong | grep -B 3 Fn::ImportValue
+        output: |
+          1 feature flags are not configured. Run 'cdk flags --unstable=flags' to learn more.
+            OrderPlacedQueueUrl:
+              Description: Where the kitchen reads "order placed" messages
+              Value:
+                Fn::ImportValue: CafeMessaging:ExportsOutputRefOrderPlacedQueue56ED05A52FD82BCF
+        explain: >-
+          The café's output reads the queue's URL with `Fn::ImportValue` and the export's name, instead of
+          `Fn::GetStackOutput`. CloudFormation now knows `Cafe` uses that export, so it won't let `CafeMessaging`
+          delete or change it until nothing imports it any more.
+
+      - guide: >-
+          Without `-c`, the app is back to `cdk.json`'s `weak`. Count the `ImportValue` lines in the café's template
+          to check.
+        task: Type `npx cdk synth Cafe | grep -c ImportValue` and press Enter.
+        hint: '`grep -c` counts matching lines. The word is `ImportValue`.'
+        accept:
+          - npx cdk synth Cafe | grep -c ImportValue
+          - npx cdk synth Cafe | grep --count ImportValue
+        output: |
+          1 feature flags are not configured. Run 'cdk flags --unstable=flags' to learn more.
+          0
+        explain: >-
+          None. `-c` only lasted for those two commands, so nothing in your files changed: the café is back to a weak
+          reference with `Fn::GetStackOutput`.

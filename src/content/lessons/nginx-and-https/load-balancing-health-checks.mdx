@@ -1,0 +1,150 @@
+---
+title: Load Balancing & Health Checks
+description: Spread the café's requests across two copies of the app with an upstream block, choose between round robin, least_conn and ip_hash, set up passive health checks with max_fails and fail_timeout and watch Nginx route around a stopped copy, and see why sticky sessions are a trade-off.
+estimatedMinutes: 30
+recommendedLessons:
+  - networking-for-developers/load-balancers
+  - nginx-and-https/what-nginx-does
+  - nginx-and-https/https-with-your-own-certificate
+  - docker/docker-compose
+relatedCheatsheets:
+  - nginx-config-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    nginx: '1.30.8'
+    curl: '8.23.0'
+    jq: '1.8.2'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+One copy of an app can only do so much, and if it stops, the whole site stops. So real sites run **several copies** of the app and put a **load balancer** in front of them, to share out the requests and to stop sending them to a copy that's down. Nginx is a load balancer too: it's the same `proxy_pass` you already use, pointed at a group of servers instead of one.
+
+The Learn Café already runs two copies of its app, `cafe-1` and `cafe-2`, but until now Nginx has only ever sent requests to `cafe-1`. In this Lesson you'll put both in an **`upstream`** block and see requests take turns. You'll compare the ways Nginx can choose a copy (**round robin**, **`least_conn`** and **`ip_hash`**), and set up **passive health checks** with `max_fails` and `fail_timeout`, so Nginx notices when a copy fails and leaves it out for a while.
+
+You'll meet this whenever you scale an app, deploy a new version one copy at a time, or wonder why a user's basket "disappears" every other request. The ideas behind load balancers (layer 4 and layer 7, the different ways to choose a server, health checks and sticky sessions) are explained in Networking for Developers' [Load Balancers](/courses/networking-for-developers/load-balancers/) Lesson. This Lesson is about writing them in Nginx and watching them work.
+
+In four Terminal Labs you'll watch requests take turns between the two copies, stop one copy and watch every request move to the other, see an order "go missing" because each copy keeps its own orders, and try `ip_hash` to keep one client on one copy. Start where the last Lesson finished, or run `scripts/nginx-lesson.sh 7` in the `sample-app` folder.
+</Overview>
+
+<Step id="an-upstream-block" title="Name a group of servers with upstream">
+An **`upstream`** block gives a group of servers one name. It goes in the `http` context, so in your config it sits outside any `server` block. This is the one in this Lesson's end config:
+
+```nginx caption="The upstream block at the top of nginx/lessons/07-load-balancing-health-checks/end/default.conf"
+# The two copies of the café. Round robin (the default) takes turns; least_conn picks the copy with the fewest
+# requests in progress; ip_hash always sends one client to the same copy. If a copy fails max_fails times within
+# fail_timeout, Nginx leaves it out for fail_timeout, then tries it again (a passive health check).
+upstream cafe {
+    server cafe-1:8000 max_fails=2 fail_timeout=10s;
+    server cafe-2:8000 max_fails=2 fail_timeout=10s;
+}
+```
+
+Each `server` line is one copy: its name and port on Docker's network. (These `server` lines are a different directive from the `server { }` blocks you've been writing; the name is the same, the meaning isn't.) You'll come to `max_fails` and `fail_timeout` later in this Lesson.
+
+Then `proxy_pass` uses the group's name instead of a single address. These are the only other changes from the last Lesson:
+
+```nginx caption="The two proxy_pass lines in the end config's HTTPS server"
+    location ^~ /api/ {
+        proxy_pass http://cafe;
+    }
+
+    location /cafe/ {
+        proxy_pass http://cafe/;
+    }
+```
+
+`http://cafe` now means "one of the servers in `upstream cafe`". Everything else about `proxy_pass` works as before: the path rules, the `proxy_set_header` lines and the timeouts. Nginx picks a copy for each request.
+
+The café app helps you see the choice: its own home page, which Nginx serves at `/cafe/`, answers with `served_by`, the name of the copy that answered.
+
+```text caption="The café's home page through Nginx, with the copy that answered"
+a10455c40062:/work# curl --cacert certs/ca.crt https://localhost:8443/cafe/
+{"cafe":"Learn Café","menu":["coffee","tea","hot chocolate","cake","toast"],"message":"Welcome to the Learn Café!","served_by":"cafe-1"}
+```
+
+In this Terminal Lab you'll put the end config in place and ask for `/cafe/` six times in a row.
+
+<TerminalLab id="share-the-work" />
+</Step>
+
+<Step id="choose-a-method" title="Round robin, least_conn or ip_hash">
+How does Nginx pick a copy? You choose a **method** with one line at the top of the `upstream` block:
+
+| Method                    | The line       | How it picks                                                                      | Good for                                                       |
+| ------------------------- | -------------- | --------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| **Round robin**           | (none)         | Takes turns: `cafe-1`, `cafe-2`, `cafe-1`, …                                      | Requests that take about the same time. The default            |
+| **Least connections**     | `least_conn;`  | The copy with the fewest requests in progress right now                           | Requests that vary a lot, such as a slow report among quick pages |
+| **IP hash**               | `ip_hash;`     | Works out a number from the client's IP address, so one client always gets one copy | Apps that keep a user's session in one copy's memory           |
+
+At the café, round robin is a host seating customers at each table in turn. `least_conn` sends each customer to whichever waiter has the fewest tables right now, which is better when some customers stay for lunch and others want a quick coffee. `ip_hash` gives every regular "their" waiter.
+
+Two details are worth knowing:
+
+- **Weights.** `server cafe-1:8000 weight=3;` gives `cafe-1` three turns for every one of `cafe-2`'s, for a copy on a bigger machine. Weights work with every method.
+- **Each worker keeps its own count.** Nginx's two worker processes each take their own turns, so the pattern you see may start on either copy. A `zone cafe 64k;` line in the `upstream` shares the counts (and the health checks below) between workers through shared memory.
+
+With quick requests like the café's, `least_conn` looks just like round robin, because each request has finished before the next arrives. You'll try `ip_hash` for real later in this Lesson.
+
+<PreferenceBlock for="hands-on" title="Try least_conn yourself">
+
+In `nginx/conf.d/default.conf`, add `least_conn;` as the first line inside `upstream cafe { … }`, then `nginx -t` and `nginx -s reload`. In the tools shell, start a slow request in the background, `curl -s --cacert certs/ca.crt 'https://localhost:8443/api/coffee-machine/brew?seconds=2' >/dev/null &`, and straight away ask `/cafe/` three times. While one copy is busy brewing, the quick requests go to the other one (now and then one may not, because each worker keeps its own count). Put the end config back with `cp` when you've finished.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="passive-health-checks" title="Passive health checks: leave out a copy that fails">
+What happens when a copy stops? Nginx's free version uses **passive health checks**: it doesn't test the copies on its own; it watches how real requests go.
+
+- If Nginx can't connect to a copy, or the copy times out or sends back a broken answer, that's a **failure**. Nginx retries the request on the next copy, so the client still gets an answer, just a bit later.
+- **`max_fails=2`**: after 2 failures within `fail_timeout`, Nginx marks the copy **unavailable**.
+- **`fail_timeout=10s`**: that window is 10 seconds, and an unavailable copy is left out for 10 seconds. Then Nginx sends it one real request to see if it's back. If that works, the copy rejoins; if not, it's left out again.
+
+The cost is that the first requests after a copy dies are slow: each one waits for the connection to fail. In the café's config, `proxy_connect_timeout 2s;` sets that wait, so with `max_fails=2` up to two requests take about 2 seconds longer before Nginx stops trying the stopped copy. Retrying only happens on errors and timeouts by default, and never for a request such as a `POST` once it has been sent, so an order can't be placed twice.
+
+**Active health checks** are different: the load balancer asks each copy's health endpoint (such as `/healthz`) every few seconds by itself, so it finds a dead copy before any visitor does. Nginx's `health_check` directive does that, but only in the paid version, NGINX Plus. Docker's own health checks, Kubernetes' readiness probes and cloud load balancers all check actively.
+
+In this Terminal Lab you'll stop `cafe-2`, watch every request land on `cafe-1`, find the failure in Nginx's error log, and start `cafe-2` again.
+
+<TerminalLab id="stop-a-copy" />
+</Step>
+
+<Step id="sticky-sessions" title="Sticky sessions are a trade-off">
+Load balancing has a catch: **each copy of the café keeps its own orders**, in its own memory and disk. Place an order and it's stored on whichever copy took the `POST`. Ask for it again and you may reach the other copy, which has never heard of it.
+
+In this Terminal Lab you'll place an order and fetch it four times. Watch the status codes.
+
+<TerminalLab id="orders-on-two-copies" />
+
+One fix is a **sticky session**: always send one client to the same copy, so its data is always there. `ip_hash` is Nginx's free way to do it (NGINX Plus adds `sticky`, which uses a cookie). It's a trade-off:
+
+| Sticky sessions…                                       | but…                                                                                          |
+| ------------------------------------------------------ | --------------------------------------------------------------------------------------------- |
+| Need no change to the app                              | When a copy stops, its users lose their data anyway, and are moved to a copy that doesn't know them |
+| Keep each user's data in one place                     | The load can be uneven: one busy client, or many users behind one office's IP address, all land on one copy |
+| Work for a short-lived cache in memory                  | Adding or removing a copy moves some users to a new copy                                      |
+
+The real fix is **shared state**: keep orders, sessions and baskets somewhere every copy can reach, such as a database or Redis. Then any copy can answer any request, and copies can come and go freely. Make the app **stateless**, and the load balancer can stay simple.
+
+In this Terminal Lab you'll switch the café to `ip_hash` with a one-line change, see every request go to one copy, and then put the end config back.
+
+<TerminalLab id="try-ip-hash" />
+
+<PreferenceBlock for="reading-writing" title="Write the café's choice">
+
+Write a short note to the café's team: "We use round robin, not `ip_hash`, because …". Use the Lab: what happened to the order with round robin, what `ip_hash` changed, and what would happen to `ip_hash` users if `cafe-1` stopped. End with the change you'd ask the developers to make so the café doesn't need sticky sessions at all.
+
+</PreferenceBlock>
+
+When you've finished, leave Nginx running for the next Lesson, Caching & Compression, or stop everything with `docker compose -f compose.nginx.yaml down`.
+</Step>
+
+<KeyPoints>
+- An `upstream cafe { server cafe-1:8000; server cafe-2:8000; }` block names a group of copies, and `proxy_pass http://cafe;` spreads requests across them.
+- Round robin (the default) takes turns, `least_conn;` picks the copy with the fewest requests in progress, and `ip_hash;` always sends one client to the same copy.
+- Passive health checks (`max_fails=2 fail_timeout=10s`) leave out a copy after 2 failed requests within 10 seconds, retry the request on another copy, and try the failed one again after 10 seconds; active checks are only in NGINX Plus.
+- When a copy stops, Nginx's error log shows the failure and `upstream server temporarily disabled`, and every request goes to the copy that's left.
+- Sticky sessions keep a client's data on one copy but make the load uneven and lose that data when the copy stops; shared state in a database is the real fix.
+</KeyPoints>

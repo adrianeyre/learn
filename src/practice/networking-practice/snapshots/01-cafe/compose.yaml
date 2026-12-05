@@ -1,0 +1,149 @@
+# The Learn Café's network. Start it with:  docker compose up --detach --wait
+#
+#   your computer ──8080 (HTTP), 8443 (HTTPS)──▶ proxy ──▶ menu-1, menu-2   (café network, 172.30.80.0/24)
+#                                                          orders ──▶ stock (kitchen network, 172.30.81.0/24, internal)
+#   dns       the café's own DNS server for learn-cafe.test names (also on 127.0.0.1:8053)
+#   toolbox   a computer inside the café with ping, dig, nc, ss, traceroute, curl and openssl:
+#             docker compose exec toolbox bash
+name: learn-cafe
+
+services:
+  # nginx, the reverse proxy: the only way in from your computer (Proxies & Reverse Proxies).
+  proxy:
+    image: nginx:1.30.8-alpine
+    ports:
+      - '8080:80'
+      - '8443:443'
+    volumes:
+      - ./proxy/conf.d:/etc/nginx/conf.d:ro
+      - ./certs:/etc/nginx/certs:ro
+    networks:
+      cafe:
+        ipv4_address: 172.30.80.10
+    depends_on:
+      certs:
+        condition: service_completed_successfully
+      menu-1:
+        condition: service_healthy
+      menu-2:
+        condition: service_healthy
+      orders:
+        condition: service_healthy
+
+  # Two copies of the menu service, so the proxy can share requests between them (Load Balancers).
+  menu-1:
+    image: python:3.15.2-slim-trixie
+    command: ['python', '/app/menu.py']
+    environment:
+      INSTANCE: menu-1
+      PORT: '8001'
+    volumes:
+      - ./services:/app:ro
+    networks:
+      cafe:
+        ipv4_address: 172.30.80.11
+    healthcheck: &health
+      test: ['CMD', 'python', '/app/healthcheck.py']
+      interval: 5s
+      timeout: 2s
+      retries: 3
+      start_period: 10s
+      start_interval: 1s
+
+  menu-2:
+    image: python:3.15.2-slim-trixie
+    command: ['python', '/app/menu.py']
+    environment:
+      INSTANCE: menu-2
+      PORT: '8001'
+    volumes:
+      - ./services:/app:ro
+    networks:
+      cafe:
+        ipv4_address: 172.30.80.12
+    healthcheck: *health
+
+  # Takes orders, and asks the stock room whether an item is in stock.
+  orders:
+    image: python:3.15.2-slim-trixie
+    command: ['python', '/app/orders.py']
+    environment:
+      PORT: '8002'
+    volumes:
+      - ./services:/app:ro
+    networks:
+      cafe:
+        ipv4_address: 172.30.80.20
+      kitchen:
+        ipv4_address: 172.30.81.20
+    healthcheck: *health
+
+  # The stock room: only on the internal kitchen network, with no published port (Firewalls & NAT).
+  stock:
+    image: python:3.15.2-slim-trixie
+    command: ['python', '/app/stock.py']
+    environment:
+      PORT: '8003'
+    volumes:
+      - ./services:/app:ro
+    networks:
+      kitchen:
+        ipv4_address: 172.30.81.30
+    healthcheck: *health
+
+  # CoreDNS, serving the learn-cafe.test zone in dns/learn-cafe.test.db (DNS).
+  dns:
+    image: coredns/coredns:1.15.0
+    command: ['-conf', '/etc/coredns/Corefile']
+    volumes:
+      - ./dns:/etc/coredns:ro
+    ports:
+      - '127.0.0.1:8053:53/udp'
+      - '127.0.0.1:8053:53/tcp'
+    networks:
+      cafe:
+        ipv4_address: 172.30.80.53
+
+  # A computer inside the café with the debugging tools, the same on every computer.
+  toolbox:
+    image: nicolaka/netshoot:v0.17
+    command: ['sleep', 'infinity']
+    hostname: toolbox
+    working_dir: /root
+    init: true
+    dns: 172.30.80.53
+    volumes:
+      - ./certs:/certs:ro
+    networks:
+      cafe:
+        ipv4_address: 172.30.80.100
+      kitchen:
+        ipv4_address: 172.30.81.100
+    depends_on:
+      - dns
+
+  # Makes the café's certificates (certs/make-certs.sh) the first time the café starts, then stops.
+  certs:
+    image: nicolaka/netshoot:v0.17
+    command: ['sh', '/certs/make-certs.sh']
+    volumes:
+      - ./certs:/certs
+    network_mode: none
+
+  # Not started with the others: runs a tool inside the proxy's own network, e.g. to see what it listens on:
+  #   docker compose run --rm proxy-tools ss -ltn
+  proxy-tools:
+    image: nicolaka/netshoot:v0.17
+    network_mode: service:proxy
+    profiles: [tools]
+
+networks:
+  cafe:
+    ipam:
+      config:
+        - subnet: 172.30.80.0/24
+  kitchen:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.81.0/24

@@ -1,0 +1,227 @@
+---
+title: Caching & Compression
+description: Tell browsers to keep the café's pictures and CSS for 7 days with expires, keep the app's menu in Nginx's own cache with proxy_cache and watch X-Cache-Status go from MISS to HIT, squeeze text answers with gzip, and keep orders, baskets and sign-ins out of every cache.
+estimatedMinutes: 25
+recommendedLessons:
+  - http-and-curl/caching-conditional-requests
+  - http-and-curl/headers-content-types
+  - http-and-curl/curl-in-depth
+  - networking-for-developers/proxies-reverse-proxies
+relatedCheatsheets:
+  - nginx-config-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    nginx: '1.30.8'
+    curl: '8.23.0'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+The café's Nginx now serves pages over HTTPS and shares the work between two copies of the app. But it still does the same work again and again. Every visitor downloads the latte picture on every page, every request for the menu goes all the way to the app, and every answer travels at full size. This Lesson makes Nginx do less of that work, in three ways.
+
+First, you'll tell **browsers** to keep the café's pictures and CSS for 7 days, with one directive, **`expires`**. Then you'll give Nginx a **cache** of its own, with **`proxy_cache`**, so it keeps a copy of the app's menu and answers the next requests itself. A header, **`X-Cache-Status`**, shows you whether each answer was a **MISS** (fetched from the app) or a **HIT** (from Nginx's copy). Last, you'll turn on **gzip**, which squeezes text answers such as JSON and CSS to a fraction of their size on the way out.
+
+Caching is also where a mistake can leak data. A cache that keeps Sam's basket might hand it to the next customer. So you'll also see which answers must never be cached, and why Nginx leaves them alone.
+
+What the caching headers themselves mean, `Cache-Control`, `Expires`, `ETag` and the rest, is taught in HTTP & curl's [Caching & Conditional Requests](/courses/http-and-curl/caching-conditional-requests/). This Lesson is about how Nginx sets them and serves them. In three Terminal Labs you'll put the config in place and check the pictures' headers, watch the menu go from MISS to HIT, and compare the menu's size with and without gzip. Start with `scripts/nginx-lesson.sh 8` in the `sample-app` folder, or carry on from Load Balancing & Health Checks.
+</Overview>
+
+<Step id="expires-for-static-files" title="Tell browsers to keep pictures with expires">
+Every browser has a **cache**: a store of answers it has already downloaded, kept so it can use them again without asking. But it only keeps an answer for as long as the server says it may. Right now the café's Nginx says nothing, so the browser has to check again every time. This is the latte picture at the start of this Lesson:
+
+```text caption="The latte picture's headers at the start of this Lesson: no Cache-Control, no Expires"
+HTTP/2 200
+server: nginx/1.30.8
+date: Fri, 04 Dec 2026 14:57:41 GMT
+content-type: image/jpeg
+content-length: 11087
+last-modified: Fri, 04 Dec 2026 14:55:53 GMT
+etag: "6b12d479-2b4f"
+strict-transport-security: max-age=300
+accept-ranges: bytes
+```
+
+The **`expires`** directive fixes that. Put it in the `location` for pictures, and add `css` to the file endings it matches:
+
+```nginx caption="The pictures and CSS location in this Lesson's end config"
+    # Pictures and style sheets: browsers may keep them for 7 days (Expires and Cache-Control: max-age=604800).
+    location ~* \.(jpg|jpeg|png|svg|css)$ {
+        try_files $uri =404;
+        expires 7d;
+    }
+```
+
+`expires 7d;` adds two headers to every answer from this `location`:
+
+| Header                          | What Nginx puts in it                                       |
+| ------------------------------- | ----------------------------------------------------------- |
+| `Expires`                       | The time now, plus 7 days                                   |
+| `Cache-Control: max-age=604800` | 7 days in seconds: 7 × 24 × 60 × 60 = 604,800               |
+
+Both say "keep this for 7 days". `Expires` is the old way, for old browsers; `max-age` is the one modern browsers use. What the two headers mean, and why `max-age` wins when both are there, is in [Caching & Conditional Requests](/courses/http-and-curl/caching-conditional-requests/).
+
+`expires` takes other values too: `expires 1h;` for an hour, `expires max;` for as long as possible (about 10 years), `expires -1;` for "already stale" (it sends `Cache-Control: no-cache`, so the browser checks every time), and `expires off;`, the default, which adds nothing.
+
+Why only pictures and CSS, not the web pages? A page such as `index.html` keeps its name when it changes, and a visitor should see the new one straight away. Pictures and CSS change rarely, and when they do, a site usually gives the new file a new name, such as `latte-v2.jpg`, so an old copy in a browser never gets in the way. Big sites use `expires max` that way.
+
+In this Terminal Lab you'll put this Lesson's end config in place, then open the **tools shell**, a container with curl that shares Nginx's network, and check the headers on a picture and a page. Its working folder is `sample-app/nginx/`, so the certificate authority you made in HTTPS with Your Own Certificate is `certs/ca.crt`, and `--cacert certs/ca.crt` tells curl to trust it.
+
+<TerminalLab id="expires-for-pictures" />
+</Step>
+
+<Step id="proxy-cache" title="Give Nginx its own cache with proxy_cache">
+A browser's cache helps one visitor. Nginx can keep a cache too, and that one helps **everyone**: when a hundred people ask for the menu, Nginx asks the app once and answers the other ninety-nine from its own copy. This is a **shared cache**, because many clients share one copy. It sits in front of the app, so it's sometimes called a **reverse proxy cache**.
+
+It takes two directives. The first makes the cache, and goes outside every `server` block, in `http`:
+
+```nginx caption="Make a cache called cafe_cache: outside the server blocks, in this Lesson's end config"
+# Where Nginx keeps its copies of the app's answers: 10 MB of keys in memory, up to 100 MB of answers on disk,
+# and anything not used for 10 minutes is removed.
+proxy_cache_path /var/cache/nginx/cafe levels=1:2 keys_zone=cafe_cache:10m max_size=100m inactive=10m use_temp_path=off;
+```
+
+| Part                       | What it means                                                                                              |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `/var/cache/nginx/cafe`    | The folder, inside the Nginx container, where the copies are saved as files                                |
+| `levels=1:2`               | Spread the files over two levels of subfolders, so no folder gets too full                                 |
+| `keys_zone=cafe_cache:10m` | The cache's name, `cafe_cache`, and 10 MB of memory for its **keys**, the labels of what's kept (about 80,000 of them) |
+| `max_size=100m`            | Never use more than 100 MB of disk; remove the least used copies first                                      |
+| `inactive=10m`             | Remove a copy nobody has asked for in 10 minutes, even if it's still fresh                                  |
+| `use_temp_path=off`        | Write each copy straight into the cache folder                                                              |
+
+The second turns the cache on, only where you want it. The café caches one thing: the menu.
+
+```nginx caption="Cache the menu, and only the menu, in this Lesson's end config"
+    location = /api/menu {
+        proxy_pass http://cafe;
+        proxy_cache cafe_cache;
+    }
+```
+
+`location = /api/menu` is an **exact match**, which Nginx always picks first, so the menu gets this block while every other `/api/` path still goes to `location ^~ /api/`, with no cache.
+
+How does Nginx know **how long** to keep the menu? It asks the app. The menu comes with `Cache-Control: public, max-age=300`, so Nginx keeps it for 300 seconds, 5 minutes, then fetches a fresh one. The app knows best how long its answers stay right, so letting it decide keeps one source of truth. (If an app sends no caching headers at all, `proxy_cache_valid 200 5m;` would tell Nginx how long to keep it. The café doesn't need it.)
+
+Each copy is filed under a **cache key**. By default it's the scheme, the upstream and the path with its query, such as `httpcafe/api/menu`. So `/api/menu?x=1` is a different key, and a different copy.
+</Step>
+
+<Step id="hits-and-misses" title="See hits and misses with X-Cache-Status">
+Nginx caches quietly: a cached menu looks exactly like a fresh one. To see what happened, the café's config adds a header to every answer from the HTTPS server:
+
+```nginx caption="In the HTTPS server block: say where each answer came from"
+    # HIT, MISS, EXPIRED…: whether this answer came from Nginx's cache. Empty (so not sent) where there's no cache.
+    add_header X-Cache-Status $upstream_cache_status always;
+```
+
+**`add_header`** adds a header to the answer. `always` adds it to error answers too, not only to successful ones. **`$upstream_cache_status`** is a variable Nginx fills in for each request:
+
+| Value     | What happened                                                                                    |
+| --------- | ------------------------------------------------------------------------------------------------ |
+| `MISS`    | No copy in the cache: Nginx asked the app, and kept the answer if it's allowed to                |
+| `HIT`     | A fresh copy was in the cache: Nginx answered by itself, and the app never heard about it         |
+| `EXPIRED` | There was a copy, but it was stale: Nginx asked the app again and kept the new answer            |
+| `BYPASS`  | Nginx was told to skip the cache for this request                                                |
+
+Where a `location` has no cache, such as `/api/orders`, the variable is empty, and Nginx never sends a header with an empty value. So no `X-Cache-Status` at all means "no cache here".
+
+In this Terminal Lab you'll ask for the menu twice and see a MISS and then a HIT, then ask for the orders.
+
+<TerminalLab id="cache-the-menu" />
+
+Wait five minutes and ask again, and the copy has gone stale. Nginx fetches a fresh menu from the app, keeps it for another 5 minutes, and says so. The request after that is a HIT again.
+
+```text caption="curl -I for the menu, more than five minutes after the first MISS"
+HTTP/2 200
+server: nginx/1.30.8
+date: Fri, 04 Dec 2026 15:04:46 GMT
+content-type: application/json
+content-length: 897
+vary: Accept-Encoding
+cache-control: public, max-age=300
+expires: Fri, 04 Dec 2026 15:09:46 GMT
+last-modified: Tue, 01 Dec 2026 09:00:00 GMT
+etag: "682f40b31d37f9fb"
+vary: Accept, Origin
+strict-transport-security: max-age=300
+x-cache-status: EXPIRED
+```
+
+<PreferenceBlock for="hands-on" title="Prove the app never saw the HIT">
+
+Exit the tools shell and run `docker compose -f compose.nginx.yaml logs cafe-1 cafe-2 | grep 'GET /api/menu'`. You'll see a line for each MISS and each EXPIRED, when Nginx fetched the menu, but none for the HITs: Nginx answered those by itself.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="gzip" title="Squeeze text with gzip">
+Text squeezes well. The menu is JSON, full of repeated words such as `"name"` and `"price"`, and **gzip**, a common way to compress data, can make it a third of the size. A smaller answer arrives sooner, especially on a slow phone connection, and costs less to send.
+
+Compression only works if the client can undo it. A client that can says so with the request header **`Accept-Encoding: gzip`**, and Nginx sends back a compressed body with **`Content-Encoding: gzip`**. Browsers always ask; curl asks when you add **`--compressed`**, and also unpacks the answer for you.
+
+```nginx caption="In the HTTPS server block: compress text on the way out"
+    # Compress text on the way out, for clients that send Accept-Encoding: gzip. Pictures are compressed already.
+    gzip on;
+    gzip_types text/css text/plain application/json image/svg+xml;
+    gzip_min_length 256;
+    gzip_proxied any;
+    gzip_vary on;
+```
+
+| Directive                | What it does                                                                                                        |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------- |
+| `gzip on;`               | Turn compression on. HTML (`text/html`) is always compressed once it's on                                           |
+| `gzip_types …;`          | The other content types to compress: CSS, plain text, JSON and SVG pictures, which are text inside                  |
+| `gzip_min_length 256;`   | Don't bother with answers under 256 bytes: the saving is tiny, and gzip adds a few bytes of its own                 |
+| `gzip_proxied any;`      | Compress even when the request came through another proxy, such as a CDN (it sends a `Via` header). Off by default |
+| `gzip_vary on;`          | Add `Vary: Accept-Encoding`, so shared caches keep a compressed and a plain copy apart                              |
+
+Which types to leave out matters as much. JPEG and PNG pictures, videos and zip files are compressed already: squeezing them again saves almost nothing and wastes the server's time. That's why `image/jpeg` isn't in the list.
+
+In this Terminal Lab you'll measure the menu with and without compression, then read the headers that show it was gzipped.
+
+<TerminalLab id="compress-with-gzip" />
+</Step>
+
+<Step id="never-cache" title="What must never be cached">
+A shared cache keeps one copy and gives it to everyone who asks for the same key. That's perfect for the menu, which is the same for everyone. It would be a disaster for anything personal. The cache key is just the path: it doesn't include who's asking. If Nginx kept Sam's basket under `/api/basket`, the next customer to ask for `/api/basket` would get Sam's.
+
+So these must never sit in Nginx's cache:
+
+| Answer                               | Why not                                                          | What the café sends                    |
+| ------------------------------------ | ---------------------------------------------------------------- | -------------------------------------- |
+| Orders (`/api/orders`)               | They change all the time: placed, preparing, ready, collected    | `Cache-Control: no-cache`              |
+| The basket (`/api/basket`)           | Private to one signed-in member                                  | `Cache-Control: no-store`              |
+| Sign-in (`/api/loyalty/sign-in`)     | It sets a session cookie, and is a `POST`                        | `Set-Cookie` and `no-store`            |
+| Anything else personal               | Staff pages, a member's details, anything behind a sign-in       | `no-store` or `private`                |
+
+Nginx protects you here **by default**. It only caches `GET` and `HEAD` requests, and it won't keep an answer that has a **`Set-Cookie`** header, or a `Cache-Control` of `private`, `no-cache` or `no-store`. This is what you'd see if someone turned the cache on for all of `/api/` by mistake (`proxy_cache cafe_cache;` in `location ^~ /api/`) and asked for the orders and the basket twice each:
+
+```text caption="With proxy_cache on all of /api/: orders and the basket are a MISS every time"
+cache-control: no-cache
+x-cache-status: MISS
+cache-control: no-cache
+x-cache-status: MISS
+cache-control: no-store
+x-cache-status: MISS
+cache-control: no-store
+x-cache-status: MISS
+```
+
+A MISS every time: Nginx asked the app each time and kept nothing. But don't rely on that alone. Directives such as `proxy_ignore_headers` can switch those checks off, and an app might forget its `no-store`. The safe habit is the one the café follows: turn `proxy_cache` on only in the `location` blocks you know are public and the same for everyone, and leave it off everywhere else.
+
+<PreferenceBlock for="reading-writing" title="Sort your own app's answers">
+
+Write down five paths from an app you know. For each, write **public** (the same for everyone, safe to cache, like the menu), **changing** (needs checking every time, like an order) or **personal** (never cache, like a basket). Only the public ones should ever get `proxy_cache`.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- `expires 7d;` in a `location` makes Nginx send `Expires` and `Cache-Control: max-age=604800`, so browsers keep pictures and CSS for 7 days; leave pages that keep their names, such as `index.html`, without it.
+- `proxy_cache_path` (in `http`) makes a cache and `proxy_cache cafe_cache;` turns it on for one `location`; the app's own `Cache-Control: public, max-age=300` decides how long Nginx keeps the menu.
+- `add_header X-Cache-Status $upstream_cache_status always;` shows MISS (fetched from the app), HIT (answered from Nginx's copy) or EXPIRED (stale, fetched again); no header means no cache there.
+- `gzip on;` with `gzip_types` compresses text such as JSON, CSS and SVG for clients that send `Accept-Encoding: gzip`; pictures such as JPEGs are already compressed, so leave them out.
+- Never cache orders, baskets, sign-ins or anything personal: the cache key doesn't know who's asking. Nginx skips `no-cache`, `no-store`, `private` and `Set-Cookie` answers by default, but only turn `proxy_cache` on where answers are public.
+</KeyPoints>

@@ -1,0 +1,335 @@
+# Terminal Labs for Databases & Data Modelling › Transactions & ACID
+# Every output was captured from a real run of the learn-db-practice repository (src/practice/db-practice/setup.sh) at
+# lesson-7-start, then lesson-7-done's tests and fix, with Python 3.15.2 (SQLite 3.54.1), pytest 9.2.0 and Git 2.54.
+# The Labs follow on from each other. Only pytest's timing changes between runs.
+labs:
+  - id: half-an-order
+    title: Start Lesson 7 and leave half an order behind
+    intro: You're in the café's practice repository with its virtual environment active, on your `lesson-6` branch. Start Lesson 7 with a fresh database, then try to place an order for more Brownies than the café has.
+    prompt: '(.venv) you@laptop:~/learn-db-practice (lesson-6)$'
+    points: 30
+    steps:
+      - guide: '`git switch --create lesson-7 lesson-7-start` makes a branch called `lesson-7` from the tag where this Lesson starts, and switches to it.'
+        task: Type `git switch --create lesson-7 lesson-7-start` and press Enter.
+        hint: '`-c` is the short form of `--create`. The branch name comes first, then the tag.'
+        accept:
+          - git switch --create lesson-7 lesson-7-start
+          - git switch -c lesson-7 lesson-7-start
+          - git checkout -b lesson-7 lesson-7-start
+        output: |
+          Switched to a new branch 'lesson-7'
+        prompt: '(.venv) you@laptop:~/learn-db-practice (lesson-7)$'
+        explain: You're on your own `lesson-7` branch. Here, `place_order` runs each step of an order on its own, with no transaction.
+
+      - guide: '`python -m cafe.build` throws away `cafe.db` and builds a fresh one, so you start from the same data as everyone else.'
+        task: Type `python -m cafe.build` and press Enter.
+        hint: '`cafe.build` is the file `cafe/build.py`.'
+        accept:
+          - python -m cafe.build
+          - python3 -m cafe.build
+        output: |
+          Built cafe.db: 8 customers, 12 menu items, 27 orders, 46 order lines.
+        explain: A fresh `cafe.db`, with 27 orders.
+
+      - guide: 'Check the stock of the two items Priya is going to order: menu item 3 is the Latte and 12 is the Brownie. `IN (3, 12)` matches either one.'
+        task: Type `python -m sqlite3 cafe.db "SELECT * FROM stock WHERE menu_item_id IN (3, 12)"` and press Enter.
+        hint: Put the whole SQL statement in double quotes after `cafe.db`.
+        accept:
+          - python -m sqlite3 cafe.db "SELECT * FROM stock WHERE menu_item_id IN (3, 12)"
+          - python3 -m sqlite3 cafe.db "SELECT * FROM stock WHERE menu_item_id IN (3, 12)"
+        output: |
+          (3, 200)
+          (12, 10)
+        explain: 200 Lattes and 10 Brownies. Each row is `(menu_item_id, on_hand)`.
+
+      - guide: "`python -m cafe.orders` places an order: the customer's id, then each item as `Name=quantity`. `--at` fixes the time so your output matches. Priya, customer 1, asks for a Latte and 11 Brownies, one more than the café has."
+        task: Type `python -m cafe.orders 1 Latte=1 Brownie=11 --at "2026-04-27 08:00"` and press Enter.
+        hint: 'No spaces around the `=` signs, and the time in quotes because it contains a space.'
+        accept:
+          - python -m cafe.orders 1 Latte=1 Brownie=11 --at "2026-04-27 08:00"
+          - python3 -m cafe.orders 1 Latte=1 Brownie=11 --at "2026-04-27 08:00"
+        output: |
+          Could not place the order: CHECK constraint failed: on_hand >= 0
+        explain: "The last step, taking 11 Brownies off a stock of 10, broke `CHECK (on_hand >= 0)`, so the database refused it. The till says the order wasn't placed. But what about the steps before it?"
+
+      - guide: The café's sample orders are numbered 1 to 27. Look for any order after them.
+        task: Type `python -m sqlite3 cafe.db "SELECT * FROM orders WHERE id > 27"` and press Enter.
+        hint: '`>` means greater than.'
+        accept:
+          - python -m sqlite3 cafe.db "SELECT * FROM orders WHERE id > 27"
+          - python3 -m sqlite3 cafe.db "SELECT * FROM orders WHERE id > 27"
+        output: |
+          (28, 1, '2026-04-27 08:00')
+        explain: Order 28 is saved, for Priya, even though the till said it couldn't place it.
+
+      - guide: Look at order 28's lines.
+        task: Type `python -m sqlite3 cafe.db "SELECT * FROM order_lines WHERE order_id > 27"` and press Enter.
+        hint: This time the table is `order_lines` and the column is `order_id`.
+        accept:
+          - python -m sqlite3 cafe.db "SELECT * FROM order_lines WHERE order_id > 27"
+          - python3 -m sqlite3 cafe.db "SELECT * FROM order_lines WHERE order_id > 27"
+          - python -m sqlite3 cafe.db "SELECT * FROM order_lines WHERE order_id = 28"
+        output: |
+          (28, 3, 1, 280)
+          (28, 12, 11, 300)
+        explain: Both lines are there, including one that says the café sold 11 Brownies at 300 pence each. The line was added before the stock step failed.
+
+      - guide: Now check the stock again.
+        task: Type `python -m sqlite3 cafe.db "SELECT * FROM stock WHERE menu_item_id IN (3, 12)"` and press Enter.
+        hint: The same command you ran before placing the order.
+        accept:
+          - python -m sqlite3 cafe.db "SELECT * FROM stock WHERE menu_item_id IN (3, 12)"
+          - python3 -m sqlite3 cafe.db "SELECT * FROM stock WHERE menu_item_id IN (3, 12)"
+        output: |
+          (3, 199)
+          (12, 10)
+        explain: "The Latte was taken off (199), but the Brownies weren't (still 10). Half an order: an order and two lines the café never sold, and a stock count that's one Latte short. Every step that worked before the error was saved, because nothing grouped them together."
+
+  - id: roll-back-by-hand
+    title: Run the order in a transaction, and roll it back
+    intro: You're on your `lesson-7` branch, and `cafe.db` still has the half order from the last Lab. Build a fresh one, then run each step of Priya's order by hand inside a transaction.
+    prompt: '(.venv) you@laptop:~/learn-db-practice (lesson-7)$'
+    points: 30
+    steps:
+      - guide: Throw away the half order by building a fresh database.
+        task: Type `python -m cafe.build` and press Enter.
+        hint: '`cafe.build` is the file `cafe/build.py`.'
+        accept:
+          - python -m cafe.build
+          - python3 -m cafe.build
+        output: |
+          Built cafe.db: 8 customers, 12 menu items, 27 orders, 46 order lines.
+        explain: Back to 27 orders, 200 Lattes and 10 Brownies.
+
+      - guide: Open the database in the SQLite shell.
+        task: Type `python -m sqlite3 cafe.db` and press Enter.
+        hint: '`sqlite3` with a 3, then `cafe.db`.'
+        accept:
+          - python -m sqlite3 cafe.db
+          - python3 -m sqlite3 cafe.db
+        output: |
+          sqlite3 shell, running on SQLite version 3.54.1
+          Connected to 'cafe.db'
+
+          Each command will be run using execute() on the cursor.
+          Type ".help" for more information; type ".quit" or CTRL-D to quit.
+        prompt: 'sqlite>'
+        explain: You're in the shell. Each statement you type is saved straight away, unless you start a transaction.
+
+      - guide: '`BEGIN` starts a transaction. Nothing you change from now on is kept for good until `COMMIT`.'
+        task: Type `BEGIN;` and press Enter.
+        hint: One word and a semicolon.
+        accept:
+          - BEGIN;
+          - begin;
+          - BEGIN TRANSACTION;
+        output: ''
+        explain: No message, but a transaction is now open on this connection.
+
+      - guide: Step 1 of the order. Add the order itself.
+        task: "Type `INSERT INTO orders (customer_id, placed_at) VALUES (1, '2026-04-27 08:00');` and press Enter."
+        hint: The time is text, in single quotes.
+        accept:
+          - INSERT INTO orders (customer_id, placed_at) VALUES (1, '2026-04-27 08:00');
+          - insert into orders (customer_id, placed_at) values (1, '2026-04-27 08:00');
+        output: ''
+        explain: The new order gets the next id, 28, inside the transaction.
+
+      - guide: Step 2. Add the Latte's line to order 28.
+        task: Type `INSERT INTO order_lines (order_id, menu_item_id, quantity, price_pence) VALUES (28, 3, 1, 280);` and press Enter.
+        hint: Four numbers, no quotes. Item 3 is the Latte.
+        accept:
+          - INSERT INTO order_lines (order_id, menu_item_id, quantity, price_pence) VALUES (28, 3, 1, 280);
+          - insert into order_lines (order_id, menu_item_id, quantity, price_pence) values (28, 3, 1, 280);
+        output: ''
+        explain: One line on order 28.
+
+      - guide: Step 3. Take the Latte off the stock. `on_hand = on_hand - 1` takes one off whatever the count is now.
+        task: Type `UPDATE stock SET on_hand = on_hand - 1 WHERE menu_item_id = 3;` and press Enter.
+        hint: Don't forget the `WHERE`, or every item loses one.
+        accept:
+          - UPDATE stock SET on_hand = on_hand - 1 WHERE menu_item_id = 3;
+          - update stock set on_hand = on_hand - 1 where menu_item_id = 3;
+        output: ''
+        explain: 199 Lattes, inside the transaction.
+
+      - guide: Step 4. Add the Brownies' line, 11 of them.
+        task: Type `INSERT INTO order_lines (order_id, menu_item_id, quantity, price_pence) VALUES (28, 12, 11, 300);` and press Enter.
+        hint: Item 12 is the Brownie, at 300 pence.
+        accept:
+          - INSERT INTO order_lines (order_id, menu_item_id, quantity, price_pence) VALUES (28, 12, 11, 300);
+          - insert into order_lines (order_id, menu_item_id, quantity, price_pence) values (28, 12, 11, 300);
+        output: ''
+        explain: A second line on order 28.
+
+      - guide: Step 5. Take 11 Brownies off a stock of 10.
+        task: Type `UPDATE stock SET on_hand = on_hand - 11 WHERE menu_item_id = 12;` and press Enter.
+        hint: The same as step 3, with 11 and item 12.
+        accept:
+          - UPDATE stock SET on_hand = on_hand - 11 WHERE menu_item_id = 12;
+          - update stock set on_hand = on_hand - 11 where menu_item_id = 12;
+        output: |
+          IntegrityError (SQLITE_CONSTRAINT_CHECK): CHECK constraint failed: on_hand >= 0
+        explain: Refused, just as in the last Lab. This statement changed nothing. But what about steps 1 to 4?
+
+      - guide: Look for order 28 on this connection.
+        task: Type `SELECT * FROM orders WHERE id > 27;` and press Enter.
+        hint: '`>` means greater than.'
+        accept:
+          - SELECT * FROM orders WHERE id > 27;
+          - select * from orders where id > 27;
+        output: |
+          (28, 1, '2026-04-27 08:00')
+        explain: Still there. The error undid only the statement that failed; the transaction is still open, holding steps 1 to 4. Your own connection sees them, though nothing is saved for good yet.
+
+      - guide: And the stock, inside the transaction.
+        task: Type `SELECT * FROM stock WHERE menu_item_id IN (3, 12);` and press Enter.
+        hint: '`IN (3, 12)` matches either item.'
+        accept:
+          - SELECT * FROM stock WHERE menu_item_id IN (3, 12);
+          - select * from stock where menu_item_id in (3, 12);
+        output: |
+          (3, 199)
+          (12, 10)
+        explain: The same half order as before. If you typed `COMMIT;` now, this is what would be kept.
+
+      - guide: '`ROLLBACK` throws away every change since `BEGIN` and ends the transaction.'
+        task: Type `ROLLBACK;` and press Enter.
+        hint: One word and a semicolon.
+        accept:
+          - ROLLBACK;
+          - rollback;
+          - ROLLBACK TRANSACTION;
+        output: ''
+        explain: The transaction is over, and nothing in it was kept.
+
+      - guide: Look for order 28 again.
+        task: Type `SELECT * FROM orders WHERE id > 27;` and press Enter.
+        hint: The same query as before.
+        accept:
+          - SELECT * FROM orders WHERE id > 27;
+          - select * from orders where id > 27;
+        output: ''
+        explain: Nothing. The order is gone, and so are both its lines.
+
+      - guide: Check the stock one last time.
+        task: Type `SELECT * FROM stock WHERE menu_item_id IN (3, 12);` and press Enter.
+        hint: The same query as before.
+        accept:
+          - SELECT * FROM stock WHERE menu_item_id IN (3, 12);
+          - select * from stock where menu_item_id in (3, 12);
+        output: |
+          (3, 200)
+          (12, 10)
+        explain: 200 Lattes again. Every step of the failed order has been undone together, as if Priya had never asked. That's atomicity.
+
+      - guide: Leave the shell.
+        task: Type `.quit` and press Enter.
+        hint: A full stop, then `quit`.
+        accept:
+          - .quit
+        output: ''
+        prompt: '(.venv) you@laptop:~/learn-db-practice (lesson-7)$'
+        explain: Back at the terminal, with a clean `cafe.db`.
+
+  - id: test-and-fix
+    title: Prove it with a test, then fix place_order
+    intro: You're on your `lesson-7` branch. Bring in this Lesson's tests, watch the two that fail mid-order find half-done changes, bring in the fixed `place_order`, and place Priya's order again.
+    prompt: '(.venv) you@laptop:~/learn-db-practice (lesson-7)$'
+    points: 30
+    steps:
+      - guide: '`git checkout lesson-7-done -- tests/test_transactions.py` copies one file from the tag where this Lesson ends, without changing anything else.'
+        task: Type `git checkout lesson-7-done -- tests/test_transactions.py` and press Enter.
+        hint: The tag, then two hyphens, then the file.
+        accept:
+          - git checkout lesson-7-done -- tests/test_transactions.py
+          - git restore --source lesson-7-done tests/test_transactions.py
+        output: ''
+        explain: '`tests/test_transactions.py` is now in your branch: four tests about transactions.'
+
+      - guide: Run just those tests. `--tb=no` leaves out each failure's long report and lists only which tests failed.
+        task: Type `python -m pytest -q --tb=no tests/test_transactions.py` and press Enter.
+        hint: The options, then the path to the test file.
+        accept:
+          - python -m pytest -q --tb=no tests/test_transactions.py
+          - python -m pytest --tb=no -q tests/test_transactions.py
+          - python -m pytest -q tests/test_transactions.py
+        output: |
+          FF..                                                                     [100%]
+          =========================== short test summary info ============================
+          FAILED tests/test_transactions.py::test_running_out_of_stock_half_way_leaves_no_half_done_order
+          FAILED tests/test_transactions.py::test_an_item_not_on_the_menu_leaves_no_half_done_order
+          2 failed, 2 passed in 0.13s
+        explain: 'Both "half-done" tests fail: after the failed order, the rows in `orders`, `order_lines` and `stock` aren''t what they were before. That''s the test catching the half order you found by hand. The other two already pass: no transaction is left open (there''s none at all yet), and a saved order can be read from another connection.'
+
+      - guide: The fix wraps every step of `place_order` in `BEGIN`, with `ROLLBACK` on any error and `COMMIT` at the end, as shown in this Step. Type it in with your editor, or copy the finished file from `lesson-7-done`.
+        task: Type `git checkout lesson-7-done -- cafe/orders.py` and press Enter.
+        hint: The same as before, with `cafe/orders.py` at the end.
+        accept:
+          - git checkout lesson-7-done -- cafe/orders.py
+          - git restore --source lesson-7-done cafe/orders.py
+        output: ''
+        explain: '`place_order` now runs inside one transaction.'
+
+      - guide: Run every test, to check the fix works and breaks nothing else.
+        task: Type `python -m pytest -q` and press Enter.
+        hint: No file this time, so pytest runs them all.
+        accept:
+          - python -m pytest -q
+          - python -m pytest --quiet
+          - pytest -q
+          - python -m pytest
+        output: |
+          ....................................................                     [100%]
+          52 passed in 1.14s
+        explain: All 52 tests pass, including the two that failed. Your timing will differ a little.
+
+      - guide: Now try it for real. Build a fresh database.
+        task: Type `python -m cafe.build` and press Enter.
+        hint: '`cafe.build` is the file `cafe/build.py`.'
+        accept:
+          - python -m cafe.build
+          - python3 -m cafe.build
+        output: |
+          Built cafe.db: 8 customers, 12 menu items, 27 orders, 46 order lines.
+        explain: 27 orders, 200 Lattes and 10 Brownies.
+
+      - guide: Place the order with too many Brownies again.
+        task: Type `python -m cafe.orders 1 Latte=1 Brownie=11 --at "2026-04-27 08:00"` and press Enter.
+        hint: Exactly the command from the first Lab.
+        accept:
+          - python -m cafe.orders 1 Latte=1 Brownie=11 --at "2026-04-27 08:00"
+          - python3 -m cafe.orders 1 Latte=1 Brownie=11 --at "2026-04-27 08:00"
+        output: |
+          Could not place the order: CHECK constraint failed: on_hand >= 0
+        explain: The same error. The difference is what it leaves behind.
+
+      - guide: Look for any new order.
+        task: Type `python -m sqlite3 cafe.db "SELECT * FROM orders WHERE id > 27"` and press Enter.
+        hint: '`>` means greater than.'
+        accept:
+          - python -m sqlite3 cafe.db "SELECT * FROM orders WHERE id > 27"
+          - python3 -m sqlite3 cafe.db "SELECT * FROM orders WHERE id > 27"
+        output: ''
+        explain: Nothing. `place_order` rolled the order back.
+
+      - guide: And the stock.
+        task: Type `python -m sqlite3 cafe.db "SELECT * FROM stock WHERE menu_item_id IN (3, 12)"` and press Enter.
+        hint: '`IN (3, 12)` matches the Latte and the Brownie.'
+        accept:
+          - python -m sqlite3 cafe.db "SELECT * FROM stock WHERE menu_item_id IN (3, 12)"
+          - python3 -m sqlite3 cafe.db "SELECT * FROM stock WHERE menu_item_id IN (3, 12)"
+        output: |
+          (3, 200)
+          (12, 10)
+        explain: Untouched. A failed order now leaves no trace at all.
+
+      - guide: Finally, an order the café can fill, a Latte and 2 Brownies.
+        task: Type `python -m cafe.orders 1 Latte=1 Brownie=2 --at "2026-04-27 08:00"` and press Enter.
+        hint: The same command, with `Brownie=2`.
+        accept:
+          - python -m cafe.orders 1 Latte=1 Brownie=2 --at "2026-04-27 08:00"
+          - python3 -m cafe.orders 1 Latte=1 Brownie=2 --at "2026-04-27 08:00"
+        output: |
+          Placed order 28: 880 pence.
+        explain: 'Every step worked, so `place_order` committed: order 28, its two lines (280 + 2 × 300 = 880 pence) and the stock taken off, all kept together.'

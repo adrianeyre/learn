@@ -1,0 +1,169 @@
+---
+title: Volumes & Bind Mounts
+description: Keep the café's orders safe when a container is removed by storing them in a volume, and share a folder on your computer with a container using a bind mount.
+estimatedMinutes: 20
+recommendedLessons:
+  - docker/running-containers
+relatedCheatsheets:
+  - docker-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+---
+
+<Overview>
+Containers are meant to be thrown away and replaced. You remove the old one and start a new one whenever you upgrade an app, change a setting or recover from a crash. But anything the app saved inside the container goes with it. This Lesson is about keeping data safe outside the container, so it survives.
+
+Docker gives you two main ways to do that. A **volume** is storage that Docker looks after for you, and it's the right home for an app's own data, such as the Learn Café's orders or a database's files. A **bind mount** shares a folder on your own computer with a container, which is handy when you want to see or edit the files yourself. In real work, every database you run in Docker needs a volume, and developers use bind mounts every day to try out code without rebuilding the image.
+
+This Lesson builds on Images & Layers, where you saw an order vanish with its container's writable layer, and Running Containers, where you learned to start and remove containers. Next, Container Networking connects containers so they can talk to each other, and Docker Compose sets up volumes for you from a file.
+
+There are two Terminal Labs. In the first you'll create a volume, keep an order in it, replace the café container and check the order survived, then inspect and remove the volume. In the second you'll bind-mount a folder, read the café's orders file straight from your laptop, then lock the folder read-only and use the logs to find out why the next order fails.
+</Overview>
+
+<Step id="data-disappears" title="Data disappears with the container">
+Every container has a thin **writable layer** on top of its image. When the Learn Café saves an order, it writes a file called `orders.json` into its `/data` folder, and that file lands in the writable layer.
+
+The writable layer belongs to the container. Remove the container, and your data goes with it. You saw this in the Images & Layers Lab:
+
+```bash caption="Place an order, replace the container, then list the orders"
+docker run --detach --name cafe --publish 8000:8000 learn-cafe:1.0
+curl --request POST http://localhost:8000/orders --header 'Content-Type: application/json' --data '{"item": "coffee", "customer": "Sam"}'
+docker rm --force cafe
+docker run --detach --name cafe --publish 8000:8000 learn-cafe:1.0
+curl http://localhost:8000/orders
+```
+
+```text caption="The last command's output: the new container has no orders"
+{"orders":[]}
+```
+
+Sam's coffee has gone, because it lived in the old container's writable layer. That's fine for scratch files, but not for a café's orders, a shop's customers or anything else you'd be upset to lose.
+
+The fix is to keep data that matters outside the container, in storage that has its own life. Docker can **mount** that storage into the container, which means it appears there as an ordinary folder. The app doesn't know or care: it writes to `/data` just as before.
+</Step>
+
+<Step id="named-volume" title="Keep data safe in a volume">
+A **volume** is storage that Docker looks after for you, outside any container. You create it once, by name, and mount it into as many containers as you like, one after another or at the same time.
+
+Create a volume called `cafe-data`, then mount it at `/data` with `--volume cafe-data:/data`. The part before the colon is the volume's name. The part after is the folder inside the container.
+
+```bash caption="Create a volume and start the café with it mounted at /data"
+docker volume create cafe-data
+docker run --detach --name cafe --publish 8000:8000 --volume cafe-data:/data learn-cafe:1.0
+```
+
+```text caption="Where the order goes now: into the volume, not the writable layer"
+┌───────────── container: cafe ─────────────┐
+│  writable layer   (thrown away with it)   │
+│  /data  ──────────────────────────────┐   │
+└───────────────────────────────────────│───┘
+                                        ▼
+                          ┌──────────────────────────┐
+                          │  volume: cafe-data       │
+                          │  orders.json  (kept)     │
+                          └──────────────────────────┘
+```
+
+Now when you remove the container and start a new one with the same `--volume`, the new container sees the same `/data`, orders and all. This is exactly how you upgrade an app in Docker: replace the container, keep the volume.
+
+The first time an empty volume is mounted, Docker copies in whatever the image already had in that folder, along with who owns it. The café's image gives `/data` to its `cafe` user, so the app can write to the volume straight away.
+
+A common mistake is a typo in the volume name. `--volume cafe_data:/data` (with an underscore) doesn't fail: Docker quietly makes a second, empty volume, and the orders seem to have vanished.
+
+<PreferenceBlock for="reading-writing" title="The longer --mount form">
+
+`--mount` does the same job as `--volume`, but names each part. Many people find it easier to read:
+
+```bash caption="Mount the cafe-data volume using --mount"
+docker run --detach --name cafe --publish 8000:8000 --mount type=volume,source=cafe-data,target=/data learn-cafe:1.0
+```
+
+</PreferenceBlock>
+</Step>
+
+<Step id="manage-volumes" title="List, inspect and remove volumes">
+Volumes stay until you remove them, even when no container is using them. That's the point, but it also means they can pile up, so it's worth knowing how to find them:
+
+- `docker volume ls` lists your volumes.
+- `docker volume inspect cafe-data` shows the details of one, including its **mountpoint**: where Docker keeps its files, such as `/var/lib/docker/volumes/cafe-data/_data`. That folder belongs to Docker (on Docker Desktop it's inside Docker's own virtual machine), so read and change the data through a container rather than by hand.
+- `docker volume rm cafe-data` deletes a volume and **all the data in it**, for good.
+
+Docker refuses to remove a volume while a container is using it, and says `volume is in use`. Remove the container first. Removing a container never removes a named volume, so your data is safe from a careless `docker rm`.
+
+In the Lab you'll do the whole round trip: create the volume, save an order, replace the container, check the order survived, then look at the volume and remove it.
+
+<TerminalLab id="keep-orders-in-a-volume" />
+</Step>
+
+<Step id="bind-mount" title="Share a folder with a bind mount">
+A **bind mount** connects a folder on your own computer to a folder inside the container. It's like a pipe: both sides see the same files, at the same time. That's handy when you want to open the files yourself, such as reading `orders.json`, or when you're developing and want the container to see your code as you edit it.
+
+You write a bind mount with `--volume` too, but with a full path to a folder instead of a volume name. `$(pwd)` fills in the folder you're in:
+
+```bash caption="Start the café with the data folder bind-mounted at /data"
+mkdir data
+docker run --detach --name cafe --publish 8000:8000 --user "$(id -u):$(id -g)" --volume "$(pwd)/data:/data" learn-cafe:1.0
+```
+
+Docker tells the two apart by the first character. A name such as `cafe-data` means a volume. A path starting with `/` means a bind mount.
+
+Why `--user "$(id -u):$(id -g)"`? It runs the app as you, rather than as the image's own user (number 10001). On Linux, your `data` folder belongs to you, so user 10001 isn't allowed to write in it, and placing an order fails. Running the container as you fixes that. Docker Desktop on macOS and Windows hides this problem, but the same command works everywhere.
+
+These commands are for a Bash-style terminal: macOS, Linux, or WSL on Windows.
+
+<PreferenceBlock for="reading-writing" title="The same bind mount with --mount">
+
+With `--mount`, say `type=bind`. Unlike `--volume`, it stops with an error if the folder doesn't exist, rather than quietly creating an empty one:
+
+```bash caption="Bind-mount the data folder using --mount"
+docker run --detach --name cafe --publish 8000:8000 --user "$(id -u):$(id -g)" --mount type=bind,source="$(pwd)/data",target=/data learn-cafe:1.0
+```
+
+</PreferenceBlock>
+</Step>
+
+<Step id="read-only" title="Make a mount read-only">
+Sometimes a container should only read files, never change them. Add `:ro` (short for **read-only**) to the end of the mount. The container can still see every file, but it can't write any:
+
+```bash caption="Mount the data folder read-only"
+docker run --detach --name cafe --publish 8000:8000 --volume "$(pwd)/data:/data:ro" learn-cafe:1.0
+```
+
+Reading orders still works. Placing one fails with `500 Internal Server Error`, and the café's logs say why: `Read-only file system`. The app doesn't need `--user` here, because it never manages to write.
+
+Read-only mounts are a good habit for settings files, certificates and anything else the app should never change. If the app has a bug, or someone breaks into it, they can't damage those files.
+
+When something fails inside a container, the logs are the first place to look. An error page rarely says what went wrong, but the app usually prints the reason. The Lab walks you through a bind mount, then a read-only one, and uses the logs to find the cause of the failure.
+
+<TerminalLab id="bind-mount-and-read-only" />
+</Step>
+
+<Step id="which-to-use" title="Choose the right kind of storage">
+Docker gives you three places to keep a container's files, apart from its writable layer:
+
+- A **volume** for data the app owns, such as the café's orders or a database. Docker looks after it, it works the same on every computer, and it's quick.
+- A **bind mount** for files you want to see or edit on your computer, such as code while you develop, or a settings file.
+- A **tmpfs mount** for short-lived scratch files. It lives only in memory, is never written to disk, and disappears when the container stops.
+
+A good rule: if you'd be upset to lose it, it goes in a volume. If you need to open it yourself, use a bind mount. If it doesn't matter at all, the writable layer is fine.
+
+If you tried these commands on your own computer, tidy up by name:
+
+```bash caption="Remove the café container, the cafe-data volume and the data folder"
+docker rm --force cafe
+docker volume rm cafe-data
+rm -r data
+```
+
+In the next Lesson, you'll connect containers so they can talk to each other.
+</Step>
+
+<KeyPoints>
+- A container's writable layer is deleted with the container, and so is any data in it.
+- A named volume, such as `--volume cafe-data:/data`, keeps data safe when the container is replaced.
+- A bind mount shares a folder on your computer with a container. On Linux, run the container as you with `--user` so it can write there.
+- Add `:ro` to make a mount read-only, and read `docker logs` to find out why something failed.
+- Remove volumes by name with `docker volume rm`. This deletes their data for good.
+</KeyPoints>

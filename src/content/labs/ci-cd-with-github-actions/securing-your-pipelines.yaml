@@ -1,0 +1,306 @@
+# Terminal Labs for CI/CD with GitHub Actions › Securing Your Pipelines
+# The grep, git and actionlint output was captured from real runs (Git 2.47.3, actionlint 1.7.12) on copies made with
+# start-lesson.sh, including `git ls-remote` against github.com and the read-only `gh api` tag lookup. The push went
+# to a local stand-in for GitHub, so its `To` and `From` lines and GitHub's `remote:` lines are written as GitHub prints
+# them, and the squash merge GitHub makes was made in a second clone (the pull's fetch progress lines are left out).
+# The other `gh` output is written in gh 2.103.3's exact format. The OIDC claims in the last step come from running the
+# Lesson's ci.yml with act 0.2.99, which has no OIDC provider, so the token came from a pretend endpoint (the claim
+# values are the ones GitHub sets for this repository and environment; the decoding step is real).
+labs:
+  - id: pin-the-actions
+    title: Look up the SHAs to pin to
+    intro: You're in your copy of the café, at the end of Lesson 9. Find where it uses `actions/checkout`, then look up the commit SHAs behind its version tags.
+    prompt: 'you@laptop:~/learn-cafe-ci (main)$'
+    points: 30
+    steps:
+      - guide: '`grep -rn` searches every file in a folder (`-r`) and shows line numbers (`-n`). Search `.github` for the lines that use `actions/checkout`.'
+        task: 'Type `grep -rn "uses: actions/checkout" .github` and press Enter.'
+        hint: '`grep -rn`, the text in quotes, then `.github`.'
+        accept:
+          - 'grep -rn "uses: actions/checkout" .github'
+          - 'grep -rn "uses: actions/checkout" .github/'
+          - 'grep -nr "uses: actions/checkout" .github'
+        output: |
+          .github/workflows/ci.yml:41:        uses: actions/checkout@v7
+          .github/workflows/ci.yml:69:        uses: actions/checkout@v7
+          .github/workflows/python-checks.yml:19:        uses: actions/checkout@v7
+          .github/workflows/python-checks.yml:34:        uses: actions/checkout@v7
+        explain: Four places, all on the tag `v7`. Whatever commit `v7` points at when a run starts is the code that runs.
+
+      - guide: "`git ls-remote` asks a remote repository which commit each of its branches and tags points at, without downloading anything. Ask GitHub's checkout action where its `v7` tag points."
+        task: Type `git ls-remote https://github.com/actions/checkout v7` and press Enter.
+        hint: "`git ls-remote`, the repository's address, then `v7`."
+        accept:
+          - git ls-remote https://github.com/actions/checkout v7
+          - git ls-remote https://github.com/actions/checkout.git v7
+        output: |
+          3d3c42e5aac5ba805825da76410c181273ba90b1	refs/tags/v7
+        explain: Today, `v7` points at commit `3d3c42e5…`. That's the code your runs use now, but the action's owners move `v7` with every v7 release, and nothing stops it being moved somewhere else.
+
+      - guide: Now the exact release, `v7.0.1`. Give `ls-remote` the tag's full name.
+        task: Type `git ls-remote https://github.com/actions/checkout refs/tags/v7.0.1` and press Enter.
+        hint: Like the last command, with `refs/tags/v7.0.1` instead of `v7`.
+        accept:
+          - git ls-remote https://github.com/actions/checkout refs/tags/v7.0.1
+          - git ls-remote https://github.com/actions/checkout.git refs/tags/v7.0.1
+          - git ls-remote https://github.com/actions/checkout v7.0.1
+        output: |
+          3d3c42e5aac5ba805825da76410c181273ba90b1	refs/tags/v7.0.1
+        explain: The same commit, because `v7.0.1` is the newest v7 release. This is the SHA to pin to, with `# v7.0.1` as the comment.
+
+      - guide: '`gh api` can ask GitHub the same question. `repos/actions/setup-python/git/ref/tags/v7.1.0` is one tag of the setup-python action, and `--jq .object.sha` prints just the commit it points at.'
+        task: Type `gh api repos/actions/setup-python/git/ref/tags/v7.1.0 --jq .object.sha` and press Enter.
+        hint: '`gh api`, the path ending in `tags/v7.1.0`, then `--jq .object.sha`.'
+        accept:
+          - gh api repos/actions/setup-python/git/ref/tags/v7.1.0 --jq .object.sha
+          - gh api repos/actions/setup-python/git/ref/tags/v7.1.0 --jq '.object.sha'
+          - gh api repos/actions/setup-python/git/ref/tags/v7.1.0 -q .object.sha
+        output: |
+          6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        explain: "setup-python's v7.1.0 is commit `6d4fd22b…`. Look up each action the same way: upload-artifact, download-artifact and docker/login-action too."
+
+      - guide: You've replaced every `uses:` line in your editor with the full SHA and a version comment. Search again to check the four checkout lines.
+        task: 'Type `grep -rn "uses: actions/checkout" .github` and press Enter.'
+        hint: The same `grep` as the first step.
+        accept:
+          - 'grep -rn "uses: actions/checkout" .github'
+          - 'grep -rn "uses: actions/checkout" .github/'
+          - 'grep -nr "uses: actions/checkout" .github'
+        output: |
+          .github/workflows/ci.yml:46:        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+          .github/workflows/ci.yml:76:        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+          .github/workflows/python-checks.yml:24:        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+          .github/workflows/python-checks.yml:42:        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        explain: All four pinned to the full SHA, with the version beside it. The line numbers moved because you also added `permissions` at the top of each workflow, later in this Lesson.
+
+  - id: catch-the-injection
+    title: Catch a dangerous workflow with actionlint
+    intro: You've saved a workflow from a blog post as `.github/workflows/thank-contributors.yml`. Read it, check it with actionlint, and decide what to do with it.
+    prompt: 'you@laptop:~/learn-cafe-ci (main)$'
+    points: 30
+    steps:
+      - guide: Read it first. Look at the trigger, and at what the steps run.
+        task: Type `cat .github/workflows/thank-contributors.yml` and press Enter.
+        hint: '`cat`, then the path to the file.'
+        accept:
+          - cat .github/workflows/thank-contributors.yml
+        output: |
+          # Thank everyone who opens a pull request (copied from a blog post).
+          name: Thank contributors
+
+          on: pull_request_target
+
+          jobs:
+            thank:
+              runs-on: ubuntu-latest
+              permissions:
+                contents: read
+                pull-requests: write
+              steps:
+                - name: Check out the pull request's code
+                  uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+                  with:
+                    ref: ${{ github.event.pull_request.head.sha }}
+                - name: Run their tests
+                  run: |
+                    pip install -r requirements-dev.txt
+                    python -m pytest
+                - name: Say thank you
+                  run: echo "Thanks for ${{ github.event.pull_request.title }}!"
+        explain: "Two problems. It's `pull_request_target`, so it runs with your secrets and a token that can write, and then it checks out the pull request's code and runs it. And the last step pastes the title straight into a script."
+
+      - guide: 'actionlint checks workflow files for mistakes, including some security ones. `docker run --rm` runs it once from its image; `-v "$PWD:/repo"` shares this folder with it as `/repo`, and `--workdir /repo` starts it there.'
+        task: Type `docker run --rm -v "$PWD:/repo" --workdir /repo rhysd/actionlint:1.7.12` and press Enter.
+        hint: '`docker run --rm`, then `-v "$PWD:/repo"`, `--workdir /repo`, and the image `rhysd/actionlint:1.7.12`.'
+        accept:
+          - docker run --rm -v "$PWD:/repo" --workdir /repo rhysd/actionlint:1.7.12
+          - docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12
+          - docker run --rm --volume "$PWD:/repo" --workdir /repo rhysd/actionlint:1.7.12
+        output: |
+          .github/workflows/thank-contributors.yml:22:35: "github.event.pull_request.title" is potentially untrusted. avoid using it directly in inline scripts. instead, pass it through an environment variable. see https://docs.github.com/en/actions/reference/security/secure-use#good-practices-for-mitigating-script-injection-attacks for more details [expression]
+             |
+          22 |         run: echo "Thanks for ${{ github.event.pull_request.title }}!"
+             |                                   ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+        explain: "actionlint found the script injection on line 22, column 35, and says how to fix it: pass the title through an environment variable. It didn't complain about running the pull request's code under `pull_request_target`. A checker catches some mistakes, not all, so you still have to read what you copy."
+
+      - guide: Passing the title through `env` would fix line 22, but the workflow would still run strangers' code with your secrets. The café doesn't need it, so delete it.
+        task: Type `rm .github/workflows/thank-contributors.yml` and press Enter.
+        hint: '`rm`, then the path to the file.'
+        accept:
+          - rm .github/workflows/thank-contributors.yml
+        output: ''
+        explain: Gone, before it was ever committed. To thank contributors safely, use `pull_request` and only comment, never run their code.
+
+      - guide: Run actionlint again over the café's own workflows.
+        task: Type `docker run --rm -v "$PWD:/repo" --workdir /repo rhysd/actionlint:1.7.12` and press Enter.
+        hint: The same `docker run` command as before.
+        accept:
+          - docker run --rm -v "$PWD:/repo" --workdir /repo rhysd/actionlint:1.7.12
+          - docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12
+          - docker run --rm --volume "$PWD:/repo" --workdir /repo rhysd/actionlint:1.7.12
+        output: ''
+        explain: Nothing printed, so actionlint found no problems in the café's workflows. It's worth running before every push that changes a workflow.
+
+  - id: push-the-secured-pipeline
+    title: Merge the secured pipeline and read the OIDC claims
+    intro: You're on `main` and you've made every change in this Lesson. Put them on a branch, open a pull request and merge it, then (once you've approved production as in Lesson 9) read what the production job's OIDC token said.
+    prompt: 'you@laptop:~/learn-cafe-ci (main)$'
+    points: 30
+    steps:
+      - guide: Make a branch for the change. Your edits come with you.
+        task: 'Type `git switch -c secure-the-pipeline` and press Enter.'
+        hint: '`git switch -c`, then the branch name.'
+        accept:
+          - git switch -c secure-the-pipeline
+          - git checkout -b secure-the-pipeline
+        output: |
+          Switched to a new branch 'secure-the-pipeline'
+        prompt: 'you@laptop:~/learn-cafe-ci (secure-the-pipeline)$'
+        explain: You're on the new branch.
+
+      - guide: Check which files changed.
+        task: Type `git status --short` and press Enter.
+        hint: Two dashes before `short`.
+        accept:
+          - git status --short
+          - git status -s
+        output: |2
+             M .github/actions/setup-cafe/action.yml
+             M .github/workflows/ci.yml
+             M .github/workflows/python-checks.yml
+            ?? .github/dependabot.yml
+        explain: Three changed files, all pinned and locked down, and one new one, `dependabot.yml`, which Git isn't tracking yet (`??`).
+
+      - guide: '`grep -n -A2` shows a line and the two lines after it. Check the top-level `permissions` of `ci.yml`. (`^` means "at the start of a line", so this finds only the top-level key.)'
+        task: Type `grep -n -A2 "^permissions" .github/workflows/ci.yml` and press Enter.
+        hint: '`grep -n -A2`, then `"^permissions"` in quotes, then the file.'
+        accept:
+          - grep -n -A2 "^permissions" .github/workflows/ci.yml
+          - grep -nA2 "^permissions" .github/workflows/ci.yml
+          - grep -A2 -n "^permissions" .github/workflows/ci.yml
+        output: |
+          20:permissions:
+          21-  contents: read
+          22-
+        explain: Every job in `ci.yml` starts with a read-only token. Only `publish` and `deploy-production` ask for more, in their own `permissions`.
+
+      - guide: '`git add .github` stages everything in the folder, including the new file.'
+        task: Type `git add .github` and press Enter.
+        hint: '`git add`, then the folder.'
+        accept:
+          - git add .github
+          - git add .github/
+          - git add .
+        output: ''
+        explain: Nothing printed, which means it worked. All four files are staged.
+
+      - guide: Commit with a message that says what changed.
+        task: 'Type `git commit -m "Secure the pipeline: pinned actions, least privilege and OIDC"` and press Enter.'
+        hint: The message goes in quotes after `-m`.
+        accept:
+          - 'git commit -m "Secure the pipeline: pinned actions, least privilege and OIDC"'
+        output: |
+          [secure-the-pipeline ff73041] Secure the pipeline: pinned actions, least privilege and OIDC
+           4 files changed, 71 insertions(+), 25 deletions(-)
+           create mode 100644 .github/dependabot.yml
+        explain: Committed on the branch. Your commit ID will be different.
+
+      - guide: Push the branch to GitHub.
+        task: 'Type `git push -u origin secure-the-pipeline` and press Enter.'
+        hint: '`git push -u origin`, then the branch name.'
+        accept:
+          - git push -u origin secure-the-pipeline
+          - git push --set-upstream origin secure-the-pipeline
+          - git push -u origin HEAD
+        output: |
+          Enumerating objects: 18, done.
+          Counting objects: 100% (18/18), done.
+          Delta compression using up to 8 threads
+          Compressing objects: 100% (8/8), done.
+          Writing objects: 100% (10/10), 2.73 KiB | 2.73 MiB/s, done.
+          Total 10 (delta 4), reused 0 (delta 0), pack-reused 0 (from 0)
+          remote: Resolving deltas: 100% (4/4), completed with 4 local objects.
+          remote: 
+          remote: Create a pull request for 'secure-the-pipeline' on GitHub by visiting:
+          remote:      https://github.com/you/learn-cafe-ci/pull/new/secure-the-pipeline
+          remote: 
+          To https://github.com/you/learn-cafe-ci.git
+           * [new branch]      secure-the-pipeline -> secure-the-pipeline
+          branch 'secure-the-pipeline' set up to track 'origin/secure-the-pipeline'.
+        explain: The branch is on GitHub.
+
+      - guide: Open the pull request, with your commit's message as its title.
+        task: 'Type `gh pr create --fill` and press Enter.'
+        hint: '`gh pr create`, then `--fill`.'
+        accept:
+          - gh pr create --fill
+          - gh pr create -f
+        output: |
+          Creating pull request for secure-the-pipeline into main in you/learn-cafe-ci
+
+          https://github.com/you/learn-cafe-ci/pull/9
+        explain: Pull request 9. Your number may be different.
+
+      - guide: Wait for the checks. They now run with pinned actions and a read-only token.
+        task: 'Type `gh pr checks --watch` and press Enter.'
+        hint: '`gh pr checks`, then `--watch`.'
+        accept:
+          - gh pr checks --watch
+          - gh pr checks 9 --watch
+        output: |
+          All checks were successful
+          0 cancelled, 0 failing, 6 successful, 3 skipped, and 0 pending checks
+
+             NAME                                           DESCRIPTION  ELAPSED  URL
+          ✓  CI/Checks / Lint (pull_request)                             14s      https://github.com/you/learn-cafe-ci/actions/runs/20193741155/job/57924410317
+          ✓  CI/Checks / Test (Python 3.13) (pull_request)               25s      https://github.com/you/learn-cafe-ci/actions/runs/20193741155/job/57924410322
+          ✓  CI/Checks / Test (Python 3.14) (pull_request)               24s      https://github.com/you/learn-cafe-ci/actions/runs/20193741155/job/57924410330
+          ✓  CI/Checks / Test (Python 3.15) (pull_request)               24s      https://github.com/you/learn-cafe-ci/actions/runs/20193741155/job/57924410338
+          ✓  CI/Docker image (pull_request)                              50s      https://github.com/you/learn-cafe-ci/actions/runs/20193741155/job/57924480015
+          ✓  CI/Smoke test (pull_request)                                18s      https://github.com/you/learn-cafe-ci/actions/runs/20193741155/job/57924480007
+          -  CI/Deploy to production (pull_request)                               https://github.com/you/learn-cafe-ci/actions/runs/20193741155/job/57924611904
+          -  CI/Deploy to staging (pull_request)                                  https://github.com/you/learn-cafe-ci/actions/runs/20193741155/job/57924611891
+          -  CI/Push the image (pull_request)                                     https://github.com/you/learn-cafe-ci/actions/runs/20193741155/job/57924611885
+        explain: Everything passed with the pinned actions, so the SHAs are right. The publish and deploy jobs are skipped on a pull request, as in Lesson 9.
+
+      - guide: Merge it. From next week, Dependabot reads the new `dependabot.yml` and opens pull requests when an action has a new version.
+        task: 'Type `gh pr merge --squash --delete-branch` and press Enter.'
+        hint: '`gh pr merge`, then `--squash --delete-branch`.'
+        accept:
+          - gh pr merge --squash --delete-branch
+          - gh pr merge -s -d
+          - gh pr merge 9 --squash --delete-branch
+        output: |
+          ✓ Squashed and merged pull request you/learn-cafe-ci#9 (Secure the pipeline: pinned actions, least privilege and OIDC)
+          From https://github.com/you/learn-cafe-ci
+           * branch            main       -> FETCH_HEAD
+             4695f1b..ee79758  main       -> origin/main
+          Updating 4695f1b..ee79758
+          Fast-forward
+           .github/actions/setup-cafe/action.yml |  5 +--
+           .github/dependabot.yml                | 12 +++++++
+           .github/workflows/ci.yml              | 62 ++++++++++++++++++++++++-----------
+           .github/workflows/python-checks.yml   | 17 +++++++---
+           4 files changed, 71 insertions(+), 25 deletions(-)
+           create mode 100644 .github/dependabot.yml
+          ✓ Deleted local branch secure-the-pipeline and switched to branch main
+          ✓ Deleted remote branch secure-the-pipeline
+        prompt: 'you@laptop:~/learn-cafe-ci (main)$'
+        explain: Merged, and a run has started on `main`. Production waits for you, as in Lesson 9; approve it, and let the run finish.
+
+      - guide: 'The run has finished. The production job''s first step printed its OIDC token''s claims. `grep -A 6 ''"iss":''` finds the line with the `iss` claim and shows the 6 lines after it. The run ID is from `gh run list` (its title ends in `(#9)`); yours will be different.'
+        task: 'Type `gh run view 20193877402 --log | grep -A 6 ''"iss":''` and press Enter.'
+        hint: '`gh run view` with the run ID and `--log`, then `| grep -A 6 ''"iss":''`, with the single quotes.'
+        accept:
+          - gh run view 20193877402 --log | grep -A 6 '"iss":'
+          - gh run view 20193877402 --log | grep -A6 '"iss":'
+          - gh run view --log 20193877402 | grep -A 6 '"iss":'
+        output: |
+          Deploy to production	Show what an OIDC token proves	2026-12-03T11:02:37.8812046Z   "iss": "https://token.actions.githubusercontent.com",
+          Deploy to production	Show what an OIDC token proves	2026-12-03T11:02:37.8812533Z   "aud": "learn-cafe",
+          Deploy to production	Show what an OIDC token proves	2026-12-03T11:02:37.8812871Z   "sub": "repo:you/learn-cafe-ci:environment:production",
+          Deploy to production	Show what an OIDC token proves	2026-12-03T11:02:37.8813190Z   "repository": "you/learn-cafe-ci",
+          Deploy to production	Show what an OIDC token proves	2026-12-03T11:02:37.8813502Z   "ref": "refs/heads/main",
+          Deploy to production	Show what an OIDC token proves	2026-12-03T11:02:37.8813822Z   "environment": "production"
+          Deploy to production	Show what an OIDC token proves	2026-12-03T11:02:37.8814130Z }
+        explain: "GitHub signed this: the token is from GitHub (`iss`), for `learn-cafe` (`aud`), and from your repository's production environment on `main` (`sub`, `ref`, `environment`). A cloud set to trust only that `sub` would refuse the same request from a fork, from staging or from another branch. No key was stored anywhere."

@@ -1,0 +1,143 @@
+labs:
+  - id: word-count
+    title: Count words as they arrive
+    intro: Kafka is running on its own from `compose.streams.yaml`, and the example apps' image is built. You'll create the word count app's topics, start it, feed it two lines and read the counts.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: "`kafka-topics.sh --create` makes a topic. The app reads lines from `streams-plaintext-input`, so make that first. With no `--partitions`, it gets the café broker's default of 3."
+        task: Type `docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic streams-plaintext-input`.
+        hint: Check the topic name, `streams-plaintext-input`, with hyphens.
+        accept:
+          - docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic streams-plaintext-input
+        output: |
+          Created topic streams-plaintext-input.
+        explain: The input topic is ready. Anything written to it is a line of text for the app to count.
+
+      - guide: The output topic holds the latest count for each word, so make it **compacted** with `--config cleanup.policy=compact`. Kafka then keeps only the newest value for each key in the long run.
+        task: Type `docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic streams-wordcount-output --config cleanup.policy=compact`.
+        hint: '`--config` takes one `name=value` setting.'
+        accept:
+          - docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic streams-wordcount-output --config cleanup.policy=compact
+        output: |
+          Created topic streams-wordcount-output.
+        explain: Both topics exist now, so the app has somewhere to read from and somewhere to write to.
+
+      - guide: '`compose.streams.yaml` has a `wordcount` service that runs WordCountDemo. `up --detach wordcount` starts just that service in the background, alongside the running Kafka.'
+        task: Type `docker compose --file compose.streams.yaml up --detach wordcount`.
+        hint: '`--file compose.streams.yaml` comes straight after `docker compose`.'
+        accept:
+          - docker compose --file compose.streams.yaml up --detach wordcount
+          - docker compose --file compose.streams.yaml up -d wordcount
+          - docker compose -f compose.streams.yaml up --detach wordcount
+          - docker compose -f compose.streams.yaml up -d wordcount
+        output: |
+          Container learn-cafe-kafka-1 Running
+          Container learn-cafe-wordcount-1 Creating
+          Container learn-cafe-wordcount-1 Created
+          Container learn-cafe-kafka-1 Waiting
+          Container learn-cafe-kafka-1 Healthy
+          Container learn-cafe-wordcount-1 Starting
+          Container learn-cafe-wordcount-1 Started
+        explain: Compose checked Kafka was healthy, then started the app. It joins the consumer group `streams-wordcount` and waits for lines.
+
+      - guide: '`printf` prints the two lines, with `\n` for each new line. `|` pipes them into the console producer, run with `exec -T` because no keyboard is attached. Each line becomes one event on the input topic.'
+        task: Type `printf 'coffee tea coffee\ncake coffee\n' | docker compose exec -T kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic streams-plaintext-input`.
+        hint: Don't forget `-T` after `exec`, or Docker complains that the input isn't a terminal.
+        accept:
+          - printf 'coffee tea coffee\ncake coffee\n' | docker compose exec -T kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic streams-plaintext-input
+        output: ''
+        explain: Nothing printed, so both lines were sent. The app is already counting them.
+
+      - guide: Read the counts from the start. `print.key=true` shows each word (the key), and `value.deserializer=...LongDeserializer` reads each 8-byte value as a number. `--max-messages 5` stops after five counts.
+        task: Type `docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic streams-wordcount-output --from-beginning --max-messages 5 --formatter-property print.key=true --formatter-property value.deserializer=org.apache.kafka.common.serialization.LongDeserializer`.
+        hint: Check the full class name, `org.apache.kafka.common.serialization.LongDeserializer`.
+        accept:
+          - docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic streams-wordcount-output --from-beginning --max-messages 5 --formatter-property print.key=true --formatter-property value.deserializer=org.apache.kafka.common.serialization.LongDeserializer
+          - docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic streams-wordcount-output --from-beginning --max-messages 5 --formatter-property value.deserializer=org.apache.kafka.common.serialization.LongDeserializer --formatter-property print.key=true
+        output: |
+          The consumer rebalance protocol (KIP-848) is production-ready! Set group.protocol=consumer to try it out. See https://kafka.apache.org/documentation/#consumer_rebalance_protocol
+          coffee	1
+          coffee	2
+          coffee	3
+          tea	1
+          cake	1
+          Processed a total of 5 messages
+        explain: One update every time a word arrived. `coffee` went 1, 2, 3 because the app remembered the earlier counts in its state store. That memory is what makes counting stateful.
+
+  - id: rebuild-the-counts
+    title: Lose the app's disk, keep its counts
+    intro: The word count app is running and has counted `coffee tea coffee` and `cake coffee`. You'll find the topics it made for itself, replace its container, and check it remembers.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: '`kafka-topics.sh --list` prints every topic, including any the app created for itself.'
+        task: Type `docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list`.
+        hint: '`--list` needs no topic name.'
+        accept:
+          - docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list
+        output: |
+          __consumer_offsets
+          streams-plaintext-input
+          streams-wordcount-KSTREAM-AGGREGATE-STATE-STORE-0000000003-changelog
+          streams-wordcount-KSTREAM-AGGREGATE-STATE-STORE-0000000003-repartition
+          streams-wordcount-output
+        explain: Two new topics starting with the app's id, `streams-wordcount`. The `changelog` topic backs up the state store; the `repartition` topic moves each word to its own partition before counting.
+
+      - guide: "`--describe --topic` shows a topic's partitions and the settings that differ from the defaults. Look at the changelog topic, which Kafka Streams created and set up."
+        task: Type `docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic streams-wordcount-KSTREAM-AGGREGATE-STATE-STORE-0000000003-changelog`.
+        hint: Copy the name from the list; there are six zeros before the 3.
+        accept:
+          - docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic streams-wordcount-KSTREAM-AGGREGATE-STATE-STORE-0000000003-changelog
+          - docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --topic streams-wordcount-KSTREAM-AGGREGATE-STATE-STORE-0000000003-changelog --describe
+        output: |
+          Topic: streams-wordcount-KSTREAM-AGGREGATE-STATE-STORE-0000000003-changelog	TopicId: Qm1x0b6ZTXu6sPZ2kQd0rA	PartitionCount: 3	ReplicationFactor: 1	Configs: cleanup.policy=compact,message.timestamp.type=CreateTime
+          	Topic: streams-wordcount-KSTREAM-AGGREGATE-STATE-STORE-0000000003-changelog	Partition: 0	Leader: 1	Replicas: 1	Isr: 1	Elr: 	LastKnownElr: 
+          	Topic: streams-wordcount-KSTREAM-AGGREGATE-STATE-STORE-0000000003-changelog	Partition: 1	Leader: 1	Replicas: 1	Isr: 1	Elr: 	LastKnownElr: 
+          	Topic: streams-wordcount-KSTREAM-AGGREGATE-STATE-STORE-0000000003-changelog	Partition: 2	Leader: 1	Replicas: 1	Isr: 1	Elr: 	LastKnownElr: 
+        explain: "Compacted (`cleanup.policy=compact`), so it keeps the latest count for each word: exactly what's needed to rebuild the store. It has 3 partitions, one for each partition of the input topic."
+
+      - guide: "`--force-recreate` throws the app's container away and makes a brand-new one, with an empty disk. That's what happens when a real app moves to a new machine."
+        task: Type `docker compose --file compose.streams.yaml up --detach --force-recreate wordcount`.
+        hint: '`--force-recreate` goes before the service name.'
+        accept:
+          - docker compose --file compose.streams.yaml up --detach --force-recreate wordcount
+          - docker compose --file compose.streams.yaml up -d --force-recreate wordcount
+          - docker compose -f compose.streams.yaml up --detach --force-recreate wordcount
+          - docker compose -f compose.streams.yaml up -d --force-recreate wordcount
+        output: |
+          Container learn-cafe-kafka-1 Running
+          Container learn-cafe-wordcount-1 Recreate
+          Container learn-cafe-wordcount-1 Recreated
+          Container learn-cafe-kafka-1 Waiting
+          Container learn-cafe-kafka-1 Healthy
+          Container learn-cafe-wordcount-1 Starting
+          Container learn-cafe-wordcount-1 Started
+        explain: A new container, so the old RocksDB state store is gone. Before counting anything new, the app reads the changelog topic back into a fresh store.
+
+      - guide: Send one more line, `coffee toast`, the same way as before, with `printf` piped into the console producer.
+        task: Type `printf 'coffee toast\n' | docker compose exec -T kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic streams-plaintext-input`.
+        hint: The same as the earlier `printf` command, with different words.
+        accept:
+          - printf 'coffee toast\n' | docker compose exec -T kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic streams-plaintext-input
+          - echo 'coffee toast' | docker compose exec -T kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic streams-plaintext-input
+        output: ''
+        explain: Sent. If the app had forgotten everything, the next count for `coffee` would be 1.
+
+      - guide: Read all the counts again, as in the first Lab, but with `--max-messages 7` to include the two new ones.
+        task: Type `docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic streams-wordcount-output --from-beginning --max-messages 7 --formatter-property print.key=true --formatter-property value.deserializer=org.apache.kafka.common.serialization.LongDeserializer`.
+        hint: The same as before, with 7 instead of 5.
+        accept:
+          - docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic streams-wordcount-output --from-beginning --max-messages 7 --formatter-property print.key=true --formatter-property value.deserializer=org.apache.kafka.common.serialization.LongDeserializer
+          - docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic streams-wordcount-output --from-beginning --max-messages 7 --formatter-property value.deserializer=org.apache.kafka.common.serialization.LongDeserializer --formatter-property print.key=true
+        output: |
+          The consumer rebalance protocol (KIP-848) is production-ready! Set group.protocol=consumer to try it out. See https://kafka.apache.org/documentation/#consumer_rebalance_protocol
+          coffee	1
+          coffee	2
+          coffee	3
+          tea	1
+          cake	1
+          coffee	4
+          toast	1
+          Processed a total of 7 messages
+        explain: '`coffee 4`, not `coffee 1`. The new container rebuilt its state store from the changelog topic, then carried on counting. Nothing was lost with the old disk.'

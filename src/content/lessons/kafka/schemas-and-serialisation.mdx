@@ -1,0 +1,209 @@
+---
+title: Schemas & Serialisation
+description: See the bytes Kafka really stores, write the café's order as an Avro schema, and use a schema registry to give every record a schema id and to check a new version won't break the kitchen.
+estimatedMinutes: 20
+recommendedLessons:
+  - kafka/producers
+  - kafka/consumers-and-consumer-groups
+  - docker/docker-compose
+relatedCheatsheets:
+  - kafka-concepts-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    Docker Compose: '5.8'
+    Apache Kafka: '4.4'
+    Confluent Schema Registry: '8.4'
+    curl: '8.23.0'
+---
+
+<Overview>
+Kafka moves bytes. It has no idea that a record is a café order, or what fields an order should have. Turning an order into bytes and back again is called **serialisation**, and this Lesson is about doing it well: in a format that's small, that every app agrees on, and that can change over time without breaking anything.
+
+That last part is where real teams get hurt. A producer renames one field, the consumers can't find it, and a whole service falls over at two in the morning. **Schemas** and a **schema registry** stop that. A schema is a contract that says what every event looks like, and the registry checks each new version of the contract before anyone can use it. Almost every company that runs Kafka in earnest uses a registry, and Avro, Protobuf and JSON Schema are the formats you'll meet.
+
+In Delivery Guarantees you made sure every order arrives exactly once. Now you look inside those orders. In the next Lesson, Kafka Connect, you'll see that connectors use the same ideas, through converters, to turn bytes into records. Getting serialisation right here makes everything downstream simpler.
+
+You'll work through two Terminal Labs. In the first you'll register the café's order schema with Confluent Schema Registry using `curl`, send an order as Avro, and read its raw bytes to find the schema id inside. In the second you'll ask the registry whether two possible version 2s are safe, register the good one, and send a takeaway order that sits next to the old ones in the same topic.
+</Overview>
+
+<Step id="bytes-on-the-wire" title="Kafka only stores bytes">
+Kafka doesn't know what a café order is. To Kafka, every record's key and value are just **bytes**: a row of numbers from 0 to 255. Turning an order into bytes is called **serialisation**, and the code that does it is a **serialiser**. Turning bytes back into an order is **deserialisation**. The till serialises; the kitchen deserialises. Both sides must agree on the format, or the kitchen reads nonsense.
+
+This Lesson adds a second Compose file, `compose.schema-registry.yaml`, with a **schema registry** you'll meet in Step 3. Rather than typing `--file compose.yaml --file compose.schema-registry.yaml` on every command, set Compose's `COMPOSE_FILE` variable once. Compose then uses both files every time you type `docker compose`. Run every command from the `sample-app` folder:
+
+<TryIt>
+
+```bash caption="Go into the Sample App folder, tell Compose to use both files, and start everything"
+cd learn/sample-app
+export COMPOSE_FILE=compose.yaml:compose.schema-registry.yaml
+docker compose up --detach --build --wait
+```
+
+</TryIt>
+
+On Windows PowerShell, set it with `$env:COMPOSE_FILE = "compose.yaml;compose.schema-registry.yaml"` (a semicolon, not a colon). Here's the first order the till placed, read with the console consumer and then shown byte by byte with **xxd**, a small tool that prints bytes as numbers:
+
+```bash caption="Read the first order on orders-placed, and show its bytes"
+docker compose exec kafka sh -c '/opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic orders-placed --from-beginning --max-messages 1 2>/dev/null | xxd'
+```
+
+```text caption="Output of xxd, one order's bytes (your bytes will differ)"
+00000000: 7b22 6f72 6465 725f 6964 223a 2234 3431  {"order_id":"441
+00000010: 3364 3461 312d 6234 3866 2d34 3565 322d  3d4a1-b48f-45e2-
+00000020: 3962 6630 2d66 3831 6364 3535 6435 3632  9bf0-f81cd55d562
+00000030: 6122 2c22 6375 7374 6f6d 6572 223a 2244  a","customer":"D
+00000040: 6565 222c 2269 7465 6d22 3a22 686f 7420  ee","item":"hot
+00000050: 6368 6f63 6f6c 6174 6522 2c22 7175 616e  chocolate","quan
+00000060: 7469 7479 223a 332c 2270 6c61 6365 645f  tity":3,"placed_
+00000070: 6174 223a 2232 3032 362d 3132 2d30 3254  at":"2026-12-02T
+00000080: 3137 3a34 353a 3136 2b30 303a 3030 227d  17:45:16+00:00"}
+00000090: 0a                                       .
+```
+
+The middle columns are the bytes, written in **hexadecimal** (counting in 16s, so `7b` is 123). The right-hand column shows the same bytes as letters. The till serialises each order as **JSON**, a text format, so the bytes are simply the letters of the text. The last byte, `0a`, is a new line that the console consumer adds. That makes 143 bytes for one order.
+</Step>
+
+<Step id="schemas-as-a-contract" title="A schema is a contract">
+JSON is easy to read, but it has two problems.
+
+First, nothing stops the till changing the order. Suppose someone renames `quantity` to `qty`. Kafka doesn't mind: it's all bytes. But the kitchen looks for `quantity`, can't find it, and crashes on every new order.
+
+Second, every order repeats every field name. About 50 of those 143 bytes are names like `"order_id":` and `"placed_at":`, sent again and again, millions of times.
+
+A **schema** fixes both. It's a description of the data: the fields, their names and their types. It works like a **contract** between the producer and every consumer: "every order will look like this". Kafka works with three popular schema formats:
+
+| Format          | What the bytes look like | Notes                                                            |
+| --------------- | ------------------------ | ---------------------------------------------------------------- |
+| **Avro**        | compact binary           | The schema is JSON. Very common with Kafka                         |
+| **Protobuf**    | compact binary           | From Google. The schema is a `.proto` file                       |
+| **JSON Schema** | JSON text                | Rules for plain JSON, so the bytes stay readable, but stay large |
+
+This Lesson uses **Avro**. Here is the café's order as an Avro schema, in the Sample App's new `schemas/` folder:
+
+```json caption="schemas/order_placed.avsc: the order as an Avro schema"
+{
+  "type": "record",
+  "name": "OrderPlaced",
+  "namespace": "cafe.learn",
+  "doc": "A customer placed an order at the Learn Café's till (Kafka › Schemas & Serialisation).",
+  "fields": [
+    { "name": "order_id", "type": "string" },
+    { "name": "customer", "type": "string" },
+    { "name": "item", "type": "string" },
+    { "name": "quantity", "type": "int" },
+    { "name": "placed_at", "type": "string" }
+  ]
+}
+```
+
+A **record** is a group of named **fields**. Each field has a **type**: `string` is text and `int` is a whole number. An Avro serialiser checks every order against this before sending it. An order with `"quantity": "lots"` is refused at the till, before it can upset the kitchen.
+</Step>
+
+<Step id="schema-registry" title="Keep schemas in a schema registry">
+The kitchen needs the same schema as the till, and so does every other consumer. Copying the file into every app goes wrong quickly: sooner or later one copy is out of date. A **schema registry** is a small server that keeps every schema in one place. Each schema gets a number, its **schema id**.
+
+This Lesson uses **Confluent Schema Registry** 8.4, the most widely used one, which is free to use. It runs as the `schema-registry` service and keeps its schemas in a Kafka topic called `_schemas`. You talk to it with web requests on port 8081, which Compose opens on your computer, so `curl` on your own machine can reach it at `localhost:8081`.
+
+Schemas are filed under a **subject**. By default the subject is the topic's name plus `-value` (or `-key`), so the Avro orders' subject will be `orders-placed-avro-value`. A subject holds every **version** of one schema, numbered 1, 2, 3 and so on.
+
+Two requests do most of the work. A plain `GET` lists things, and a `POST` to a subject's `versions` **registers** (saves) a new version:
+
+```bash caption="List the registry's subjects"
+curl --silent http://localhost:8081/subjects
+```
+
+```bash caption="Register schemas/order_placed.avsc under the subject orders-placed-avro-value"
+curl --silent --variable schema@schemas/order_placed.avsc --expand-data '{"schema": "{{schema:json}}"}' --header 'Content-Type: application/json' http://localhost:8081/subjects/orders-placed-avro-value/versions
+```
+
+The registry wants the schema as one piece of text inside a small JSON message. curl's `--variable` reads the file into a variable called `schema`, and `--expand-data` puts it into the message, with `:json` adding the right escaping. These options need curl 8.3 or newer. If yours is older, the Compose file has a `curl` service: `docker compose run --rm curl` followed by the same options, with `http://schema-registry:8081` and `/schemas/order_placed.avsc` instead.
+
+A common mistake is to paste the schema straight into `--data`. Its quotes clash with the message's quotes, and the registry answers with an error about unexpected characters.
+</Step>
+
+<Step id="schema-id-in-the-record" title="The schema id travels with every record">
+When a producer sends an Avro order, its serialiser looks up the schema's id in the registry (registering it if it's new), then writes the order. Each record starts with a short header:
+
+```text caption="The layout of one Avro record with a schema registry"
+┌──────┬─────────────┬──────────────────────────────────────────┐
+│  00  │ 00 00 00 01 │ a1b2c3  Ali  coffee  2  2026-12-02T09:3… │
+└──────┴─────────────┴──────────────────────────────────────────┘
+ magic   schema id 1   the values, in the schema's field order
+ byte    (4 bytes)     (no field names)
+```
+
+- `00` is the **magic byte**. It says "this record uses a schema registry".
+- The next 4 bytes are the **schema id**. Every record carries its schema's id, never the whole schema.
+- The rest is the order itself: just the values, in the schema's order. Small bytes before each piece of text say how long it is.
+
+A consumer reverses this: it reads the id, fetches that schema from the registry once (and remembers it), and deserialises the order. The registry's container comes with Avro versions of Kafka's console tools, `kafka-avro-console-producer` and `kafka-avro-console-consumer`, so you can try all this without writing code. In Python, the till would use confluent-kafka's `AvroSerializer`, from the library it already uses.
+
+In this Lab you'll register the schema, send Ali's order as Avro, and find the magic byte and schema id in its bytes:
+
+<TerminalLab id="avro-orders" />
+
+The Avro order took 50 bytes against JSON's 143, because no field names are sent. On millions of orders, that's a big saving in disk and network.
+</Step>
+
+<Step id="compatibility" title="Check a change won't break the kitchen">
+Schemas change. The café wants to know which orders are **takeaway**. That means a new version of the schema, but the topic still holds old orders written with version 1, and the kitchen may still be reading them.
+
+A schema registry protects you with **compatibility** rules. Before it accepts a new version, it checks the new version against the latest one:
+
+| Rule                       | It means                                           | So update…          |
+| -------------------------- | -------------------------------------------------- | ------------------- |
+| **BACKWARD** (the default) | consumers with the new schema can read old records | the consumers first |
+| **FORWARD**                | consumers with the old schema can read new records | the producers first |
+| **FULL**                   | both                                               | in any order        |
+
+The `schemas/` folder has two possible version 2s. Both add a `takeaway` field that's `true` or `false` (a `boolean`). `order_placed-v2.avsc` gives it a **default** of `false`; `order_placed-v2-no-default.avsc` doesn't:
+
+```json caption="The new field in schemas/order_placed-v2.avsc"
+{ "name": "takeaway", "type": "boolean", "default": false }
+```
+
+Under BACKWARD, a kitchen using version 2 must be able to read Ali's old order. Ali's order has no `takeaway`. With a default, the kitchen simply fills in `false`. With no default, it has nothing to fill in, so the registry says no. You can ask the registry first, without registering anything, by sending the schema to the `compatibility` address instead of `subjects`:
+
+```bash caption="Check order_placed-v2.avsc against the latest version, without registering it"
+curl --silent --variable schema@schemas/order_placed-v2.avsc --expand-data '{"schema": "{{schema:json}}"}' --header 'Content-Type: application/json' http://localhost:8081/compatibility/subjects/orders-placed-avro-value/versions/latest
+```
+
+<PreferenceBlock for="reading-writing" title="Safe changes under BACKWARD">
+
+- **Safe**: add a field with a default; delete a field.
+- **Not safe**: add a field with no default; rename a field; change a field's type, such as `int` to `string`.
+
+Under FORWARD it's the other way round for adding and deleting: you may add any field, but only delete fields that had a default.
+
+</PreferenceBlock>
+
+In this Lab you'll check both version 2s, register the good one, and send a takeaway order:
+
+<TerminalLab id="evolve-the-order" />
+
+Old and new orders now sit side by side in one topic, each with its own schema id. Had you tried to register the broken version 2 in place of the good one, the registry would have refused it with `"error_code":40901` and the same reason, so a breaking schema can't sneak in. Note that BACKWARD only checks against the latest version. If you need every older version checked too, use **BACKWARD_TRANSITIVE**.
+</Step>
+
+<Step id="tidy-up" title="Tidy up">
+Stop everything and delete the data, including the registry's `_schemas` topic. With `COMPOSE_FILE` still set, Compose uses both files, so it removes the registry too:
+
+<TryIt>
+
+```bash caption="Stop the café's Kafka stack and the schema registry, delete their data, and forget COMPOSE_FILE"
+docker compose down --volumes
+unset COMPOSE_FILE
+```
+
+</TryIt>
+
+You've seen an order as JSON text and as 50 bytes of Avro, registered a schema, found its id inside a record, and watched the registry turn away a change that would have broken the kitchen. Next, the Kafka Connect Lesson moves events between Kafka and other systems without writing a producer or consumer at all.
+</Step>
+
+<KeyPoints>
+- Kafka stores only bytes: a serialiser turns an event into bytes and a deserialiser turns them back, and both sides must agree on the format.
+- A schema describes an event's fields and types, so it works as a contract between producers and consumers; Avro, Protobuf and JSON Schema are the common formats.
+- A schema registry stores schemas and gives each an id; each record carries a magic byte and the 4-byte schema id, not the whole schema.
+- Compatibility rules stop breaking changes: under BACKWARD, the default, a new field needs a default so consumers using the new schema can still read old events.
+</KeyPoints>

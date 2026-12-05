@@ -1,0 +1,329 @@
+---
+title: Composition & Pipelines
+description: Learn how to compose small functions, so the output of one becomes the input of the next, and how to write a pipeline that reads from left to right with pipe and compose. Break the café's long daily_report into small, tested steps joined into one pipeline, and weigh up when deep composition makes Python harder to read and debug.
+estimatedMinutes: 30
+recommendedLessons:
+  - functional-programming-concepts/closures-and-partial-application
+  - functional-programming-concepts/comprehensions-and-generators
+  - functional-programming-concepts/pure-functions
+  - clean-code/small-focused-functions
+  - debugging-and-troubleshooting/reading-error-messages-and-stack-traces
+  - software-architecture-styles/layered-architecture
+  - functional-programming-concepts/higher-order-functions
+  - functional-programming-concepts/lazy-evaluation-with-itertools
+  - functional-programming-concepts/functional-core-imperative-shell
+relatedCheatsheets:
+  - functional-python-at-a-glance
+  - pure-or-not-side-effects-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    hypothesis: '6.170.27'
+    Git: '2.54'
+---
+
+<Overview>
+So far you've made the café's report out of better parts: pure pricing, frozen sales, discount functions in a dictionary, comprehensions and closures. But the function that puts the parts together, `daily_report`, is still 22 lines long. It reads the sales, prices them, writes the log, adds up five different totals and prints twelve lines, all in one go. To test any one of those jobs, you have to run all of them, and check what was printed.
+
+**Composition** is the functional answer. You build a big job out of small functions, joined end to end, so that what comes out of one goes straight into the next. Each small function does one thing, takes values in and gives a value back, so you can test it on its own. Joined together, they make a **pipeline**: data goes in at one end, and the answer comes out of the other.
+
+Python doesn't have a built-in way to join functions, but it only takes two short helpers, `pipe` and `compose`, built from `reduce`, which you met in Lesson 5. They let you write a pipeline in the order it runs, from left to right, instead of inside-out.
+
+In this Lesson you'll learn what composing functions means, build `pipe` and `compose`, and break `daily_report` into four small, tested steps: price every sale, summarise the day, lay out the report, and print it. In three Terminal Labs you'll try `pipe` and `compose` on the café's data, run the new pipeline and its tests and commit, then break a pipeline on purpose to see the price you pay for it: error messages and printouts that are harder to read. You'll finish with some rules for when a pipeline helps, and when a few well-named variables are clearer.
+</Overview>
+
+<Step id="one-long-function" title="One long function">
+Here's the café's `daily_report` at the start of this Lesson:
+
+```python caption="daily_report in cafe/report.py at lesson-8-start: 22 lines, five jobs"
+def daily_report(path):
+    """Print the daily sales report for a sales file."""
+    prices = menu.load_prices()
+    sales = load_sales(path)
+    costs = tuple(map(partial(sale_price, prices), sales))
+    write_audit(sales, costs)
+    sold = total_by_item(map(lambda sale: (sale.item, sale.quantity), sales))
+    takings = total_by_item(map(lambda sale, cost: (sale.item, cost), sales, costs))
+    total = reduce(add, costs, 0)
+    discounted = len(tuple(filter(lambda sale: sale.discount, sales)))
+    receipts = {sale.receipt for sale in sales}
+    biggest = biggest_order(sales)
+    print("LEARN CAFE DAILY SALES")
+    print(row("First sale", sales[0].time))
+    print(row("Receipts", str(len(receipts))))
+    for line in item_lines(sold, takings):
+        print(line)
+    print(row("Total", money(total)))
+    print(row("Discounted lines", str(discounted)))
+    print(row("Best seller", best_seller(sold)))
+    print(row("Biggest order", f"{biggest.receipt} {biggest.item} x{biggest.quantity}"))
+    print(f"Printed {datetime.now():%Y-%m-%d %H:%M}")
+```
+
+Every line on its own is fine. The trouble is that they're all in one function, doing five different jobs:
+
+1. **Read** the prices and the sales from files.
+2. **Price** every sale.
+3. **Log** each priced line to `audit.log`.
+4. **Summarise** the day: totals, counts, the best seller, the biggest order.
+5. **Lay out and print** the report.
+
+Jobs 2, 4 and most of 5 are pure calculations, but they're stuck between the file reading and the printing. The only way to test the summary is to run the whole report and check the printed text, which is why the report's tests still need `capsys` to capture output. The ten local variables in the middle are another sign: each one is a value handed from one job to the next, with nothing to show where one job ends and the next begins.
+</Step>
+
+<Step id="what-composition-means" title="What composing functions means">
+To **compose** two functions is to make the output of one the input of the other. If `f` turns an `x` into a `y`, and `g` turns a `y` into a `z`, then together they turn an `x` into a `z`: `g(f(x))`.
+
+You already do this all the time:
+
+```python caption="Composition you already write: call a function on the result of another"
+money(sum([640, 500, 198]))
+# '£13.38'
+```
+
+`sum` adds up the costs, and `money` turns the pence into pounds. Two small, pure functions, joined into a bigger one.
+
+The trouble with nested calls is the order you read them in. The code runs `sum` first, but you read `money` first. With three or four steps it gets hard to follow:
+
+```python caption="Four steps, nested: read from the inside out"
+format_report(summarise(price_all(prices, load_sales(path))))
+```
+
+To see what happens first, you have to find the innermost brackets, `load_sales(path)`, and read outwards. A **pipeline** writes the same steps in the order they run, like a recipe: first this, then this, then this.
+
+| Style                | How it looks                                 | Reads                     |
+| -------------------- | -------------------------------------------- | ------------------------- |
+| Nested calls         | `money(sum(costs))`                          | Inside out: last step first |
+| Pipeline             | `pipe(costs, sum, money)`                    | Left to right: first step first |
+| Composed function    | `to_pounds = compose(sum, money)`, then `to_pounds(costs)` | Left to right, and gives the pipeline a name |
+
+Composition only works smoothly when each step takes **one** value and returns **one** value, and when each step is pure. A step that needs more arguments can be pre-filled with `partial`, from Lesson 7, so it takes just one. A step that prints or writes a file in the middle of a pipeline is a surprise, so the side effects go at the end.
+
+<PreferenceBlock for="visual" title="Picture pipes joined end to end">
+
+Picture each function as a short length of pipe with a shape painted on each end. Two pipes only join if the shape coming out of one matches the shape going into the next: costs in, a number out; a number in, a string out. A pipeline is a row of pipes clicked together, with data flowing from the left end to the right.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="pipe-and-compose" title="pipe and compose">
+Two short helpers let you write pipelines in Python. Both are in `cafe/report.py` at `lesson-8-done`:
+
+```python caption="pipe and compose in cafe/report.py at lesson-8-done"
+def pipe(value, *steps):
+    """Pass value through each step in turn: pipe(x, f, g) is g(f(x))."""
+    return reduce(lambda result, step: step(result), steps, value)
+
+
+def compose(*steps):
+    """One function that runs each step in turn: compose(f, g)(x) is g(f(x))."""
+    return lambda value: pipe(value, *steps)
+```
+
+`pipe` takes a starting value and any number of functions. It uses `reduce`, from Lesson 5, to call the first function on the value, the second on that result, and so on, and returns whatever comes out of the last step. `*steps` collects all the functions into a tuple.
+
+`compose` doesn't run anything straight away. It **returns a new function**, a closure from Lesson 7 that remembers `steps`, which runs the pipeline when you call it. Use `pipe` to run some steps once, and `compose` to make a reusable function with a name:
+
+```python caption="pipe runs the steps now; compose makes a function to run them later"
+pipe([640, 500, 198], sum, money)          # '£13.38'
+
+tidy_name = compose(str.strip, str.lower)
+tidy_name(" Flat White ")                  # 'flat white'
+```
+
+Some languages and libraries compose the other way round, so that `compose(f, g)(x)` means `f(g(x))`, like maths. The café's `compose` runs its steps left to right, the same order as `pipe`, because that's the order you read them in. Whichever way a library chooses, check its docs.
+
+In this Terminal Lab you'll start Lesson 8, read the long `daily_report`, copy in the finished code, read `pipe` and `compose`, and try them on the café's data.
+
+<TerminalLab id="try-pipe-and-compose" />
+</Step>
+
+<Step id="small-tested-steps" title="Small, tested steps">
+To turn `daily_report` into a pipeline, first split its jobs into small functions that each take one value and return one value.
+
+**Price every sale.** `price_all` pairs each sale with its cost. It needs the prices too, so the pipeline uses `partial(price_all, prices)`:
+
+```python caption="price_all: sales in, (sale, cost) pairs out"
+def price_all(prices, sales):
+    """Pair every line of every receipt with what it cost."""
+    return tuple(zip(sales, map(partial(sale_price, prices), sales)))
+```
+
+**Summarise the day.** All the totals used to be loose local variables. Now they're the fields of one frozen dataclass, `Summary`, so a single value can carry them to the next step:
+
+```python caption="Summary and summarise: priced sales in, one Summary out"
+@dataclass(frozen=True)
+class Summary:
+    """Everything the report says about a day's sales."""
+
+    first_sale: str
+    receipts: int
+    sold: dict
+    takings: dict
+    total: int
+    discounted: int
+    biggest: object
+
+
+def summarise(priced):
+    """Summarise a day's priced sales."""
+    sales = tuple(sale for sale, _ in priced)
+    return Summary(
+        first_sale=sales[0].time,
+        receipts=len({sale.receipt for sale in sales}),
+        sold=total_by_item((sale.item, sale.quantity) for sale in sales),
+        takings=total_by_item((sale.item, cost) for sale, cost in priced),
+        total=reduce(add, (cost for _, cost in priced), 0),
+        discounted=len(tuple(filter(lambda sale: sale.discount, sales))),
+        biggest=biggest_order(sales),
+    )
+```
+
+**Lay out the report.** `format_report` turns a `Summary` into a tuple of lines. It doesn't print them; it just returns them:
+
+```python caption="format_report: a Summary in, the lines of the report out"
+def format_report(summary):
+    """The lines of the report, from a summary of the day."""
+    biggest = summary.biggest
+    return (
+        "LEARN CAFE DAILY SALES",
+        row("First sale", summary.first_sale),
+        row("Receipts", str(summary.receipts)),
+        *item_lines(summary.sold, summary.takings),
+        row("Total", money(summary.total)),
+        row("Discounted lines", str(summary.discounted)),
+        row("Best seller", best_seller(summary.sold)),
+        row("Biggest order", f"{biggest.receipt} {biggest.item} x{biggest.quantity}"),
+    )
+```
+
+Because each step is pure and takes plain values, each can be tested with three made-up sales and no files at all:
+
+```python caption="Testing summarise in tests/test_report.py: values in, a Summary out"
+LATTES = Sale("R001", "07:32", "latte", 2, "")
+SCONES = Sale("R001", "07:32", "scone", 3, "TWOFORONE")
+TEA = Sale("R002", "08:03", "tea", 1, "STUDENT")
+PRICED = ((LATTES, 640), (SCONES, 500), (TEA, 198))
+
+
+def test_summarise_adds_up_the_day():
+    summary = report.summarise(PRICED)
+    assert summary == report.Summary(
+        first_sale="07:32",
+        receipts=2,
+        sold={"latte": 2, "scone": 3, "tea": 1},
+        takings={"latte": 640, "scone": 500, "tea": 198},
+        total=1338,
+        discounted=2,
+        biggest=SCONES,
+    )
+```
+
+The tag `lesson-8-done` adds five tests like this: for `pipe`, `compose`, `price_all`, `summarise` and `format_report`.
+
+<PreferenceBlock for="hands-on" title="Split it yourself first">
+
+Before the next Lab copies in the finished code, try writing `summarise` yourself on your `lesson-8` branch: move the six totals out of `daily_report` into one function that takes the `(sale, cost)` pairs and returns a dictionary or a dataclass. Run `python -m pytest -q` and `python -m cafe` after each change, then compare with `git diff lesson-8-done -- cafe/report.py`.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="the-report-as-a-pipeline" title="The report as a pipeline">
+With the steps in place, the report snaps together. The pure part, from priced sales to lines of text, becomes one composed function with a name:
+
+```python caption="report_lines: the pure middle of the report, as one composed function"
+# The pure part of the report, as one function: priced sales in, lines of text out.
+report_lines = compose(summarise, format_report)
+```
+
+And `daily_report` shrinks from 22 lines to 8:
+
+```python caption="daily_report at lesson-8-done: read, pipe, log, print"
+def daily_report(path):
+    """Print the daily sales report for a sales file."""
+    prices = menu.load_prices()
+    priced = pipe(path, load_sales, partial(price_all, prices))
+    write_audit(priced)
+    for line in report_lines(priced):
+        print(line)
+    print(f"Printed {datetime.now():%Y-%m-%d %H:%M}")
+```
+
+Read the pipeline line out loud: "take the path, load the sales, then price them all". Every step does one job, and every step has its own test.
+
+Notice what's **not** in the pipeline. Writing the audit log and printing are side effects, so they happen outside it, after the pure work is done. `write_audit` moved below the pure functions in the file to make that plain. The middle of the report, `report_lines`, never touches a file, the clock or the screen, which is why its steps can be tested without `capsys`. Lesson 10 finishes the job by moving every bit of reading, writing and printing into a thin layer around this pure core.
+
+| Step                          | Takes                    | Gives                       | Pure? |
+| ----------------------------- | ------------------------ | --------------------------- | ----- |
+| `load_sales`                  | a path                   | a tuple of `Sale`s          | No: reads a file |
+| `partial(price_all, prices)`  | the sales                | `(sale, cost)` pairs        | Yes   |
+| `write_audit`                 | the pairs                | nothing                     | No: writes a file |
+| `summarise`                   | the pairs                | a `Summary`                 | Yes   |
+| `format_report`               | a `Summary`              | the lines of the report     | Yes   |
+| the `print` loop              | the lines                | nothing                     | No: prints |
+
+In this Terminal Lab you'll read the new `daily_report` and `summarise`, run the new tests and the report, and commit.
+
+<TerminalLab id="run-the-pipeline" />
+</Step>
+
+<Step id="readability-trade-offs" title="The cost of deep composition">
+Pipelines are tidy, but in Python they come at a price. Python wasn't designed around composition the way Haskell, Elixir or F# were: there's no pipe operator such as Elixir's `|>`, and the tools you use every day, error messages, `print` and the debugger, are built around named variables and plain function calls. Compose too deeply and those tools stop helping.
+
+**Error messages point at the wrong place.** When a step fails inside `pipe`, the traceback ends at the line `step(result)` inside `pipe`, not at the step that failed. It tells you *something* in the pipeline broke, but not *which* step:
+
+```python caption="A failing step inside pipe: the traceback points at pipe, not at sum"
+pipe(['640', '500'], sum, money)
+#   File ".../cafe/report.py", line 30, in <lambda>
+#     return reduce(lambda result, step: step(result), steps, value)
+#                                        ~~~~^^^^^^^^
+# TypeError: unsupported operand type(s) for +: 'int' and 'str'
+```
+
+The same mistake as a nested call points straight at `sum`.
+
+**Composed functions are hard to inspect.** Print `report_lines` and Python shows `<function compose.<locals>.<lambda> ...>`. It doesn't say what's inside. A `def` with a name and a docstring tells you far more.
+
+**Intermediate values have no names.** In `pipe(path, load_sales, partial(price_all, prices))`, there's nowhere to put a breakpoint or a `print` between the steps, and nothing to look at in the debugger. To see what one step produced, you have to cut the pipeline short.
+
+**Long pipelines hide the shape of the data.** By the fifth or sixth step, a reader has to keep in their head what kind of value is flowing at each point. Named variables such as `priced` or `summary` say it for you.
+
+In this Terminal Lab you'll break a pipeline on purpose and compare its error message with a plain nested call, print a composed function, and cut a pipeline short to see a value in the middle.
+
+<TerminalLab id="when-a-pipeline-breaks" />
+
+<PreferenceBlock for="listening" title="Can you say each step?">
+
+Read a pipeline out loud as a sentence of "then"s: "load the sales, then price them all". If you run out of breath, or have to say "and then something with a lambda", the pipeline is too long or its steps need better names.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="pipelines-in-practice" title="Pipelines in practice">
+None of this means you should avoid composition. It means you should use it where it helps. Rules of thumb for Python:
+
+- **Small steps, each tested.** The biggest win in this Lesson isn't `pipe`; it's that `price_all`, `summarise` and `format_report` are small, pure and tested. A pipeline of untested steps is just a long function in disguise.
+- **Keep pipelines short.** Two to four steps read well. Past that, split the pipeline into named parts, like `report_lines`, or use named variables.
+- **Name the steps, not lambdas.** `pipe(costs, sum, money)` reads like a sentence. `pipe(x, lambda a: ..., lambda b: ...)` doesn't. If a step needs a lambda, give it a `def` and a name.
+- **One value in, one value out.** Use `partial` to pre-fill extra arguments, and a dataclass such as `Summary` to carry several results to the next step as one value.
+- **Side effects at the ends.** Read at the start, write and print at the end, and keep the middle pure.
+- **Plain variables are fine.** If you need to look at a value in the debugger, or a step can fail in a way you'll need to track down, a few well-named variables are often clearer than a pipe. Functional style is about pure steps and data flowing through them, not about squeezing everything onto one line.
+
+Composition and pipelines bring together everything from the Course so far: pure functions (Lesson 2) are the steps, immutable values (Lesson 3) flow between them, functions as values (Lesson 4) make `pipe` possible, `reduce` (Lesson 5) runs it, comprehensions and generators (Lesson 6) do the work inside the steps, and `partial` (Lesson 7) makes each step fit. Lesson 9 makes the pipeline lazy, so it can handle a file of any size.
+
+<PreferenceBlock for="reading-writing" title="Draw your own pipeline">
+
+Pick a long function in your own code. Write down each job it does as one line: what it takes and what it gives back. Mark each job as pure or not. Could the pure jobs become small, tested functions joined into a pipeline, with the reading and writing at the ends?
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- To compose functions is to feed the output of one into the next; a pipeline joins small functions end to end so data flows from one to the next.
+- `pipe(value, f, g)` runs `g(f(value))` from left to right, and `compose(f, g)` makes a reusable function that does the same; both are a line each with `reduce`.
+- Pipelines work best when each step is pure, takes one value and returns one value; `partial` pre-fills extra arguments and a dataclass carries several results as one value.
+- Break a long function into small, tested steps first; a pipeline of untested steps is just a long function in disguise.
+- Deep composition costs readability in Python: tracebacks point at `pipe` rather than the failing step, composed functions print as anonymous lambdas, and in-between values have no names, so keep pipelines short and named.
+</KeyPoints>

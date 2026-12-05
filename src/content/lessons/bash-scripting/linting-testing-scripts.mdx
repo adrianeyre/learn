@@ -1,0 +1,420 @@
+---
+title: Linting & Testing Scripts
+description: Catch the Learn Café's stock-check bug with shellcheck, look up what its warning codes mean, fix every warning, then write bats tests and one check script that runs lint and tests together before every change.
+estimatedMinutes: 30
+recommendedLessons:
+  - bash-scripting/variables-quoting
+  - bash-scripting/conditions-case
+  - bash-scripting/exit-codes-failing-safely
+  - command-line/environment-variables-path
+  - tdd/your-first-failing-test
+relatedCheatsheets:
+  - writing-safe-scripts
+lastVerified:
+  date: 2026-12-05
+  tools:
+    bash: '5.2.37'
+    GNU coreutils: '9.7'
+    GNU sed: '4.9'
+    Git: '2.47'
+    shellcheck: '0.12.0'
+    bats-core: '1.14.0'
+---
+
+<Overview>
+A script that works today can break tomorrow, the moment someone changes it in a hurry. This Lesson gives you two safety nets that catch that before it hurts. A **linter** reads your script without running it and points out lines that are risky or wrong. A **test** runs your script and checks it does what you expect. For Bash, the linter almost everyone uses is **shellcheck**, and a popular way to write tests is **bats** (the Bash Automated Testing System).
+
+The Learn Café needs both. On Saturday night, someone added a `--low` option to the stock check in a rush. It still looks fine, but it has a real bug: asking about `"s*"` should say there's no such item, and instead it reports on the scones. shellcheck spots that line straight away, along with three risky habits, and each warning comes with a code you can look up.
+
+In this Lesson you'll install the two tools, read shellcheck's warnings and look up what a code means, and fix every warning, including the bug. Then you'll choose some house rules for shellcheck, write bats tests that check the stock check's output and exit code, and finish with `scripts/check.sh`, one command that lints every script and runs every test. You'll run it before and after every change.
+
+There are four Terminal Labs: lint the hasty stock check and fix its warnings, follow the café's house rules, test the stock check with bats (and watch a test catch the bug), and run lint and tests together. To follow along on your own computer, build a fresh copy of the café's scripts folder: from the folder above, run `bash learn/src/practice/bash-practice/setup.sh --force --lesson 9`, then `cd learn-bash-practice`.
+</Overview>
+
+<Step id="hasty-change" title="A change made in a hurry">
+Here's the café's stock check as it was left on Saturday night. The `--low` option is new, and so is the `cd` line, which lets the script work from any folder.
+
+```bash caption="scripts/stock-check.sh at the start of this Lesson"
+#!/usr/bin/env bash
+# Checks the stockroom against the minimum the café likes to keep of each item.
+# Usage: scripts/stock-check.sh [--low] [ITEM]   --low lists only what's running low
+# Changed in a hurry on Saturday night, to add --low and to work from any folder.
+set -euo pipefail
+
+low_only=no
+if [ "${1:-}" == --low ]; then
+  low_only=yes
+  shift
+fi
+wanted=${1:-}
+low=0
+found=0
+cd $(dirname $0)/..
+
+while IFS=, read item on_hand minimum; do
+  [[ $item == "#"* || $item == item ]] && continue
+  [[ -n $wanted && $item != $wanted ]] && continue
+  found=$((found + 1))
+  if [ $on_hand -lt $minimum ]; then
+    echo "LOW: $item ($on_hand left, minimum $minimum)"
+    low=$((low + 1))
+  elif [ $low_only = no ]; then
+    echo "OK:  $item ($on_hand left)"
+  fi
+  [[ -n $wanted ]] && break
+done <stock/levels.csv
+
+if [ $found -eq 0 ]; then
+  echo "Unknown item: $wanted" >&2
+  exit 1
+fi
+echo "$low of $found low"
+```
+
+It runs, and `--low` does what it says. But there's no item called `s*` in the stockroom, so this should say "Unknown item":
+
+```text caption="Asking about an item called s*"
+$ scripts/stock-check.sh "s*"
+LOW: scones (5 left, minimum 8)
+1 of 1 low
+```
+
+It reported on the scones instead, and exited with 0 as if all was well. You'll find out why in a moment. The point for now: the script looked fine, and nothing told anyone it was wrong. You'd only notice if you happened to try just the right input.
+
+Two habits stop this. **Lint** the script, so a tool reads every line for mistakes. And **test** it, so a few saved checks run the script and compare what it prints with what it should print. Both take seconds, so you can run them every time you change anything.
+</Step>
+
+<Step id="install-the-tools" title="Install shellcheck and bats">
+shellcheck and bats are the only tools in the café's folder that don't come with your computer. Everyone working on the scripts should use the **same versions**, because a newer shellcheck can add new warnings. So the folder pins them: **shellcheck 0.12.0** and **bats-core 1.14.0**. `tools/install.sh` downloads exactly those, checks the downloads haven't been changed (with a **checksum**, a fingerprint of the file) and puts them in `~/.local/bin`:
+
+<TryIt>
+
+```bash caption="Install the pinned shellcheck and bats-core"
+bash tools/install.sh
+```
+
+</TryIt>
+
+```text caption="The output of bash tools/install.sh"
+Downloading shellcheck 0.12.0 and bats-core 1.14.0…
+Installed in /home/sam/.local/bin:
+  shellcheck 0.12.0
+  Bats 1.14.0
+```
+
+Most Linux and WSL set-ups already have `~/.local/bin` on their `PATH`. If `shellcheck` isn't found afterwards, add that folder to your `PATH`, as you did in The Command Line's [Environment Variables & PATH](/courses/command-line/environment-variables-path/) Lesson, and open a new terminal.
+
+**On a Mac**, `bash tools/install.sh` works too. Or use Homebrew, `brew install shellcheck bats-core`, which may give you newer versions with slightly different warnings.
+
+The Terminal Labs' machine already has both tools, in `/usr/local/bin`, so you won't need to install anything there.
+</Step>
+
+<Step id="read-shellcheck" title="Run shellcheck and read its warnings">
+To lint a script, give shellcheck its path. It reads the script without running it:
+
+```text caption="shellcheck scripts/stock-check.sh"
+$ shellcheck scripts/stock-check.sh
+
+In scripts/stock-check.sh line 15:
+cd $(dirname $0)/..
+   ^-----------^ SC2046 (warning): Quote this to prevent word splitting.
+             ^-- SC2086 (info): Double quote to prevent globbing and word splitting.
+
+Did you mean:
+cd $(dirname "$0")/..
+
+
+In scripts/stock-check.sh line 17:
+while IFS=, read item on_hand minimum; do
+            ^--^ SC2162 (info): read without -r will mangle backslashes.
+
+
+In scripts/stock-check.sh line 19:
+  [[ -n $wanted && $item != $wanted ]] && continue
+                            ^-----^ SC2053 (warning): Quote the right-hand side of != in [[ ]] to prevent glob matching.
+
+
+In scripts/stock-check.sh line 21:
+  if [ $on_hand -lt $minimum ]; then
+       ^------^ SC2086 (info): Double quote to prevent globbing and word splitting.
+                    ^------^ SC2086 (info): Double quote to prevent globbing and word splitting.
+
+Did you mean:
+  if [ "$on_hand" -lt "$minimum" ]; then
+
+For more information:
+  https://www.shellcheck.net/wiki/SC2046 -- Quote this to prevent word splitt...
+  https://www.shellcheck.net/wiki/SC2053 -- Quote the right-hand side of != i...
+  https://www.shellcheck.net/wiki/SC2086 -- Double quote to prevent globbing ...
+```
+
+Each warning has the same parts:
+
+- **Where**: the file and line number, then the line itself.
+- **What**: the `^---^` marks under the line point at the exact part shellcheck means.
+- **The code**: `SC` and four digits, such as `SC2053`. Every kind of problem has its own code.
+- **How serious** it is, in brackets: `error` (it will go wrong), `warning` (it probably will, sometimes), `info` (a risky habit) or `style` (a neater way to write it).
+- **Did you mean**: for some warnings, the line as shellcheck would write it.
+
+When it finds anything, shellcheck exits with **1**, so a script (or a person checking `$?`) can tell it wasn't clean. When it finds nothing, it prints nothing and exits with 0.
+
+shellcheck only reads the script. It never runs it, so it's safe to lint a script that deletes files or sends emails.
+</Step>
+
+<Step id="look-up-a-code" title="What a warning code means, and how to look it up">
+The one-line message is a summary. To find out **why** something is a problem, look up its code. Every code has a page on the shellcheck wiki, at `https://www.shellcheck.net/wiki/` followed by the code. For example, [https://www.shellcheck.net/wiki/SC2086](https://www.shellcheck.net/wiki/SC2086) explains SC2086. Each page has the same sections:
+
+| Section           | What it gives you                                              |
+| ----------------- | -------------------------------------------------------------- |
+| Problematic code  | A small example that gets the warning                          |
+| Correct code      | The same example, fixed                                        |
+| Rationale         | Why it's a problem: what goes wrong, and when                  |
+| Exceptions        | When it's safe to ignore, and how to tell shellcheck you meant it |
+
+You don't have to type the address yourself. The **"For more information"** lines at the end of shellcheck's output are links to those pages. Look closely, though: there are only three, and SC2162 is missing. shellcheck shows three links unless you ask for more with **`-W`** (wiki link count). `shellcheck -W 5` shows up to five, and `-W 0` hides them. Here `| tail -n 5` keeps just the last five lines of the output:
+
+```text caption="shellcheck -W 5 scripts/stock-check.sh | tail -n 5"
+For more information:
+  https://www.shellcheck.net/wiki/SC2046 -- Quote this to prevent word splitt...
+  https://www.shellcheck.net/wiki/SC2053 -- Quote the right-hand side of != i...
+  https://www.shellcheck.net/wiki/SC2086 -- Double quote to prevent globbing ...
+  https://www.shellcheck.net/wiki/SC2162 -- read without -r will mangle backs...
+```
+
+Here's what the four codes in the café's script mean, in short:
+
+| Code   | What it means                                                                                         |
+| ------ | ----------------------------------------------------------------------------------------------------- |
+| SC2053 | On the right of `==` or `!=` inside `[[ ]]`, an unquoted value is a **pattern**, so `*` matches anything |
+| SC2162 | `read` without `-r` treats a backslash as special and quietly removes it                              |
+| SC2046 | An unquoted `$( )` is split into words wherever there's a space                                        |
+| SC2086 | An unquoted `$variable` is split into words and its `*` and `?` are expanded                          |
+
+Now the bug makes sense. In `[[ $item != $wanted ]]`, `$wanted` is `s*`, and unquoted it's a pattern: "anything starting with s". `scones` starts with s, so it matched. Quoting it, `"$wanted"`, makes it plain text again. You met the same idea in [Conditions & case](/courses/bash-scripting/conditions-case/).
+
+Very occasionally, a warning is wrong for your script: you really **do** want a pattern there. Then you can switch it off for one line with a comment just above it, saying why: `# shellcheck disable=SC2053  # ITEM is a pattern on purpose`. Use it rarely. Almost every warning is worth fixing.
+</Step>
+
+<Step id="fix-the-warnings" title="Fix each warning">
+Fix warnings one at a time, starting with the ones marked `warning`, and re-run shellcheck after each fix. Here's what each fix looks like in the café's script:
+
+| Line | Before                         | After                              | Code   |
+| ---- | ------------------------------ | ---------------------------------- | ------ |
+| 19   | `$item != $wanted`             | `$item != "$wanted"`               | SC2053 |
+| 17   | `read item on_hand minimum`    | `read -r item on_hand minimum`     | SC2162 |
+| 15   | `cd $(dirname $0)/..`          | `cd "$(dirname "$0")/.."`          | SC2046, SC2086 |
+
+The `cd` line needs quotes in two places: round `$0`, inside the `$( )`, and round the whole `$( )`. A café folder called `My Café` would break it otherwise.
+
+The Lab has no editor, so you'll make each fix with a one-line `sed -i 's/OLD/NEW/'` command, as in The Command Line's [Text Tools](/courses/command-line/text-tools/) Lesson. On your own computer you can use an editor instead. **On a Mac**, `sed -i` needs an empty pair of quotes after it: `sed -i '' 's/OLD/NEW/' FILE`.
+
+<TerminalLab id="lint-the-stock-check" />
+
+One warning is left, on line 21: `[ $on_hand -lt $minimum ]`. shellcheck suggests quotes, but the café has a better fix in mind. That's the next Step.
+</Step>
+
+<Step id="house-rules" title="House rules in .shellcheckrc">
+shellcheck has a few **optional checks** that are switched off unless you ask for them. You switch them on in a file called **`.shellcheckrc`** at the top of the project. shellcheck reads it every time it checks a script in that folder, so everyone working on the scripts gets the same rules. (The dot at the start of the name makes it a hidden file, so plain `ls` won't show it.)
+
+The café wants two optional checks that match how this Course writes Bash:
+
+- **`require-double-brackets`** (SC2292): use `[[ ]]` rather than `[ ]` for tests. As you saw in [Conditions & case](/courses/bash-scripting/conditions-case/), `[[ ]]` doesn't split words or expand `*` inside it, so it's safer.
+- **`quote-safe-variables`** (SC2248): quote variables even when they could never hold a space, so quoting becomes a habit.
+
+<TryIt>
+
+```bash caption="Write the café's .shellcheckrc"
+cat > .shellcheckrc <<'EOF'
+# shellcheck reads this file for every script in this folder. As well as its usual checks, ask for two optional
+# ones that match how this Course writes Bash: [[ ]] rather than [ ], and quotes even round "safe" variables.
+enable=require-double-brackets
+enable=quote-safe-variables
+EOF
+```
+
+</TryIt>
+
+Now shellcheck finds four `[ ]` tests to change. Swapping them for `[[ ]]` also settles the last SC2086 from before, because inside `[[ ]]` an unquoted variable is never split. One `sed` command can change all four: `s/if \[ /if [[ /` turns the start of each test into `[[` (it matches `elif` too, which ends in `if`), and `s/ \]; then/ ]]; then/` turns the end into `]]`. The `\` before each `[` and `]` makes `sed` treat it as a plain bracket.
+
+Then a tidy-up, so the script matches the rest of the café's: the "in a hurry" note goes, `[[ ]]` uses `==`, and the value of `wanted` gets quotes.
+
+<TerminalLab id="house-rules" />
+</Step>
+
+<Step id="bats-tests" title="Write a bats test">
+A **test** runs your script with a given input and checks what comes out. A bats test file ends in `.bats` and holds one or more tests. Each test looks like this:
+
+```bash caption="One bats test: the bug you just fixed"
+@test "a * in the name is not a wildcard" {
+  run scripts/stock-check.sh "s*"
+  [ "$status" -eq 1 ]
+  [ "$output" = "Unknown item: s*" ]
+}
+```
+
+- **`@test "name" { … }`** is one test. The name says what should happen, in plain words, so a failure reads like a sentence.
+- **`run`** runs a command and saves what happened, instead of stopping the test if it fails. After it, **`$status`** holds the exit code and **`$output`** holds everything it printed (stdout and stderr together, so the "Unknown item" error is in there).
+- Each line after `run` is a check, written with `[ ]`. If any check fails, the test fails, and bats says which line.
+- **`${lines[@]}`** is an array of the output, one line in each slot. `${lines[0]}` is the first line, `${#lines[@]}` is how many lines there are, and `${lines[-1]}` is the last line. (A negative index needs Bash 4.2 or newer, so on a Mac use Homebrew's Bash 5.)
+- **`setup`** is a function bats runs before **every** test. The café's moves into the folder above the tests, `$BATS_TEST_DIRNAME/..`, so the script and `stock/levels.csv` are always found.
+
+A test that only checks the exit code would miss a wrong report, and a test that only checks the output would miss a script that prints the right thing and then fails. So the café's tests check **both**. Here are all five, one for each thing the stock check promises:
+
+<TryIt>
+
+```bash caption="Write test/stock-check.bats"
+mkdir -p test
+cat > test/stock-check.bats <<'EOF'
+#!/usr/bin/env bats
+# Tests for scripts/stock-check.sh. Run them with: bats test
+
+setup() {
+  cd "$BATS_TEST_DIRNAME/.."
+}
+
+@test "checks every item and counts the low ones" {
+  run scripts/stock-check.sh
+  [ "$status" -eq 0 ]
+  [ "${lines[2]}" = "LOW: oat milk (l) (3 left, minimum 6)" ]
+  [ "${lines[-1]}" = "2 of 6 low" ]
+}
+
+@test "--low lists only what's running low" {
+  run scripts/stock-check.sh --low
+  [ "$status" -eq 0 ]
+  [ "${#lines[@]}" -eq 3 ]
+  [ "${lines[1]}" = "LOW: scones (5 left, minimum 8)" ]
+}
+
+@test "checks one item by its full name, spaces and all" {
+  run scripts/stock-check.sh "oat milk (l)"
+  [ "$status" -eq 0 ]
+  [ "$output" = "LOW: oat milk (l) (3 left, minimum 6)
+1 of 1 low" ]
+}
+
+@test "a * in the name is not a wildcard" {
+  run scripts/stock-check.sh "s*"
+  [ "$status" -eq 1 ]
+  [ "$output" = "Unknown item: s*" ]
+}
+
+@test "an unknown item fails with exit code 1" {
+  run scripts/stock-check.sh tea
+  [ "$status" -eq 1 ]
+  [ "$output" = "Unknown item: tea" ]
+}
+EOF
+```
+
+</TryIt>
+
+Run the tests with `bats` and the file (or a folder of them). bats prints its results in **TAP** (Test Anything Protocol): `1..5` says five tests are coming, then `ok` or `not ok` for each. `bats --pretty` prints the same results with a ✓ or ✗ beside each test, which is easier to read in a terminal:
+
+```text caption="bats --pretty test/stock-check.bats, in a terminal"
+stock-check.bats
+ ✓ checks every item and counts the low ones
+ ✓ --low lists only what's running low
+ ✓ checks one item by its full name, spaces and all
+ ✓ a * in the name is not a wildcard
+ ✓ an unknown item fails with exit code 1
+
+5 tests, 0 failures
+```
+
+In the Lab you'll run the tests, then put the `s*` bug back on purpose and watch a test catch it. A test you've never seen fail might not be testing anything, so breaking the code once is a good habit.
+
+<TerminalLab id="test-the-stock-check" />
+</Step>
+
+<Step id="check-before-changing" title="Lint and test before every change">
+Two tools are only useful if you run them, every time. So the café puts them in one script, `scripts/check.sh`, with tests for the sales report alongside the stock check's.
+
+<TryIt>
+
+```bash caption="Write test/sales-report.bats"
+cat > test/sales-report.bats <<'EOF'
+#!/usr/bin/env bats
+# Tests for scripts/sales-report.sh. Run them with: bats test
+
+setup() {
+  cd "$BATS_TEST_DIRNAME/.."
+}
+
+@test "reports on the latest day by default" {
+  run scripts/sales-report.sh
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "Sales report for 2026-12-05 (busy)" ]
+  [ "${lines[2]}" = "Takings: 135.00" ]
+}
+
+@test "-q prints only the takings" {
+  run scripts/sales-report.sh -q -d 2026-11-30
+  [ "$status" -eq 0 ]
+  [ "$output" = "80.40" ]
+}
+
+@test "reads a till export from standard input" {
+  run bash -c 'head -n 4 till/2026-12-01.csv | scripts/sales-report.sh -q -'
+  [ "$status" -eq 0 ]
+  [ "$output" = "9.60" ]
+}
+
+@test "a day with no till export fails with exit code 1" {
+  run scripts/sales-report.sh -d 2026-12-06
+  [ "$status" -eq 1 ]
+  [ "$output" = "sales-report: no till export at till/2026-12-06.csv" ]
+}
+
+@test "an unknown option fails with exit code 2 and the usage" {
+  run scripts/sales-report.sh -x
+  [ "$status" -eq 2 ]
+  [ "${lines[1]}" = "Usage: scripts/sales-report.sh [-d DAY] [-n TOP] [-q] [FILE]" ]
+}
+EOF
+```
+
+```bash caption="Write scripts/check.sh: lint every script, then run every test"
+cat > scripts/check.sh <<'EOF'
+#!/usr/bin/env bash
+# Lints every script with shellcheck, then runs the bats tests. Run it before you change a script, and after.
+# Usage: scripts/check.sh
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+echo "shellcheck:"
+shellcheck scripts/*.sh tools/*.sh
+echo "  no problems found"
+echo "bats:"
+bats test
+EOF
+```
+
+</TryIt>
+
+The third sales-report test uses `run bash -c '…'`, because `run` takes one command and a pipe is two. `bats test` runs every `.bats` file in the `test` folder. And because `check.sh` has `set -euo pipefail`, it stops at shellcheck if the lint fails, and exits with a non-zero code if any test fails.
+
+Here's the habit, every time you change a script:
+
+1. Run `scripts/check.sh` **before** you start. If it's green, you know anything that breaks later was your change.
+2. Make your change.
+3. Run `scripts/check.sh` **again**. Fix anything it finds before you share your change.
+
+If your change adds something new, such as an option, add a test for it too. In the next Lesson, the café's nightly job runs `check.sh` before anything else, and a CI pipeline can run it on every push (see [Running Tests on Every Push](/courses/ci-cd-with-github-actions/running-tests-on-every-push/)).
+
+<TerminalLab id="check-before-you-change" />
+
+<PreferenceBlock for="hands-on" title="Test something new">
+
+Add a sixth test to `test/stock-check.bats`: `--low "oat milk (l)"` should print the oat milk line and `1 of 1 low`. Run `scripts/check.sh` to see it pass. Then change the expected output to something wrong and watch it fail, so you know it's really checking.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- `shellcheck script.sh` reads a script without running it and warns about risky lines; it exits with 1 if it finds anything, and `.shellcheckrc` switches on extra checks for the whole folder.
+- Every warning has a code such as SC2053; look it up at `https://www.shellcheck.net/wiki/` plus the code (the "For more information" links, and `-W` for more of them) to see why it matters and how to fix it.
+- A bats test uses `run` to run the script, then checks `$status` (the exit code) and `$output` or `${lines[@]}` (what it printed); check both.
+- Fix warnings one at a time and re-run shellcheck; a test you've seen fail is a test you can trust.
+- Run lint and tests together, with `scripts/check.sh`, before and after every change to a script.
+</KeyPoints>

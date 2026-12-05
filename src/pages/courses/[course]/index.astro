@@ -1,0 +1,229 @@
+---
+import type { GetStaticPaths } from 'astro';
+import { getEntry } from 'astro:content';
+import BaseLayout from '../../../layouts/BaseLayout.astro';
+import Breadcrumbs from '../../../components/layout/Breadcrumbs.astro';
+import LessonCards from '../../../components/course/LessonCards';
+import CourseProgress from '../../../components/course/CourseProgress';
+import BadgeList from '../../../components/progress/BadgeList';
+import TerminalLabScene from '../../../components/stageshow/TerminalLabScene';
+import { courseLabScene, describeLabScene } from '../../../lib/stageshow/course-lab-scene';
+import {
+  cheatsheetHref,
+  cheatsheetPdfHref,
+  courseHref,
+  courseBreadcrumbs,
+  courseQuizHref,
+  lessonHref,
+  lessonsOf,
+  releasedCourses,
+} from '../../../lib/content/catalogue';
+import { structuredCrumbs } from '../../../lib/content/subjects';
+import { overviewParagraphs } from '../../../lib/content/overview';
+import type { Course } from '../../../lib/content/catalogue';
+
+export const getStaticPaths = (async () => {
+  const courses = await releasedCourses();
+  return courses.map((course) => ({ params: { course: course.id }, props: { course } }));
+}) satisfies GetStaticPaths;
+
+const { course } = Astro.props as { course: Course };
+const lessons = await lessonsOf(course);
+const crumbs = await courseBreadcrumbs(course);
+const released = new Set((await releasedCourses()).map((c) => c.id));
+const recommended = (
+  await Promise.all(
+    course.data.recommendedCourses.filter((id) => released.has(id)).map((id) => getEntry('courses', id)),
+  )
+).filter((c) => c !== undefined);
+const cheatsheets = (
+  await Promise.all(course.data.cheatsheets.map((slug) => getEntry('cheatsheets', `${course.id}/${slug}`)))
+).filter((c) => c !== undefined);
+// The Course overview: paragraphs split on blank lines, with `inline code` and [links](https://…).
+const overview = overviewParagraphs(course.data.overview);
+const scene = await courseLabScene(course);
+const minutes = lessons.reduce((sum, l) => sum + l.data.estimatedMinutes, 0);
+const cards = lessons.map((lesson, i) => ({
+  id: lesson.id,
+  href: lessonHref(lesson.id),
+  title: lesson.data.title,
+  description: lesson.data.description,
+  estimatedMinutes: lesson.data.estimatedMinutes,
+  number: i + 1,
+}));
+---
+
+<BaseLayout
+  title={`${course.data.title} Course`}
+  description={course.data.summary}
+  ogImage={course.data.ogImage ?? `/og/${course.id}.png`}
+  ogImageAlt={`The ${course.data.title} Course on Learn: ${course.data.topicTags.join(', ')}`}
+  breadcrumbs={structuredCrumbs(crumbs, Astro.url.pathname)}
+  structuredData={{
+    '@type': 'Course',
+    name: course.data.title,
+    description: course.data.summary,
+    inLanguage: 'en-GB',
+    isAccessibleForFree: true,
+    educationalLevel: 'Beginner',
+    teaches: course.data.topicTags,
+    keywords: course.data.topicTags.join(', '),
+    provider: { '@type': 'EducationalOrganization', name: 'Learn', sameAs: new URL('/', Astro.site).href },
+    offers: { '@type': 'Offer', category: 'Free', price: 0, priceCurrency: 'GBP' },
+    hasCourseInstance: {
+      '@type': 'CourseInstance',
+      courseMode: 'Online',
+      courseWorkload: `PT${minutes}M`,
+    },
+    hasPart: lessons.map((lesson) => ({
+      '@type': 'LearningResource',
+      name: lesson.data.title,
+      url: new URL(lessonHref(lesson.id), Astro.site).href,
+    })),
+  }}
+>
+  <div class="container">
+    <header class:list={['page-header', { 'course-hero': scene }]}>
+      <div class="course-hero__text">
+        <Breadcrumbs items={crumbs} />
+        <h1>{course.data.title}</h1>
+        <ul class="tags" aria-label="Topic Tags">
+          {course.data.topicTags.map((tag) => (
+            <li class="tag">{tag}</li>
+          ))}
+        </ul>
+        <p class="page-header__lead">{course.data.summary}</p>
+        <p class="course-hero__facts">
+          {lessons.length} Lessons · about {minutes < 90 ? `${minutes} minutes` : `${Math.round(minutes / 60)} hours`}
+        </p>
+      </div>
+      {scene ? (
+        <figure class="course-hero__figure">
+          <TerminalLabScene client:visible={{ rootMargin: '200px' }} scene={scene} />
+          <figcaption class="visually-hidden">{describeLabScene(scene, course.data.title)}</figcaption>
+        </figure>
+      ) : null}
+    </header>
+
+    {overview.length > 0 ? (
+      <section class="overview overview--course" aria-labelledby="course-overview-title">
+        <div class="overview__header">
+          <h2 id="course-overview-title" class="overview__title">
+            About this Course
+          </h2>
+        </div>
+        <div class="overview__text prose" id="course-overview-text">
+          {overview.map((parts) => (
+            <p>
+              {parts.map((part) =>
+                part.code ? <code>{part.text}</code> : part.href ? <a href={part.href}>{part.text}</a> : part.text,
+              )}
+            </p>
+          ))}
+        </div>
+      </section>
+    ) : null}
+
+    {recommended.length > 0 ? (
+      <aside class="notice recommended" aria-labelledby="recommended-courses">
+        <h2 id="recommended-courses" class="h3">
+          Helpful to take first
+        </h2>
+        <p>These Courses are a good warm-up, but you can start this one straight away.</p>
+        <ul>
+          {recommended.map((c) => (
+            <li>
+              <a href={courseHref(c.id)}>{c.data.title}</a>
+            </li>
+          ))}
+        </ul>
+      </aside>
+    ) : null}
+
+    <section class="section" aria-labelledby="your-progress-title">
+      <h2 id="your-progress-title">Your progress</h2>
+      <CourseProgress client:idle course={course.id} lessons={lessons.map((l) => l.id)} />
+    </section>
+
+    <section class="section" aria-labelledby="lessons-title">
+      <h2 id="lessons-title">Lessons</h2>
+      <p>Start with any Lesson. Passing a Lesson’s Quiz marks it as completed.</p>
+      <LessonCards client:idle lessons={cards} />
+      {course.data.upcoming.lessons.length > 0 ? (
+        <aside class="notice upcoming" aria-labelledby="upcoming-lessons">
+          <h3 id="upcoming-lessons">Coming soon</h3>
+          <p>This Course is still growing. These Lessons are being written:</p>
+          <ul>
+            {course.data.upcoming.lessons.map((title) => (
+              <li>{title}</li>
+            ))}
+          </ul>
+        </aside>
+      ) : null}
+    </section>
+
+    <div class="section-row">
+      <section class="section" aria-labelledby="course-quiz-title">
+        <h2 id="course-quiz-title">Course Quiz</h2>
+        <p>15 Questions drawn from every Lesson in this Course. You can take it at any time.</p>
+        <a class="button" href={courseQuizHref(course.id)}>
+          Take the {course.data.title} Course Quiz
+        </a>
+      </section>
+      <section class="section" aria-labelledby="badges-title">
+        <h2 id="badges-title">Your Badges</h2>
+        <BadgeList
+          client:idle
+          course={course.id}
+          courses={[{ id: course.id, title: course.data.title, subject: course.data.subject }]}
+        />
+      </section>
+    </div>
+
+    <section class="section" aria-labelledby="cheatsheets-title">
+      <h2 id="cheatsheets-title">Cheatsheets</h2>
+      {cheatsheets.length > 0 ? (
+        <p>
+          Quick-reference pages, free for everyone. Each web page is the accessible version; the PDF is for printing.
+        </p>
+      ) : null}
+      {cheatsheets.length > 0 ? (
+        <ul class="card-grid cheatsheet-grid">
+          {cheatsheets.map((sheet) => (
+            <li class="card cheatsheet-card">
+              <h3 class="card__title">
+                <a class="card__link" href={cheatsheetHref(course.id, sheet.id.split('/')[1] ?? '')}>
+                  {sheet.data.title}
+                </a>
+              </h3>
+              <p>{sheet.data.description}</p>
+              <p class="card__meta">
+                <a
+                  class="cheatsheet-card__pdf"
+                  href={cheatsheetPdfHref(course.id, sheet.id.split('/')[1] ?? '')}
+                  download
+                >
+                  PDF<span class="visually-hidden"> of the {sheet.data.title} Cheatsheet</span>
+                </a>
+              </p>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p>Cheatsheets for this Course are on their way.</p>
+      )}
+      {course.data.upcoming.cheatsheets.length > 0 ? (
+        <p>
+          Coming soon:{' '}
+          {course.data.upcoming.cheatsheets.map((title, i) => (
+            <>
+              {i > 0 ? ', ' : null}
+              {title}
+            </>
+          ))}
+          .
+        </p>
+      ) : null}
+    </section>
+  </div>
+</BaseLayout>

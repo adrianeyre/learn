@@ -1,0 +1,315 @@
+---
+title: Brokers & Clusters (KRaft)
+description: Run the café on a cluster of three Kafka brokers, find every broker from just one bootstrap server, meet the KRaft controllers that keep the cluster's metadata without ZooKeeper, and see partitions spread across the brokers.
+estimatedMinutes: 22
+recommendedLessons:
+  - kafka/topics-partitions-and-offsets
+  - docker/docker-compose
+relatedCheatsheets:
+  - kafka-cli-essentials
+  - kafka-concepts-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    Docker Compose: '5.8'
+    Apache Kafka: '4.4'
+    confluent-kafka: '2.16'
+---
+
+<Overview>
+So far the café's Kafka has been one program in one container: a single **broker**. Real Kafka almost never runs like that. It runs as a **cluster**: several brokers on different computers that share the work and look like one Kafka to the apps that use it. This Lesson shows how a cluster fits together.
+
+A cluster solves three problems at once. It has more disk space than one computer, it can handle more producers and consumers, and it keeps going when one computer breaks. But it also raises new questions. How does an app find every broker? Who decides which broker looks after which partition? And who's in charge if that decision-maker stops? Kafka's answers are **bootstrap servers**, **partition leaders** and **KRaft controllers**, and you'll meet all three.
+
+You'll need this whenever you connect an app to a real Kafka cluster (every connection string is a list of bootstrap servers), read a topic description, or work out why a cluster is unhappy. It builds on the topics and partitions from the last Lesson, and a later Lesson, Replication & Fault Tolerance, uses this same cluster to keep copies of every order.
+
+In the first Terminal Lab you start a three-broker cluster from the Sample App's `compose.cluster.yaml`, ask one broker about all the others, and look at the KRaft controllers that keep the cluster's records. In the second you create a topic and see its partitions spread over the brokers, run the café on the cluster, then switch off the controller in charge and watch the others choose a new one.
+</Overview>
+
+<Step id="one-broker" title="From one broker to a cluster">
+So far the café has used one Kafka program, running in one container. That program is called a **broker**. It takes in events from the till, keeps them safe on disk, and hands them to the kitchen. The Sample App's `compose.yaml` starts exactly one.
+
+One broker is fine for practice, but a real café chain would soon hit three problems:
+
+- **Space.** One computer only has so much disk, and Kafka keeps every event for days.
+- **Work.** One computer can only handle so many tills and kitchens at once.
+- **Breakdowns.** If that one computer stops, every till and every kitchen stops with it.
+
+The answer is a **cluster**: several brokers that work together and look like one Kafka to the apps that use it. Each broker has its own number, its **node id**, and holds some of the topics' partitions. Add a broker, and you add space and muscle.
+
+In this Lesson you run a cluster of three brokers on your own computer, and look at how they find each other, who's in charge, and how they share the work.
+
+<PreferenceBlock for="listening" title="Three counters, one café">
+
+Picture a café that gets so busy it opens three counters. Customers still think of it as one café, and any counter can tell you where to go. Behind the scenes, a small team of managers keeps the list of who does what. That's a Kafka cluster: the counters are brokers, and the managers are the controllers you meet in Step 4.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="start-the-cluster" title="Start a three-broker cluster">
+The Sample App has a second Compose file just for this: `compose.cluster.yaml`. It describes three Kafka nodes called `kafka-1`, `kafka-2` and `kafka-3`, all on the same `apache/kafka:4.4.0` image as before. Here are the settings that make them one cluster:
+
+```yaml caption="The settings every node shares, from compose.cluster.yaml (some lines left out)"
+CLUSTER_ID: LearnCafeKafkaClusterA
+KAFKA_PROCESS_ROLES: broker,controller
+KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-1:9093,2@kafka-2:9093,3@kafka-3:9093
+KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093
+KAFKA_HEAP_OPTS: -Xmx256m -Xms256m
+```
+
+- `CLUSTER_ID` is the same on all three. A node only joins a cluster whose id matches its own.
+- `KAFKA_PROCESS_ROLES` says each node does two jobs: it's a broker, and a controller (more on that in Step 4).
+- `KAFKA_CONTROLLER_QUORUM_VOTERS` lists all three nodes as `node id@name:port`, so every node knows the others from the start.
+- `KAFKA_HEAP_OPTS` gives each node a small amount of memory, so three of them fit on a laptop.
+
+Each node also has its own node id (`KAFKA_NODE_ID: 1`, `2` or `3`) and its own volume for its data. The cluster doesn't publish any ports to your computer: you'll run Kafka's tools inside the containers instead.
+
+Go into the Sample App folder and start just the three brokers. `--file` tells Compose to use the cluster file instead of `compose.yaml`:
+
+```bash caption="Start the three Kafka nodes, then list them"
+cd learn/sample-app
+docker compose --file compose.cluster.yaml up --detach --wait kafka-1 kafka-2 kafka-3
+docker compose --file compose.cluster.yaml ps
+```
+
+```text caption="Output of docker compose ps"
+NAME                           IMAGE                COMMAND                  SERVICE   CREATED         STATUS                   PORTS
+learn-cafe-cluster-kafka-1-1   apache/kafka:4.4.0   "/__cacert_entrypoin…"   kafka-1   6 seconds ago   Up 6 seconds (healthy)   9092/tcp
+learn-cafe-cluster-kafka-2-1   apache/kafka:4.4.0   "/__cacert_entrypoin…"   kafka-2   6 seconds ago   Up 6 seconds (healthy)   9092/tcp
+learn-cafe-cluster-kafka-3-1   apache/kafka:4.4.0   "/__cacert_entrypoin…"   kafka-3   6 seconds ago   Up 6 seconds (healthy)   9092/tcp
+```
+
+Three healthy Kafka nodes, in the Compose project `learn-cafe-cluster`. It's a different project from the single-broker café, so the two never mix.
+</Step>
+
+<Step id="bootstrap-servers" title="Ask one broker, find them all">
+An app doesn't need a list of every broker to find a cluster. It needs just one or two addresses to start from, called the **bootstrap servers**. It asks a bootstrap server "who's in this cluster?", and gets back every broker.
+
+Here's how that looks. Ask only `kafka-1` (at `localhost:9092` inside its own container) for the cluster's brokers:
+
+```bash caption="Ask kafka-1 for every broker in the cluster"
+docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-cluster.sh list-endpoints --bootstrap-server localhost:9092
+```
+
+```text caption="Output of kafka-cluster.sh list-endpoints"
+ID         HOST    PORT       RACK       STATE      ENDPOINT_TYPE
+1          kafka-1 9092       null       unfenced   broker
+2          kafka-2 9092       null       unfenced   broker
+3          kafka-3 9092       null       unfenced   broker
+```
+
+You asked one broker and learned about all three. `unfenced` means the cluster lets that broker do its job; a broker that's stopped or lost touch is **fenced**, and you'll see one in Lesson 6. Any broker gives the same answer, and they all agree on the cluster's id:
+
+```bash caption="Ask kafka-3 for the cluster's id"
+docker compose --file compose.cluster.yaml exec kafka-3 /opt/kafka/bin/kafka-cluster.sh cluster-id --bootstrap-server localhost:9092
+```
+
+```text caption="Output of kafka-cluster.sh cluster-id"
+Cluster ID: LearnCafeKafkaClusterA
+```
+
+Apps are still given more than one bootstrap server, in case the first one is switched off when the app starts. The till and the kitchen in `compose.cluster.yaml` are given all three:
+
+```yaml caption="How the till finds the cluster, in compose.cluster.yaml"
+environment:
+  KAFKA_BOOTSTRAP_SERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+```
+
+If one is down, the app simply tries the next.
+</Step>
+
+<Step id="kraft-controllers" title="KRaft: the cluster keeps its own records">
+A cluster needs records about itself: which brokers are in it, which topics exist, how many partitions each has, and which broker looks after each one. These records are the cluster's **metadata**.
+
+Someone must keep the metadata, and agree on changes. That's the job of the **controllers**. Older Kafka used a separate program called **ZooKeeper** for this, so you had two systems to run. Since Kafka 4.0, Kafka does it itself, with a method called **KRaft** (Kafka Raft). There is no ZooKeeper at all.
+
+The controllers form the **metadata quorum**: a group that votes. One controller is the **active controller** (the leader). It makes the changes, and the others copy every change, so they're ready to take over. A change only counts once a **majority** has saved it: 2 out of 3 here. Ask about the quorum:
+
+```bash caption="Show the metadata quorum's status"
+docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-metadata-quorum.sh --bootstrap-server localhost:9092 describe --status
+```
+
+```text caption="Output of kafka-metadata-quorum.sh describe --status"
+ClusterId:              LearnCafeKafkaClusterA
+LeaderId:               2
+LeaderEpoch:            1
+HighWatermark:          33
+MaxFollowerLag:         0
+MaxFollowerLagTimeMs:   381
+CurrentVoters:          [{"id": 1, "endpoints": ["CONTROLLER://kafka-1:9093"]}, {"id": 2, "endpoints": ["CONTROLLER://kafka-2:9093"]}, {"id": 3, "endpoints": ["CONTROLLER://kafka-3:9093"]}]
+CurrentObservers:       []
+```
+
+- `LeaderId` is the active controller. Here it's node 2; yours may be any of the three.
+- `LeaderEpoch` counts the elections so far. Each new leader adds one.
+- `CurrentVoters` are the three controllers that vote, on port `9093`.
+
+Now see how well each controller is keeping up:
+
+```bash caption="Show how far each controller has copied the metadata"
+docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-metadata-quorum.sh --bootstrap-server localhost:9092 describe --replication
+```
+
+```text caption="Output of kafka-metadata-quorum.sh describe --replication (the DirectoryId and timestamp columns left out)"
+NodeId   LogEndOffset   Lag   Status
+2        35             0     Leader
+1        35             0     Follower
+3        35             0     Follower
+```
+
+The metadata is itself a log of events, just like a topic, and `LogEndOffset` is how far each controller has got. A `Lag` of `0` means a follower has every change. Your numbers will differ.
+
+In this cluster each node is a broker and a controller at the same time, which is fine for small clusters. Big clusters often run three or five controller-only nodes, so the brokers' work never slows the managers down.
+
+In this Terminal Lab you start the three brokers, ask one of them about the others, check the cluster's id, and look at the metadata quorum. All of Kafka's tools run inside a broker's container, so every command starts with `docker compose --file compose.cluster.yaml exec kafka-1` (or another node's name).
+
+<TerminalLab id="meet-the-cluster" />
+</Step>
+
+<Step id="spread-partitions" title="Partitions spread across brokers">
+Here's the cluster sharing out the work. This creates a topic for table bookings with 6 partitions. `--replication-factor 1` keeps just one copy of each partition, to keep things simple; Lesson 6 adds more copies:
+
+```bash caption="Create a table-bookings topic with 6 partitions, then describe it"
+docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic table-bookings --partitions 6 --replication-factor 1
+docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic table-bookings
+```
+
+```text caption="Output of kafka-topics.sh --create and --describe (the empty Elr and LastKnownElr columns left out)"
+Created topic table-bookings.
+Topic: table-bookings   TopicId: h3FS2upLQEGZJyEeRBIDBg   PartitionCount: 6   ReplicationFactor: 1   Configs: min.insync.replicas=1
+    Topic: table-bookings   Partition: 0   Leader: 2   Replicas: 2   Isr: 2
+    Topic: table-bookings   Partition: 1   Leader: 3   Replicas: 3   Isr: 3
+    Topic: table-bookings   Partition: 2   Leader: 1   Replicas: 1   Isr: 1
+    Topic: table-bookings   Partition: 3   Leader: 3   Replicas: 3   Isr: 3
+    Topic: table-bookings   Partition: 4   Leader: 1   Replicas: 1   Isr: 1
+    Topic: table-bookings   Partition: 5   Leader: 2   Replicas: 2   Isr: 2
+```
+
+Look at the `Leader` column. Each partition has a **leader**: the broker that looks after it and answers every read and write for it. The controller shared the six partitions out evenly: two for each broker. Which broker gets which partition will differ for you. (`Replicas` and `Isr` are about copies, which Lesson 6 explains.)
+
+A partition really does live on its broker's disk. Look inside `kafka-2`'s data folder:
+
+```bash caption="List the folders in kafka-2's data folder"
+docker compose --file compose.cluster.yaml exec kafka-2 ls /var/lib/kafka/data
+```
+
+```text caption="Output of ls on kafka-2"
+__cluster_metadata-0
+cleaner-offset-checkpoint
+log-start-offset-checkpoint
+meta.properties
+recovery-point-offset-checkpoint
+replication-offset-checkpoint
+table-bookings-0
+table-bookings-5
+```
+
+`kafka-2` holds only `table-bookings-0` and `table-bookings-5`, its own two partitions. The other four are on the other brokers. And `__cluster_metadata-0` is the KRaft metadata log from Step 4, stored like any other partition.
+
+<PreferenceBlock for="reading-writing" title="Brokers, controllers and leaders">
+
+| Word                  | What it is                                                         |
+| --------------------- | ------------------------------------------------------------------ |
+| **Broker**            | A Kafka server that stores partitions and serves apps              |
+| **Cluster**           | Brokers working together as one Kafka, with one cluster id         |
+| **Bootstrap servers** | The first address or two an app uses to find the whole cluster     |
+| **Controller**        | A node that keeps and votes on the cluster's metadata (KRaft)      |
+| **Active controller** | The controller in charge right now: the quorum's leader            |
+| **Partition leader**  | The broker that handles every read and write for one partition     |
+
+</PreferenceBlock>
+</Step>
+
+<Step id="orders-on-the-cluster" title="Run the café on the cluster">
+Next comes the rest of `compose.cluster.yaml`: a one-off job that creates the `orders-placed` topic, the till and the kitchen. They're the same Sample App programs as before, pointed at the three brokers:
+
+```bash caption="Start the topic job, the till and the kitchen, then describe the orders topic"
+docker compose --file compose.cluster.yaml up --detach --wait
+docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders-placed
+```
+
+```text caption="Output of kafka-topics.sh --describe (the empty Elr and LastKnownElr columns left out)"
+Topic: orders-placed   TopicId: XFVbgrKzSsOM47DRV0Rbrw   PartitionCount: 3   ReplicationFactor: 3   Configs: min.insync.replicas=2
+    Topic: orders-placed   Partition: 0   Leader: 1   Replicas: 1,2,3   Isr: 1,2,3
+    Topic: orders-placed   Partition: 1   Leader: 2   Replicas: 2,3,1   Isr: 2,3,1
+    Topic: orders-placed   Partition: 2   Leader: 3   Replicas: 3,1,2   Isr: 3,1,2
+```
+
+Three partitions, three different leaders: each broker leads one. This topic also keeps 3 copies of everything (`ReplicationFactor: 3`), which is Lesson 6's story. Now watch the till at work:
+
+```bash caption="Show the till's last few lines"
+docker compose --file compose.cluster.yaml logs --tail 4 till
+```
+
+```text caption="Output of docker compose logs till"
+till-1  | ✓ order placed → orders-placed partition 0 offset 0
+till-1  | ✓ order placed → orders-placed partition 2 offset 0
+till-1  | ✓ order placed → orders-placed partition 2 offset 1
+till-1  | ✓ order placed → orders-placed partition 0 offset 1
+```
+
+The till picks a partition from each order's key (the customer's name), then sends the order **straight to that partition's leader**. An order for partition 0 goes to broker 1; one for partition 2 goes to broker 3. That's why a client learns about every broker: it talks to whichever broker leads the partition it needs. The work is shared across the cluster. Your partitions and offsets will differ.
+
+You may also see lines starting with `%4` or `%6` in the logs. Those are notes from the Kafka library, such as a retry while the cluster was still starting up.
+</Step>
+
+<Step id="lose-a-controller" title="Switch off the active controller">
+The active controller is just one of the three nodes, so it can crash like any other. Here's what happens when it does. In the first Lab, the active controller was node 2. On your own computer it may be a different node: check the `LeaderId` line of `describe --status`, and use that node's name. Stop it, then ask one of the others about the quorum:
+
+```bash caption="Stop the active controller's node (here kafka-2), then show the quorum from kafka-1"
+docker compose --file compose.cluster.yaml stop kafka-2
+docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-metadata-quorum.sh --bootstrap-server localhost:9092 describe --status
+```
+
+```text caption="Part of the output of kafka-metadata-quorum.sh describe --status"
+ClusterId:              LearnCafeKafkaClusterA
+LeaderId:               1
+LeaderEpoch:            2
+```
+
+Within a few seconds, the two controllers left held an **election** and chose a new leader: node 1. `LeaderEpoch` went up from `1` to `2`, one more election. Two out of three is still a majority, so the cluster carries on, and so does the café:
+
+```bash caption="Show the till's lines from the last 10 seconds"
+docker compose --file compose.cluster.yaml logs --since 10s till
+```
+
+```text caption="The first lines of the output of docker compose logs --since 10s till (yours will differ)"
+till-1  | ✓ order placed → orders-placed partition 0 offset 3
+till-1  | %6|1796233098.917|FAIL|cafe-till#producer-1| [thrd:kafka-2:9092/2]: kafka-2:9092/2: Disconnected: connection closed by peer: receive 0 after POLLIN (after 12835ms in state UP)
+till-1  | ✓ order placed → orders-placed partition 2 offset 2
+till-1  | ✓ order placed → orders-placed partition 2 offset 3
+```
+
+The till noticed that `kafka-2` disconnected, and kept on placing orders. If a second node stopped, though, one controller out of three is no majority. The quorum couldn't agree on any change, so no new leaders could be chosen. That's why a quorum has an odd number of voters: 3 controllers survive losing 1, and 5 survive losing 2.
+
+Start the node again and check it catches up:
+
+```bash caption="Start kafka-2 again, then show the quorum's replication"
+docker compose --file compose.cluster.yaml start kafka-2
+docker compose --file compose.cluster.yaml exec kafka-1 /opt/kafka/bin/kafka-metadata-quorum.sh --bootstrap-server localhost:9092 describe --replication
+```
+
+```text caption="Output of kafka-metadata-quorum.sh describe --replication about 10 seconds later (some columns left out)"
+NodeId   LogEndOffset   Lag   Status
+1        311            0     Leader
+2        311            0     Follower
+3        311            0     Follower
+```
+
+Node 2 is back as a follower with a `Lag` of `0`: it copied every change it missed. Node 1 stays the leader, as there's no need for another election.
+
+In this Terminal Lab you put it all together: create a topic and see its partitions spread over the brokers, run the café on the cluster, switch off the active controller, watch the café carry on, and bring the node back. The last command tidies everything away.
+
+<TerminalLab id="share-and-survive" />
+
+**What's next?** You've seen that one partition's leader lives on one broker. So what happens to that partition's orders when its broker stops? Lesson 6, Replication & Fault Tolerance, uses this same cluster to find out.
+</Step>
+
+<KeyPoints>
+- A broker is one Kafka server; a cluster is several brokers, sharing one cluster id, that look like one Kafka to apps.
+- An app only needs one or two bootstrap servers: any broker can tell it about every other broker in the cluster.
+- KRaft controllers keep the cluster's metadata in a voting group, the metadata quorum, so Kafka 4 needs no ZooKeeper; a change counts once a majority has saved it.
+- A topic's partitions are spread across the brokers. Each partition has one leader broker, and apps send its reads and writes straight to that leader.
+- If the active controller stops, the others elect a new one within seconds, as long as a majority is still running.
+</KeyPoints>

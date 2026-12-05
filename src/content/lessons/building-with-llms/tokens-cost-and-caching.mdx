@@ -1,0 +1,169 @@
+---
+title: Tokens, Cost & Caching
+description: Read the token usage a model sends back, and work out what one request and a whole day of them cost. See how prompt caching and response caching save money and when each one helps, then cut the tokens Ask the Café sends by keeping its system prompt first and trimming the conversation history.
+estimatedMinutes: 25
+recommendedLessons:
+  - building-with-llms/your-first-model-call
+  - building-with-llms/system-prompts-and-examples
+  - building-with-llms/tool-calling
+  - building-with-llms/errors-retries-and-rate-limits
+  - http-and-curl/caching-conditional-requests
+relatedCheatsheets:
+  - production-llm-call-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+Every call to a model is paid for in **tokens**: the small pieces of text the model reads and writes. One question costs a fraction of a penny, so it's easy to ignore. But Ask the Café will answer thousands of questions a day, and each one sends the café's rules and whole menu along with it. Small numbers, multiplied by a busy café, become a real bill, and a slower assistant too, because more tokens take longer to read.
+
+This Lesson shows you where the tokens go and what they cost. You'll read the **usage** the model sends back with every response, and turn it into the cost of one question and of a whole day. Then you'll meet two kinds of caching. **Prompt caching** is done by the provider: it remembers the start of a prompt it has just seen and charges less to read it again. **Response caching** is done by you: you keep an answer and give it out again without calling the model at all. Finally you'll cut tokens by trimming what you send.
+
+A teammate has just added a chat mode, so customers can ask follow-up questions such as "How much is it?". It works, but it puts the conversation at the very top of the system prompt, which quietly stops the provider from caching anything useful. You'll see why, and fix it.
+
+In three Terminal Labs you'll measure the tokens the chat sends, take the finished code and count and price a question, then run the chat again with caching and trimming, and see a repeated question come back for free.
+</Overview>
+
+<Step id="tokens-are-what-you-pay-for" title="Tokens are what you pay for">
+A **token** is a small piece of text, often a short word or part of a longer one. The How LLMs Work Course explains how text is split into tokens and why. Here, what matters is that providers charge by the token, and every response tells you how many were used. That's the **usage**:
+
+- **Prompt tokens** (also called **input tokens**): everything you sent. Not just the customer's question, but the system prompt, the menu, the tool definitions and any earlier messages.
+- **Completion tokens** (also called **output tokens**): everything the model wrote back.
+- **Cached tokens**: the part of the prompt the provider had seen recently and didn't have to read from scratch. You'll meet these in a later Step.
+
+The teammate's change added `--usage` to `ask`, which prints all three after the answer. "Is the flapjack vegan?" is only 6 tokens, but the prompt is 466: the café's rules, opening hours, the whole menu and the `menu_price` tool go with every single question. That's normal, and it's why the size of your system prompt matters more than the size of the question.
+
+The chat is worse. The model remembers nothing between calls, so every turn sends the conversation so far again, and each turn's prompt includes everything before it.
+
+In this Terminal Lab you'll start Lesson 9, look at the teammate's commit, and measure the tokens one question and a four-turn chat use.
+
+<TerminalLab id="where-the-tokens-go" />
+</Step>
+
+<Step id="what-a-request-costs" title="Work out what a request, and a day, costs">
+Providers publish a price for each model, usually **per million tokens**, with separate prices for input and output:
+
+```python caption="The example prices in cafe/cost.py at lesson-9-done"
+# EXAMPLE prices in pounds per million tokens, not any provider's. Check your provider's price page: prices
+# differ a lot between models, and change often.
+INPUT_PER_MILLION = 2.00
+CACHED_INPUT_PER_MILLION = 0.20  # cached input is usually much cheaper
+OUTPUT_PER_MILLION = 8.00
+```
+
+These are **example prices**, made up for this Course and not any provider's. Real prices differ a lot between models (a small model can be many times cheaper than a large one) and change often, so always check the provider's price page. But the shape is the same almost everywhere:
+
+- **Output costs more than input**, often several times more, because the model has to work out every token it writes.
+- **Cached input costs much less than fresh input**, often a tenth or less.
+
+To work out one request, multiply each kind of token by its price and add them up. For "Is the flapjack vegan?":
+
+| Tokens | Sum | Cost |
+| --- | --- | --- |
+| 466 input | 466 × £2.00 ÷ 1,000,000 | £0.000932 |
+| 0 cached | 0 × £0.20 ÷ 1,000,000 | £0.000000 |
+| 18 output | 18 × £8.00 ÷ 1,000,000 | £0.000144 |
+| **Total** | | **£0.001076** |
+
+About a tenth of a penny. Now multiply by a day: 2,000 questions is about £2.15, and 30 days is about £65. Notice that the 466 input tokens cost more than six times as much as the 18 output tokens, even at a quarter of the price each. For short answers, **the prompt is the bill**. For long answers, such as the breakfast list, output catches up.
+
+The `python -m cafe cost` command does these sums for you. In this Terminal Lab you'll take the finished code, count a question's tokens and work out what a day of questions costs.
+
+<TerminalLab id="count-and-price" />
+
+<PreferenceBlock for="reading-writing" title="Work out your own day">
+
+Pick a question from the Lesson, run `python -m cafe cost --question "…" --per-day N` with your own guess at how many a day, and write the sum out by hand in your notes before you look at the answer. Then halve the system prompt in your head: what would that save in a month?
+
+</PreferenceBlock>
+</Step>
+
+<Step id="prompt-caching" title="Prompt caching: keep the start of the prompt the same">
+Most of Ask the Café's prompt is the same on every call: the rules, the hours, the menu, the tools. Providers notice that. With **prompt caching**, the provider keeps its work on the **start** of a prompt (the **prefix**) for a few minutes. If your next request begins with exactly the same tokens, it reuses that work: the answer comes faster, and those tokens are charged at the cheaper cached price.
+
+There's a catch: only an **identical prefix** counts. Caching stops at the first token that differs. And providers only cache long prefixes, often 1,024 tokens or more, in fixed-size blocks. (The Practice Model caches in blocks of 64 tokens, so you can see it with Ask the Café's smaller prompt. It also only remembers prompts within one run of a command, while real providers keep them for a few minutes.)
+
+Now look at the teammate's chat:
+
+```python caption="The teammate's chat in cafe/chat.py at lesson-9-start"
+def chat(questions: Iterable[str], *, usage: bool = False) -> None:
+    transcript: list[str] = []
+    for turn, question in enumerate(questions, start=1):
+        # Put the conversation so far at the top of the system prompt, so the model knows what "it" means.
+        so_far = "\n".join(transcript) or "(nothing yet)"
+        answer = ask(question, system=f"Conversation so far:\n{so_far}\n\n{SYSTEM_PROMPT}")
+        print(f"> {question}")
+        print(answer.text)
+        if usage:
+            print(f"  [turn {turn}: {answer.prompt_tokens} prompt tokens ({answer.cached_tokens} cached), "
+                  f"{answer.completion_tokens} completion tokens]")
+        transcript += [f"Customer: {question}", f"Assistant: {answer.text}"]
+```
+
+The part that changes every turn, the conversation, comes **first**, and the big part that never changes, `SYSTEM_PROMPT`, comes after it. So every turn's prompt differs from the last one within the first few tokens, and the system prompt is never part of a matching prefix. The rule is: **put what stays the same first, and what changes last.** At `lesson-9-done` the system prompt is always the first message, the conversation follows as ordinary messages, and the new question comes last:
+
+```python caption="messages_for in cafe/assistant.py at lesson-9-done"
+def messages_for(question: str, history: list[dict[str, str]] | None = None) -> list[dict[str, Any]]:
+    """The fixed system prompt first, then the conversation so far, then the new question."""
+    return [{"role": "system", "content": SYSTEM_PROMPT}, *(history or []), {"role": "user", "content": question}]
+```
+
+The same rule means: don't put anything that changes on every call, such as today's date and time or a request id, near the top of your system prompt. Some providers cache automatically; others ask you to mark where the cacheable part ends. Either way, the order of your prompt decides what can be cached.
+</Step>
+
+<Step id="trim-the-history" title="Cut tokens by trimming the history">
+The cheapest token is the one you don't send. There are two places to look.
+
+**The prompt itself.** A shorter system prompt saves tokens on every single call: say each rule once, drop examples that don't help, and only include the information the model needs. But be careful: a prompt trimmed too far can make answers worse. The next Lesson, Your First Evals, shows how to check that a shorter prompt still does the job.
+
+**The conversation.** Without a limit, a chat's prompt grows every turn, because every turn resends everything before it. A customer who asks twenty questions makes the twentieth call carry nineteen earlier ones. So at `lesson-9-done` the chat sends only the most recent messages:
+
+```python caption="Trimming the history in cafe/chat.py at lesson-9-done"
+MAX_HISTORY = 4  # messages to send back each turn: the last two questions and their answers
+
+
+def trim(history: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Only the most recent messages, so a long conversation doesn't send ever more tokens."""
+    return history[-MAX_HISTORY:]
+```
+
+Four messages is the last two questions and their two answers. That keeps each turn's prompt about the same size however long the chat goes on, and keeps the cost of a turn predictable.
+
+Trimming is a **trade-off**. The model can only use what you send, so anything trimmed away is forgotten. In the Lab's chat, "And is it gluten-free?" still works on turn 4, because "How much is it?" and "Our flapjack is £2.20." are still in the last four messages. Trim to two, and "it" would only point back to the opening hours. Other ways to keep long chats short include asking the model to write a short **summary** of older turns and sending that instead, or keeping only the facts that matter, such as the items in the basket.
+</Step>
+
+<Step id="response-caching" title="Response caching: don't call the model at all">
+Prompt caching makes a call cheaper. A **response cache** skips the call entirely: you keep the answer to a question and give the same answer the next time someone asks. "What time do you open?" is asked all day, and the answer doesn't change between breakfast and lunch.
+
+```python caption="The start of cafe/cache.py at lesson-9-done"
+"""A response cache: keep answers to common questions for a while, so asking again costs nothing.
+
+It's only safe for answers that don't depend on who's asking or on the conversation so far, and it must expire,
+because the menu changes. The cache key includes the system prompt, so changing the prompt starts afresh.
+"""
+```
+
+That docstring holds the three rules for a response cache:
+
+- **Only cache answers that don't depend on who's asking.** "What time do you open?" is the same for everyone. "What did I order last time?" or a follow-up such as "How much is it?" is not, so `chat` never uses the cache.
+- **Make it expire.** Ask the Café keeps an answer for an hour (`TTL_SECONDS`, the **time to live**). If the café changes its hours or sells out of flapjacks, an answer that lived for ever would be wrong for ever.
+- **Build the key from everything that affects the answer.** The key is made from the system prompt and the question, lower-cased with punctuation removed, so "what time do you open" finds the same answer. Change the prompt or the menu, and old answers are no longer found.
+
+Ask the Café keeps its cache in a file, `.cafe-cache.json`, in the repository folder. It's listed in `.gitignore`, so Git ignores it and you'll never commit it by mistake. A real app would usually use a shared store such as Redis instead, so every till shares one cache. `ask --no-cache` skips the cache, which is handy when you want to see a fresh answer.
+
+In this Terminal Lab you'll run the same chat with the system prompt first and the history trimmed, see the cached tokens appear, then ask the same question twice and watch the second answer come from the response cache.
+
+<TerminalLab id="cache-and-trim" />
+</Step>
+
+<KeyPoints>
+- Every response reports its usage: prompt (input) tokens, completion (output) tokens and cached tokens. The system prompt, menu and tools go with every call, so the prompt is usually most of the bill.
+- Cost is each kind of token times its price per million, added up; multiply by questions a day for a daily cost. Output costs more per token than input, and cached input much less (the prices in `cafe/cost.py` are examples, not any provider's).
+- Prompt caching is done by the provider: it reuses an identical prefix, so keep the system prompt first and stable and put what changes last.
+- A response cache skips the model call entirely; it's only safe for answers that don't depend on who's asking, and it must expire.
+- Cut tokens by trimming the prompt and the history: Ask the Café sends only the last 4 messages, which keeps turns cheap but means older turns are forgotten.
+</KeyPoints>

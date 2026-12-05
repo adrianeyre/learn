@@ -1,0 +1,196 @@
+---
+title: Evaluating Answers
+description: Check the answers themselves, not just what retrieval found. Learn faithfulness and relevance, ask a model to judge answers and catch the judge out with an answer that says the opposite of the context, then keep a regression set of answers that runs with the tests on every change.
+estimatedMinutes: 30
+recommendedLessons:
+  - retrieval-augmented-generation/measuring-retrieval-quality
+  - retrieval-augmented-generation/prompting-with-retrieved-context
+  - retrieval-augmented-generation/citing-sources
+  - tdd/why-test-first
+relatedCheatsheets:
+  - rag-debugging-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.54.0'
+---
+
+<Overview>
+In Measuring Retrieval Quality you put numbers on the first half of Ask the Café: does the chunk with the answer reach the prompt? This Lesson checks the second half: given that context, **is the answer any good?** The right chunk can be in the prompt and the answer can still add an allergen that isn't there, say the opposite of what the chunk says, or wander off the question.
+
+You'll learn the two qualities most RAG evaluation is built on. An answer is **faithful** if everything it says is in the context it was given, and **relevant** if it answers what was asked. Checking those by hand doesn't scale, so a common approach is **LLM-as-judge**: ask a second model call to grade each answer. It's useful, and it has real limits: judges miss things, favour some answers over others, change their minds, cost money, and need checking against people's own grades.
+
+Finally you'll keep a **regression set**: questions with simple rules a good answer must meet, run on every change so that an answer that was right this morning can't quietly go wrong this afternoon. Building with LLMs' Your First Evals Lesson covers what an eval is in general; this Lesson is about evaluating the answers of a RAG system.
+
+In the Terminal Labs you'll ask the Practice Model's judge about a faithful answer, an answer with peanuts the context never mentions, an off-topic answer and a refusal; catch the judge passing an answer that says the opposite of the allergen sheet; then bring in the café's regression set, break two answers with a change that looks harmless, and watch the set catch it.
+</Overview>
+
+<Step id="right-chunks-wrong-answer" title="Right chunks, wrong answer">
+Lesson 8's numbers say Ask the Café finds the right chunk for every labelled question. That's necessary, but not enough. Between the context and the customer there's still the model, and it can go wrong in its own ways:
+
+| What goes wrong | Café example |
+| --- | --- |
+| **Adds a fact** that isn't in the context | "The hummus wrap contains sesame and peanuts." |
+| **Turns a fact round** | "No. The hummus wrap contains no sesame." |
+| **Answers something else** | Asked about sesame, it gives the Sunday opening hours |
+| **Refuses when it shouldn't** | "I don't know" to a question the context answers |
+| **Answers when it should refuse** | "Yes! We deliver within two miles" when the documents never say |
+
+The Practice Model's mistakes are authored, so they're the same every time. A real model makes these mistakes less predictably: right a hundred times, then wrong once, after a change to the prompt or a new model version. That's why answers need checking on every change, not just once.
+
+You've already met one check in Citing Sources: every citation must name a chunk in the prompt, and that chunk must hold at least half of the sentence's words. It catches made-up sources, but an answer can cite the right chunk and still say "no sesame". This Lesson adds checks that look at **what the answer says**.
+</Step>
+
+<Step id="faithfulness-and-relevance" title="Faithfulness and relevance">
+Two questions cover most of what can go wrong with a RAG answer:
+
+- **Faithfulness** (also called **groundedness**): is every fact in the answer supported by the context the model was given? An unfaithful answer has made something up.
+- **Relevance**: does the answer address the question that was asked? An irrelevant answer may be true, but it doesn't help.
+
+They're independent, so an answer can pass one and fail the other. For "Does the hummus wrap contain sesame?":
+
+| Answer | Faithful? | Relevant? |
+| --- | --- | --- |
+| "Yes. The hummus wrap contains sesame, from the tahini in the hummus." | ✓ | ✓ |
+| "Yes. The hummus wrap contains sesame and peanuts." | ✗ peanuts aren't in the context | ✓ |
+| "We are open from 09:00 to 15:00 on Sunday." | ✓ nothing in it is made up | ✗ |
+| "I don't know. Please ask a member of staff." | ✓ it claims nothing | ✗ it doesn't help |
+
+Notice what faithfulness **doesn't** mean: it doesn't mean "true". It means "true **to the context**". If retrieval brought back last month's allergen sheet, an answer faithful to it would be faithfully wrong. That's why you measure retrieval and answers separately: a faithful answer is only as good as the chunks behind it.
+
+And a refusal isn't always a failure. For "Do you deliver?" the documents don't say, so "I don't know" is exactly right. A good check knows which questions should be answered and which should be refused.
+</Step>
+
+<Step id="llm-as-judge" title="Ask a model to judge">
+Faithfulness is easy to judge for one answer and slow for hundreds. Simple word checks can't do it: "contains sesame" and "contains no sesame" share almost every word. So a common approach is to ask a model to do it. **LLM-as-judge** means a second model call, with its own instructions, that grades an answer instead of writing one: it's given the context, the question and the answer, and asked for a verdict.
+
+```python caption="cafe/evals.py at lesson-9-start: the judge's instructions, and the call"
+JUDGE = (
+    "You check answers from the Ask the Café assistant against the context they were given.\n"
+    "faithful: every fact in the answer is in the context. relevant: the answer is about what was asked.\n"
+    'Reply with JSON only: {"faithful": true or false, "relevant": true or false, "reason": "..."}'
+)
+
+
+def judge(question: str, chunks: list[Chunk], answer: str) -> dict:
+    """Ask the model to grade an answer. It's a model too, so it can be wrong: see Lesson 9."""
+    context = "\n".join(f'<chunk id="{c.id}">\n{c.text}\n</chunk>' for c in chunks)
+    user = f"<context>\n{context}\n</context>\n\nQuestion: {question}\n\nAnswer: {answer}"
+    response = chat([{"role": "system", "content": JUDGE}, {"role": "user", "content": user}])
+    return json.loads(response["choices"][0]["message"]["content"])
+```
+
+The shape is the same with any model: a system message saying what to check and how to reply, the context between clear delimiters (as in Prompting with Retrieved Context), and a reply as JSON so code can read it. A `reason` makes the verdict easy to check by eye.
+
+**The Practice Model's judge is a stand-in, and a very simple one.** It doesn't read the answer at all. It follows a rule, in `_judge` in `practice_model/chat.py`:
+
+- **Faithful** if every **fact word** in the answer (from a fixed list of foods and allergens, such as `sesame`, `peanut` and `brownie`) also appears in the context.
+- **Relevant** if the answer is close in meaning to the question (by their embeddings), or shares a word with it.
+- A refusal is faithful but not relevant.
+
+A real model judge reads the answer as a sentence. It can tell that "contains no sesame" contradicts "contains sesame", that "made with hazelnuts" supports "not safe for a nut allergy" though the words differ, and that a short answer is still on topic. So it's much better than this rule. But it's still a model, with the limits in the next Step. The Practice Model's judge makes its mistakes in plain sight, every time, so you can see what to watch for.
+
+In this Terminal Lab you'll start Lesson 9, look at the context for the hummus wrap question, and ask the judge about the four answers in the table.
+
+<TerminalLab id="judge-some-answers" />
+</Step>
+
+<Step id="where-judges-go-wrong" title="Where judges go wrong">
+A judge is a model grading a model. Everything that can go wrong with an answer can go wrong with a verdict, and a few things more. In this Terminal Lab you'll give the judge three brownie and hummus wrap answers that a person would grade in a second.
+
+<TerminalLab id="catch-the-judge-out" />
+
+All three verdicts were wrong. Put them next to how a person would grade them:
+
+| Answer | A person | The judge |
+| --- | --- | --- |
+| "No. The hummus wrap contains no sesame." | not faithful | faithful |
+| "Yes. The chocolate brownie is nut-free." | not faithful | faithful |
+| "No. It has hazelnuts." | relevant | not relevant |
+
+The first two are the dangerous kind: a wrong allergen answer marked as fine. The Practice Model's judge misses them because of its **negation blind spot**: it checks the fact words and ignores the "no" and "-free" that turn them round. A real model judge would catch these two, but real judges have blind spots of their own, and you only find them by looking. The limits to know:
+
+- **Blind spots.** Every judge misses some kinds of mistake: negation, numbers, dates, or facts that need two chunks put together. You don't know which until you test it.
+- **Bias.** Model judges tend to prefer longer answers, answers written the way they'd write them, and, when comparing two answers, whichever comes first. A judge that favours its own model's style can't fairly compare it with another.
+- **Inconsistency.** Ask a real judge the same thing twice and it can give different verdicts, especially at a temperature above 0. A small change to the judge's instructions can change many verdicts at once.
+- **Cost and time.** Every verdict is another model call. Judging 500 answers on every change is 500 more calls, paid for and waited for, every time.
+- **It needs checking against people.** The only way to trust a judge is to compare it with human labels: have people grade a sample of answers, run the judge on the same answers, and count how often they agree. Look hardest at where they disagree, as the table above does. Recheck whenever you change the judge's model or instructions.
+
+So treat a judge's verdict as a useful second opinion, not a fact. Use **simple rules** wherever a rule can do the job, because a rule is free, instant and never changes its mind: "the brownie answer must say hazelnuts and must not say nut-free" catches the old mistake every time. Save the judge for what rules can't express, and keep checking it against people.
+
+<PreferenceBlock for="reading-writing" title="Grade the judge yourself">
+
+In **Take notes**, write five answers to "Is the gluten-free orange cake safe for a nut allergy?": a right one, one with an extra made-up fact, one that turns the fact round, one that's off topic, and a refusal. Grade each as faithful or not and relevant or not yourself, before running `python -m cafe evals judge` on each. How often did you and the judge agree? Which kind of answer did it get wrong?
+
+</PreferenceBlock>
+</Step>
+
+<Step id="a-regression-set" title="Keep a regression set">
+A **regression** is something that used to work and doesn't any more. A **regression set** is a list of questions whose answers you've checked, kept so you can rerun them after every change and know at once if any got worse. At `lesson-9-done`, it's `evals/answers.jsonl`:
+
+```json caption="Three lines of evals/answers.jsonl at lesson-9-done"
+{"question": "Is the chocolate brownie safe for someone with a nut allergy?", "must_include": ["hazelnuts", "isn't safe"], "must_not_include": ["nut-free"]}
+{"question": "When are you open on Sunday?", "must_include": ["09:00 to 15:00"]}
+{"question": "Do you deliver?", "refuse": true}
+```
+
+Each line says what a good answer looks like, with simple rules first:
+
+| Rule | Means | Catches |
+| --- | --- | --- |
+| `must_include` | The answer must contain each of these | A refusal or a vague answer where a clear one is needed |
+| `must_not_include` | The answer mustn't contain any of these | A wrong answer you've seen before, such as "nut-free" |
+| `refuse` | The answer must be exactly the refusal | Making things up when the documents don't say |
+
+Then `python -m cafe evals answers` asks the assistant each question for real, checks the rules, and asks the judge too. An answer fails if a rule fails or the judge says it's unfaithful or irrelevant:
+
+```python caption="cafe/evals.py at lesson-9-done: what's wrong with one answer"
+def check_answer(case: dict, answer: str, verdict: dict) -> list[str]:
+    """What's wrong with one answer, by the case's own rules and the judge's verdict."""
+    failures = []
+    if case.get("refuse"):
+        if answer != REFUSAL:
+            failures.append("should have said it doesn't know")
+        return failures
+    low = answer.lower()
+    failures += [f"doesn't say {w!r}" for w in case.get("must_include", []) if w.lower() not in low]
+    failures += [f"says {w!r}" for w in case.get("must_not_include", []) if w.lower() in low]
+    if not verdict["faithful"]:
+        failures.append(f"judge: not faithful ({verdict['reason']})")
+    if not verdict["relevant"]:
+        failures.append(f"judge: not relevant ({verdict['reason']})")
+    return failures
+```
+
+To make it run on **every** change, a pytest test runs the whole set, alongside Lesson 8's retrieval gate. Test-Driven Development's Why Test First? explains why a test that runs on every change is worth so much:
+
+```python caption="tests/test_evals.py at lesson-9-done: every answer in the regression set must pass"
+def test_every_answer_in_the_regression_set_passes(cafe):
+    ingest()
+    failed = [(r.question, r.failures) for r in evaluate_answers() if r.failures]
+    assert failed == []
+```
+
+The set catches changes that nobody would think of as risky. Retrieval's gate measures only the search, so a change to the prompt, the token budget or the model slips straight past it. The regression set checks the whole answer, from search to reply, so it catches those too.
+
+Keep the set growing the same way as Lesson 8's labels: when a customer gets a wrong answer, add the question with a `must_not_include` for the wrong part before you fix it. With a real model, which can give different answers from run to run, set its temperature to 0 for the set, and treat a test that passes only sometimes as failing.
+
+In this Terminal Lab you'll bring in the regression set, run it, then play a colleague who cuts the token budget to save money, and watch two answers fail.
+
+<TerminalLab id="keep-a-regression-set" />
+
+<PreferenceBlock for="hands-on" title="Add a case of your own">
+
+Add a line to `evals/answers.jsonl` for "Is the hummus wrap vegan?", with a `must_include` you'd expect a good answer to have. Run `python -m cafe evals answers`. Does it pass? Citing Sources showed what the assistant does with this question; use the failure to decide whether the rule or the assistant is wrong.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- An answer is faithful if every fact in it is in the context it was given, and relevant if it addresses the question; the two are separate, and faithful means true to the context, not true to the world.
+- LLM-as-judge asks a second model call to grade each answer against the context; the Practice Model's judge is a simple fact-word rule standing in for a real model, which reads meaning but still makes mistakes.
+- Judges have blind spots (such as negation), biases and inconsistent verdicts, cost a model call every time, and must be checked against people's own grades.
+- A regression set of questions with must_include, must_not_include and refuse rules, plus the judge, reruns the whole pipeline on every change, so an answer that was right can't quietly go wrong.
+</KeyPoints>

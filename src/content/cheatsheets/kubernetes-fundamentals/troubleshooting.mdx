@@ -1,0 +1,97 @@
+---
+title: Troubleshooting
+description: Find out why a Pod won't start, keeps restarting or gets no traffic. Read the STATUS column and the Events, then fix the usual problems with images, configuration, probes, Services, storage, Ingress and autoscaling.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    kind: '0.33'
+    Kubernetes: '1.37'
+    kubectl: '1.36'
+    metrics-server: '0.9'
+---
+
+## Work from the outside in
+
+Kubernetes keeps trying to make the actual state match the desired state. When it can't, it says why in the **Events**. Replace `POD` with a name from `kubectl get pods`.
+
+
+| Step | Command                                                | What it tells you                              |
+| ---- | ------------------------------------------------------ | ---------------------------------------------- |
+| 1    | `kubectl get pods -o wide`                             | STATUS, READY, RESTARTS and the Node           |
+| 2    | `kubectl describe pod POD`                             | Container State, Last State and Events         |
+| 3    | `kubectl logs POD`                                     | What the app printed                           |
+| 4    | `kubectl logs POD --previous`                          | What it printed before its last crash          |
+| 5    | `kubectl exec -it POD -- sh`                           | Look around inside a running container         |
+| 6    | `kubectl events --types=Warning`                       | Every recent warning in the namespace          |
+
+`kubectl get events --field-selector involvedObject.name=POD` shows the Events for one object.
+
+## Read the STATUS column
+
+| STATUS                         | What it means                                       | What to do                                          |
+| ------------------------------ | --------------------------------------------------- | --------------------------------------------------- |
+| `Pending`                      | No Node has been picked yet                         | `describe pod`: look for `FailedScheduling`         |
+| `ErrImagePull`, `ImagePullBackOff` | The Node can't download the image               | Check the name and tag; on kind, `kind load docker-image` it |
+| `CreateContainerConfigError`   | A ConfigMap, Secret or key it uses is missing       | Create it, or fix the name in the Pod spec          |
+| `CrashLoopBackOff` or `Error`  | The app starts, then exits; restarts get slower     | `logs POD --previous` and the Exit Code             |
+| `OOMKilled`                    | The container used more than its memory limit       | Raise `limits.memory`, or make the app use less     |
+| `Running`, READY `0/1`         | The readiness probe fails, so it gets no traffic    | `describe pod`: `Readiness probe failed`            |
+| `Running`, RESTARTS rising     | The liveness probe fails, or the app keeps crashing | `describe pod`: `failed liveness probe`             |
+| `Terminating`                  | It's being deleted                                  | Wait: it has up to 30 seconds to stop               |
+
+While a container keeps crashing, STATUS switches between `Error` and `CrashLoopBackOff`. In `describe pod`, Last State shows the Reason and Exit Code: `1` usually means the app failed, `137` that it was killed, as with `OOMKilled`.
+
+## What the Events say
+
+| Event message (shortened)                                                 | Cause                                      |
+| ------------------------------------------------------------------------- | ------------------------------------------ |
+| `FailedScheduling: … Insufficient cpu`                                    | Requests more CPU than any Node has spare  |
+| `pull access denied, repository does not exist`                           | Wrong image name or tag, or not loaded     |
+| `Back-off pulling image "learn-cafe:9.9"`                                 | Waiting before it tries the pull again     |
+| `configmap "cafe-config" not found`                                       | The ConfigMap doesn't exist (yet)          |
+| `couldn't find key TOKEN in Secret default/cafe-secret`                   | The Secret exists but has no such key      |
+| `Back-off restarting failed container cafe`                               | The container keeps exiting                |
+| `Readiness probe failed: HTTP probe failed with statuscode: 404`          | Wrong probe path or port                   |
+| `Container cafe failed liveness probe, will be restarted`                 | The app stopped answering its health check |
+
+`kubectl describe node learn-worker` lists **Allocated resources**: how much CPU and memory the Pods on it have requested.
+
+## A Service that doesn't answer
+
+```bash caption="Check the Service's selector, its endpoints and the Pods it should match"
+kubectl get service cafe -o wide
+kubectl describe service cafe
+kubectl get pods --selector app.kubernetes.io/name=learn-cafe
+```
+
+```bash caption="Start a throwaway Pod with curl to call the Service from inside the cluster"
+kubectl run client --rm -it --restart=Never --image=curlimages/curl:8.23.0 -- sh
+```
+
+| What you see                                            | Likely cause                                         |
+| ------------------------------------------------------- | ---------------------------------------------------- |
+| `describe service` shows `Endpoints:` with nothing after it | No Ready Pod matches the selector: a label typo, or the Pods aren't ready |
+| Endpoints listed, but `curl: (7) Failed to connect`     | `targetPort` doesn't match the container's port      |
+| `curl: (6) Could not resolve host`                      | Wrong Service name, or it's in another namespace     |
+
+The `Endpoints:` line lists only Ready Pods. `kubectl get endpointslices` lists Pods that aren't ready yet too.
+
+## Storage, Ingress and autoscaling
+
+| What you see                                                     | Cause and fix                                               |
+| ---------------------------------------------------------------- | ----------------------------------------------------------- |
+| PVC `Pending`, Event `waiting for first consumer`                | Normal on kind: it binds once a Pod uses it                 |
+| PVC `Pending`, `storageclass.storage.k8s.io "fast" not found`    | Fix `storageClassName`; `kubectl get storageclass` lists them |
+| Ingress with an empty ADDRESS                                    | No Ingress controller: `kubectl get ingressclass` finds none |
+| HPA TARGETS `cpu: <unknown>/70%`                                 | No metrics-server, or no CPU `requests` (Event: `missing request for cpu`) |
+| `kubectl top pods` says `error: Metrics API not available`       | Install the metrics-server add-on                           |
+
+## Rollouts, port-forward and the cluster
+
+| What you see                                                     | Cause and fix                                              |
+| ---------------------------------------------------------------- | ---------------------------------------------------------- |
+| `rollout status` keeps waiting; the new Pod has `ImagePullBackOff` | A bad image. `kubectl rollout undo deployment/cafe` goes back; with `maxUnavailable: 0`, the old Pods kept serving |
+| `error: unable to listen on any of the requested ports`          | That port on your computer is in use: try `8001:80`        |
+| `The connection to the server 127.0.0.1:… was refused`           | The cluster isn't running, or kubectl uses the wrong one: `kubectl config current-context`, `kind get clusters` |
+| A Node shows `NotReady`                                          | `kubectl describe node NODE`; `kubectl get pods -n kube-system` |

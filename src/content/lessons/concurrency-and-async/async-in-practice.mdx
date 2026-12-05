@@ -1,0 +1,314 @@
+---
+title: Async in Practice
+description: Put asyncio to work. Talk to the café kitchen's tiny server on asyncio streams, order every drink at once with asyncio.gather and a TaskGroup, give up on a slow drink with a timeout, and learn how cancellation works and how to tidy up cleanly. Then meet httpx and aiohttp, the libraries real programs use.
+estimatedMinutes: 30
+recommendedLessons:
+  - concurrency-and-async/threads
+  - concurrency-and-async/why-concurrency
+  - networking-for-developers/tcp-udp-ports
+  - software-architecture-styles/how-services-talk
+  - command-line/processes-jobs
+  - concurrency-and-async/async-and-await
+  - concurrency-and-async/executors-with-concurrent-futures
+relatedCheatsheets:
+  - threads-vs-processes-vs-async
+  - concurrency-bugs-and-their-fixes
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.54'
+    httpx: '0.29.0'
+    aiohttp: '3.14.5'
+---
+
+<Overview>
+In the last Lesson you met the event loop: one thread, one barista, switching to another drink at every `await`. The morning rush took 0.3 seconds on one thread, as long as a single drink. But the drinks were pretend. Real asynchronous programs wait on real things, such as a server on the other end of a network connection, and real waits go wrong: a reply never comes, a customer gives up, one job in a batch fails.
+
+This Lesson puts `asyncio` to work on something real. The kitchen now runs as a tiny **server**, built on `asyncio` streams, on your own computer. A **client** program orders drinks from it over a network connection, just as a web app talks to an API or a database. First the client orders one drink at a time, and you'll see that `await` on its own doesn't make anything faster. Then you'll run every order together, with `asyncio.gather` and with a `TaskGroup`, and give up on any drink that takes too long with `asyncio.timeout`.
+
+Giving up is harder than it sounds. When a task is **cancelled**, it has to stop part-way through and still tidy up: close its connection, put things back. You'll see how cancellation travels through your code as an exception, and why `try`/`finally` is what keeps things tidy.
+
+In three Terminal Labs you'll start the kitchen server in the background and order from it one drink at a time, bring in the finished client and order the whole rush at once, then order a cold brew that's far too slow, watch the client give up cleanly, and run the tests. The last Steps introduce `httpx` and `aiohttp`, the libraries real Python programs use to talk to web servers this way.
+</Overview>
+
+<Step id="one-await-at-a-time" title="One await at a time is still one at a time">
+In Lesson 8, `await` let the event loop run another coroutine while one was waiting. But `await` on its own doesn't start anything else. It means "pause **this** coroutine here until that finishes". If you await each drink in a loop, each one finishes before the next starts:
+
+```python caption="Awaiting in a loop: correct, but one drink after another"
+for drink in drinks:
+    print(await order(drink, port))  # wait for this drink before ordering the next
+```
+
+That's a perfectly good coroutine, and it never blocks the event loop, but nothing else is running for the loop to switch to. It's the same as the one-barista kitchen from Lesson 1, written with `async` and `await`.
+
+To overlap the waits, the event loop needs several things in progress at once. Each of those things is a **task**: a coroutine that the event loop has been asked to run on its own, alongside everything else.
+
+| Café                                         | asyncio                                                       |
+| -------------------------------------------- | ------------------------------------------------------------- |
+| A recipe card for one drink                  | A coroutine: `order("latte", port)` (nothing happens yet)      |
+| A drink actually on the go                   | A **task**: the event loop runs it alongside the others        |
+| The barista who switches between drinks      | The event loop                                                |
+| Checking whether a drink is ready            | `await task`: wait for that task's result                      |
+
+```python caption="asyncio.create_task starts a coroutine running as a task, and returns straight away"
+task = asyncio.create_task(order("latte", port))  # the latte is now on the go
+...                                              # do other things meanwhile
+answer = await task                               # then wait for its answer
+```
+
+You'll rarely call `create_task` on its own like this. The next Steps show two tools that start a batch of tasks and wait for all of them: `asyncio.gather` and `asyncio.TaskGroup`.
+</Step>
+
+<Step id="the-kitchen-server" title="A tiny kitchen server on asyncio streams">
+At `lesson-9-start`, the practice repository has two new programs. `kitchen/server.py` is the kitchen as a **server**: a program that waits for other programs to connect to it over the network and ask for things. `kitchen/client.py` is a customer that connects to it and orders drinks.
+
+They talk with **asyncio streams**, the standard library's way to send lines of text over a network connection. The conversation is one line each way:
+
+```text caption="The kitchen server's whole protocol"
+client sends:   latte
+server answers: READY latte                  (after 0.3 seconds)
+
+client sends:   milkshake
+server answers: SORRY we don't make milkshake
+```
+
+`asyncio.start_server` listens for connections and runs a coroutine, `handle`, for **each customer who connects**, each one as its own task. `reader.readline()` waits for a line to arrive, and `writer.write` plus `await writer.drain()` sends one back:
+
+```python caption="kitchen/server.py: serve one customer"
+async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    drink = (await reader.readline()).decode().strip()
+    ...
+    await asyncio.sleep(brew_seconds(drink) + POUR_SECONDS)  # every customer waits at the same time
+    writer.write(f"READY {drink}\n".encode())
+    await writer.drain()
+```
+
+Because every customer gets their own task, and every wait is an `await`, the server can serve hundreds of customers at once on a single thread. The server only listens on `127.0.0.1`, your own computer, on port 8470, so nothing outside your computer can reach it. (Port 8470 is just a number the kitchen picked; `--port` changes it, if something else on your computer is using it.)
+
+The client opens a connection with `asyncio.open_connection`, sends a drink, and reads the answer. At `lesson-9-start` it orders the drinks one at a time, with `await` in a loop.
+
+In this Terminal Lab you'll start Lesson 9, run the kitchen server in the background, order the morning rush one drink at a time, and find the loop that makes it slow.
+
+<TerminalLab id="kitchen-server" />
+
+<PreferenceBlock for="visual" title="Picture the counter">
+
+Picture the server as a counter with one barista behind it and a queue of customers in front. Each customer says one word, a drink, and waits. The barista starts every customer's drink as soon as they ask, and calls "READY" as each one finishes. The client at `lesson-9-start` is a customer who won't let the next person in the queue speak until their own drink arrives.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="gather" title="Run them together with asyncio.gather">
+`asyncio.gather` takes several coroutines, runs each one as a task, and waits until **all** of them have finished. It returns their results as a list, **in the order you passed them in**, whatever order they actually finished in.
+
+```python caption="Order every drink at once with gather"
+answers = await asyncio.gather(*(order(drink, port) for drink in drinks))
+```
+
+The `*` unpacks the coroutines, so `gather` receives them as separate arguments. The six drinks now wait on the kitchen at the same time, so the whole rush takes about as long as one drink.
+
+What if one of them fails? By default, `gather` raises the first exception straight away, but it **doesn't stop the others**: they carry on running in the background, and their results are lost. With `return_exceptions=True`, every result comes back, and failures are returned in the list as exception objects instead of being raised:
+
+```python caption="gather with return_exceptions=True: one failure doesn't hide the others"
+results = await asyncio.gather(
+    brew("latte", 0.3), brew("milkshake", 0.1), brew("tea", 0.2), return_exceptions=True
+)
+print(results)
+```
+
+```text caption="What it printed"
+['READY latte', ValueError("we don't make milkshake"), 'READY tea']
+```
+
+`gather` has been in `asyncio` from the start, and you'll see it in a lot of code. Python 3.11 added a tidier way to do the same job: the `TaskGroup`.
+</Step>
+
+<Step id="taskgroup" title="Run them together with a TaskGroup">
+An `asyncio.TaskGroup` is an `async with` block that **owns** the tasks started inside it. You start tasks with `group.create_task(...)`, and the block doesn't end until every one of them has finished:
+
+```python caption="kitchen/client.py at lesson-9-done: the whole rush in a TaskGroup"
+async with asyncio.TaskGroup() as group:  # waits for every task started inside it
+    tasks = [group.create_task(order_or_give_up(drink, port)) for drink in drinks]
+answers = [task.result() for task in tasks]
+```
+
+After the block, every task is done, so `task.result()` hands back its answer straight away. The bigger difference from `gather` is what happens when a task fails. A TaskGroup **cancels every other task** still running in the group, waits for them to stop, and then raises all the errors together in an **`ExceptionGroup`**. Nothing is left running in the background:
+
+```python caption="A TaskGroup where one task fails"
+try:
+    async with asyncio.TaskGroup() as group:
+        group.create_task(brew("latte", 0.3))
+        group.create_task(brew("milkshake", 0.1))  # fails after 0.1 seconds
+        group.create_task(brew("cold brew", 2))
+except* ValueError as errors:
+    print("The group failed:", errors.exceptions)
+```
+
+```text caption="What it printed: the milkshake failed, so the group cancelled the other two"
+cold brew: cancelled, tidying up
+latte: cancelled, tidying up
+The group failed: (ValueError("we don't make milkshake"),)
+```
+
+`except*` (with a star) catches the matching errors out of an `ExceptionGroup`. This style, where tasks can't outlive the block that started them, is called **structured concurrency**: every task has an owner, and when the owner finishes, so has everything it started.
+
+| You want                                                     | Use                                    |
+| ------------------------------------------------------------ | -------------------------------------- |
+| A batch of tasks, and nothing left running if one fails      | `asyncio.TaskGroup` (Python 3.11+)     |
+| Every result, failures included, as a list                   | `asyncio.gather(..., return_exceptions=True)` |
+| To keep working with older code that already uses it         | `asyncio.gather`                        |
+
+In this Terminal Lab you'll bring in the finished client, read its `TaskGroup`, and order the rush all at once, both ways.
+
+<TerminalLab id="order-together" />
+</Step>
+
+<Step id="timeouts" title="Give up with a timeout">
+Network calls can take for ever: a server is overloaded, a connection silently drops, a reply never comes. A coroutine that awaits a reply with no time limit can wait for ever too, and so can everything waiting for it. **Every wait on the network should have a timeout.**
+
+`asyncio.timeout` (Python 3.11+) is an `async with` block with a deadline. If the code inside hasn't finished in time, it's cancelled, and the block raises `TimeoutError`:
+
+```python caption="kitchen/client.py: give up on any drink that takes more than a second"
+async def order_or_give_up(drink: str, port: int) -> str:
+    try:
+        async with asyncio.timeout(GIVE_UP_AFTER):  # cancels the order if it takes longer than this
+            return await order(drink, port)
+    except TimeoutError:
+        return f"GAVE UP on {drink} after {GIVE_UP_AFTER:.0f}s"
+```
+
+Every drink takes 0.3 seconds, except cold brew, which takes over 2 seconds and is always given up on. Because the timeout is caught **inside** each task, a cold brew that's too slow doesn't fail the whole group: it's just one answer among the others.
+
+You'll also see the older `asyncio.wait_for(coroutine, timeout=1)`, which does the same job as a function call. Either way, a timeout gives you a **promise about time**: however the other side behaves, your program will move on.
+
+<PreferenceBlock for="reading-writing" title="Write down your deadlines">
+
+List three things a café app might wait for over the network: a card payment, a loyalty lookup, a delivery quote. For each, write how long a customer would happily wait, and what the app should do when that time runs out. Those answers are your timeouts and your fallbacks.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="cancellation" title="How cancellation works, and tidying up">
+How does `asyncio` stop a task part-way through? It doesn't stop it from the outside. It **cancels** it: the next time the task is paused at an `await`, that `await` raises `asyncio.CancelledError` inside the task instead of returning. The error travels up through the task's code like any other exception, so every `finally` block and every `async with` block on the way runs its clean-up.
+
+That's why the client's `order` closes its connection in a `finally`:
+
+```python caption="kitchen/client.py: the connection is closed however the order ends"
+reader, writer = await asyncio.open_connection(HOST, port)
+try:
+    writer.write(f"{drink}\n".encode())
+    await writer.drain()
+    return (await reader.readline()).decode().strip()  # a cancelled cold brew stops here...
+finally:
+    writer.close()                                    # ...but this still runs
+    await writer.wait_closed()
+```
+
+When the timeout cancels a cold brew, `reader.readline()` raises `CancelledError`, the `finally` closes the connection, and the timeout block turns the cancellation into a `TimeoutError`. On the other end, the server finds the customer gone when it tries to answer, and lets them go: that's the `except ConnectionError` in `handle`.
+
+Three rules keep cancellation clean:
+
+1. **Tidy up in `finally`, or with `async with`.** Close connections and files, and put back anything you took, however the task ends.
+2. **Never swallow `CancelledError`.** If you catch it to tidy up, `raise` it again. A task that swallows its own cancellation carries on running, and the timeout or TaskGroup that cancelled it waits for ever.
+3. **Catch `TimeoutError` outside the `asyncio.timeout` block**, not inside, as the client does. Inside, the code sees a `CancelledError`, not a `TimeoutError`.
+
+In this Terminal Lab you'll order a cold brew that's far too slow, watch the client give up after a second, see a timeout's `CancelledError` turn into a `TimeoutError`, then stop the server and run the tests.
+
+<TerminalLab id="give-up-cleanly" />
+</Step>
+
+<Step id="real-world-libraries" title="In real programs: httpx and aiohttp">
+The kitchen speaks its own one-line protocol over raw `asyncio` streams so that you can see every step. Real programs usually talk **HTTP**, the language of the web and of most APIs, and nobody writes HTTP by hand on top of streams. Two popular libraries do it for you, both built on `asyncio`:
+
+- **`httpx`** has a friendly interface that looks like the classic `requests` library, and works both with and without `async`. `httpx.AsyncClient` is its async side.
+- **`aiohttp`** is one of the oldest async libraries for Python. It has an HTTP client and an HTTP server.
+
+Neither is in the standard library, so you'd install one with `pip install httpx` or `pip install aiohttp`. Everything you learned in this Lesson works with them unchanged: `TaskGroup`, `gather`, timeouts and cancellation.
+
+```python caption="Fetch three cafés' menus at once with httpx, from a local web server (python -m http.server 8000)"
+async def main() -> None:
+    async with httpx.AsyncClient(base_url="http://127.0.0.1:8000", timeout=5) as client:
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(client.get(f"/{cafe}.txt")) for cafe in CAFES]
+    for cafe, task in zip(CAFES, tasks):
+        print(cafe, task.result().status_code, task.result().text.strip())
+```
+
+```python caption="The same with aiohttp and gather"
+async def fetch(session: aiohttp.ClientSession, cafe: str) -> str:
+    async with session.get(f"http://127.0.0.1:8000/{cafe}.txt") as response:
+        return f"{cafe} {response.status} {(await response.text()).strip()}"
+
+
+async def main() -> None:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
+        for line in await asyncio.gather(*(fetch(session, cafe) for cafe in CAFES)):
+            print(line)
+```
+
+```text caption="Both printed the same three lines"
+north 200 latte £3.20
+south 200 tea £2.10
+east 200 mocha £3.60
+```
+
+Notice the shape they share: **one client or session**, opened with `async with` and reused for every request (it keeps connections open between requests, which is much faster), and a **timeout** set on it. The same pattern works for async database drivers such as `asyncpg`. The practice repository doesn't install either library, because it uses only the standard library; try them in a project of your own.
+</Step>
+
+<Step id="using-asyncio-well" title="Using asyncio well">
+A few habits keep real async code fast and safe:
+
+| Habit                                                          | Why                                                                                   |
+| -------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| Start a batch of tasks in a `TaskGroup`                        | Nothing is left running in the background when one fails                              |
+| Put a timeout on every network wait                            | A missing reply can't hang your program                                               |
+| Tidy up in `finally` or `async with`; re-raise `CancelledError` | Cancellation always leaves things tidy, and always finishes                          |
+| Never call a blocking function in a coroutine                  | `time.sleep` or a blocking library stops **every** task (Lesson 8)                    |
+| Wrap a blocking call you can't avoid in `asyncio.to_thread`    | It runs on a separate thread, and the event loop carries on                            |
+| Limit how many run at once with `asyncio.Semaphore`            | Thousands of tasks can overwhelm the server you're calling                            |
+| Reuse one client or session                                    | Opening a new connection for every request is slow                                    |
+
+Two of those deserve a closer look. `asyncio.to_thread` is how async code uses an old, blocking library: it runs the function on a thread and gives you something to `await`:
+
+```python caption="Three blocking calls, each on its own thread, awaited together"
+drinks = await asyncio.gather(*(asyncio.to_thread(old_coffee_machine, d) for d in ["latte", "tea", "mocha"]))
+```
+
+```text caption="Each call sleeps 0.3 seconds with time.sleep, but they overlap"
+['READY latte', 'READY tea', 'READY mocha'] 0.3s
+```
+
+And an `asyncio.Semaphore` is a counter that lets only so many tasks into a block at once, like a machine with two group heads:
+
+```python caption="At most two drinks brew at once"
+machine = asyncio.Semaphore(2)
+
+
+async def brew(drink: str) -> str:
+    async with machine:
+        await asyncio.sleep(0.3)
+    return f"READY {drink}"
+```
+
+```text caption="Four drinks, two at a time"
+4 drinks, 2 at a time: 0.6s
+```
+
+The next Lesson puts threads, processes and `asyncio` side by side, and helps you choose between them.
+
+<PreferenceBlock for="hands-on" title="Change the timeout">
+
+On your `lesson-9` branch, with the server running, change `GIVE_UP_AFTER` in `kitchen/client.py` to `3.0` and order `latte "cold brew"` again. Predict the time and the answers first. (About 2 seconds, and the cold brew is now READY.) Then set it to `0.1`, and every drink is given up on. Undo it with `git restore kitchen/client.py`.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- `await` in a loop still runs one thing at a time. To overlap waits, run coroutines as tasks: `asyncio.gather` or, from Python 3.11, an `asyncio.TaskGroup`.
+- A TaskGroup waits for every task started inside it. If one fails, it cancels the rest and raises the errors in an `ExceptionGroup`, which you catch with `except*`.
+- Put a timeout on every network wait with `asyncio.timeout`. When it runs out, the code inside is cancelled and the block raises `TimeoutError`.
+- Cancellation raises `CancelledError` at the task's current `await`. Tidy up in `finally` or `async with`, and never swallow `CancelledError`.
+- Real programs use async libraries such as `httpx` and `aiohttp`, with one reused client, a timeout, and the same TaskGroups and timeouts.
+</KeyPoints>

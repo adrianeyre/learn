@@ -1,0 +1,168 @@
+---
+title: Access Control
+description: Learn the difference between authentication and authorisation, and the principle of least privilege. Log in as Sam and read Priya's order, then close the hole with an ownership check on every request and a test that keeps it closed.
+estimatedMinutes: 25
+recommendedLessons:
+  - secure-coding/passwords-and-authentication
+  - secure-coding/never-trust-input
+  - secure-coding/secure-by-default
+  - api-design/http-methods-and-status-codes
+  - api-design/errors-that-help
+relatedCheatsheets:
+  - owasp-top-10-at-a-glance
+  - secure-code-review-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    FastAPI: '0.165.1'
+    pytest: '9.2.0'
+    Git: '2.54'
+    curl: '8.7'
+---
+
+<Overview>
+In the last Lesson the café learned to be sure **who** is asking: a login with a well-stored password gives Sam a token, and every request carries it. But knowing who someone is doesn't tell you what they're allowed to do. **Access control** is the part of your code that answers that second question, on every request: may this person do this thing, to this piece of data?
+
+Getting it wrong is the most common serious weakness in web software. Broken access control sits at the top of the OWASP Top 10, a well-known list of the biggest risks to web applications, and its commonest form has a name: **broken object-level authorisation**, often called **IDOR** (insecure direct object reference). It's simple. A customer asks for `/orders/1`, sees their own order, and wonders what `/orders/2` holds. If the API only checks that they're logged in, and not that order 2 is theirs, they can read every order the café has ever taken, one number at a time.
+
+In this Lesson you'll learn the difference between **authentication** and **authorisation**, how an IDOR works, how to close it with an **ownership check**, why someone else's order should look exactly like a missing one, and the **principle of least privilege**.
+
+In the Terminal Labs you'll log in as Sam and read Priya's order, note and all. Then you'll bring in a test that proves the hole, watch it fail, add the ownership check, watch every test pass, and replay the attack to see the café answer `404 Not Found`. As always, you only ever attack your own local copy of the café.
+</Overview>
+
+<Step id="who-and-what" title="Who are you, and what may you do?">
+Two words sound alike and are easy to mix up, but they ask two different questions.
+
+**Authentication** asks "**who are you?**". You prove it with something only you should have: a password, a code from your phone, a fingerprint. At the café, `POST /login` checks Sam's email and password, and gives back a token that says "this is Sam" on every later request. Lesson 4 was all about doing this well.
+
+**Authorisation** asks "**what may you do?**". It happens after authentication, on every request, and it depends on what's being asked for. Sam may read Sam's orders. Sam may not read Priya's. Martin, who owns the café, may see the kitchen screen; customers may not.
+
+Think of a hotel. Showing your passport at the front desk is authentication: they now know who you are. The key card they give you is authorisation: it opens room 214, and only room 214. A hotel that checked passports carefully, then gave everyone a key card that opened every room, would have a serious problem.
+
+HTTP has a status code for each failure, and the café uses both:
+
+| Code               | Means                                     | At the café                                        |
+| ------------------ | ----------------------------------------- | -------------------------------------------------- |
+| `401 Unauthorized` | We don't know who you are: please log in  | a request for an order with no token, or a bad one |
+| `403 Forbidden`    | We know who you are, and the answer is no | Sam asking for the kitchen screen                  |
+
+The name `401 Unauthorized` is an old mistake in the HTTP standard: it really means "unauthenticated". Remember it as "log in first", and `403` as "logged in, but not allowed".
+</Step>
+
+<Step id="exploit-the-order" title="Read someone else's order">
+At `lesson-5-start`, this is how the café finds an order:
+
+```python caption="find_order in cafe/app.py at lesson-5-start"
+def find_order(order_id: int) -> dict:
+    if order_id not in orders:
+        raise Problem(404, "order-not-found", "Order not found", f"There's no order {order_id}.")
+    return orders[order_id]
+
+
+@app.get("/orders/{order_id}", response_model=Order)
+def get_order(order_id: int, account: dict = Depends(current_account)):
+    return to_order(find_order(order_id))
+```
+
+`Depends(current_account)` makes sure there's a valid token, so the café knows **who** is asking. That's authentication, and it works. But look at what `find_order` is given: only the order's number. It never sees `account`, so it can't possibly check whose order it is. Every logged-in customer can read every order.
+
+The order numbers make it worse. They count up, 1, 2, 3, 4, so anyone who sees their own order number can guess everyone else's. Walking through every number like this is called **enumeration**.
+
+Remember the rule: you're about to attack **your own local copy**, and nothing else.
+
+In this Terminal Lab you'll start the café at `lesson-5-start`, log in as Sam, read Sam's own order, then Priya's, then try every order number in turn. You'll finish by checking the two checks the café does make: a login, and staff only for the kitchen.
+
+<TerminalLab id="read-priyas-order" />
+</Step>
+
+<Step id="broken-object-level-authorisation" title="Broken object-level authorisation">
+What you just did has a few names. **IDOR**, an insecure direct object reference, means the client names an object directly (order 2) and the server hands it over without checking. The OWASP API Security Top 10 calls the same thing **broken object-level authorisation** (BOLA), and puts it first on its list: it's the commonest serious weakness in APIs. An **object** here just means one piece of data the API looks after: an order, an invoice, a photo, a message.
+
+Notice what the café did get right. The kitchen screen has a check for a whole kind of request: "only staff may use `/kitchen`". That's **function-level** authorisation, and Sam got a `403`. The orders endpoint needs a check for **each object**: "this order belongs to whoever is asking". The first kind of check doesn't do the second job.
+
+A tempting non-fix is to make the numbers hard to guess, with long random ids such as `9f1c4e2a-…` instead of 1, 2, 3. It does make enumeration slower, and it's a sensible extra layer. But an id is not a password. It turns up in links people share, in browser history, in logs and in screenshots, and anyone who gets hold of one can still read the order. Hiding something isn't the same as checking who may see it.
+
+The real fix is to ask, on every request, **"is this yours?"**
+</Step>
+
+<Step id="check-ownership" title="Check ownership on every request">
+The fix is an **ownership check**: before returning an order, compare the order's owner with the account that's asking. The café already knows both. Each order has a `customer_id`, and `current_account` has worked out who sent the request.
+
+Where you put the check matters. The café puts it inside `find_order`, and changes it so that it **can't** be called without the account that's asking. Any endpoint that looks up an order, today or next year, goes through the same check, and a developer who forgets to pass the account gets an error straight away rather than a quiet hole.
+
+As in the last Lessons, the test comes first. `tests/test_access.py` at `lesson-5-done` has three tests:
+
+```python caption="The tests in tests/test_access.py"
+def test_a_customer_cannot_read_someone_elses_order():
+    # Order 2 is Priya's.
+    response = client.get("/orders/2", headers=login("sam@example.com"))
+    assert response.status_code == 404
+    assert "Oat milk" not in response.text
+
+
+def test_someone_elses_order_looks_exactly_like_a_missing_one():
+    sam = login("sam@example.com")
+    someone_elses, missing = client.get("/orders/2", headers=sam), client.get("/orders/99", headers=sam)
+    assert someone_elses.status_code == missing.status_code == 404
+    assert someone_elses.json()["title"] == missing.json()["title"]
+
+
+def test_the_owner_can_still_read_their_order():
+    assert client.get("/orders/2", headers=login("priya@example.com")).json()["note"] == "Oat milk, please"
+```
+
+The last test matters as much as the first two. A fix that turned **everyone** away would pass the first two tests, so the third makes sure Priya can still read her own order.
+
+In this Terminal Lab you'll stop the café, bring in the tests and watch them fail, look at the fix, then bring it in and watch every test pass.
+
+<TerminalLab id="test-then-fix" />
+</Step>
+
+<Step id="not-found-not-forbidden" title="Someone else's order looks missing">
+Sam is logged in and isn't allowed to see order 2, so you might expect `403 Forbidden`. The café answers `404 Not Found` instead, exactly as if order 2 didn't exist. Why?
+
+Because a `403` would still leak something. If someone else's order gave `403` and a missing one gave `404`, an attacker could walk through the numbers and learn which orders exist, how many there are and how fast the café is taking them, even without reading a single one. With the same `404` for both, Sam learns nothing about orders that aren't Sam's. The test checks that the two answers have the same status and the same title, and the café's detail even says "You have no order 2", which is true either way.
+
+Use `403` when the person already knows the thing exists and it's no secret, such as the kitchen screen. Use `404` to hide whether an object that belongs to someone else exists at all.
+
+In this Terminal Lab you'll start the fixed café, send Sam's attack again, compare it with an order that really is missing, walk the numbers again, and check that Priya can still read her own order.
+
+<TerminalLab id="replay-the-attack" />
+
+<PreferenceBlock for="hands-on" title="Try it from Priya's side">
+
+With the fixed café running, log in as Priya and try to read Sam's orders 1 and 3: both should be `404`. Then log in as Martin (`martin@example.com`, password `flat-white-forever`) and ask for order 2. Martin is staff, but the ownership check only lets customers see their own orders, so Martin gets a `404` too. Is that what a café owner should get? Write down who **should** be able to read an order, and what you'd change to allow it.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="least-privilege" title="Give only what's needed: least privilege">
+The ownership check is one example of a bigger idea, the **principle of least privilege**: every person, and every program, should have only the access it needs to do its job, and no more. Then a mistake or an attacker can only do a small amount of harm.
+
+At the café that means:
+
+- **Customers** can place orders and read their own. Not other people's, and not the kitchen screen.
+- **Staff** can see the kitchen screen. Do they need to change menu prices too? If not, they shouldn't be able to.
+- **The café's program** connects to its database with an account that can read and write orders. It doesn't need to delete tables or create new users, so its database account shouldn't be able to.
+- **A key or token** made for one job, such as letting the delivery company read the addresses of orders out for delivery, should do only that job, and stop working when it's no longer needed.
+
+Two habits make least privilege real in code:
+
+- **Deny by default.** Start from "no", and add exactly the permissions each role needs. A new endpoint, or a new kind of user, then gets nothing until someone decides what it should have. Lesson 10, Secure by Default, comes back to this.
+- **Check on the server, every time.** Hiding the "View order" button in the app isn't access control. The server must check every request, because anyone can send a request without the app.
+
+<PreferenceBlock for="reading-writing" title="Write the café's access table">
+
+Make a table with a row for each kind of user (a visitor who isn't logged in, a customer, staff) and a column for each thing the API does: read the menu, search the menu, place an order, read an order, see the kitchen screen. In each box, write "yes", "no" or "only their own". Then check your table against the café at `lesson-5-done` with `curl`. An access table like this is a good thing to write before you build an API, not after.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Authentication asks "who are you?" (a failure is `401`); authorisation asks "what may you do?" (a failure is `403`, or `404` to hide what exists). Being logged in is never enough on its own.
+- Broken object-level authorisation, or IDOR, is when an API hands over an object, such as `/orders/2`, without checking it belongs to whoever is asking. Counting ids make it easy to find every object.
+- Fix it with an ownership check on every request, in one place every lookup must go through, and keep a test that proves a customer can't read someone else's order and the owner still can.
+- Hard-to-guess ids are a useful extra layer, but not access control: an id isn't a password.
+- Least privilege: give every person and program only the access it needs, deny by default, and check on the server every time.
+</KeyPoints>

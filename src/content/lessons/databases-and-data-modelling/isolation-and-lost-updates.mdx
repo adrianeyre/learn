@@ -1,0 +1,247 @@
+---
+title: Isolation & Lost Updates
+description: Watch two tills sell the café's Brownies at the same moment and lose a sale, then fix it two ways, with one atomic UPDATE and with BEGIN IMMEDIATE. Learn how SQLite's locking works, what the four isolation levels promise, how an optimistic version check works, and prove the fix with a test.
+estimatedMinutes: 30
+recommendedLessons:
+  - databases-and-data-modelling/transactions-and-acid
+  - databases-and-data-modelling/why-databases
+  - api-design/idempotency-and-safe-retries
+  - event-driven-architecture/idempotency-ordering-and-delivery
+  - ddd/aggregates-and-invariants
+relatedCheatsheets:
+  - sql-at-a-glance
+  - data-modelling-and-normal-forms
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    SQLite: '3.54.1'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+In Transactions & ACID you made sure one till never leaves half an order. This Lesson is about **two** tills. On a busy Saturday, both of the café's tills sell a Brownie at the same moment. Each one reads the stock count, takes one off, and writes the new count back. Two Brownies leave the counter, but the count only goes down by one. One sale has simply vanished, with no error. This is a **lost update**, and it's one of the most common bugs in any program where more than one person changes the same data.
+
+It's hard to find because it only happens when the timing is unlucky: both tills must read before either writes. In testing, with one person clicking, it never happens. In production, with a queue out of the door, it happens every day, and the stock count drifts further from the truth each time.
+
+The fix is all about **isolation**, the I in ACID: how much one transaction is protected from what others are doing at the same time. You'll see two ways to fix the café's lost update. The simplest is to let the database do the sum itself, in one `UPDATE`. The other is to hold a lock while you read and write, with SQLite's `BEGIN IMMEDIATE`. Then you'll meet the four **isolation levels** that databases such as PostgreSQL let you choose between, and a third fix, the **optimistic** check with a version number.
+
+In four Terminal Labs you'll watch a sale go missing, run the atomic `UPDATE` by hand, take the write lock with `BEGIN IMMEDIATE`, and then bring in a test that makes Till 2 sell at the worst possible moment, and the fix to the café's `stock.sell` that makes it pass.
+</Overview>
+
+<Step id="two-tills-one-count" title="Two tills, one stock count">
+When a till sells something from the counter, it runs `sell` in `cafe/stock.py`. At `lesson-8-start` it works in three steps, the way most people would first write it:
+
+```python caption="stock.sell at lesson-8-start: read, then work out the new count in Python, then write it"
+def sell(conn, item, quantity=1):
+    """Take `quantity` of `item` off the stock: read how many are left, then write the new count."""
+    left = on_hand(conn, item)
+    if left < quantity:
+        raise OutOfStock(f"only {left} {item} left")
+    conn.execute(
+        "UPDATE stock SET on_hand = ? WHERE menu_item_id = (SELECT id FROM menu_items WHERE name = ?)",
+        (left - quantity, item),
+    )
+```
+
+1. **Read** the count from the database (`on_hand`).
+2. **Modify** it in Python: `left - quantity`.
+3. **Write** the new number back with `UPDATE ... SET on_hand = ?`.
+
+With one till, this is fine. But the café has two, and each has its own **connection** to `cafe.db`. Nothing stops Till 2 reading the count after Till 1 has read it but before Till 1 has written. Then both tills work out their new count from the **same** old number.
+
+The practice repository has a script, `python -m cafe.two_tills`, that makes exactly that happen, one step at a time, so you can watch it. It builds its own copy of the café's database in a temporary folder, so your `cafe.db` never changes.
+
+In this Terminal Lab you'll start Lesson 8 and watch the two tills lose a sale.
+
+<TerminalLab id="lose-a-sale" />
+</Step>
+
+<Step id="read-modify-write" title="Why the sale vanished: read, modify, write">
+Here's what happened in the Lab, one moment at a time:
+
+| Moment | Till 1                      | Till 2                      | Brownies in the database |
+| ------ | --------------------------- | --------------------------- | ------------------------ |
+| 1      | reads the count: 10         |                             | 10                       |
+| 2      |                             | reads the count: 10         | 10                       |
+| 3      | works out 10 - 1, writes 9  |                             | 9                        |
+| 4      |                             | works out 10 - 1, writes 9  | **9**                    |
+
+Till 2's write at moment 4 is based on a number, 10, that was already out of date. It overwrites Till 1's 9 with another 9, and Till 1's sale is gone. Both writes "worked"; nothing failed; no error was printed. That's a **lost update**: two read-modify-write cycles overlapping, so one change overwrites the other.
+
+The same pattern hides in lots of code: adding loyalty points (read the points, add 5, write them back), a bank balance, a "likes" counter, the number of seats left on a train. Anywhere code reads a value, changes it in the program, and writes it back, two copies of that code running at once can lose an update.
+
+Notice that a single `UPDATE` on its own is safe: the database runs each statement as its own tiny transaction. The trouble is the **gap** between two separate statements, the read and the write. There are two ways to close the gap: get rid of it, or make sure nobody else can write while you're in it.
+
+This Lesson sticks to the database. You might also have heard of threads, locks and `asyncio` for running code at the same time inside one program; those belong to the Concurrency & Async Course. Here, the two tills are separate programs on separate computers, so only the database they share can keep them in step.
+</Step>
+
+<Step id="atomic-update" title="Fix 1: let the database do the sum">
+The simplest fix is to stop doing the sum in Python. Instead of reading the count and writing a number back, tell the database to take one off **whatever the count is at that moment**:
+
+```sql caption="An atomic UPDATE: the database reads and writes in one step"
+UPDATE stock SET on_hand = on_hand - 1 WHERE menu_item_id = 12;
+```
+
+`on_hand - 1` is worked out **inside** the database, as part of the `UPDATE`, using the count as it is when the statement runs. There's no gap between reading and writing for another till to slip into: if Till 2's `UPDATE` comes second, it sees Till 1's 9 and writes 8. A change that happens completely, with no moment in between where anyone else can get in, is called **atomic**.
+
+There's one more thing the old `sell` did: it refused to sell more than the café has. That check can go into the same statement, in the `WHERE`:
+
+```sql caption="Sell 11 Brownies only if at least 11 are left"
+UPDATE stock SET on_hand = on_hand - 11 WHERE menu_item_id = 12 AND on_hand >= 11;
+```
+
+If fewer than 11 are left, the `WHERE` matches no rows, so nothing changes. That's not an error, so you check **how many rows changed**: `SELECT changes();` in the shell, or `cursor.rowcount` in Python. Zero rows means the café has run out.
+
+In this Terminal Lab you'll run the two tills the atomic way, then try atomic updates by hand in the shell, including one that asks for too many.
+
+<TerminalLab id="let-the-database-do-the-sum" />
+</Step>
+
+<Step id="begin-immediate" title="Fix 2: take the lock first with BEGIN IMMEDIATE">
+Sometimes you can't fit the whole job in one `UPDATE`. Perhaps the till must read the count, decide in Python whether to offer a discount on the last Brownie, and then write. For that you need a transaction that stops anyone else **writing** between your read and your write.
+
+SQLite keeps this simple: **many connections can read at once, but only one can write at a time**. It uses locks on the whole database file. How a transaction asks for the write lock depends on how you begin it:
+
+| You write                     | When it takes the write lock       | What happens when two tills clash                                              |
+| ----------------------------- | ---------------------------------- | ------------------------------------------------------------------------------ |
+| `BEGIN` (or `BEGIN DEFERRED`) | At its first write                 | Both read 10. The first to write wins; the other gets `database is locked` and must roll back and start again |
+| `BEGIN IMMEDIATE`             | Straight away, before it reads     | The second till can't even begin: it waits until the first commits, then reads the new count |
+| `BEGIN EXCLUSIVE`             | Straight away, and blocks readers too | Rarely needed                                                                 |
+
+A plain `BEGIN` does stop the lost update in SQLite, but it finds the clash late, after both tills have read, so one till's work is thrown away with an error. `BEGIN IMMEDIATE` finds it **before** anyone reads: Till 2 waits its turn, then reads 9, not 10.
+
+**Waiting** is built in. When a connection can't get a lock, SQLite keeps trying for up to a **timeout** before giving up with `database is locked`. The café's `connect()` waits up to 5 seconds, which is far longer than any sale takes, so in real use Till 2 just pauses for a moment. `two_tills` connects with a timeout of 0, so it gives up at once and prints what would have been a wait.
+
+```sql caption="A sale inside BEGIN IMMEDIATE: read, decide, write, commit"
+BEGIN IMMEDIATE;
+SELECT on_hand FROM stock WHERE menu_item_id = 12;
+UPDATE stock SET on_hand = 9 WHERE menu_item_id = 12;
+COMMIT;
+```
+
+Holding a lock that stops others is called **pessimistic** locking: you assume a clash will happen and prevent it. It's safe, but while you hold the lock nobody else can write, which is one more reason to keep transactions short. PostgreSQL does the same job one row at a time with `SELECT ... FOR UPDATE`, taught in the SQL & PostgreSQL Course.
+
+In this Terminal Lab you'll watch Till 2 wait, then run a sale inside `BEGIN IMMEDIATE` by hand.
+
+<TerminalLab id="take-the-lock-first" />
+</Step>
+
+<Step id="isolation-levels" title="Isolation levels: how much transactions see of each other">
+Perfect isolation would mean every transaction behaves as if it ran **alone**, one after another. That's safe but can be slow on a busy server, so most databases let you choose a weaker **isolation level** in exchange for more transactions at once. Each level is defined by which **anomalies**, or odd results, it allows:
+
+| Anomaly             | What goes wrong, at the café                                                                                      |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Dirty read          | The office reads 8 Brownies from a till's transaction that then rolls back: it saw a count that never existed       |
+| Non-repeatable read | The office reads the Brownie count twice in one transaction and gets 10, then 9, because a till committed in between |
+| Phantom read        | The office counts today's orders twice in one transaction and a new order appears the second time                   |
+| Lost update         | Two tills read 10 and both write 9: one sale vanishes                                                               |
+
+The SQL standard names four levels, from weakest to strongest:
+
+| Level            | Stops                                                | Where you'll meet it                                         |
+| ---------------- | ---------------------------------------------------- | ------------------------------------------------------------ |
+| Read uncommitted | Nothing much: dirty reads can happen                  | Rarely used; PostgreSQL treats it as read committed           |
+| Read committed   | Dirty reads                                           | PostgreSQL's default                                         |
+| Repeatable read  | Dirty and non-repeatable reads (and, in PostgreSQL, lost updates) | MySQL's default                                   |
+| Serializable     | All of them: the result is as if transactions ran one at a time | SQLite, always                                     |
+
+**SQLite's transactions are serializable**, because only one connection writes at a time. So why did the café lose a sale? Because `sell` didn't use a transaction at all. With `autocommit=True`, the read and the write were **two separate transactions**, and no isolation level can protect a gap between two transactions. The strongest guarantee in the world only covers what's inside `BEGIN` ... `COMMIT`.
+
+That's the lesson to carry to any database: at **read committed**, PostgreSQL's default, two transactions that each read, then write, can still lose an update. Use an atomic `UPDATE`, lock the row first, or raise the isolation level and be ready to retry when the database says the transaction clashed.
+
+<PreferenceBlock for="visual" title="Picture a ladder">
+
+Picture the four levels as a ladder. Each rung up stops one more kind of surprise, and costs a little more waiting or a few more retries. Read uncommitted is the bottom rung; serializable, where SQLite always stands, is the top. Most busy server databases start on the second rung, read committed.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="optimistic-check" title="Fix 3: an optimistic check with a version number">
+Locks work well for a sale that takes milliseconds. But imagine the café's website, where the manager opens a menu item's page, spends two minutes changing its price and description, then presses Save. You can't hold a database lock for two minutes while someone thinks. If two managers edit the same item at once, the second Save would quietly overwrite the first: a lost update again, just slower.
+
+The answer is an **optimistic** check: assume clashes are rare, don't lock anything, but **check nothing changed** before you write. Give the row a `version` number that goes up by one on every change:
+
+```sql caption="Save only if nobody has changed the row since you read it"
+-- When the page opens:  read the row and remember its version, say 0
+SELECT on_hand, version FROM stock WHERE menu_item_id = 12;
+
+-- When Save is pressed: write only if the version is still 0, and move it on
+UPDATE stock SET on_hand = 9, version = version + 1
+WHERE menu_item_id = 12 AND version = 0;
+```
+
+If nobody else saved in between, the `WHERE` matches, one row changes, and the version becomes 1. If someone did, the version is already 1, the `WHERE` matches nothing, and zero rows change. Your code sees zero, and tells the manager "someone else changed this; here's the new version", instead of overwriting their work.
+
+The café's `stock` table doesn't have a `version` column, and doesn't need one: its sales are fast, so Fix 1 is enough. Here are the three fixes side by side:
+
+| Fix                         | How it works                                       | Use it when                                                    |
+| --------------------------- | -------------------------------------------------- | -------------------------------------------------------------- |
+| Atomic `UPDATE`             | The database reads and writes in one statement      | The new value is a sum of the old one, like a count or a balance |
+| `BEGIN IMMEDIATE` (pessimistic) | Take the write lock before reading              | You must read, decide in code, then write, quickly              |
+| Version check (optimistic)  | Write only if the version hasn't changed; else retry | Clashes are rare, or a person takes a while between read and write |
+
+You'll see the same idea in web APIs, where a response carries an `ETag` and a client sends `If-Match` to say "only if it hasn't changed".
+</Step>
+
+<Step id="test-and-fix" title="Prove it with a test, then fix stock.sell">
+The café's `sell` should use Fix 1: it's the simplest, and a sale is just a count going down. `lesson-8-done` has the test this Lesson's work should pass, in `tests/test_lost_update.py`. Its first test sets up the unlucky timing on purpose: it swaps in an `on_hand` that, just after Till 1 reads the count, makes Till 2 sell a Brownie, before Till 1 writes.
+
+```python caption="Till 2 sells between Till 1's read and write, from tests/test_lost_update.py"
+def test_a_sale_at_the_other_till_is_never_lost(db_path, monkeypatch):
+    till_1, till_2 = connect(db_path), connect(db_path, timeout=0)
+    real_on_hand = stock.on_hand
+    till_2_sold = []
+
+    def on_hand_then_till_2_sells(conn, item):
+        left = real_on_hand(conn, item)
+        if conn is till_1 and not till_2_sold:
+            try:
+                stock.sell(till_2, item)
+                till_2_sold.append(1)
+            except sqlite3.OperationalError:  # "database is locked": Till 2 would wait, then try again
+                till_2_sold.append(0)
+        return left
+
+    monkeypatch.setattr(stock, "on_hand", on_hand_then_till_2_sells)
+    stock.sell(till_1, "Brownie")
+    monkeypatch.undo()
+    assert stock.on_hand(till_1, "Brownie") == 10 - 1 - sum(till_2_sold)
+```
+
+`monkeypatch.setattr` swaps a function for the length of the test. The last line says every sale that happened must show in the count. It passes with either fix: with `BEGIN IMMEDIATE`, Till 2 is told to wait and doesn't sell, so one comes off; with an atomic `UPDATE`, both sell and two come off. Only the lost update fails it.
+
+Here's the fix, one `UPDATE` with the sum and the "enough left?" check both inside it:
+
+```diff caption="cafe/stock.py: sell in one atomic UPDATE (docstrings left out)"
+ def sell(conn, item, quantity=1):
+-    left = on_hand(conn, item)
+-    if left < quantity:
+-        raise OutOfStock(f"only {left} {item} left")
+-    conn.execute(
+-        "UPDATE stock SET on_hand = ? WHERE menu_item_id = (SELECT id FROM menu_items WHERE name = ?)",
+-        (left - quantity, item),
++    cursor = conn.execute(
++        "UPDATE stock SET on_hand = on_hand - :quantity"
++        " WHERE menu_item_id = (SELECT id FROM menu_items WHERE name = :item) AND on_hand >= :quantity",
++        {"item": item, "quantity": quantity},
+     )
++    if cursor.rowcount == 0:
++        raise OutOfStock(f"only {on_hand(conn, item)} {item} left")
+```
+
+`:quantity` and `:item` are **named placeholders**: the values come from the dictionary, safely, never pasted into the SQL. `cursor.rowcount` is the number of rows the `UPDATE` changed, so 0 means there weren't enough left.
+
+In this Terminal Lab you'll bring in the test, watch it catch the lost sale, bring in the fix, and sell some Brownies.
+
+<TerminalLab id="test-and-fix" />
+</Step>
+
+<KeyPoints>
+- A lost update happens when two connections each read a value, change it in code and write it back: the second write is based on an old number and overwrites the first, with no error.
+- An atomic `UPDATE stock SET on_hand = on_hand - 1 ...` does the read and the write in one statement, so there's no gap for another till to slip into; `AND on_hand >= :quantity` plus checking the rows changed stops overselling.
+- SQLite lets many connections read but only one write at a time. `BEGIN IMMEDIATE` takes the write lock before reading, so a second till waits, then reads the new count.
+- Isolation levels (read uncommitted, read committed, repeatable read, serializable) trade safety for speed. SQLite is always serializable, but only inside a transaction; at PostgreSQL's default, read committed, a read-then-write can still lose an update.
+- An optimistic version check writes only if the row hasn't changed since it was read. Threads, locks and `asyncio` inside one program are taught in the Concurrency & Async Course.
+</KeyPoints>

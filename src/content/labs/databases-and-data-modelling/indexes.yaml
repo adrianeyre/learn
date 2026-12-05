@@ -1,0 +1,411 @@
+# Terminal Labs for Databases & Data Modelling › Indexes
+# Every output was captured from a real run of the learn-db-practice repository (src/practice/db-practice/setup.sh) at
+# lesson-6-start, then lesson-6-done's tests and migration, with Python 3.15.2 (SQLite 3.54.1), pytest 9.2.0 and
+# Git 2.54, on a laptop. big.db is the same on every computer (a fixed seed), so the rows, counts, plans and sizes
+# match yours; the times from timeit and pytest are from one run and will differ on every computer and every run.
+# The Labs follow on from each other: each leaves big.db the way the next expects.
+labs:
+  - id: scan-then-search
+    title: Watch a query scan, then add an index and watch it search
+    intro: You're in the café's practice repository with its virtual environment active, on your `lesson-5` branch. Start Lesson 6, build the big database, and see how SQLite finds one customer's orders before and after an index.
+    prompt: '(.venv) you@laptop:~/learn-db-practice (lesson-5)$'
+    points: 30
+    steps:
+      - guide: '`git switch --create lesson-6 lesson-6-start` makes a branch called `lesson-6` from the tag where this Lesson starts, and switches to it.'
+        task: Type `git switch --create lesson-6 lesson-6-start` and press Enter.
+        hint: '`-c` is the short form of `--create`. The branch name comes first, then the tag.'
+        accept:
+          - git switch --create lesson-6 lesson-6-start
+          - git switch -c lesson-6 lesson-6-start
+          - git checkout -b lesson-6 lesson-6-start
+        output: |
+          Switched to a new branch 'lesson-6'
+        prompt: '(.venv) you@laptop:~/learn-db-practice (lesson-6)$'
+        explain: You're on your own `lesson-6` branch, with the café's code as this Lesson expects it.
+
+      - guide: '`--big` makes `big.db`: the café plus 2,000 more customers and 100,000 made-up orders, from a fixed seed, so everyone gets the same rows. It takes about a second.'
+        task: Type `python -m cafe.build --big` and press Enter.
+        hint: Two hyphens before `big`.
+        accept:
+          - python -m cafe.build --big
+          - python3 -m cafe.build --big
+        output: |
+          Built big.db: 2,008 customers, 12 menu items, 100,027 orders, 200,002 order lines.
+        explain: Over 100,000 orders, enough for the way a query runs to matter. Your `cafe.db` is untouched.
+
+      - guide: How many orders does customer 42 have?
+        task: Type `python -m sqlite3 big.db "SELECT count(*) FROM orders WHERE customer_id = 42"` and press Enter.
+        hint: The SQL goes in double quotes after the file name.
+        accept:
+          - python -m sqlite3 big.db "SELECT count(*) FROM orders WHERE customer_id = 42"
+          - python3 -m sqlite3 big.db "SELECT count(*) FROM orders WHERE customer_id = 42"
+        output: |
+          (47,)
+        explain: 47 orders out of 100,027. Keep that in mind when you see how SQLite finds them.
+
+      - guide: "`EXPLAIN QUERY PLAN` in front of a query asks SQLite how it would run it, without running it. This is the café's query for a customer's orders, newest first."
+        task: Type `python -m sqlite3 big.db "EXPLAIN QUERY PLAN SELECT id, placed_at FROM orders WHERE customer_id = 42 ORDER BY placed_at DESC"` and press Enter.
+        hint: '`EXPLAIN QUERY PLAN`, then the whole `SELECT`.'
+        accept:
+          - python -m sqlite3 big.db "EXPLAIN QUERY PLAN SELECT id, placed_at FROM orders WHERE customer_id = 42 ORDER BY placed_at DESC"
+          - python3 -m sqlite3 big.db "EXPLAIN QUERY PLAN SELECT id, placed_at FROM orders WHERE customer_id = 42 ORDER BY placed_at DESC"
+        output: |
+          (3, 0, 216, 'SCAN orders')
+          (12, 0, 0, 'USE TEMP B-TREE FOR ORDER BY')
+        explain: "Two steps. `SCAN orders`: read all 100,027 rows to find the 47. Then `USE TEMP B-TREE FOR ORDER BY`: sort those 47 by time as an extra step. Read the words; the numbers are SQLite's bookkeeping."
+
+      - guide: Now time it. `timeit` runs the setup after `-s` once (opening `big.db`), then runs the query again and again, and prints the best time per run.
+        task: Type `python -m timeit -s "import sqlite3; db = sqlite3.connect('big.db')" "db.execute('SELECT id, placed_at FROM orders WHERE customer_id = 42 ORDER BY placed_at DESC').fetchall()"` and press Enter.
+        hint: Double quotes round the setup and round the statement; single quotes inside them.
+        accept:
+          - python -m timeit -s "import sqlite3; db = sqlite3.connect('big.db')" "db.execute('SELECT id, placed_at FROM orders WHERE customer_id = 42 ORDER BY placed_at DESC').fetchall()"
+          - python3 -m timeit -s "import sqlite3; db = sqlite3.connect('big.db')" "db.execute('SELECT id, placed_at FROM orders WHERE customer_id = 42 ORDER BY placed_at DESC').fetchall()"
+        output: |
+          200 loops, best of 5: 1.24 msec per loop
+        explain: About 1.2 milliseconds (msec) each time. Your number will be different; it depends on your computer. Remember it for the next timing.
+
+      - guide: How big is the database file? SQLite stores it in pages, so the number of pages times the page size is the file's size in bytes.
+        task: Type `python -m sqlite3 big.db "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()"` and press Enter.
+        hint: '`page_count * page_size`, from two built-in tables.'
+        accept:
+          - python -m sqlite3 big.db "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()"
+          - python3 -m sqlite3 big.db "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()"
+        output: |
+          (9527296,)
+        explain: About 9.5 MB, with no index of your own yet.
+
+      - guide: Add the index. `CREATE INDEX name ON table (columns)` builds it once by reading the table, and SQLite keeps it up to date from then on.
+        task: Type `python -m sqlite3 big.db "CREATE INDEX orders_by_customer ON orders (customer_id, placed_at)"` and press Enter.
+        hint: The index's name, `ON`, the table, then the columns in brackets.
+        accept:
+          - python -m sqlite3 big.db "CREATE INDEX orders_by_customer ON orders (customer_id, placed_at)"
+          - python3 -m sqlite3 big.db "CREATE INDEX orders_by_customer ON orders (customer_id, placed_at)"
+        output: ''
+        explain: The index is built and saved in `big.db`.
+
+      - guide: Ask for the plan again. You don't change the query; the planner decides by itself whether to use the index.
+        task: Type `python -m sqlite3 big.db "EXPLAIN QUERY PLAN SELECT id, placed_at FROM orders WHERE customer_id = 42 ORDER BY placed_at DESC"` and press Enter.
+        hint: Exactly the same as before. Press the Up arrow to find it.
+        accept:
+          - python -m sqlite3 big.db "EXPLAIN QUERY PLAN SELECT id, placed_at FROM orders WHERE customer_id = 42 ORDER BY placed_at DESC"
+          - python3 -m sqlite3 big.db "EXPLAIN QUERY PLAN SELECT id, placed_at FROM orders WHERE customer_id = 42 ORDER BY placed_at DESC"
+        output: |
+          (3, 0, 56, 'SEARCH orders USING COVERING INDEX orders_by_customer (customer_id=?)')
+        explain: "`SEARCH` instead of `SCAN`: it jumps to customer 42 in the index. The sort step has gone, because the index already has their orders in time order. `COVERING` means the index holds every column the query asks for, so the table isn't read at all."
+
+      - guide: Time it again, with the same command.
+        task: Type `python -m timeit -s "import sqlite3; db = sqlite3.connect('big.db')" "db.execute('SELECT id, placed_at FROM orders WHERE customer_id = 42 ORDER BY placed_at DESC').fetchall()"` and press Enter.
+        hint: Press the Up arrow until you reach the earlier `timeit`.
+        accept:
+          - python -m timeit -s "import sqlite3; db = sqlite3.connect('big.db')" "db.execute('SELECT id, placed_at FROM orders WHERE customer_id = 42 ORDER BY placed_at DESC').fetchall()"
+          - python3 -m timeit -s "import sqlite3; db = sqlite3.connect('big.db')" "db.execute('SELECT id, placed_at FROM orders WHERE customer_id = 42 ORDER BY placed_at DESC').fetchall()"
+        output: |
+          20000 loops, best of 5: 12.2 usec per loop
+        explain: 'About 12 microseconds (usec), down from about 1,240: roughly a hundred times faster. Your two numbers will differ from these, but the gap between them should be about as big.'
+
+      - guide: Check the file's size again.
+        task: Type `python -m sqlite3 big.db "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()"` and press Enter.
+        hint: The same size query as before.
+        accept:
+          - python -m sqlite3 big.db "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()"
+          - python3 -m sqlite3 big.db "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()"
+        output: |
+          (12316672,)
+        explain: About 2.8 MB bigger. The speed came from somewhere.
+
+      - guide: '`dbstat` is a built-in table that lists every page of the file and what it belongs to. Add up the pages of the `orders` table and of your index.'
+        task: Type `python -m sqlite3 big.db "SELECT name, sum(pgsize) FROM dbstat WHERE name IN ('orders', 'orders_by_customer') GROUP BY name"` and press Enter.
+        hint: '`sum(pgsize)` adds up the size of each page, in bytes.'
+        accept:
+          - python -m sqlite3 big.db "SELECT name, sum(pgsize) FROM dbstat WHERE name IN ('orders', 'orders_by_customer') GROUP BY name"
+          - python3 -m sqlite3 big.db "SELECT name, sum(pgsize) FROM dbstat WHERE name IN ('orders', 'orders_by_customer') GROUP BY name"
+        output: |
+          ('orders', 2805760)
+          ('orders_by_customer', 2789376)
+        explain: The index takes almost as much room as the `orders` table itself, because it holds a copy of two of its three columns plus each order's id. Every index is a copy you pay for in space.
+
+  - id: column-order
+    title: Try three indexes and see why column order matters
+    intro: You're on your `lesson-6` branch, and `big.db` has the index `orders_by_customer`. Open the shell, swap it for two other indexes in turn, read each plan, then put the right one back.
+    prompt: '(.venv) you@laptop:~/learn-db-practice (lesson-6)$'
+    points: 30
+    steps:
+      - guide: Open `big.db` in the SQLite shell.
+        task: Type `python -m sqlite3 big.db` and press Enter.
+        hint: '`sqlite3` with a 3, then `big.db`.'
+        accept:
+          - python -m sqlite3 big.db
+          - python3 -m sqlite3 big.db
+        output: |
+          sqlite3 shell, running on SQLite version 3.54.1
+          Connected to 'big.db'
+
+          Each command will be run using execute() on the cursor.
+          Type ".help" for more information; type ".quit" or CTRL-D to quit.
+        prompt: 'sqlite>'
+        explain: You're in the shell.
+
+      - guide: '`DROP INDEX` removes an index. The table and its rows are untouched.'
+        task: Type `DROP INDEX orders_by_customer;` and press Enter.
+        hint: The index's name, then a semicolon.
+        accept:
+          - DROP INDEX orders_by_customer;
+          - drop index orders_by_customer;
+        output: ''
+        explain: The index is gone; queries are back to scanning.
+
+      - guide: Make an index with the same two columns, the other way round, time first.
+        task: Type `CREATE INDEX orders_by_time ON orders (placed_at, customer_id);` and press Enter.
+        hint: '`placed_at` first this time.'
+        accept:
+          - CREATE INDEX orders_by_time ON orders (placed_at, customer_id);
+          - create index orders_by_time on orders (placed_at, customer_id);
+        output: ''
+        explain: Built.
+
+      - guide: Ask for the plan of the customer query.
+        task: Type `EXPLAIN QUERY PLAN SELECT id, placed_at FROM orders WHERE customer_id = 42 ORDER BY placed_at DESC;` and press Enter.
+        hint: The same query as the last Lab, with a semicolon at the end.
+        accept:
+          - EXPLAIN QUERY PLAN SELECT id, placed_at FROM orders WHERE customer_id = 42 ORDER BY placed_at DESC;
+          - explain query plan select id, placed_at from orders where customer_id = 42 order by placed_at desc;
+        output: |
+          (3, 0, 216, 'SCAN orders USING COVERING INDEX orders_by_time')
+        explain: "`SCAN`, not `SEARCH`. The index is sorted by time first, so customer 42's orders are scattered all through it, and SQLite has to read every entry. It reads the index rather than the table (it's smaller, and already in time order), but it still can't jump."
+
+      - guide: Swap it for an index on `customer_id` alone. Drop the time-first one first.
+        task: Type `DROP INDEX orders_by_time;` and press Enter.
+        hint: The name you just used.
+        accept:
+          - DROP INDEX orders_by_time;
+          - drop index orders_by_time;
+        output: ''
+        explain: Gone.
+
+      - guide: Make the one-column index.
+        task: Type `CREATE INDEX orders_by_customer_id ON orders (customer_id);` and press Enter.
+        hint: Just one column in the brackets.
+        accept:
+          - CREATE INDEX orders_by_customer_id ON orders (customer_id);
+          - create index orders_by_customer_id on orders (customer_id);
+        output: ''
+        explain: Built.
+
+      - guide: The plan again.
+        task: Type `EXPLAIN QUERY PLAN SELECT id, placed_at FROM orders WHERE customer_id = 42 ORDER BY placed_at DESC;` and press Enter.
+        hint: Press the Up arrow to bring the query back.
+        accept:
+          - EXPLAIN QUERY PLAN SELECT id, placed_at FROM orders WHERE customer_id = 42 ORDER BY placed_at DESC;
+          - explain query plan select id, placed_at from orders where customer_id = 42 order by placed_at desc;
+        output: |
+          (4, 0, 61, 'SEARCH orders USING INDEX orders_by_customer_id (customer_id=?)')
+          (14, 0, 0, 'USE TEMP B-TREE FOR ORDER BY')
+        explain: "Better: `SEARCH` jumps to customer 42. But within customer 42 the entries are in `id` order, not time order, so the sort step is back. And it's not `COVERING`: `placed_at` isn't in this index, so it fetches each order from the table too."
+
+      - guide: Drop it, ready for the right one.
+        task: Type `DROP INDEX orders_by_customer_id;` and press Enter.
+        hint: The name ends in `_id`.
+        accept:
+          - DROP INDEX orders_by_customer_id;
+          - drop index orders_by_customer_id;
+        output: ''
+        explain: Gone.
+
+      - guide: Put back the index from the first Lab, customer first, then time.
+        task: Type `CREATE INDEX orders_by_customer ON orders (customer_id, placed_at);` and press Enter.
+        hint: '`customer_id` first, then `placed_at`.'
+        accept:
+          - CREATE INDEX orders_by_customer ON orders (customer_id, placed_at);
+          - create index orders_by_customer on orders (customer_id, placed_at);
+        output: ''
+        explain: Built.
+
+      - guide: The plan one more time.
+        task: Type `EXPLAIN QUERY PLAN SELECT id, placed_at FROM orders WHERE customer_id = 42 ORDER BY placed_at DESC;` and press Enter.
+        hint: Press the Up arrow to bring the query back.
+        accept:
+          - EXPLAIN QUERY PLAN SELECT id, placed_at FROM orders WHERE customer_id = 42 ORDER BY placed_at DESC;
+          - explain query plan select id, placed_at from orders where customer_id = 42 order by placed_at desc;
+        output: |
+          (3, 0, 56, 'SEARCH orders USING COVERING INDEX orders_by_customer (customer_id=?)')
+        explain: A search, no sort, and covering. Same two columns as `orders_by_time`; only the order changed.
+
+      - guide: This index starts with `customer_id`. Ask about a query that only filters on `placed_at`, every order since 1 April.
+        task: "Type `EXPLAIN QUERY PLAN SELECT id FROM orders WHERE placed_at >= '2026-04-01';` and press Enter."
+        hint: The date goes in single quotes.
+        accept:
+          - EXPLAIN QUERY PLAN SELECT id FROM orders WHERE placed_at >= '2026-04-01';
+          - explain query plan select id from orders where placed_at >= '2026-04-01';
+        output: |
+          (2, 0, 216, 'SCAN orders')
+        explain: A scan. An index can only jump using its leftmost column, and this one's is `customer_id`. Like a phone book sorted by surname, it can't find everyone with one first name. If the café asked this often, it would need an index that starts with `placed_at`.
+
+      - guide: Now a query that uses both columns, in the right order, one customer's orders since 1 January.
+        task: "Type `EXPLAIN QUERY PLAN SELECT id FROM orders WHERE customer_id = 42 AND placed_at >= '2026-01-01';` and press Enter."
+        hint: '`AND` joins the two conditions.'
+        accept:
+          - EXPLAIN QUERY PLAN SELECT id FROM orders WHERE customer_id = 42 AND placed_at >= '2026-01-01';
+          - explain query plan select id from orders where customer_id = 42 and placed_at >= '2026-01-01';
+        output: |
+          (2, 0, 48, 'SEARCH orders USING COVERING INDEX orders_by_customer (customer_id=? AND placed_at>?)')
+        explain: It uses both columns. It jumps to customer 42, then to the first order on or after 1 January within them, and reads on from there. That's the rule of thumb in action, `=` column first, then the range. (The plan writes `>` for any range, including `>=`.)
+
+      - guide: Leave the shell.
+        task: Type `.quit` and press Enter.
+        hint: A full stop, then `quit`.
+        accept:
+          - .quit
+        output: ''
+        prompt: '(.venv) you@laptop:~/learn-db-practice (lesson-6)$'
+        explain: Back at the terminal. `big.db` has `orders_by_customer`, the right index, again.
+
+  - id: what-an-index-costs
+    title: Measure what an index costs on every insert
+    intro: You're on your `lesson-6` branch, and `big.db` has `orders_by_customer`. Time 100,000 inserts with the index, drop it, and time them again.
+    prompt: '(.venv) you@laptop:~/learn-db-practice (lesson-6)$'
+    points: 30
+    steps:
+      - guide: '`-n 100000 -r 1` tells `timeit` to run the statement exactly 100,000 times, once through. Each run inserts one order for customer 42. Python starts a transaction before the first insert and this command never commits it, so when it ends every one of these rows is thrown away.'
+        task: 'Type `python -m timeit -n 100000 -r 1 -s "import sqlite3; db = sqlite3.connect(''big.db'')" "db.execute(''INSERT INTO orders (customer_id, placed_at) VALUES (42, ?)'', [''2026-04-27 08:00''])"` and press Enter.'
+        hint: '`-n` is how many times, `-r` how many rounds. The time goes in square brackets, filling in the `?`.'
+        accept:
+          - python -m timeit -n 100000 -r 1 -s "import sqlite3; db = sqlite3.connect('big.db')" "db.execute('INSERT INTO orders (customer_id, placed_at) VALUES (42, ?)', ['2026-04-27 08:00'])"
+          - python3 -m timeit -n 100000 -r 1 -s "import sqlite3; db = sqlite3.connect('big.db')" "db.execute('INSERT INTO orders (customer_id, placed_at) VALUES (42, ?)', ['2026-04-27 08:00'])"
+        output: |
+          100000 loops, best of 1: 907 nsec per loop
+        explain: About 900 nanoseconds (nsec) per insert, with one index to keep up to date. Your number will differ.
+
+      - guide: Drop the index.
+        task: Type `python -m sqlite3 big.db "DROP INDEX orders_by_customer"` and press Enter.
+        hint: '`DROP INDEX`, then the name.'
+        accept:
+          - python -m sqlite3 big.db "DROP INDEX orders_by_customer"
+          - python3 -m sqlite3 big.db "DROP INDEX orders_by_customer"
+        output: ''
+        explain: '`orders` has no index of yours now.'
+
+      - guide: Time the same 100,000 inserts again.
+        task: 'Type `python -m timeit -n 100000 -r 1 -s "import sqlite3; db = sqlite3.connect(''big.db'')" "db.execute(''INSERT INTO orders (customer_id, placed_at) VALUES (42, ?)'', [''2026-04-27 08:00''])"` and press Enter.'
+        hint: Press the Up arrow twice to find it.
+        accept:
+          - python -m timeit -n 100000 -r 1 -s "import sqlite3; db = sqlite3.connect('big.db')" "db.execute('INSERT INTO orders (customer_id, placed_at) VALUES (42, ?)', ['2026-04-27 08:00'])"
+          - python3 -m timeit -n 100000 -r 1 -s "import sqlite3; db = sqlite3.connect('big.db')" "db.execute('INSERT INTO orders (customer_id, placed_at) VALUES (42, ?)', ['2026-04-27 08:00'])"
+        output: |
+          100000 loops, best of 1: 448 nsec per loop
+        explain: About half the time. Each insert now writes only the table, not the table and an index. More indexes means more work on every write; in a test with three indexes, inserts took over three times as long as with none.
+
+      - guide: Check that none of the inserted rows were kept.
+        task: Type `python -m sqlite3 big.db "SELECT count(*) FROM orders"` and press Enter.
+        hint: '`count(*)` counts every row.'
+        accept:
+          - python -m sqlite3 big.db "SELECT count(*) FROM orders"
+          - python3 -m sqlite3 big.db "SELECT count(*) FROM orders"
+        output: |
+          (100027,)
+        explain: Still 100,027. Both timings were thrown away when `timeit` finished without committing.
+
+      - guide: Without the index, check the customer query's plan.
+        task: Type `python -m sqlite3 big.db "EXPLAIN QUERY PLAN SELECT id, placed_at FROM orders WHERE customer_id = 42 ORDER BY placed_at DESC"` and press Enter.
+        hint: The plan command from the first Lab.
+        accept:
+          - python -m sqlite3 big.db "EXPLAIN QUERY PLAN SELECT id, placed_at FROM orders WHERE customer_id = 42 ORDER BY placed_at DESC"
+          - python3 -m sqlite3 big.db "EXPLAIN QUERY PLAN SELECT id, placed_at FROM orders WHERE customer_id = 42 ORDER BY placed_at DESC"
+        output: |
+          (3, 0, 216, 'SCAN orders')
+          (12, 0, 0, 'USE TEMP B-TREE FOR ORDER BY')
+        explain: Back to scanning. That's the trade-off in one Lab. For the café, a few hundred nanoseconds more per order placed buys a hundred-times-faster read on every till screen, so the index is worth it.
+
+  - id: add-the-migration
+    title: Make the index part of the café's schema
+    intro: You're on your `lesson-6` branch. Bring in this Lesson's tests, watch them fail, add the migration that makes the index, and check every database the café builds now has it.
+    prompt: '(.venv) you@laptop:~/learn-db-practice (lesson-6)$'
+    points: 30
+    steps:
+      - guide: '`git checkout lesson-6-done -- tests/test_indexes.py` copies the finished tests from the tag where this Lesson ends.'
+        task: Type `git checkout lesson-6-done -- tests/test_indexes.py` and press Enter.
+        hint: The tag, then two hyphens, then the file.
+        accept:
+          - git checkout lesson-6-done -- tests/test_indexes.py
+          - git restore --source lesson-6-done tests/test_indexes.py
+        output: ''
+        explain: '`tests/test_indexes.py` has three tests that read the query plan.'
+
+      - guide: Run them, with `--tb=no` to keep just the summary.
+        task: Type `python -m pytest -q --tb=no tests/test_indexes.py` and press Enter.
+        hint: The options, then the path to the test file.
+        accept:
+          - python -m pytest -q --tb=no tests/test_indexes.py
+          - python -m pytest --tb=no -q tests/test_indexes.py
+          - python -m pytest -q tests/test_indexes.py
+        output: |
+          FF.                                                                      [100%]
+          =========================== short test summary info ============================
+          FAILED tests/test_indexes.py::test_finding_a_customers_orders_uses_an_index
+          FAILED tests/test_indexes.py::test_the_index_already_has_each_customers_orders_in_time_order
+          2 failed, 1 passed in 0.11s
+        explain: Each test builds a fresh database from the migrations, and none of them makes your index yet, so the query scans and sorts. The third test passes already, because `UNIQUE` on `customers.email` makes an index by itself.
+
+      - guide: Add the migration. Write it with your editor, as shown in this Step, or copy it from `lesson-6-done`.
+        task: Type `git checkout lesson-6-done -- migrations/003_index_orders_by_customer.sql` and press Enter.
+        hint: The folder is `migrations`, and the file starts with `003`.
+        accept:
+          - git checkout lesson-6-done -- migrations/003_index_orders_by_customer.sql
+          - git restore --source lesson-6-done migrations/003_index_orders_by_customer.sql
+        output: ''
+        explain: The café has a third migration.
+
+      - guide: Read it.
+        task: Type `cat migrations/003_index_orders_by_customer.sql` and press Enter.
+        hint: '`cat`, then the path.'
+        accept:
+          - cat migrations/003_index_orders_by_customer.sql
+        output: |
+          -- Find a customer's orders without reading every order (Lesson 6). The columns are in this order on purpose:
+          -- customer_id first, to jump to one customer, then placed_at, so their orders are already sorted by time.
+          CREATE INDEX orders_by_customer ON orders (customer_id, placed_at);
+        explain: The same `CREATE INDEX` you typed, with a comment explaining the column order so nobody swaps them.
+
+      - guide: Run every test.
+        task: Type `python -m pytest -q` and press Enter.
+        hint: No file this time, so pytest runs them all.
+        accept:
+          - python -m pytest -q
+          - python -m pytest --quiet
+          - pytest -q
+          - python -m pytest
+        output: |
+          ................................................                         [100%]
+          48 passed in 1.26s
+        explain: All 48 pass, including the two that failed. If anyone drops the index or changes the query so it can't use it, these tests will say so. Your timing will differ a little.
+
+      - guide: Rebuild `big.db`. `cafe.build` runs every migration, now including 003, before adding the rows.
+        task: Type `python -m cafe.build --big` and press Enter.
+        hint: The same build command as the first Lab.
+        accept:
+          - python -m cafe.build --big
+          - python3 -m cafe.build --big
+        output: |
+          Built big.db: 2,008 customers, 12 menu items, 100,027 orders, 200,002 order lines.
+        explain: A fresh `big.db`, built with the index from the start.
+
+      - guide: Check the plan one last time.
+        task: Type `python -m sqlite3 big.db "EXPLAIN QUERY PLAN SELECT id, placed_at FROM orders WHERE customer_id = 42 ORDER BY placed_at DESC"` and press Enter.
+        hint: The plan command from the first Lab.
+        accept:
+          - python -m sqlite3 big.db "EXPLAIN QUERY PLAN SELECT id, placed_at FROM orders WHERE customer_id = 42 ORDER BY placed_at DESC"
+          - python3 -m sqlite3 big.db "EXPLAIN QUERY PLAN SELECT id, placed_at FROM orders WHERE customer_id = 42 ORDER BY placed_at DESC"
+        output: |
+          (3, 0, 56, 'SEARCH orders USING COVERING INDEX orders_by_customer (customer_id=?)')
+        explain: A search, with nobody typing `CREATE INDEX`. Every database the café builds has it now.
+
+      - guide: '`python -m cafe.migrate FILE --status` lists each migration and whether that database has had it.'
+        task: Type `python -m cafe.migrate big.db --status` and press Enter.
+        hint: The file name, then `--status`.
+        accept:
+          - python -m cafe.migrate big.db --status
+          - python3 -m cafe.migrate big.db --status
+        output: |
+          001_create_tables.sql               applied
+          002_allergens.sql                   applied
+          003_index_orders_by_customer.sql    applied
+        explain: Three migrations, all applied, the index among them. Lesson 9, Migrations, shows how a database that's already in use picks up a new one.

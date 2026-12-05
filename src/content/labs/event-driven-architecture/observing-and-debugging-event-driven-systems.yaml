@@ -1,0 +1,196 @@
+# Terminal Labs for Event-Driven Architecture › Observing & Debugging Event-Driven Systems
+labs:
+  - id: a-failure-that-vanishes
+    title: Break the kitchen and look for the failure
+    intro: You've built the café practice repository and activated its virtual environment (Lesson 1 shows how). Start the Lesson, break the kitchen, then look for any record of what went wrong.
+    prompt: '(.venv) you@laptop:~/learn-eda-practice (main)$'
+    points: 30
+    steps:
+      - guide: '`git switch --create` makes a new branch and switches to it. Adding a tag name at the end starts the branch from that tag, so `lesson-10-start` gives you the café exactly as this Lesson begins.'
+        task: Type `git switch --create lesson-10 lesson-10-start` and press Enter.
+        hint: '`-c` is the short form of `--create`. If the branch already exists, use `--force-create` (or `-C`) to start it again.'
+        accept:
+          - git switch --create lesson-10 lesson-10-start
+          - git switch -c lesson-10 lesson-10-start
+          - git checkout -b lesson-10 lesson-10-start
+        output: |
+          Switched to a new branch 'lesson-10'
+        prompt: '(.venv) you@laptop:~/learn-eda-practice (lesson-10)$'
+        explain: You're on your own `lesson-10` branch, starting from the café as it was after Event Schemas & Versioning.
+
+      - guide: Before breaking anything, run the tests. `python -m pytest` runs every test in the `tests` folder, and `-q` (quiet) prints one dot per passing test.
+        task: Type `python -m pytest -q` and press Enter.
+        hint: Two words after `python -m`, then `-q`.
+        accept:
+          - python -m pytest -q
+          - python -m pytest --quiet
+          - pytest -q
+        output: |
+          ................................                                         [100%]
+          32 passed in 0.03s
+        explain: All 32 tests pass. The time will be a little different on your computer.
+
+      - guide: '`python -m cafe order` places an order at the till. `--break kitchen` pretends the kitchen is down, so its handler fails when the order arrives.'
+        task: Type `python -m cafe order latte --customer Ali --break kitchen` and press Enter.
+        hint: 'The item, then `--customer Ali`, then `--break kitchen`.'
+        accept:
+          - python -m cafe order latte --customer Ali --break kitchen
+          - python -m cafe order latte --break kitchen --customer Ali
+        output: |
+          till: received PlaceOrder(items=('latte',), customer='Ali')
+          till: order 1 for Ali: latte (£3.20)
+          till: published OrderPlaced(order_id=1, customer='Ali', items=(('latte', 320),), total=320)
+          ✗ kitchen failed on OrderPlaced: kitchen is down
+          screen: order 1 preparing
+          stock: milk 9 left
+          loyalty: +6 points for Ali
+        explain: The kitchen failed, but everyone else carried on. The screen says order 1 is being prepared, and it always will be, because the kitchen will never publish `OrderReady`.
+
+      - guide: '`python -m cafe log` prints every event in the event store, one per line: its id, its type and version, and its data.'
+        task: Type `python -m cafe log` and press Enter.
+        hint: Just `log` after `python -m cafe`.
+        accept:
+          - python -m cafe log
+        output: |
+          evt-0001 OrderPlaced v2 {"order_id": 1, "customer": "Ali", "items": [["latte", 320]], "total": 320}
+        explain: The store has the order, but nothing says the kitchen failed. Without the message on your screen a moment ago, there's no way to tell that order 1 was never made.
+
+      - guide: '`ls` lists the files in this folder. The café saves its event store in `cafe-events.jsonl`. Look for anything else it might have kept about the failure.'
+        task: Type `ls` and press Enter.
+        hint: Two letters, both lower case.
+        accept:
+          - ls
+          - ls .
+        output: |
+          README.md
+          cafe
+          cafe-events.jsonl
+          data
+          pytest.ini
+          requirements.txt
+          tests
+        explain: Only the event store. The failure was printed once and then lost. That's the problem this Lesson fixes.
+
+  - id: trace-and-retry
+    title: Trace an order, find its dead letter and retry it
+    intro: Carrying on from the last Lab, you're on your `lesson-10` branch. Look at the refactoring, break the kitchen again, then follow the order and fix it.
+    prompt: '(.venv) you@laptop:~/learn-eda-practice (lesson-10)$'
+    points: 40
+    steps:
+      - guide: '`lesson-10-done` is the café after this Lesson. `git diff --stat` compares two commits and lists only which files changed, and by how much.'
+        task: Type `git diff --stat lesson-10-start lesson-10-done` and press Enter.
+        hint: Start tag first, then the done tag.
+        accept:
+          - git diff --stat lesson-10-start lesson-10-done
+          - git diff lesson-10-start lesson-10-done --stat
+          - git diff --stat lesson-10-start..lesson-10-done
+        output: |2
+           .gitignore            |  1 +
+           cafe/__main__.py      | 37 +++++++++++++++++++++++++++++++++----
+           cafe/app.py           |  7 ++++---
+           cafe/bus.py           | 46 ++++++++++++++++++++++++++++++++++------------
+           cafe/deadletters.py   | 26 ++++++++++++++++++++++++++
+           cafe/store.py         | 33 ++++++++++++++++++++++++++-------
+           cafe/trace.py         | 27 +++++++++++++++++++++++++++
+           tests/test_tracing.py | 24 ++++++++++++++++++++++++
+           8 files changed, 175 insertions(+), 26 deletions(-)
+        explain: The bus and the event store changed, and two new files arrived, `deadletters.py` and `trace.py`. The kitchen, till, screen, stock and loyalty files aren't in the list. Tracing and dead letters belong to the bus, not to each part.
+
+      - guide: Make a new branch from `lesson-10-done` to try it.
+        task: Type `git switch --create lesson-10-traced lesson-10-done` and press Enter.
+        hint: '`--create`, then the new branch name, then the tag.'
+        accept:
+          - git switch --create lesson-10-traced lesson-10-done
+          - git switch -c lesson-10-traced lesson-10-done
+          - git checkout -b lesson-10-traced lesson-10-done
+        output: |
+          Switched to a new branch 'lesson-10-traced'
+        prompt: '(.venv) you@laptop:~/learn-eda-practice (lesson-10-traced)$'
+        explain: Your event store from the last Lab is still in the folder, because Git ignores it. Clear it next, so the ids start again from `evt-0001`.
+
+      - guide: '`python -m cafe reset` deletes the event store, the dashboard and the dead letters, so the café starts again with no events.'
+        task: Type `python -m cafe reset` and press Enter.
+        hint: Just `reset` after `python -m cafe`.
+        accept:
+          - python -m cafe reset
+        output: |
+          Deleted cafe-events.jsonl, dashboard.json and dead-letters.jsonl: the café starts again with no events
+        explain: A clean start. Only do this with practice data; a real event store is never deleted.
+
+      - guide: Place the same order again, with the kitchen broken.
+        task: Type `python -m cafe order latte --customer Ali --break kitchen` and press Enter.
+        hint: 'The same command as in the last Lab.'
+        accept:
+          - python -m cafe order latte --customer Ali --break kitchen
+          - python -m cafe order latte --break kitchen --customer Ali
+        output: |
+          till: received PlaceOrder(items=('latte',), customer='Ali')
+          till: order 1 for Ali: latte (£3.20)
+          till: published OrderPlaced(order_id=1, customer='Ali', items=(('latte', 320),), total=320)
+          ✗ kitchen failed on evt-0001 OrderPlaced: kitchen is down. Saved as a dead letter.
+          screen: order 1 preparing
+          stock: milk 9 left
+          loyalty: +6 points for Ali
+        explain: This time the message names the exact event, `evt-0001`, and says the failed delivery was saved as a dead letter.
+
+      - guide: '`cat` prints a file. The event store is one line of JSON per event; look for the two new fields.'
+        task: Type `cat cafe-events.jsonl` and press Enter.
+        hint: '`cat`, a space, then the file name with its `.jsonl` ending.'
+        accept:
+          - cat cafe-events.jsonl
+        output: |
+          {"id": "evt-0001", "type": "OrderPlaced", "version": 2, "correlation_id": "evt-0001", "causation_id": null, "data": {"order_id": 1, "customer": "Ali", "items": [["latte", 320]], "total": 320}}
+        explain: '`OrderPlaced` is the first event in its flow, so its correlation id is its own id, and its causation id is `null`: nothing caused it except the till taking an order.'
+
+      - guide: '`python -m cafe dead-letters` lists every delivery that failed: the event, the part that failed, and the error.'
+        task: Type `python -m cafe dead-letters` and press Enter.
+        hint: '`dead-letters` has a hyphen in the middle.'
+        accept:
+          - python -m cafe dead-letters
+        output: |
+          evt-0001 OrderPlaced → kitchen: kitchen is down
+          1 dead letter
+        explain: The failure is no longer lost. It says exactly which event the kitchen couldn't handle, and why.
+
+      - guide: "`python -m cafe trace 1` follows order 1: it finds the order's correlation id, then prints every event with that id as a tree of what caused what, with any dead letters where they happened."
+        task: Type `python -m cafe trace 1` and press Enter.
+        hint: '`trace`, then the order number.'
+        accept:
+          - python -m cafe trace 1
+        output: |
+          Order 1: 1 event with correlation id evt-0001
+          evt-0001 OrderPlaced
+            ✗ kitchen failed: kitchen is down (dead letter)
+        explain: The story of order 1 stops at the kitchen. That's where you'd start looking.
+
+      - guide: 'The kitchen is only broken while you pass `--break kitchen`, so it works again now. `python -m cafe retry` delivers each dead letter again, to the one part that failed, and removes it if it works.'
+        task: Type `python -m cafe retry` and press Enter.
+        hint: Just `retry` after `python -m cafe`.
+        accept:
+          - python -m cafe retry
+        output: |
+          kitchen: making latte for order 1
+          kitchen: published OrderReady(order_id=1)
+          screen: order 1 ready to collect
+          retry: kitchen handled evt-0001 OrderPlaced
+        explain: Only the kitchen got the event again; the stock room and loyalty scheme had already handled it. The kitchen made the latte, and its `OrderReady` reached the screen.
+
+      - guide: Trace order 1 again, now that the kitchen has caught up.
+        task: Type `python -m cafe trace 1` and press Enter.
+        hint: The same command as two Steps ago.
+        accept:
+          - python -m cafe trace 1
+        output: |
+          Order 1: 2 events with correlation id evt-0001
+          evt-0001 OrderPlaced
+            └─ evt-0002 OrderReady
+        explain: '`OrderReady` has the same correlation id, so it belongs to order 1, and its causation id is `evt-0001`, so the trace draws it under `OrderPlaced`. The dead letter is gone, because it worked.'
+
+      - guide: Check that nothing is left waiting.
+        task: Type `python -m cafe dead-letters` and press Enter.
+        hint: '`dead-letters` has a hyphen in the middle.'
+        accept:
+          - python -m cafe dead-letters
+        output: |
+          0 dead letters
+        explain: Every failed delivery has been handled. In a real system, this number is worth an alert whenever it isn't zero.

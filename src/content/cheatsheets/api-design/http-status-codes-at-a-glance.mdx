@@ -1,0 +1,104 @@
+---
+title: HTTP Status Codes at a Glance
+description: The HTTP status codes an API really uses, on one sheet. The five families, when to use each code from 200 to 504, the mix-ups people make most, and what the Learn Café's ordering API answers.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    FastAPI: '0.165.1'
+    curl: '8.7'
+---
+
+## The five families
+
+Every answer starts with a **status line**, such as `HTTP/1.1 201 Created`. The first digit of the code says what kind of answer it is, so a client that doesn't know a code can still treat it like the `x00` of its family.
+
+| Family | Means | Should the client retry? |
+| --- | --- | --- |
+| **1xx** Informational | Wait, there's more to come (rare in APIs) | Not needed |
+| **2xx** Success | It worked | No need |
+| **3xx** Redirection | Look somewhere else, or use your copy | Follow the `location` header |
+| **4xx** Client error | The request must change first | Not as it is (429 is the exception: later) |
+| **5xx** Server error | The request may be fine; the server failed | Later, with a pause. A `POST` only with an `Idempotency-Key` |
+
+![Which status code? If the request worked (2xx): 201 Created if something new was made, 204 No Content if there is nothing to send back, otherwise 200 OK. If the client must change the request (4xx): 400 if it can't be read, 401 if the API doesn't know who is asking, 403 if they aren't allowed, 404 if there is no such thing, 405 for the wrong method, 409 if the resource's current state says no, 422 if a value breaks a rule, 429 for too many requests. If the server failed (5xx): 500 for a bug on the server, 502 if the server behind it sent a broken answer, 503 if it is down for now, 504 if the server behind it was too slow.](/cheatsheets/api-design/which-status-code.svg)
+
+## 2xx: it worked
+
+| Code | Use it when | In the café |
+| --- | --- | --- |
+| **200 OK** | A read worked, or a change worked and you send the result back | `GET /v2/menu/latte`, `PATCH /v2/orders/20` |
+| **201 Created** | Something new was made. Add a `location` header saying where | `POST /v2/orders`, the first `PUT /v2/customers/C99` |
+| **204 No Content** | It worked and there's nothing to send back: no body at all | `DELETE /v2/orders/21` |
+
+## 3xx: look somewhere else
+
+| Code | Use it when | In the café |
+| --- | --- | --- |
+| **301 Moved Permanently** | A web page moved for good. Clients may turn a `POST` into a `GET` | Not used |
+| **308 Permanent Redirect** | An API URL moved for good. The client repeats the same method and body at the new URL | `GET /orders/1` → `location: /v1/orders/1` |
+| **302 / 307** | Moved for now (307 keeps the method, like 308) | Not used |
+| **304 Not Modified** | A `GET` sent `If-None-Match` with the `ETag` it already has, and nothing changed. No body: use your copy | Not used |
+
+## 4xx: the client must change the request
+
+| Code | Use it when | In the café |
+| --- | --- | --- |
+| **400 Bad Request** | The request can't be understood, such as a value the API never gave out | `?cursor=oops` |
+| **401 Unauthorized** | The API doesn't know **who** you are: no login, or a bad one. Send `WWW-Authenticate` | Secure Coding Course |
+| **403 Forbidden** | The API knows who you are, and you're **not allowed** | Secure Coding Course |
+| **404 Not Found** | There's no such resource (also used to hide things you may not see) | `GET /v2/orders/99` |
+| **405 Method Not Allowed** | The URL exists but not with this method. Send `allow` | `DELETE /menu` at `lesson-3-done` → `allow: GET` |
+| **409 Conflict** | It clashes with the resource's current state | Moving a collected order back to brewing |
+| **412 Precondition Failed** | An `If-Match` `ETag` is out of date: someone changed it since you read it | Not used |
+| **415 Unsupported Media Type** | The body is in a format the API can't read, such as XML | The café answers 422 instead |
+| **422 Unprocessable Content** | The JSON is fine, but its values break the rules. List each one | `"quantity": 0`, `?limit=100` |
+| **429 Too Many Requests** | Too many requests, too fast. Send `Retry-After` | Secure Coding Course |
+
+## 5xx: the server failed
+
+| Code | Use it when |
+| --- | --- |
+| **500 Internal Server Error** | A bug or crash on the server. Never for a client's mistake, and never show the stack trace |
+| **502 Bad Gateway** | A gateway or proxy got a broken answer from the server behind it |
+| **503 Service Unavailable** | Down for now (too busy, or maintenance). Send `Retry-After` |
+| **504 Gateway Timeout** | A gateway or proxy gave up waiting for the server behind it |
+
+## See them in the café
+
+Run `python -m cafe serve` on `main`, then in a second terminal:
+
+```bash caption="Ask the café five questions and print only each status code"
+for path in /v2/menu/latte /v2/orders/99 /orders/1 "/v2/orders?cursor=oops" "/v2/orders?limit=100"; do
+  curl -s -o /dev/null -w "%{http_code} $path\n" "http://127.0.0.1:8000$path"
+done
+```
+
+```text caption="What it prints"
+200 /v2/menu/latte
+404 /v2/orders/99
+308 /orders/1
+400 /v2/orders?cursor=oops
+422 /v2/orders?limit=100
+```
+
+Every error carries a **Problem Details** body (`application/problem+json`) saying what went wrong and how to fix it:
+
+```text caption="curl -i http://127.0.0.1:8000/v2/orders/99 (date and server headers trimmed)"
+HTTP/1.1 404 Not Found
+content-type: application/problem+json
+
+{"type":"https://cafe.example/problems/order-not-found","title":"Order not found","status":404,"detail":"There's no order 99. Check the id, or list orders with GET /orders.","instance":"/v2/orders/99"}
+```
+
+## Common mix-ups
+
+- **401 or 403?** 401 means "who are you?" (log in and try again). 403 means "I know who you are, and no".
+- **400 or 422?** 400 when the request can't be read at all. 422 when it can, but a value breaks a rule: the café sends 422 with `"pointer":"#/lines/0/quantity"` for a quantity of 0.
+- **404 or 405?** 404 when the thing doesn't exist; 405 when it does, but not with that method.
+- **409, 412 or 422?** 409: the resource's state says no. 412: your copy is out of date. 422: the request itself breaks a rule.
+- **301 or 308?** For an API, 308, so a redirected `POST /orders` stays a `POST`.
+- **200 with an error inside.** The status code must tell the truth, or tools, caches and retries can't see the failure. (RPC styles such as the café's `POST /rpc` do answer 200 on purpose.)
+- **Empty list.** `200` with `"items": []`, not 204 or 404.
+- **201 with no `location`**, or **204 with a body**: say where the new thing is, and send nothing with 204.
+- **500 for bad input.** A missing field is the client's mistake: 4xx.

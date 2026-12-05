@@ -1,0 +1,134 @@
+---
+title: redis-cli Essentials
+description: The redis-cli commands for keys, strings and counters, hashes, lists, sets and sorted sets, expiry and eviction, pub/sub and streams, and for inspecting a running Redis or Valkey server, with the Learn Café's keys as examples.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Redis: '8.12.0'
+    Valkey: '9.2.1'
+    redis-cli: '8.12.0'
+    Docker Compose: '5.8.1'
+---
+
+## Connect
+
+In `learn-redis-practice`, redis-cli runs inside the `redis` container. Every command works the same on Valkey.
+
+| `docker compose exec redis …`              | Does                                           |
+| ------------------------------------------ | ---------------------------------------------- |
+| `redis-cli`                                | Open the `127.0.0.1:6379>` prompt (`quit` to leave) |
+| `redis-cli GET menu:all`                   | Run one command and come back                  |
+| `redis-cli --scan --pattern 'menu:*'`      | List matching keys safely, a few at a time     |
+| `redis-cli --stat`, `redis-cli --bigkeys`  | Live keys, memory and requests; the biggest key of each type |
+
+`docker compose exec -T redis redis-cli < cmds.redis` runs a file of commands. Commands aren't case-sensitive; keys and values are. Quote values with spaces. Name keys `type:id:field`, such as `menu:item:2:name`.
+
+## Keys
+
+| Command                                 | Answers                                     |
+| --------------------------------------- | ------------------------------------------- |
+| `SET menu:item:2:name "Flat white"`     | `OK` (overwrites without asking)            |
+| `SET key value NX` / `XX`               | Only if it doesn't / does exist; else `(nil)` |
+| `GET menu:item:2:name`                  | `"Flat white"`, or `(nil)` if there's no key |
+| `EXISTS k1 k2`, `DEL k1 k2`, `UNLINK k` | How many exist / were deleted (`UNLINK` frees memory in the background) |
+| `TYPE menu:item:2`                      | `string`, `hash`, `list`, `set`, `zset`, `stream` |
+| `SCAN 0 MATCH menu:* COUNT 100`         | Next cursor and some keys; done at `"0"`    |
+| `KEYS menu:*`                           | Every match at once: blocks a big server    |
+| `DBSIZE` / `FLUSHDB` / `FLUSHALL`       | Count keys / delete this database / delete everything |
+
+## Strings and counters
+
+| Command                                  | Answers                          |
+| ---------------------------------------- | -------------------------------- |
+| `INCR orders:next-id`                    | The new value: `(integer) 101`   |
+| `INCRBY orders:next-id 10`, `DECR …`     | `(integer) 111`, `(integer) 110` |
+| `INCRBYFLOAT menu:item:2:price 0.20`     | `"3.4"`                          |
+| `MSET k1 v1 k2 v2`, `MGET k1 k2 k3`      | `OK`; a list, with `(nil)` for missing keys |
+
+`INCR` is atomic: two clients can never get the same number. A missing key counts as 0.
+
+## Hashes: one object, many fields
+
+| Command                                                       | Answers                        |
+| ------------------------------------------------------------- | ------------------------------ |
+| `HSET menu:item:2 name "Flat white" price 3.20 category coffee` | `(integer) 3`: new fields    |
+| `HGET menu:item:2 price`, `HMGET menu:item:2 name price`      | `"3.20"`; a list               |
+| `HGETALL menu:item:2`                                         | Field, value, field, value…    |
+| `HINCRBY menu:item:2 sold 1`, `HDEL …`, `HEXISTS …`, `HLEN …`  | Integers                       |
+
+## Lists: a queue
+
+| Command                                     | Answers                                 |
+| ------------------------------------------- | --------------------------------------- |
+| `RPUSH orders:queue order:41 order:42`      | The new length                          |
+| `LPOP orders:queue` (`RPOP` from the end)   | `"order:41"`: oldest first with `RPUSH` + `LPOP` |
+| `LRANGE orders:queue 0 -1`, `LLEN …`        | Everything, in order; the length        |
+| `BLPOP orders:queue 5`                      | Waits up to 5 s for an item             |
+
+## Sets: unique members
+
+| Command                                              | Answers                         |
+| ---------------------------------------------------- | ------------------------------- |
+| `SADD menu:vegan Espresso "Oat latte" Espresso`      | `(integer) 2`: duplicates ignored |
+| `SMEMBERS …`, `SISMEMBER menu:vegan "Oat latte"`, `SCARD …` | All (any order); `1` or `0`; how many |
+| `SINTER menu:vegan menu:hot`, `SREM …`              | Members in both; how many removed |
+
+## Sorted sets: ranked by score
+
+| Command                                              | Answers                              |
+| ---------------------------------------------------- | ------------------------------------ |
+| `ZADD loyalty:points 120 sam 340 alex 90 priya`      | `(integer) 3`                        |
+| `ZINCRBY loyalty:points 35 priya`                    | `"125"`                              |
+| `ZRANGE loyalty:points 0 1 REV WITHSCORES`           | The top two, with scores             |
+| `ZSCORE … sam`, `ZREVRANK … sam`, `ZCARD …`          | `"120"`; `2` (0 is the top); how many |
+| `ZRANGEBYSCORE … 100 200`, `ZREMRANGEBYSCORE … 0 100` | Members by score; how many removed  |
+
+## Expiry
+
+| Command                               | Answers                                         |
+| ------------------------------------- | ----------------------------------------------- |
+| `SET menu:all '[…]' EX 60`            | `OK`, and the key goes after 60 s               |
+| `EXPIRE menu:special 60`              | `1`, or `0` if there's no such key              |
+| `TTL key` (`PTTL` in ms)              | Seconds left; `-1` no expiry; `-2` no such key  |
+| `PERSIST menu:special`                | `1`: the expiry is removed                      |
+| `SET lock:menu:all 1 NX EX 5`         | `OK` for the first caller, `(nil)` for the rest |
+
+`SET` without `EX` removes a key's expiry.
+
+## Memory and eviction
+
+| Command                                        | Does                                                 |
+| ---------------------------------------------- | ---------------------------------------------------- |
+| `CONFIG GET maxmemory`                         | `67108864` (64 MB) in the café                       |
+| `CONFIG SET maxmemory 10mb`                    | Change it until Redis restarts                       |
+| `CONFIG SET maxmemory-policy allkeys-lru`      | `noeviction` refuses writes (`OOM`); `allkeys-lru`/`-lfu` evict least recently/frequently used; `volatile-…` only keys with a TTL |
+| `MEMORY USAGE menu:item:2`                     | Bytes used by one key: `(integer) 86`                |
+
+## Pub/sub and streams
+
+| Command                                                    | Answers                                        |
+| ---------------------------------------------------------- | ---------------------------------------------- |
+| `SUBSCRIBE orders:ready`                                   | Waits for messages until Ctrl+C                |
+| `PUBLISH orders:ready "Order 42 is ready"`                 | How many listeners heard it (missed if 0)      |
+| `XADD orders:events * order 42 status ready`               | The new entry's ID, such as `"1796331056433-0"` |
+| `XRANGE orders:events - +`, `XLEN …`                       | Every entry, kept; how many                    |
+| `XGROUP CREATE orders:events baristas 0`                   | `OK`: a consumer group from the start          |
+| `XREADGROUP GROUP baristas sam COUNT 1 STREAMS orders:events >` | The next unread entry, for `sam`          |
+| `XPENDING orders:events baristas`, `XACK … baristas <id>`  | Read but not acknowledged; mark one done       |
+
+`MULTI`, commands, then `EXEC` runs them together, with nothing in between.
+
+## Inspect a running server
+
+| Command                       | Shows                                                       |
+| ----------------------------- | ----------------------------------------------------------- |
+| `INFO server`                 | `redis_version:8.12.0` (Valkey adds `valkey_version`), uptime |
+| `INFO memory`                 | `used_memory_human`, `maxmemory_human`, `maxmemory_policy`  |
+| `INFO stats`                  | `keyspace_hits`, `keyspace_misses` (hit rate = hits ÷ both), `evicted_keys`, `expired_keys` |
+| `INFO keyspace`               | `db0:keys=11,expires=2,…`                                   |
+| `INFO clients`, `CLIENT LIST` | Connected clients                                           |
+| `SLOWLOG GET 10`, `MONITOR`   | The slowest recent commands; every command live (debugging only) |
+| `CONFIG GET save`, `BGSAVE`, `LASTSAVE` | Snapshot rules; snapshot now; when the last finished |
+| `CONFIG SET appendonly yes`   | Turn on AOF safely, then put it in `redis.conf`             |
+| `ROLE`, `REPLICAOF NO ONE`    | Primary or replica; promote a replica to primary            |
+| `ACL WHOAMI`, `ACL LIST`      | Who you are; users and their rights                         |

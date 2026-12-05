@@ -1,0 +1,257 @@
+---
+title: Dashboards with Grafana
+description: Connect Grafana to Prometheus, Loki and Tempo with data sources kept as code, build a RED dashboard for the Learn Café with panels and a service variable, and keep that dashboard as a JSON file that Grafana loads and Git remembers.
+estimatedMinutes: 30
+recommendedLessons:
+  - monitoring-with-prometheus-and-grafana/promql-basics
+  - monitoring-with-prometheus-and-grafana/collecting-logs-with-loki
+  - observability/what-to-measure
+  - observability/debugging-production-with-telemetry
+  - monitoring-with-prometheus-and-grafana/traces-with-tempo
+  - monitoring-with-prometheus-and-grafana/alerting-with-alertmanager
+relatedCheatsheets:
+  - promql-essentials
+  - grafana-stack-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    Docker Compose: '5.8'
+    Grafana: '13.3.2'
+    Prometheus: '3.16.0'
+    Loki: '3.7.11'
+    Tempo: '3.1.1'
+    curl: '8.23.0'
+    jq: '1.8.2'
+cloud: false
+hrCallout: false
+---
+
+<Overview>
+You can now ask Prometheus good questions with PromQL. But nobody types five queries every morning to see if the café is healthy. A **dashboard** asks them for you, again and again, and draws the answers side by side, so a glance tells you whether things are normal. **Grafana** is the tool most teams use to build them.
+
+Grafana doesn't store any telemetry. It connects to the stores you already have through **data sources**: Prometheus for metrics, Loki for logs, Tempo for traces. Each **panel** on a dashboard is one query to one data source and one way of drawing the answer. **Variables** let one dashboard work for every service, with a drop-down list at the top. And because a dashboard is really just a JSON document, you can keep it in a file, next to the code, where it's reviewed, versioned and impossible to lose.
+
+That last part matters more than it sounds. A dashboard built only by clicking lives inside one Grafana server. If someone changes it, nobody knows; if the server is rebuilt, it's gone. **Dashboards as code** treats a dashboard like any other config: it's in Git, it's reviewed in a pull request, and every Grafana that reads the folder shows the same thing.
+
+In the Terminal Labs you'll start this Lesson's stack, where Grafana has its data sources but no dashboards, and check through Grafana's API that it can reach Prometheus, Loki and Tempo. You'll load a RED dashboard for the café by copying its JSON file into the folder Grafana watches, and look inside it. Then you'll change the dashboard by changing the file, check the JSON, and see Grafana pick up the new version.
+</Overview>
+
+<Step id="data-sources" title="Grafana asks; it doesn't store">
+Grafana stores dashboards and settings, but not a single metric, log line or span. When a panel needs data, Grafana sends a query to a **data source**: a saved connection to one store, with its address and its type. The type decides which query language the panel speaks:
+
+| Data source  | Type         | Asked with | Used for                                   |
+| ------------ | ------------ | ---------- | ------------------------------------------ |
+| Prometheus   | prometheus   | PromQL     | Graphs and numbers: rate, errors, duration |
+| Loki         | loki         | LogQL      | Log panels, and counts made from logs      |
+| Tempo        | tempo        | TraceQL    | Finding and showing traces                 |
+| Alertmanager | alertmanager | (none)     | Seeing which alerts are firing (Lesson 6)  |
+
+Because each data source is just an address, one Grafana can read many stores, and one dashboard can mix them: a graph from Prometheus next to the log lines from Loki for the same few minutes.
+
+Grafana sends the queries from its **server**, not from your browser. That's what `access: proxy` means in the next Step. Your browser only ever talks to Grafana, so Prometheus, Loki and Tempo don't need to be reachable from your laptop. In this stack, they aren't: only Grafana, Prometheus and Alertmanager are published.
+</Step>
+
+<Step id="data-sources-as-code" title="Data sources as code">
+You can add a data source by clicking through **Connections › Data sources › Add new data source**, typing its address and pressing **Save & test**. But this stack doesn't. Grafana reads a **provisioning** file when it starts, and creates every data source in it:
+
+```yaml caption="Part of monitoring/grafana/provisioning/datasources/datasources.yaml"
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus # a fixed id, so dashboards can name it
+    type: prometheus
+    access: proxy # Grafana's server sends the queries
+    url: http://prometheus:9090
+    isDefault: true
+    jsonData:
+      timeInterval: 10s # the scrape interval, so $__rate_interval is right
+
+  - name: Loki
+    uid: loki
+    type: loki
+    url: http://loki:3100
+    jsonData:
+      derivedFields: # a trace_id on a log line becomes a link to Tempo
+        - name: trace_id
+          matcherType: label
+          matcherRegex: trace_id
+          url: '$${__value.raw}'
+          datasourceUid: tempo
+```
+
+Three settings are worth knowing:
+
+- **`uid`** is a fixed id. Dashboards refer to data sources by `uid`, so if every Grafana (your laptop, staging, production) uses the same uids, the same dashboard JSON works everywhere.
+- **`timeInterval`** tells Grafana how often Prometheus scrapes. Grafana uses it to choose safe `rate()` windows.
+- **Links between data sources**: Loki's `derivedFields` turns a log line's trace id into a link to Tempo, and Tempo's `tracesToLogsV2` (in the same file) links a span back to its logs. That's how you jump between signals in Explore.
+
+Data sources as code means a new Grafana is ready the moment it starts, with nothing to click. In the Lab you'll ask Grafana's API whether each data source works, and send a query through one of them.
+
+<TerminalLab id="check-the-data-sources" />
+
+All three stores answer through Grafana. The last query is the same one the dashboard's **service** drop-down will use later in this Lesson.
+</Step>
+
+<Step id="panels" title="Panels: a query and a picture">
+A dashboard is a grid of **panels**. Every panel has three parts:
+
+1. **A data source and a query**, such as PromQL to Prometheus.
+2. **A visualisation**: how to draw the answer.
+3. **Options**, such as the unit, the title and the legend.
+
+The visualisations you'll use most:
+
+| Visualisation   | Best for                                   | Café example                         |
+| --------------- | ------------------------------------------ | ------------------------------------ |
+| **Time series** | How a number changes over time             | Requests a second, by route          |
+| **Stat**        | One big number now, maybe coloured         | Error rate right now: 2%             |
+| **Gauge**       | One number against a limit                 | 95th percentile against 0.5 seconds  |
+| **Table**       | Many series with their values side by side | Orders in the last hour, by item     |
+| **Logs**        | Log lines from Loki                        | The café's error lines               |
+
+**Units** turn numbers into something a person can read. Set the unit to **seconds** and 0.437 shows as "437 ms"; set it to **Percent (0.0-1.0)** and 0.022 shows as "2.2%"; **requests/sec** adds "req/s". The query stays the same; only the display changes.
+
+The **legend** names each line. In a Prometheus query's **Legend** box, `{{route}}` shows each series' `route` label, so the lines are called `/orders` and `/api/menu`, not `{instance="cafe:8000", job="cafe", route="/orders"}`.
+
+Inside a panel's query, use **`$__rate_interval`** instead of a fixed `[5m]`. Grafana fills it in with a window that's always at least four scrapes long, and grows it when you zoom out to a week, so `rate()` is always safe:
+
+```promql caption="The Rate panel's query: requests a second for each route"
+sum by (route) (rate(http_requests_total{job="cafe"}[$__rate_interval]))
+```
+</Step>
+
+<Step id="build-a-dashboard" title="Build the café's RED dashboard">
+A good first dashboard for any service answers the RED questions from Lesson 4, in a row across the top: **Rate**, **Errors**, **Duration**. Here's how to build the first panel by hand in Grafana, at [http://localhost:3000](http://localhost:3000):
+
+1. Choose **Dashboards › New › New dashboard**, then **Add visualization**, and pick the **Prometheus** data source.
+2. In the query editor, switch from **Builder** to **Code** and type the Rate query from the last Step. In **Legend**, choose **Custom** and type `{{route}}`.
+3. On the right, under **Panel options**, set the **Title** to "Rate: requests a second, by route". Under **Standard options**, set the **Unit** to **requests/sec (rps)**.
+4. Press **Back to dashboard**. Add two more panels the same way, with the Errors and Duration queries from Lesson 4, using `$__rate_interval`, with units **Percent (0.0-1.0)** and **seconds (s)**.
+5. Press **Save dashboard**, give it a name, and save.
+
+Order the panels so the eye reads them in sequence: how busy (Rate), how broken (Errors), how slow (Duration). Put the most important panel top left. Keep one dashboard to one purpose; a dashboard with 40 panels is a dashboard nobody reads.
+
+<PreferenceBlock for="hands-on" title="Build it yourself first">
+
+Before you load the finished dashboard in a later Step, build the three RED panels by hand following the list above. Then flip the kitchen's fault switch from a tools shell with `curl -s -X PUT http://kitchen:8000/faults --json '{"delay_seconds": 0.3}'`, and watch the Duration panel climb for `/orders` within a minute.
+
+</PreferenceBlock>
+
+<PreferenceBlock for="visual" title="Picture it as a café's wall of clocks">
+
+Think of a dashboard as the wall behind the café's counter. Three clocks in a row show how many customers are coming in, how many orders are being sent back, and how long people are waiting. A notice board underneath shows the latest complaints (the logs). Anyone walking in can see at a glance whether today is a good day.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="variables" title="Variables: one dashboard for every service">
+The RED panels you just built only show the café, because their queries say `job="cafe"`. The kitchen needs exactly the same three panels. Copying the dashboard would mean two copies to keep in step. A **variable** is better.
+
+A variable is a drop-down list at the top of the dashboard. Its value is put into every query that mentions it. Make one called `service`, in **Dashboard settings › Variables › Add variable**:
+
+- **Type**: Query. **Data source**: Prometheus.
+- **Query**: `label_values(http_requests_total, job)`. That asks Prometheus for every value of the `job` label on the request counter: `cafe` and `kitchen`.
+
+Then use `$service` in the panels' queries instead of `cafe`:
+
+```promql caption="The Rate query again, now for whichever service is chosen"
+sum by (route) (rate(http_requests_total{job="$service"}[$__rate_interval]))
+```
+
+Pick **kitchen** in the drop-down and every panel redraws for the kitchen. When a third service starts exposing `http_requests_total`, it appears in the list on its own.
+
+Two more things you'll meet:
+
+- **Multi-value** and **Include All value** let someone pick several values at once. Grafana then fills `$service` with a regular expression such as `cafe|kitchen`, so the query must use `=~`, as in `job=~"$service"`.
+- A variable can depend on another. The finished **Café overview** dashboard has a `route` variable whose query is `label_values(http_requests_total{job="$service"}, route)`, so the routes listed are the chosen service's routes.
+</Step>
+
+<Step id="logs-and-traces" title="Logs and traces on the same dashboard">
+A graph shows that something changed; it can't show why. So put the evidence next to it. A **Logs** panel with the Loki data source and this query lists the chosen service's error lines, right under the RED panels:
+
+```logql caption="The Logs panel's query: the chosen service's error lines"
+{service_name="$service"} | json | level="error"
+```
+
+The same `$service` variable works in LogQL, because the café's `service_name` label in Loki and its `job` label in Prometheus have the same values. Keeping names the same across signals is what makes that possible.
+
+From there, the data source links do the rest. Open an error line and click **View trace**, and Grafana opens the trace in Tempo, using the derived field from the data source file. On a span in the trace, **Logs for this span** goes back to Loki. You can do the same in **Explore**: run a PromQL query, open **Split**, and put the Loki query beside it for the same time range.
+
+One more habit: when you zoom into a spike on one panel, every panel on the dashboard follows, because the **time range** at the top is shared. Drag across the spike on the Duration graph, and the log panel shows only the lines from those minutes.
+</Step>
+
+<Step id="dashboards-as-code" title="Keep the dashboard as code">
+Every Grafana dashboard is a **JSON** document underneath. Open any dashboard's **Edit › Settings › JSON Model** and you'll see it: the title, the variables and a list of panels, each with its type, its position on the grid, its data source and its queries. That JSON is the dashboard; the rest is drawing.
+
+So you can keep it in a file. The stack's **dashboard provider** tells Grafana to load every JSON file in a folder, and to look again every 10 seconds:
+
+```yaml caption="monitoring/grafana/provisioning/dashboards/dashboards.yaml"
+apiVersion: 1
+
+providers:
+  - name: cafe
+    folder: Learn Café # the folder they appear in
+    type: file
+    allowUiUpdates: true # you may change them in the UI, but the file wins
+    updateIntervalSeconds: 10 # look for changes every 10 seconds
+    options:
+      path: /var/lib/grafana/dashboards
+```
+
+The folder is mounted from `monitoring/grafana/dashboards/`, or, in this Lesson, from `monitoring/lessons/05-dashboards-with-grafana/dashboards/`, which starts empty. The Lesson's folder also holds `cafe-red.json`: the RED dashboard from the earlier Steps, with the `service` variable and a logs panel, ready to copy in.
+
+```json caption="One panel from cafe-red.json, with its data source, query, legend and unit"
+{
+  "id": 1,
+  "type": "timeseries",
+  "title": "Rate: requests a second, by route",
+  "gridPos": { "h": 8, "w": 8, "x": 0, "y": 0 },
+  "datasource": { "type": "prometheus", "uid": "prometheus" },
+  "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+  "targets": [
+    {
+      "refId": "A",
+      "expr": "sum by (route) (rate(http_requests_total{job=\"$service\"}[$__rate_interval]))",
+      "legendFormat": "{{route}}"
+    }
+  ]
+}
+```
+
+The dashboard has a fixed **`uid`**, `cafe-red`, so its address, `/d/cafe-red`, never changes, and links to it keep working. Its panels name their data source by `uid`, which is why fixed data source uids matter.
+
+<TerminalLab id="load-a-dashboard-from-a-file" />
+
+Copying one file was all it took. Anyone who clones the repository and starts the stack gets exactly this dashboard, and nobody had to click.
+</Step>
+
+<Step id="change-the-code" title="Change the file, not just the UI">
+With `allowUiUpdates: true`, you're allowed to change a provisioned dashboard in the UI and save it. But Grafana saves that change in its own database, not in your file. The next time the file changes, or even just its timestamp, Grafana loads the file again and **your UI change is gone**. The file always wins.
+
+So the safe way to work is:
+
+1. Change the dashboard in the UI until you're happy, to see the result straight away.
+2. Copy the JSON out: **Export › Export as JSON**, then **Copy to clipboard** or **Download file**.
+3. Paste it over the file in the repository, check it, and commit it, so the change is reviewed like any other.
+
+Or, for a small change, edit the file directly. Either way, check the JSON before Grafana sees it: `jq empty <file>` reads the file and prints nothing if it's valid JSON, or the line and column of the first mistake if not. A broken file is skipped, and its dashboard keeps its old version, so it's easy to miss.
+
+Big teams often go one step further and generate dashboard JSON from code, with tools such as the Grafana Foundation SDK or Grafonnet, or manage it with Terraform. The idea is the same: the dashboard lives in a repository, not only in a server.
+
+In the Lab you've already changed the Duration panel in your editor, from the 95th to the 99th percentile. Check the file and see Grafana pick it up.
+
+<TerminalLab id="change-a-dashboard-as-code" />
+
+Grafana loaded the new version within 10 seconds, with no restart and no clicking. The file is new to Git, so the last thing to do is commit it.
+
+When you're done, stop the stack with `docker compose down --volumes`, or start the next Lesson with `scripts/monitoring-lesson.sh 6`. To start Lesson 5 afresh, delete your copy with `rm monitoring/lessons/05-dashboards-with-grafana/dashboards/cafe-red.json`.
+</Step>
+
+<KeyPoints>
+- Grafana stores no telemetry. It queries **data sources**: Prometheus (PromQL), Loki (LogQL) and Tempo (TraceQL), each provisioned from a file with a fixed **uid** and linked to each other.
+- A **panel** is a query, a visualisation and options. Set the **unit** and the **legend**, and use **`$__rate_interval`** in `rate()`.
+- A **variable** such as `$service`, filled by `label_values(http_requests_total, job)`, lets one dashboard show any service; use `=~` when it can hold several values.
+- A dashboard is **JSON**. Keep it in a file that a **dashboard provider** loads, with a fixed `uid`; check it with `jq`, commit it, and export UI changes back to the file, because the file wins.
+</KeyPoints>

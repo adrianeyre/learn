@@ -1,0 +1,245 @@
+---
+title: Bugs That Hide
+description: Hunt the bugs that only show up sometimes, on some computers or in some orders. Catch a happy-hour bug that depends on the computer's time zone, a float that loses a penny and a shared default list that makes a test flaky, compare two environments, and make each one deterministic by controlling time, money and state.
+estimatedMinutes: 30
+recommendedLessons:
+  - tdd/testing-at-the-edges-time-randomness-and-files
+  - command-line/environment-variables-path
+  - debugging-and-troubleshooting/a-debugging-mindset
+  - tdd/test-doubles-stubs-mocks-and-fakes
+  - debugging-and-troubleshooting/reproducing-the-bug
+  - debugging-and-troubleshooting/after-the-fix
+relatedCheatsheets:
+  - debugging-checklist
+  - pdb-commands-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.47.3'
+---
+
+<Overview>
+Most bugs are polite: they happen every time you run the code, so you can study them. This Lesson is about the rude ones. A test that passes on your laptop and fails on the build server. A report that's right on Monday and wrong on Sunday. A test that passes on its own and fails when another test runs first. A price that's a penny out, but only for some drinks. These are **bugs that hide**, and they waste more time than any other kind, because people stop believing what they see: "it works for me" ends many a hunt without a fix.
+
+Hiding bugs aren't random, even when they look it. Each one depends on something **outside the code you're reading**: the clock, the computer's time zone, the order the tests ran in, a value left over from an earlier call, or the way a computer stores a number like 0.7. Find that hidden input and the bug becomes an ordinary, repeatable one. Then you can make it **deterministic**, which means the same input gives the same result every time, on every computer.
+
+The practice repository's `lesson-8-start` tag has three such bugs, all from one commit that "tidied up happy hour". Order 1008 is a latte at 15:30 café time, in happy hour. On a laptop in London it gets happy hour, but on a server set to UTC it doesn't. Even where it does, it takes off 100p instead of 99p. And a note saying "Happy hour" leaks from one receipt onto every receipt after it, which makes one test fail, but only when the tests run in a different order.
+
+In the Terminal Labs you'll make the till give different answers on two "computers", compare the two environments to find the difference, find the line that reads the computer's clock settings, catch a float losing a penny, reproduce a flaky test by changing the order, and bring in fixes that work the same everywhere.
+</Overview>
+
+<Step id="bugs-that-hide" title="Same code, different answers">
+If the same code gives different answers, then something other than the code must be different. That's the key idea of this Lesson. A hiding bug has a **hidden input**: something the code depends on that isn't in its arguments, so you can't see it by reading the call.
+
+| Hidden input | How it hides | Café example |
+| --- | --- | --- |
+| **Time and time zones** | Right at some times, or on some computers, and wrong on others | Happy hour uses the computer's time zone, not the café's |
+| **Order and shared state** | One piece of code leaves something behind that changes the next | A list of receipt notes that every receipt shares |
+| **Floating-point numbers** | Right for most values, a tiny bit out for a few | `330 * 0.7` isn't exactly 231 |
+| **The environment** | Works on one computer, not another | Environment variables, Python and package versions, files that are only on one machine |
+| **Randomness** | Fails once in a while, and never when you watch | A test that picks random items from the menu |
+
+A bug that fails only sometimes is called **flaky** (people say "a flaky test"). The worst thing you can do with one is run it again until it passes and move on. It will come back, usually at a worse moment. Instead, treat "it only fails sometimes" as a clue: **what's different** between the runs that pass and the runs that fail?
+
+In this Terminal Lab you'll start Lesson 8 and see two of the bugs show themselves. Your laptop is in London. To pretend to be a server in another time zone, you'll put `TZ=UTC` in front of a command, which sets the `TZ` **environment variable** for that one command only. `TZ` tells programs which time zone the computer is in, and UTC is the time zone most servers use.
+
+<TerminalLab id="see-it-hide" />
+</Step>
+
+<Step id="works-on-my-machine" title="Works on my machine: compare the environments">
+"It works on my machine" is true, and useless. The useful question is: **what's different about the other machine?** A program's **environment** is everything around the code that can change what it does. When the same commit behaves differently in two places, compare the environments, one thing at a time:
+
+| What to compare | Command | What can differ |
+| --- | --- | --- |
+| Python's version | `python --version` | A new version changes error messages, adds features and removes old ones |
+| Installed packages | `pip freeze` | A different version of a library, or one installed on only one machine |
+| Environment variables | `env`, sorted with `sort` | `TZ`, `LANG` (language and number format), settings such as `DATABASE_URL` |
+| Time zone and clock | `date`, `python -c "import time; print(time.tzname)"` | Servers are usually UTC; laptops are local time |
+| Files | `ls`, `git status`, `diff` | A `.env` file, a data file or a setting that's only on one machine |
+| Operating system | `uname -a` | Line endings, file paths, upper and lower case in file names |
+
+Save each command's output on both machines and compare them with `diff`, which prints only the lines that are different. The café's `requirements.txt` pins every package to an exact version, so `pip freeze` should match on every computer; if it doesn't, that's a clue. `diff` can also compare the **output** of two commands directly: `diff <(command one) <(command two)`. Each `<(…)` runs a command and hands its output to `diff` as if it were a file.
+
+Once you've found a difference, **test it**: change only that one thing and see if the bug follows it. That's the debugging loop from Lesson 1, with the environment as the hypothesis. With order 1008, putting `TZ=UTC` in front of the command is enough to change the answer, so the time zone is the hidden input.
+
+In this Terminal Lab you'll compare the two receipts line by line, then look at your environment the way you'd compare it with another computer's.
+
+<TerminalLab id="compare-environments" />
+</Step>
+
+<Step id="time-zones" title="Time zones: whose clock is it?">
+The café saves every order's time in **UTC** with its offset, `2026-05-01T14:30:00+00:00`, and shows it in **café time**, London, which is UTC+1 in May. So 14:30 UTC is 15:30 in the café, inside happy hour (3pm to 5pm).
+
+Python's `astimezone` converts a time to another time zone. Given a zone, it uses that zone. Given **nothing**, it uses the **computer's** time zone. That one missing argument is the whole bug:
+
+```python caption="cafe/till.py at lesson-8-start: is_happy_hour asks the computer which time zone to use"
+def is_happy_hour(placed_at: datetime) -> bool:
+    return placed_at.astimezone().hour in HAPPY_HOUR
+```
+
+| The computer's time zone | `placed_at.astimezone()` | Hour | Happy hour? |
+| --- | --- | --- | --- |
+| Europe/London (a laptop in the café) | `15:30+01:00` | 15 | Yes |
+| UTC (most servers) | `14:30+00:00` | 14 | No |
+| Asia/Tokyo (a developer abroad) | `23:30+09:00` | 23 | No |
+
+On the developer's laptop in London the tests pass, because the laptop's time zone happens to be the café's. On a server in UTC, two tests fail and customers pay full price. Nothing in the code looks wrong, because the bug isn't in what's written: it's in what's **missing**. The receipt in `receipts.py` already did it properly, with `astimezone(CAFE_TIME)`, which is why the receipt shows 15:30 on every computer while the discount changes.
+
+Times are one of the commonest hiding places for bugs. Watch out for code that reads the computer's clock or zone without saying so: `datetime.now()` with no zone, `astimezone()` with no zone, `date.today()`, and `time.localtime()`. Each is fine in a program that only ever runs in one place, and a hiding bug everywhere else. The fix is always to **say which zone you mean**: `astimezone(CAFE_TIME)`.
+
+In this Terminal Lab you'll find the line, then ask Python to convert the same time on three "computers".
+
+<TerminalLab id="find-the-clock" />
+</Step>
+
+<Step id="control-time" title="Control time in your tests">
+A test that depends on the real clock or the computer's time zone is a test that can't be trusted: it tests a different thing on every computer, and at every time of day. To make it **deterministic**, the test has to **control** time instead of reading it. There are two ways.
+
+**Pass the time in.** The café's till already does this: every order carries its own time, `placed_at`, so `checkout` never asks the clock what time it is, and a test can give it any time it likes. When code needs "now", let the caller pass it in, and only read the real clock when nobody does. This is called **injecting the clock**:
+
+```python caption="Inject the clock: the real clock by default, any time you like in a test"
+def is_happy_hour_now(now: datetime | None = None) -> bool:
+    """True from 3pm to 5pm café time. Pass `now` to choose the time; leave it out to use the real clock."""
+    now = now or datetime.now(timezone.utc)
+    return now.astimezone(CAFE_TIME).hour in range(15, 17)
+
+
+def test_happy_hour_at_half_past_three():
+    assert is_happy_hour_now(datetime(2026, 5, 1, 14, 30, tzinfo=timezone.utc))
+```
+
+Saved in a file with its imports and run with `TZ=Asia/Tokyo python -m pytest`, that test passes: it doesn't matter where the computer is or what time it is.
+
+**Set the time zone inside the test.** To prove the code works wherever the computer is, a test can change the computer's time zone for itself. pytest's `monkeypatch` changes something for one test and puts it back afterwards; `time.tzset()` tells Python to read `TZ` again. The fix in `lesson-8-done` uses both, and runs the same check in four time zones:
+
+```python caption="tests/test_till.py at lesson-8-done: the same test in four time zones"
+@pytest.fixture
+def computer_in(monkeypatch):
+    """Pretend the computer's clock is set to another time zone, as a server's often is."""
+
+    def set_zone(zone):
+        monkeypatch.setenv("TZ", zone)
+        time.tzset()
+
+    yield set_zone
+    monkeypatch.undo()
+    time.tzset()
+
+
+@pytest.mark.parametrize("zone", ["UTC", "Europe/London", "America/New_York", "Asia/Tokyo"])
+def test_happy_hour_is_in_cafe_time_wherever_the_computer_is(computer_in, zone):
+    computer_in(zone)
+    assert checkout(order("Flat White", at="2026-05-01T14:30:00+00:00")).happy_hour == 96
+```
+
+**Randomness** hides bugs the same way the clock does, and the cure is the same: control it. Pass the random choice in, or give the random number generator a **seed**, a starting number that makes it pick the same "random" values every run. `random.seed(42)` then `random.sample(['Latte', 'Scone', 'Tea', 'Mocha', 'Chai'], 3)` gives `['Latte', 'Chai', 'Tea']` every single time. When a random test fails, print the seed it used, so you can run it again with that seed and see the same failure.
+
+<PreferenceBlock for="hands-on" title="Try the clock in a few time zones">
+
+On your own computer, run `python -c "from datetime import datetime; print(datetime.now().astimezone())"` with `TZ=UTC`, `TZ=Asia/Tokyo` and `TZ=America/New_York` in front of it. The time and the offset change each time, though nothing in the code did. That's a hidden input you can see.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="floating-point" title="Floating point: a penny out">
+Even on the laptop in London, where order 1008 gets happy hour, the discount is wrong: 30% off a £3.30 latte is 99p, but the till takes off £1.00. The line responsible looks perfectly reasonable:
+
+```python caption="cafe/till.py at lesson-8-start: 70% of the drinks, then whatever's left is the discount"
+return drinks - int(drinks * 0.7)
+```
+
+Computers store numbers with a decimal point, called **floats**, in binary, and most decimals, such as 0.7 or 0.1, can't be stored exactly in binary, just as 1/3 can't be written exactly in decimal (0.333…). Each float is the nearest value the computer can store, a tiny bit too big or too small. Usually you never notice. But `330 * 0.7` comes out as `230.99999999999997`, and `int()` doesn't round: it **chops off** everything after the point, so it becomes 230, and the discount becomes 330 − 230 = 100p.
+
+That's why the bug hides: it depends on the **value**. `320 * 0.7` happens to come out as exactly `224.0`, so the flat white in the tests got the right discount, 96p, and the tests passed.
+
+| Rule | Why |
+| --- | --- |
+| Keep money in whole pence (integers) | Integers are exact: `330 * 30 // 100` is exactly 99 |
+| Do percentages as `amount * percent // 100` | Multiply first, then divide and round down, all in whole numbers |
+| Use `Decimal` for money with decimal places | `Decimal('3.30') * Decimal('0.7')` is exactly `2.310` |
+| Never compare floats with `==` | `0.1 + 0.2 == 0.3` is `False` |
+
+If you use `Decimal`, give it **text**, `Decimal('0.7')`. `Decimal(0.7)` is made from the float, so it copies the float's tiny error exactly: `0.6999999999999999555910790149937383830547332763671875`. The café's prices are already in pence, so the fix in `lesson-8-done` is `drinks * 30 // 100`, all in whole numbers.
+
+In this Terminal Lab you'll watch a float lose a penny and try the whole-pence and `Decimal` fixes.
+
+<TerminalLab id="a-penny-out" />
+</Step>
+
+<Step id="order-and-shared-state" title="Order and shared state: the flaky test">
+The third bug makes a test **flaky**: it passes or fails depending on what ran before it. Here's the function:
+
+```python caption="cafe/receipts.py at lesson-8-start: notes has a default value of []"
+def format_receipt(order: Order, bill: Bill, notes: list[str] = []) -> str:
+    """The receipt as text; `notes` are printed at the bottom."""
+    rule = "-" * WIDTH
+    if bill.happy_hour:
+        notes.append("Happy hour: 30% off drinks")
+```
+
+It looks as if every call starts with an empty list. It doesn't. Python works out a default value **once**, when it defines the function, and every call that doesn't pass `notes` shares **that same list**. The first happy-hour receipt appends its note to the shared list, and the note is still there for the next receipt, and the next. This is the classic **mutable default** bug: "mutable" means a value that can be changed in place, such as a list or a dictionary.
+
+That's **shared state**: something one call leaves behind that changes another. In the tests, it hides behind the order they run in:
+
+| Order the tests run in | What happens |
+| --- | --- |
+| The receipt without happy hour, then the one with it (the order in the file) | The first runs with an empty list and passes; the second adds a note and passes |
+| The happy-hour receipt first, then the one without | The first leaves a note in the shared list, and the second finds it on its receipt and fails |
+
+pytest runs tests in the order they're written, so the tests always passed, until someone reorders the file, runs one test on its own, or adds a plugin that shuffles the order. To reproduce an order bug, **choose the order yourself**: list the tests on the command line in the order you want them run.
+
+The fix is to never use a mutable value as a default. Use `None`, and make a new list inside the function each time:
+
+```python caption="cafe/receipts.py at lesson-8-done: a new list for every receipt"
+def format_receipt(order: Order, bill: Bill, notes: list[str] | None = None) -> str:
+    """The receipt as text; `notes` are printed at the bottom."""
+    rule = "-" * WIDTH
+    notes = list(notes or [])
+```
+
+`list(notes or [])` also copies a list the caller passed in, so the function never changes the caller's list either. Shared state hides in other places too: module-level variables, caches, class attributes, files and databases that one test writes and the next one reads. A test should set up everything it needs and leave nothing behind.
+
+In this Terminal Lab you'll see the order the tests run in, run them the other way round, look inside the function's shared default, and see the note pile up on a whole day of receipts.
+
+<TerminalLab id="flaky-order" />
+</Step>
+
+<Step id="make-it-deterministic" title="Make it deterministic, then prove it">
+Each of the three bugs had a hidden input, and each fix takes that input away:
+
+| Bug | Hidden input | Fix | Regression test |
+| --- | --- | --- | --- |
+| Happy hour in the wrong zone | The computer's time zone | `astimezone(CAFE_TIME)` | `test_happy_hour_is_in_cafe_time_wherever_the_computer_is`, in four zones |
+| A penny out | A float that can't be stored exactly | `drinks * 30 // 100`, in whole pence | `test_happy_hour_rounds_down_to_the_penny`, with a latte |
+| The note that leaks | A default list shared by every call | `notes=None`, and a new list each time | `test_one_receipt_note_does_not_leak_into_the_next` |
+
+A fix for a hiding bug isn't proven by one passing run, because the bug was passing most runs anyway. Prove it in the **conditions that showed the bug**: run the tests with `TZ=UTC` and `TZ=Asia/Tokyo`, run the receipt tests in the order that failed, and add a regression test that recreates those conditions every time, so the build server checks them for you.
+
+Habits that stop bugs hiding in the first place:
+
+- **Say which time zone you mean**, every time, and keep times in UTC until you show them.
+- **Keep money in whole pence**, or `Decimal`, never in floats.
+- **Never use a list, dictionary or set as a default value.**
+- **Pin your versions** (as the café's `requirements.txt` does) and run your tests in a clean environment, such as a container, as well as on your laptop.
+- **Run tests in more than one order and time zone** now and then. A flaky test is a bug report, not bad luck.
+
+In this Terminal Lab you'll bring in all three fixes from `lesson-8-done` and prove them on a "server" in UTC, in Tokyo, and in the order that used to fail.
+
+<TerminalLab id="prove-the-fix" />
+
+<PreferenceBlock for="reading-writing" title="Write a hidden-input checklist">
+
+In **Take notes**, write the five hidden inputs from this Lesson (time, order and shared state, floats, environment, randomness). Next to each, write one question you'd ask the next time a bug only happens "sometimes", such as "Does it fail with `TZ=UTC`?"
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A bug that hides has a hidden input: when the same code gives different answers, find what's different between the runs, such as the time zone, the order, a float or the environment.
+- Never let code ask the computer for its time zone or clock without saying so: use `astimezone(CAFE_TIME)`, pass the time in, and control the zone in tests with `monkeypatch` and `time.tzset()`.
+- Floats can't store most decimals exactly, so keep money in whole pence, or `Decimal` made from text, and do percentages as `amount * percent // 100`.
+- A mutable default such as `notes=[]` is shared by every call; use `None` and make a new list. Reproduce an order bug by running the tests in the order that fails.
+- To fix "works on my machine", compare the environments (`python --version`, `pip freeze`, `env`, the time zone and the files), change one thing at a time, and prove the fix in the conditions that showed the bug.
+</KeyPoints>

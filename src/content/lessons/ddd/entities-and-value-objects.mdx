@@ -1,0 +1,175 @@
+---
+title: Entities & Value Objects
+description: Tell apart the things you track by who they are, entities such as an Order or a loyalty card, from the things that are only their value, value objects such as Money. Fix a total that's out by a fraction of a penny along the way.
+estimatedMinutes: 18
+recommendedLessons:
+  - ddd/bounded-contexts-and-context-maps
+  - ddd/aggregates-and-invariants
+  - tdd/your-first-failing-test
+relatedCheatsheets:
+  - ddd-building-blocks
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+Customer C42 comes into the Learn Café every morning. Some days they buy a latte, some days a tea. Their loyalty card fills up with stamps, empties when they get a free drink, and fills up again. Through all of that, it is still **C42's card**. Now think about the £1 coin in your pocket. If someone swaps it for another £1 coin, you don't care at all. You never ask "which" pound it is, only how much it is worth.
+
+Those are the two most basic building blocks in Domain-Driven Design. An **entity** is something you track by **who it is**: it has an identity that stays the same while everything else about it changes, like an Order or a loyalty card. A **value object** is something that is **only its value**: two with the same value are the same, it never changes, and you can swap one for another, like an amount of money or 250 ml of milk. Choosing the right one for each idea makes code simpler and safer, and you'll make this choice every time you model anything, from bank accounts to parcels.
+
+This Lesson follows Bounded Contexts & Context Maps, which split the café into Ordering, Loyalty and Supplies. Now each context gets a richer model inside: `Money` and `MenuItem` in Ordering, `Quantity` in Supplies, and the `Order` and `LoyaltyCard` entities. The next Lesson, Aggregates & Invariants, makes the Order look after its own rules.
+
+In the first Terminal Lab you'll see why prices kept as Python floats go wrong by a fraction of a penny, and watch a test catch it. In the second you'll meet the `Money` value object that fixes it. In the third you'll see a loyalty card keep its identity while its stamps change.
+</Overview>
+
+<Step id="a-penny-out" title="A total that's out by a fraction of a penny">
+At the start of this Lesson, a price in the café is a plain Python number with a decimal point, called a **float**: a latte is `3.20` and a croissant is `2.60`. Add them up and you'd expect `5.80`. But computers store floats in binary, and most decimal fractions, like 0.2 or 0.6, can't be stored exactly in binary. So you get a number very, very close to the answer, but not quite:
+
+```text caption="What Python prints for 3.20 + 2.60"
+5.800000000000001
+```
+
+The till hides this, because it rounds when it prints `Total: £5.80`. And the tests used to hide it too, because they compared with `approx(5.80)`, which means "close enough". But money in a shop is never "close enough". Add enough of these tiny errors together, over a busy day, and the till and the bank stop agreeing.
+
+The café wrote a test that says what it really wants: an Order adds up **to the penny**.
+
+```python caption="The red test at lesson-4-red, in tests/test_ordering.py"
+def test_an_order_adds_up_to_the_penny():
+    order = Till().place_order("C42", ["latte", "croissant"])
+
+    assert order["total"] == 5.80
+```
+
+In this Terminal Lab you'll start the Lesson, see the float for yourself, then watch this test fail.
+
+<TerminalLab id="a-penny-out" />
+</Step>
+
+<Step id="value-objects" title="Value objects: only their value matters">
+The fix isn't "round it more carefully". It's to stop treating money as just a number, and give it a type of its own: `Money`. And `Money` is a **value object**.
+
+A value object has three features:
+
+- **It is equal to any other with the same value.** `Money(320) == Money(320)`, always. There's no "this one" and "that one".
+- **It never changes.** A value object is **immutable**: once made, it stays the same. Adding £2.60 to £3.20 doesn't change either of them. It makes a **new** `Money(580)`.
+- **You can swap one for another.** Because only the value matters, any `Money(320)` can stand in for any other, like coins of the same value.
+
+Here is the café's `Money`, in Ordering:
+
+```python caption="Money in cafe/ordering/money.py at lesson-4-done (part)"
+@dataclass(frozen=True)
+class Money:
+    """An amount of money, in whole pence, so £3.20 is Money(320)."""
+
+    pence: int
+
+    def __add__(self, other):
+        return Money(self.pence + other.pence)
+```
+
+Python's `@dataclass` writes the `__init__` and `__eq__` methods for you, comparing every field, which is exactly value equality. `frozen=True` makes it immutable: trying to change `pence` raises an error. And keeping the amount in **whole pence**, as an `int`, means the sums are exact. 320 + 260 is 580, with nothing left over.
+
+The café has more value objects: `MenuItem` in Ordering (a Latte at £3.20 is the same as any other Latte at £3.20) and `Quantity` in Supplies (250 ml of milk). Each lives in the bounded context that uses it.
+</Step>
+
+<Step id="rules-inside-values" title="Put the rules inside the value">
+A value object isn't just a wrapper around a number. It's the one place to put the **rules** about that value, so they're checked every time one is made, everywhere in the code.
+
+`Money` checks two rules when it's created:
+
+```python caption="Money's checks, at lesson-4-done"
+    def __post_init__(self):
+        if not isinstance(self.pence, int):
+            raise TypeError(f"Money is a whole number of pence, such as Money(320), not {self.pence!r}")
+        if self.pence < 0:
+            raise ValueError(f"Money can't be negative: {self.pence}p")
+```
+
+So `Money(3.20)`, the old float mistake, is refused straight away with a clear message, and so is a negative amount. Nobody has to remember to check: you simply can't make a bad `Money`.
+
+`Quantity` in Supplies does the same for units. Taking 18 g of coffee away from 250 ml of milk makes no sense, so it refuses:
+
+```python caption="A test in tests/test_supplies.py at lesson-4-done"
+def test_quantities_of_different_units_dont_mix():
+    with pytest.raises(ValueError, match="can't mix 250 ml and 18 g"):
+        Quantity(250, "ml") - Quantity(18, "g")
+```
+
+Compare that with the plain floats the stockroom used before, where `0.25` and `0.018` were just numbers and nothing stopped you mixing litres with kilograms. Giving a small idea like money or an amount its own type is one of the cheapest, most useful things DDD asks you to do.
+
+In this Terminal Lab you'll move to the finished version, read `Money` and try it out.
+
+<TerminalLab id="money-is-a-value" />
+</Step>
+
+<Step id="entities" title="Entities: known by who they are">
+Some things in the café are not just their values. Customer C42's loyalty card has 3 stamps today and 5 stamps tomorrow, but it's the **same card**. And two Orders for a tea are **two different Orders**, even though they look exactly alike.
+
+These are **entities**. An entity has an **identity**, usually an id or a number, that:
+
+- **stays the same for its whole life**, while everything else about it changes;
+- **decides equality**: two entities are the same if, and only if, they have the same identity.
+
+So an entity compares by its id, not by its contents:
+
+```python caption="LoyaltyCard in cafe/loyalty/cards.py at lesson-4-done (part)"
+class LoyaltyCard:
+    """A Customer's loyalty card. An entity: it's known by its number, such as C42, however many Stamps it has."""
+
+    def __init__(self, number, stamps=0, free_drinks=0):
+        self.number = number
+        self.stamps = stamps
+        self.free_drinks = free_drinks
+
+    def __eq__(self, other):
+        return isinstance(other, LoyaltyCard) and self.number == other.number
+
+    def __hash__(self):
+        return hash(self.number)
+```
+
+`__eq__` only looks at `number`. `__hash__` uses the same thing, so a card can be found in a set or used as a dictionary key, by its number. And unlike a value object, a `LoyaltyCard` **changes**: `add_stamp()` adds to its own `stamps`.
+
+The `Order` in Ordering works the same way: it is known by its `number`, so `Order(1, "C42", ["tea"])` and `Order(2, "C42", ["tea"])` are different Orders. Each entity holds value objects inside it: an Order's `total` is a `Money`.
+
+In this Terminal Lab you'll stamp a card, compare two cards, and see the whole café still give the same answers.
+
+<TerminalLab id="cards-are-entities" />
+</Step>
+
+<Step id="which-is-which" title="Entity or value object?">
+When you model something new, ask two questions:
+
+1. **If two of them have exactly the same values, are they the same thing?** If yes, it's probably a value object. Two £3.20s are the same; two Orders for a tea are not.
+2. **Do we need to follow it as it changes over time?** If yes, it's probably an entity. The café follows a loyalty card from stamp to stamp, but never follows "a particular £3.20".
+
+| Idea                  | Entity or value object? | Why                                                  |
+| --------------------- | ----------------------- | ---------------------------------------------------- |
+| `Money(320)`          | Value object            | Any £3.20 is as good as another                      |
+| `Quantity(250, "ml")` | Value object            | 250 ml of milk is 250 ml of milk                     |
+| `MenuItem` latte      | Value object            | A Latte at £3.20 is the same as any Latte at £3.20   |
+| `Order` number 7      | Entity                  | Known by its number, even if its contents change     |
+| `LoyaltyCard` C42     | Entity                  | Known by its number, while its stamps go up and down |
+
+Prefer value objects where you can. They're simpler: they can't change behind your back, so they're safe to share, easy to test and easy to reason about. Use an entity only when something truly has a life you need to track.
+
+The answer can depend on the bounded context. To the café, a £10 note is just Money. To a bank tracking forged notes, each note's serial number matters, so there it's an entity. Ask the question inside the context you're modelling.
+
+<PreferenceBlock for="reading-writing" title="Sort your own project's ideas">
+
+Pick a program you know, at work or at home. Write down five ideas it deals with, such as a user, an address, a date range or a basket. For each, answer the two questions above and write "entity" or "value object" next to it. Which of your value objects are still just plain strings or numbers in the code? Jot your answers in **Take notes**.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- An entity is known by its identity, such as an Order number or a loyalty card number, which stays the same while the rest changes.
+- A value object is only its value: equal to any other with the same value, immutable, and safe to swap.
+- Keep money in a `Money` value object of whole pence, not a float, so totals add up to the penny.
+- Put the rules about a value inside it, such as "no negative Money" or "don't mix ml and g", so a bad one can never be made.
+- Prefer value objects, and ask "are two with the same values the same thing?" to decide.
+</KeyPoints>

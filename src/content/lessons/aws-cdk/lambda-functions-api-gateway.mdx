@@ -1,0 +1,171 @@
+---
+title: Lambda Functions & API Gateway
+description: Write the café's place-order Lambda handler in TypeScript, run it on your own computer, deploy it with NodejsFunction, see what esbuild bundles into cdk.out, and put it behind a REST API with API Gateway, all without an AWS account.
+estimatedMinutes: 20
+recommendedLessons:
+  - api-design/http-methods-and-status-codes
+  - api-design/resources-and-urls
+  - http-and-curl/anatomy-of-an-http-request
+lastVerified:
+  date: 2026-12-05
+  tools:
+    aws-cdk-lib: '2.278.0'
+    AWS CDK CLI: '2.1149.0'
+    Node.js: '26.14.0'
+    TypeScript: '7.0.2'
+    esbuild: '0.28.2'
+    tsx: '4.23.15'
+    Git: '2.54'
+---
+
+<Overview>
+So far the café on AWS is a menu page in a bucket and a queue for the kitchen. Nobody can order anything yet. In this Lesson the café gets its first piece of real code: a **Lambda function** that takes an order. Lambda is AWS's way of running a small function without a server. You give it the code, and AWS runs it each time it's needed, and charges only for that time.
+
+You'll write the function, called a **handler**, in TypeScript, the same language as the rest of the app. Then you'll run it on your own computer with a pretend request, so you can check it works before anything goes near AWS. The CDK's **`NodejsFunction`** construct turns the handler into a Lambda function in one short block, and while you synth it uses a tool called **esbuild** to **bundle** your TypeScript into one small JavaScript file. You'll open that file in `cdk.out` and see exactly what Lambda will run.
+
+A function on its own has no web address, so customers couldn't reach it. **API Gateway** fixes that: it gives the café a web address and passes each request to the right function. With the CDK's **`RestApi`** construct, a route such as `POST /orders` takes three lines.
+
+This matters because almost every serverless app on AWS is built from exactly these parts: an API in front, functions behind it. In the Terminal Labs you'll run the handler locally, find the bundle esbuild made, and read the API Gateway resources and the permission the CDK wrote into the template, all on your own computer, with no AWS account.
+</Overview>
+
+<Step id="write-a-handler" title="A Lambda handler in TypeScript">
+A **Lambda function** is a piece of code that AWS runs when something asks it to, such as a web request. It runs, answers, and stops. There's no server for you to look after, and when nobody is ordering, it costs nothing.
+
+The code's starting point is the **handler**: one exported function that Lambda calls every time. Lambda passes it an **event**, which describes what happened. When API Gateway is the caller, the event is the web request: its path, its headers and its **body**, the data the customer sent.
+
+Here's the café's place-order handler:
+
+```ts caption="lambda/place-order.ts at lesson-5-done"
+import type { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
+import { randomUUID } from 'node:crypto';
+
+// What the café sells. An order for anything else is refused.
+const MENU = ['espresso', 'latte', 'cheese toastie'];
+
+// Lambda calls this function once for every POST /orders request that API Gateway passes on.
+export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayProxyResult> => {
+  const { item } = JSON.parse(event.body ?? '{}') as { item?: string };
+  if (!item || !MENU.includes(item)) {
+    return { statusCode: 400, body: JSON.stringify({ error: `Choose one of: ${MENU.join(', ')}` }) };
+  }
+  const order = { orderId: randomUUID(), item, placedAt: new Date().toISOString() };
+  return { statusCode: 201, body: JSON.stringify(order) };
+};
+```
+
+- **`export const handler`** is the function Lambda calls. It's `async`, so it returns a promise, and Lambda waits for it.
+- **`APIGatewayProxyEvent`** and **`APIGatewayProxyResult`** are TypeScript types from the `@types/aws-lambda` package. They describe the request coming in and the answer going out, so your editor warns you if you forget `statusCode` or misspell `body`. The `import type` line brings in types only: no code.
+- **`event.body`** is the request body, as text. `JSON.parse` turns it into an object, and `?? '{}'` uses an empty one if there's no body at all.
+- The answer is an object with a **`statusCode`**, the HTTP status, and a **`body`**, which must be a string. `201` means "Created". `400` means "Bad Request": the customer asked for something that isn't on the menu.
+
+The handler doesn't save the order anywhere yet. Lesson 6 gives it a database table.
+</Step>
+
+<Step id="try-it-locally" title="Run the handler on your own computer">
+A handler is just a TypeScript function, so you don't need AWS to try it. You need two things: a way to run TypeScript, and an event to give it.
+
+**`tsx`** runs a TypeScript file straight away, without a separate build step. The Practice Repository has it installed, and has a small script, `scripts/invoke.ts`, that does the rest:
+
+```ts caption="The heart of scripts/invoke.ts at lesson-5-done"
+const { handler } = await import(`../lambda/${name}`);
+const event = { body: body ?? null, httpMethod: body ? 'POST' : 'GET' } as APIGatewayProxyEvent;
+console.log(JSON.stringify(await handler(event), null, 2));
+```
+
+It loads the handler you name, makes a pretend API Gateway event with the body you give, calls the handler and prints what it returns. The pretend event only has the two fields the café's handlers read. A real one has many more, such as headers and the caller's IP address, which is why the line ends `as APIGatewayProxyEvent`.
+
+Running handlers locally is fast: a second, instead of a minute or more for a deploy. It's the quickest way to check each path through your code, such as an order for a latte and an order for something the café doesn't sell.
+
+<TerminalLab id="try-the-handler" />
+</Step>
+
+<Step id="nodejs-function" title="Turn the handler into a function with NodejsFunction">
+To make the handler a real Lambda function, the café stack adds a **`NodejsFunction`**:
+
+```ts caption="The place-order function, in lib/cafe-stack.ts at lesson-5-done"
+import * as lambda from 'aws-cdk-lib/aws-lambda';
+import { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
+
+// A Lambda function written in TypeScript. CDK bundles lambda/place-order.ts and what it imports into one
+// small JavaScript file with esbuild, on your own computer, when you synth.
+const placeOrder = new NodejsFunction(this, 'PlaceOrderFunction', {
+  entry: 'lambda/place-order.ts',
+  runtime: lambda.Runtime.NODEJS_26_X,
+});
+```
+
+- **`entry`** is the handler's TypeScript file. By default the CDK calls the export named `handler` in it.
+- **`runtime`** is the version of Node.js that Lambda runs it on. Choose it yourself, so a CDK upgrade never changes it without you noticing.
+
+`NodejsFunction` is an **L2 construct**, so one block gives you several resources, with sensible settings already chosen:
+
+| Resource in the template | What it's for                                                                        |
+| ------------------------ | ------------------------------------------------------------------------------------ |
+| `AWS::Lambda::Function`  | The function itself: its code, handler and runtime                                   |
+| `AWS::IAM::Role`         | The function's own identity. At first it may only write the function's logs          |
+| `AWS::Logs::LogGroup`    | Where everything the function prints with `console.log` is kept, for two years        |
+
+There's also a plain **`lambda.Function`** construct. With that, you'd have to build the JavaScript yourself and point it at a folder. `NodejsFunction` does the build for you, which is the next Step.
+</Step>
+
+<Step id="bundling" title="What esbuild puts in cdk.out">
+Lambda runs **JavaScript**, not TypeScript. Your handler also uses other code, such as `node:crypto` now and the AWS SDK later. So before the function can run, something has to turn the TypeScript into JavaScript and gather everything it needs. That's **bundling**.
+
+`NodejsFunction` bundles with **esbuild**, a very fast bundler, on your own computer, every time you synth. It:
+
+1. reads `lambda/place-order.ts` and every file it imports,
+2. removes the TypeScript types,
+3. writes it all as **one** JavaScript file, `index.js`, leaving out what Lambda already has: Node.js's built-in modules such as `node:crypto` and, by default, the AWS SDK, and
+4. puts that file in its own folder in `cdk.out`, called an **asset**.
+
+The asset folder's name is a **hash** of what's in it: a long fingerprint that changes whenever the code changes. The template's `AWS::Lambda::Function` uses the same hash as the name of the zip file it expects in the bootstrap bucket. When you deploy, the CDK zips the folder and uploads it under that name before CloudFormation makes the function. Change one character of the handler and the hash changes, so CloudFormation knows the code is new.
+
+esbuild is installed in the Practice Repository as a normal package. If it isn't installed, `NodejsFunction` tries to bundle inside **Docker** instead, which is much slower, so keep esbuild in your project's `devDependencies`.
+
+<TerminalLab id="see-the-bundle" />
+
+<PreferenceBlock for="hands-on" title="Change the code and watch the hash change">
+
+In your `learn-cdk-practice` on the `lesson-5` branch, add `'flat white'` to the `MENU` list in `lambda/place-order.ts`. Run `npx tsx scripts/invoke.ts place-order '{"item":"flat white"}'` to see the order accepted, then `npx cdk synth --quiet` and `ls cdk.out`. There's a new `asset.` folder with a different hash, and the function's `S3Key` in `cdk.out/Cafe.template.json` now uses it. Put the file back with `git restore lambda/place-order.ts`.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="rest-api" title="A REST API for the café's orders">
+**API Gateway** is AWS's front door for web requests. It gives your API a web address, decides which code runs for each **route** (a method and a path, such as `POST /orders`), and passes the request on. A **REST API** is API Gateway's most complete kind of API.
+
+Three lines add the café's orders API and its first route:
+
+```ts caption="The orders API, in lib/cafe-stack.ts at lesson-5-done"
+// A REST API. POST /orders runs the place-order function.
+const api = new apigateway.RestApi(this, 'OrdersApi', {
+  description: 'The Learn Café orders API',
+});
+const orders = api.root.addResource('orders');
+orders.addMethod('POST', new apigateway.LambdaIntegration(placeOrder));
+```
+
+- **`new apigateway.RestApi`** makes the API. `api.root` is its top level, the path `/`.
+- **`addResource('orders')`** adds the path `/orders`. Paths can go deeper: `orders.addResource('{orderId}')` would add `/orders/{orderId}`.
+- **`addMethod('POST', …)`** says what happens when someone sends a `POST` to `/orders`.
+- **`LambdaIntegration(placeOrder)`** connects that route to the place-order function, as a **proxy integration**: API Gateway hands the function the whole request as its event, and sends back exactly the `statusCode` and `body` it returns. That's why the handler's types are called `APIGatewayProxy…`.
+
+`LambdaIntegration` also does something easy to miss. API Gateway and Lambda are separate services, and in AWS nothing may use anything else without permission. So it adds an **`AWS::Lambda::Permission`** that lets API Gateway run this one function.
+
+`RestApi` also **deploys** the API to a **stage** called `prod`, and adds an output, `OrdersApiEndpoint…`, holding its web address. After a deploy, a customer could order with `curl -X POST <that address>orders -d '{"item":"latte"}'`. You'll do that for real in Lesson 11.
+
+<TerminalLab id="find-the-api" />
+
+<PreferenceBlock for="reading-writing" title="Sketch the next route">
+
+Write the three or four lines of TypeScript that would add `GET /orders`, run by a function called `listOrders` from `lambda/list-orders.ts`. Which construct does the new route hang from, and which resources would you expect to find in the template afterwards? Lesson 6 adds this route, so you can check your answer there.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A Lambda handler is an exported `async` function that takes an event, such as an `APIGatewayProxyEvent`, and returns a `statusCode` and a string `body`; you can run it on your own computer with `tsx` and a pretend event, before any deploy.
+- `NodejsFunction`, with an `entry` file and a `runtime`, makes the function, its IAM role and its log group from your TypeScript handler.
+- When you synth, esbuild bundles the handler and everything it imports into one `index.js` in an `asset.<hash>` folder in `cdk.out`, and the function's `S3Key` in the template uses the same hash.
+- `RestApi`, `addResource` and `addMethod` with a `LambdaIntegration` wire a route such as `POST /orders` to a function, and the CDK adds the `AWS::Lambda::Permission` that lets API Gateway run it.
+</KeyPoints>

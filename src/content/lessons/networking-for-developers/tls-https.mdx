@@ -1,0 +1,240 @@
+---
+title: TLS & HTTPS
+description: Find out how HTTPS keeps a request private and proves who you're talking to. Learn what a certificate holds, how a chain of trust works and what happens in the TLS handshake, inspect the café's certificate with openssl s_client, and see why a self-signed certificate gives a warning.
+estimatedMinutes: 25
+recommendedLessons:
+  - networking-for-developers/http-over-the-wire
+  - networking-for-developers/dns
+  - networking-for-developers/tcp-udp-ports
+lastVerified:
+  date: 2026-12-05
+  tools:
+    OpenSSL: '3.5.9'
+    curl: '8.23.0'
+    nginx: '1.30.8'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+relatedCheatsheets:
+  - network-debugging-commands
+  - ports-and-protocols
+---
+
+<Overview>
+In the last Lesson you typed an HTTP request by hand and read the café's reply exactly as it crossed the network. That's the problem with plain HTTP: anyone who can see the network between you and the server, such as someone on the same café Wi-Fi, can read every request and response, passwords included, and could even change them. **HTTPS** fixes this by wrapping HTTP inside **TLS** (Transport Layer Security), which encrypts the conversation and proves you're talking to the real server.
+
+Every developer meets TLS. Browsers mark plain HTTP sites as "Not secure", APIs refuse to talk without HTTPS, and sooner or later you'll see an error such as `self-signed certificate in certificate chain` or `certificate has expired`. The quick fix people find online, turning verification off, is also the most dangerous one. Understanding certificates and trust lets you fix the real problem instead.
+
+This Lesson explains what a **certificate** is and what's inside it, how a **chain of trust** lets your computer decide whether to believe a certificate, and what happens in the **TLS handshake**, the short conversation that sets up a secure connection before any HTTP is sent. Then you'll use `openssl s_client`, the developer's tool for looking at a server's certificate, and learn exactly why the café's **self-signed** certificate makes `curl` and browsers warn, and how to trust it safely.
+
+The Learn Café's proxy has a certificate signed by the café's own certificate authority, made on your computer the first time the café started. In three Terminal Labs you'll read the certificate files, inspect what the proxy sends with `openssl s_client`, and make the warning go away the right way, with `--cacert`. Start the café at this Lesson's starting point, from the folder above `learn-networking-practice`: `bash learn/src/practice/networking-practice/setup.sh --force --lesson 6`.
+</Overview>
+
+<Step id="why-tls" title="What TLS adds to HTTP">
+Plain HTTP has three weaknesses on a network you don't control:
+
+| Without TLS, someone on the path could… | TLS adds                                                                     |
+| --------------------------------------- | ---------------------------------------------------------------------------- |
+| Read your requests and responses        | **Privacy**: everything is encrypted, so it looks like random bytes          |
+| Change them on the way                  | **Integrity**: any change is detected and the connection is dropped          |
+| Pretend to be the server                | **Authentication**: the server proves who it is with a **certificate**       |
+
+**HTTPS** is HTTP sent inside a TLS connection. Nothing about HTTP itself changes: the same methods, headers and status codes travel inside. The client first opens a TCP connection, usually to port **443** (the café's proxy uses 443 inside the café and 8443 on your laptop), then the TLS handshake sets up the encryption, then the HTTP request goes through it.
+
+The first two, privacy and integrity, come from encryption keys that only the client and server know. The third is the subtle one. Encryption is useless if you've set up a perfectly private connection with an impostor. So before any HTTP is sent, the server has to prove it really is `learn-cafe.test`. That proof is its certificate.
+
+<PreferenceBlock for="visual" title="Picture a sealed envelope with an ID card">
+
+Plain HTTP is a postcard: anyone who handles it can read it or write on it. HTTPS is a sealed, tamper-proof envelope (privacy and integrity), handed over only after the person at the door has shown you an ID card that someone you trust has signed (authentication).
+
+</PreferenceBlock>
+</Step>
+
+<Step id="certificates" title="What a certificate is">
+A **certificate** is a small file that says, in effect: "the public key in here belongs to `learn-cafe.test`, and I, the issuer, vouch for that until this date." It holds:
+
+- the **subject**: who it's for, such as `CN=learn-cafe.test` (CN means common name);
+- the **subject alternative names** (**SANs**): every name and address it's valid for. Clients check the name you typed against this list;
+- the **issuer**: who signed it, usually a **certificate authority** (**CA**);
+- the **validity dates**: not before and not after. Certificates for public websites last a few months at most (many only 90 days), and the limit keeps getting shorter;
+- a **public key**, and the issuer's **signature** over all of the above.
+
+The public key comes with a **private key** that only the server has. Something locked with one key can only be unlocked with the other. Anyone can have the public key, so the certificate can be sent to everyone; the private key never leaves the server. During the handshake, the server uses its private key to prove the certificate is really its own, not a copy.
+
+`openssl x509` reads a certificate file. The café's certificates are in the toolbox's `/certs` folder:
+
+```text caption="The subject, issuer and dates of the café's certificate"
+toolbox:~# openssl x509 -in /certs/learn-cafe.test.crt -noout -subject -issuer -dates
+subject=O=Learn Cafe, CN=learn-cafe.test
+issuer=O=Learn Cafe, CN=Learn Cafe Practice CA
+notBefore=Dec  3 17:44:09 2026 GMT
+notAfter=Dec  3 17:44:09 2027 GMT
+```
+
+The subject is `learn-cafe.test`, the issuer is the `Learn Cafe Practice CA`, and it's valid for one year from the moment your café first started, so your dates will be different. The names it covers are in the SANs:
+
+```text caption="The names the café's certificate is valid for"
+toolbox:~# openssl x509 -in /certs/learn-cafe.test.crt -noout -ext subjectAltName
+X509v3 Subject Alternative Name:
+    DNS:learn-cafe.test, DNS:www.learn-cafe.test, DNS:localhost, IP Address:127.0.0.1
+```
+
+`localhost` and `127.0.0.1` are there so that `https://localhost:8443/` works from your laptop too.
+</Step>
+
+<Step id="chain-of-trust" title="The chain of trust">
+Anyone can make a certificate that says "I'm your bank". What makes a certificate believable is **who signed it**.
+
+Your computer and your browser come with a **trust store**: a list of well over a hundred **root CAs**, organisations such as Let's Encrypt or DigiCert that have been checked and agreed to strict rules. A root CA's certificate is **self-signed**: it vouches for itself, and it's trusted only because it's in the trust store.
+
+Root CAs keep their private keys locked away offline, so they sign a few **intermediate CAs**, which sign the certificates for websites. That makes a **chain**:
+
+1. The website's certificate (the **leaf**), for `example.com`, signed by…
+2. an **intermediate CA**, whose certificate is signed by…
+3. a **root CA**, which is in your trust store.
+
+The server sends the leaf and the intermediates. Your computer checks each signature up the chain until it reaches a root it already trusts. If every link checks out, and the name and dates are right, the certificate is trusted.
+
+The café's chain is shorter, with no intermediate: the proxy's certificate for `learn-cafe.test` is signed directly by the **Learn Cafe Practice CA**, the café's own root. That CA made itself up on your computer when the café first started, so it's in nobody's trust store. `openssl verify` checks a chain. Given the café's CA with `-CAfile`, the check passes; on its own, it fails:
+
+```text caption="The café's certificate checks out against the café's CA, but not against the normal trust store"
+toolbox:~# openssl verify -CAfile /certs/learn-cafe-ca.crt /certs/learn-cafe.test.crt
+/certs/learn-cafe.test.crt: OK
+toolbox:~# openssl verify /certs/learn-cafe.test.crt
+O=Learn Cafe, CN=learn-cafe.test
+error 20 at 0 depth lookup: unable to get local issuer certificate
+error /certs/learn-cafe.test.crt: verification failed
+```
+
+In this Terminal Lab you'll look at the café's certificate files, read the certificate's names and dates, see that the CA signed itself, and check the chain both ways.
+
+<TerminalLab id="read-the-certificate" />
+
+<PreferenceBlock for="reading-writing" title="Write the chain as sentences">
+
+Write each link of a chain as one sentence: "The Learn Cafe Practice CA says this key belongs to `learn-cafe.test`." "The Learn Cafe Practice CA says this key belongs to the Learn Cafe Practice CA." The second sentence is the problem: nobody else is vouching. Then write the same sentences for a real site's chain, ending at a root that's in your trust store.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="tls-handshake" title="The TLS handshake">
+Before any HTTP is sent, the client and server have a short conversation called the **handshake**. With TLS 1.3, the current version, it takes one round trip:
+
+1. **Client hello.** The client says which TLS versions and encryption methods it supports, sends its half of a **key exchange**, and names the server it wants (**SNI**, server name indication, like the `Host` header for TLS). It also lists the HTTP versions it speaks (**ALPN**).
+2. **Server hello.** The server picks the version and method, and sends its half of the key exchange. From the two halves, both sides work out the same secret **session keys** without ever sending them. Everything after this is encrypted.
+3. **Certificate and certificate verify.** The server sends its certificate chain, then signs a summary of the handshake so far with its **private key**. That proves it owns the certificate, rather than just having a copy.
+4. **Finished.** Each side sends a check over the whole handshake, so any tampering would be spotted.
+5. The client checks the certificate: does the chain end at a trusted root, does a SAN match the name it asked for, and is today between the dates? If so, the HTTP request goes out, encrypted.
+
+You can see these messages in `curl -v`. This command keeps only the TLS lines:
+
+```text caption="The TLS 1.3 handshake as curl -v reports it"
+toolbox:~# curl -sv --cacert /certs/learn-cafe-ca.crt -o /dev/null https://learn-cafe.test/ 2>&1 | grep -E "TLS|ALPN|SSL connection"
+* ALPN: curl offers h2,http/1.1
+* TLSv1.3 (OUT), TLS handshake, Client hello (1):
+* TLSv1.3 (IN), TLS handshake, Server hello (2):
+* TLSv1.3 (IN), TLS change cipher, Change cipher spec (1):
+* TLSv1.3 (IN), TLS handshake, Encrypted Extensions (8):
+* TLSv1.3 (IN), TLS handshake, Certificate (11):
+* TLSv1.3 (IN), TLS handshake, CERT verify (15):
+* TLSv1.3 (IN), TLS handshake, Finished (20):
+* TLSv1.3 (OUT), TLS change cipher, Change cipher spec (1):
+* TLSv1.3 (OUT), TLS handshake, Finished (20):
+* SSL connection using TLSv1.3 / TLS_AES_256_GCM_SHA384 / X25519MLKEM768 / RSASSA-PSS
+* ALPN: server accepted h2
+* TLSv1.3 (IN), TLS handshake, Newsession Ticket (4):
+* TLSv1.3 (IN), TLS handshake, Newsession Ticket (4):
+```
+
+`OUT` lines were sent by `curl`, `IN` lines came from the proxy. The `Change cipher spec` lines are a leftover that TLS 1.3 sends only so that old network equipment doesn't get confused; you can ignore them. The `SSL connection using` line sums up what was agreed: TLS 1.3, `AES_256_GCM` encryption, and `X25519MLKEM768` for the key exchange. The `Newsession Ticket` messages arrive afterwards and let `curl` reconnect faster next time.
+
+(You'll still see the old name, **SSL**, in tool names such as OpenSSL. SSL was TLS's predecessor and is long retired; everyone means TLS.)
+
+<PreferenceBlock for="listening" title="Say the handshake as a conversation">
+
+Say it out loud as two people meeting. Client: "Hello, I'd like to talk to learn-cafe.test. I can speak these languages, and here's half of a secret." Server: "Hello, let's use this one; here's the other half of the secret. From now on we whisper. Here's my ID, and here's my signature to prove it's mine." Both: "Finished." Client, checking the ID: "Signed by someone I trust, the right name, in date. Right, here's my request."
+
+</PreferenceBlock>
+</Step>
+
+<Step id="s-client" title="Inspect a server's certificate with openssl s_client">
+Certificate files are useful when you have them, but usually you want to know what a **server** is actually sending. `openssl s_client` connects to a server, does the TLS handshake and prints what it found. It's the tool to reach for with any HTTPS problem, because it shows the chain and the error without any HTTP in the way.
+
+- `-connect learn-cafe.test:443` says which server and port to connect to.
+- `< /dev/null` gives it nothing to send, so it closes the connection after the handshake instead of waiting for you to type.
+- `-brief` prints a short summary. Without it you get the full chain and a lot of detail.
+
+```text caption="A short summary of the connection to the café's proxy"
+toolbox:~# openssl s_client -connect learn-cafe.test:443 -brief < /dev/null
+Connecting to 172.30.80.10
+depth=1 O=Learn Cafe, CN=Learn Cafe Practice CA
+verify error:num=19:self-signed certificate in certificate chain
+CONNECTION ESTABLISHED
+Protocol version: TLSv1.3
+Ciphersuite: TLS_AES_256_GCM_SHA384
+Peer certificate: O=Learn Cafe, CN=learn-cafe.test
+Hash used: SHA256
+Signature type: rsa_pss_rsae_sha256
+Verification error: self-signed certificate in certificate chain
+Negotiated TLS1.3 group: X25519MLKEM768
+DONE
+```
+
+The handshake worked and the connection was encrypted with TLS 1.3, but `openssl` couldn't verify the certificate. **Depth** counts up the chain: depth 0 is the proxy's own certificate and depth 1 is the CA that signed it. At depth 1 it found a CA that signed itself and isn't in its trust store, so it reports error 19, `self-signed certificate in certificate chain`. Unlike `curl`, `s_client` reports the problem and carries on, which is what makes it good for looking.
+
+In this Terminal Lab you'll see `curl` refuse the connection, then use `s_client` to find out why: the short summary, the chain the proxy sent, and the certificate's names and dates read straight from the server.
+
+<TerminalLab id="inspect-with-s-client" />
+</Step>
+
+<Step id="self-signed-warning" title="Why a self-signed certificate gives a warning">
+The café's certificate is a perfectly good certificate. Its encryption is just as strong as a bank's. The problem is trust: it's vouched for by a CA that signed itself and isn't in any trust store. Your computer has no way to tell the café's real CA from one an attacker made up five minutes ago, so it must refuse. If it didn't, anyone on the café Wi-Fi could make a certificate for your bank, sign it with their own CA, and read everything.
+
+So `curl` stops with an error, and a browser shows a full-page warning such as "Your connection is not private". The same thing happens for the other two checks:
+
+| What's wrong                          | What `curl` says                                                         |
+| ------------------------------------- | ------------------------------------------------------------------------ |
+| The chain ends at an untrusted CA     | `self-signed certificate in certificate chain` (error 60)                |
+| The name you asked for isn't a SAN    | `no alternative certificate subject name matches target …` (error 60)    |
+| Today is after the "not after" date   | `certificate has expired` (error 60)                                     |
+
+You'll see the second one in the next Lab: asking for `https://172.30.80.10/` instead of `https://learn-cafe.test/` fails, even with the café's CA trusted, because that address isn't in the certificate's SANs.
+
+There's a tempting way out: `curl -k` (or `--insecure`), or `verify=False` in your code, skips the checks. The connection is still encrypted, but you no longer know who's on the other end, which throws away the whole point. Use `-k` only for a quick look at a test server, never in code, scripts or anything that touches real data. A **self-signed** certificate means one that isn't signed by a CA you trust; the fix is to trust the right CA, not to stop checking.
+</Step>
+
+<Step id="trust-the-cafe-ca" title="Trust the café's CA, the right way">
+To trust the café's certificate properly, tell your tool about the café's CA. The CA's certificate is public, so sharing it is safe; its private key, `learn-cafe-ca.key`, must stay secret, and in real life it would never sit next to the certificate.
+
+- `curl --cacert /certs/learn-cafe-ca.crt …` adds the café's CA for that request.
+- `openssl s_client -CAfile /certs/learn-cafe-ca.crt …` does the same for `s_client`.
+- Many languages and tools have a setting or an environment variable for an extra CA file, such as `NODE_EXTRA_CA_CERTS` for Node.js, so you don't have to turn checks off in code.
+
+From your laptop, in the `learn-networking-practice` folder, the CA is in the `certs` folder and the proxy's HTTPS port is 8443:
+
+```text caption="Trusting the café's CA from the laptop, on port 8443"
+sam@laptop:~/learn-networking-practice$ curl --cacert certs/learn-cafe-ca.crt https://localhost:8443/
+Welcome to the Learn Café. Try /menu/
+```
+
+No warning, and nothing turned off: `curl` checked the chain, the name (`localhost` is a SAN) and the dates.
+
+For a real website you don't need any of this. Free CAs such as **Let's Encrypt** issue trusted certificates automatically, so public sites should never be self-signed. Self-signed and private CAs belong inside companies and on developers' laptops, where you can share the CA's certificate with the people who need it.
+
+In this Terminal Lab you'll trust the café's CA with `s_client` and `curl`, see a name that isn't in the certificate still fail, and compare that with `-k`.
+
+<TerminalLab id="trust-the-cafe-ca" />
+
+<PreferenceBlock for="hands-on" title="See the warning in your browser">
+
+Open `https://localhost:8443/` in your browser. You'll get a full-page warning, because the café's CA isn't in your browser's trust store. Open the certificate details from the warning page (often by selecting "Not secure" or the warning icon in the address bar) and find the issuer, `Learn Cafe Practice CA`, and the dates. Don't add an exception for it; close the tab when you've had a look.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- TLS gives HTTP privacy, integrity and authentication; HTTPS is HTTP inside a TLS connection, usually on port 443.
+- A certificate ties a public key to names (its SANs) for a set time, signed by an issuer. A chain of trust runs from the server's certificate up through any intermediates to a root CA in your trust store.
+- In the TLS 1.3 handshake, the client and server agree a version and session keys, the server sends its certificate and proves it holds the private key, and the client checks the chain, the name and the dates before any HTTP is sent.
+- `openssl s_client -connect host:443` shows the chain a server sends and why it fails verification; `-brief` gives a summary.
+- A self-signed certificate warns because nothing you already trust vouches for it. Trust the right CA with `--cacert` or `-CAfile`; don't turn checks off with `-k`.
+</KeyPoints>

@@ -1,0 +1,309 @@
+---
+title: Filtering, Sorting & Limiting
+description: Keep only the rows you want with WHERE, combine conditions with AND, OR and NOT, match lists, ranges and patterns with IN, BETWEEN and LIKE, find missing values with IS NULL, then sort with ORDER BY and take a page at a time with LIMIT and OFFSET.
+estimatedMinutes: 30
+recommendedLessons:
+  - sql-and-postgresql/querying-with-select
+  - sql-and-postgresql/tables-rows-types
+  - sql-and-postgresql/grouping-aggregates
+  - sql-and-postgresql/explain-indexes-in-postgresql
+  - sql-and-postgresql/jsonb-full-text-search
+  - api-design/pagination-filtering-and-sorting
+  - secure-coding/injection
+relatedCheatsheets:
+  - sql-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    PostgreSQL: '19.0'
+    psql: '19.0'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+The café's database holds nearly 100,000 orders, 5,000 customers and 30 menu items. You almost never want all of them. You want the cakes, the orders from June, the customers called Sam, the ingredients that are running low, or the five latest orders. In the last Lesson you chose which **columns** come back. This Lesson is about choosing which **rows** come back, and in what order.
+
+You'll start with **`WHERE`**, which keeps only the rows that pass a test, and build bigger tests with **`AND`**, **`OR`** and **`NOT`**, including the bracket mistake that catches almost everyone. Then you'll meet the shortcuts SQL gives you: **`IN`** for a list of values, **`BETWEEN`** for a range, **`LIKE`** for a pattern in some text, and **`IS NULL`** for missing values. Last, you'll sort the answer with **`ORDER BY`** and take it a page at a time with **`LIMIT`** and **`OFFSET`**, just as a website shows search results ten at a time.
+
+These clauses are in nearly every query you'll ever write. An app's search box, a "latest orders" screen and a page of results all become a `WHERE`, an `ORDER BY` and a `LIMIT`. Getting them slightly wrong gives answers that look fine and aren't, such as a count of June's orders that quietly leaves out the last day, so this Lesson shows you those traps on real data.
+
+In three Terminal Labs you'll filter the menu and the stock room with one condition and then several, find rows with lists, ranges, patterns and missing values (and count June's orders the wrong way and the right way), and sort and page through the menu and the latest orders.
+</Overview>
+
+<Step id="where" title="Keep the rows you want with WHERE">
+**`WHERE`** comes after `FROM`. It holds a **condition**: a test that is true or false for each row. PostgreSQL checks it on every row and keeps only the rows where it's true.
+
+```text caption="Only the rows where the category is cakes"
+cafe=# SELECT name, price FROM menu_items WHERE category = 'cakes';
+        name        | price
+--------------------+-------
+ Carrot cake        |  3.75
+ Chocolate brownie  |  3.20
+ Lemon drizzle cake |  3.40
+(3 rows)
+```
+
+Conditions are usually built with **comparison operators**:
+
+| Operator      | Means                     | Café example                          |
+| ------------- | ------------------------- | ------------------------------------- |
+| `=`           | Equal to                  | `category = 'cakes'`                  |
+| `<>` or `!=`  | Not equal to              | `status <> 'cancelled'`               |
+| `<` `>`       | Less than, greater than   | `price < 2.60`                        |
+| `<=` `>=`     | Up to, at least           | `ordered_at >= '2026-06-01'`          |
+
+A few rules that save a lot of puzzling:
+
+- **Text and dates go in single quotes**: `'cakes'`, `'2026-06-01'`. Numbers don't: `2.60`.
+- **Text comparisons care about capitals.** `category = 'Cakes'` finds nothing, and there's no error to warn you.
+- **One `=` compares.** SQL has no `==`.
+- **A condition can compare two columns of the same row**: `WHERE quantity < reorder_level` gives the stock room's shopping list.
+
+`WHERE` only filters the answer. Like everything in a `SELECT`, it never removes anything from the table.
+</Step>
+
+<Step id="and-or-not" title="Combine conditions with AND, OR and NOT">
+One condition is rarely enough. Three words join them together:
+
+| Word  | The row is kept when…                        | Example                                       |
+| ----- | -------------------------------------------- | --------------------------------------------- |
+| `AND` | **both** conditions are true                 | `category = 'coffee' AND price < 3.30`        |
+| `OR`  | **either** condition is true (or both)       | `category = 'tea' OR category = 'cakes'`      |
+| `NOT` | the condition is **false**                   | `NOT available`                               |
+
+`available` is a `boolean` column, true or false, so it's already a condition: `WHERE available` keeps the items on sale, and `WHERE NOT available` finds the pumpkin spice latte, which is off the menu until autumn.
+
+Here's the trap. Just as in maths, where `2 + 3 × 4` means `2 + (3 × 4)`, SQL works out **`AND` before `OR`**. Say you want teas or cakes, but only those under £3.30:
+
+```sql caption="This doesn't mean what it looks like"
+SELECT name, category, price FROM menu_items
+WHERE category = 'tea' OR category = 'cakes' AND price < 3.30;
+```
+
+PostgreSQL reads that as "tea, **or** (cakes under £3.30)". Every tea gets in, whatever it costs, including the £3.40 chai latte. Brackets fix it, by making PostgreSQL work out the `OR` first:
+
+```sql caption="Brackets say which part to work out first"
+SELECT name, category, price FROM menu_items
+WHERE (category = 'tea' OR category = 'cakes') AND price < 3.30;
+```
+
+Whenever you mix `AND` and `OR`, add brackets, even when you think you don't need them. The next person to read the query will thank you.
+
+In this Terminal Lab you'll filter the menu and the stock room with one condition, then with `AND` and `OR`, and watch the bracket trap happen.
+
+<TerminalLab id="filter-the-menu" />
+
+<PreferenceBlock for="listening" title="Say the brackets out loud">
+
+Read the query without brackets aloud the way PostgreSQL does: "category is tea; or, category is cakes and price is under three thirty". The pause after "tea" is where the meaning changes. Now read the version with brackets: "category is tea or cakes; and price is under three thirty". If a condition sounds wrong when you say it, it probably needs brackets.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="in-and-between" title="Lists and ranges: IN and BETWEEN">
+Long chains of `OR` and pairs of `>=` and `<=` are so common that SQL has shortcuts for them.
+
+**`IN`** checks a value against a list in brackets. `NOT IN` keeps the rows that match none of them:
+
+| Shortcut                                    | Means the same as                                                    |
+| ------------------------------------------- | -------------------------------------------------------------------- |
+| `category IN ('tea', 'cakes', 'breakfast')` | `category = 'tea' OR category = 'cakes' OR category = 'breakfast'`   |
+| `city NOT IN ('London', 'Bristol')`         | `city <> 'London' AND city <> 'Bristol'`                             |
+| `price BETWEEN 3.20 AND 3.40`               | `price >= 3.20 AND price <= 3.40`                                    |
+
+**`BETWEEN a AND b`** keeps values from `a` to `b`, **including both ends**. It's perfect for whole numbers and prices. For moments in time it's a trap. Count June's orders with it, and the answer looks believable but is wrong:
+
+```text caption="BETWEEN misses most of 30 June; >= and < get every order"
+cafe=# SELECT count(*) FROM orders WHERE ordered_at BETWEEN '2026-06-01' AND '2026-06-30';
+ count
+-------
+ 16139
+(1 row)
+
+cafe=# SELECT count(*) FROM orders WHERE ordered_at >= '2026-06-01' AND ordered_at < '2026-07-01';
+ count
+-------
+ 16606
+(1 row)
+```
+
+`ordered_at` is a `timestamptz`, a moment in time. A date on its own, like `'2026-06-30'`, means **midnight at the start** of that day, so `BETWEEN` stopped at 00:00 on 30 June and missed the 467 orders placed during it. (`count(*)` counts the rows instead of listing them; Grouping & Aggregates covers it properly.)
+
+The safe pattern for any period of time is **`>=` the start, and `<` the start of the next period**: from midnight on 1 June, up to but not including midnight on 1 July. It works for days, months and years, and never misses or double-counts a moment.
+</Step>
+
+<Step id="like" title="Match patterns in text with LIKE">
+`=` only finds exact matches. **`LIKE`** matches text against a **pattern**, where two characters are **wildcards**, standing for other characters:
+
+| Wildcard | Stands for                           | Pattern        | Matches                                  |
+| -------- | ------------------------------------ | -------------- | ---------------------------------------- |
+| `%`      | Any run of characters, even none     | `'%latte%'`    | `Iced latte`, `Chai latte`               |
+| `%`      |                                      | `'%tea'`       | Names that **end** in `tea`              |
+| `%`      |                                      | `'Sam %'`      | Names that **start** with `Sam` and a space |
+| `_`      | Exactly one character                | `'_atte'`      | `Latte`, but not `Iced latte`            |
+
+The space in `'Sam %'` matters: without it, `'Sam%'` would also match a Samira or a Samuel, if the café had one. There are 116 customers whose first name is exactly Sam.
+
+`LIKE` **cares about capitals**, just like `=`. `'%latte%'` misses the plain `Latte`, because its `L` is a capital. PostgreSQL adds **`ILIKE`**, which ignores capitals: `name ILIKE '%latte%'` finds all four lattes. `ILIKE` isn't standard SQL, so in other databases you'd write `lower(name) LIKE '%latte%'` instead, which works in PostgreSQL too.
+
+Two things to keep in mind:
+
+- To match a real `%` or `_`, put a backslash in front: `LIKE '%10\%%'` finds text containing `10%`.
+- A pattern that **starts** with `%` makes PostgreSQL read every row, because it can't jump to where the matches begin. On 30 menu items that's nothing; on millions of rows it's slow. The EXPLAIN & Indexes Lesson shows why, and the last Lesson shows full-text search for finding words in long text.
+
+<PreferenceBlock for="hands-on" title="Guess before you press Enter">
+
+In psql, guess how many rows each of these finds, then run it: `SELECT name FROM menu_items WHERE name LIKE '%tea';` (names ending in tea), `SELECT name FROM menu_items WHERE name LIKE '_atte';` (one character, then atte), and `SELECT name FROM menu_items WHERE name ILIKE 'c%';` (starting with c or C). Did `'%tea'` find the chai latte? Why not?
+
+</PreferenceBlock>
+</Step>
+
+<Step id="is-null" title="Find missing values with IS NULL">
+In the last Lesson you saw that comparing anything with NULL gives NULL, not true, so **`WHERE x = NULL` never finds anything**. To ask whether a value is missing, use **`IS NULL`**, and for "has a value", **`IS NOT NULL`**:
+
+| You want…                                          | Write                                                   |
+| -------------------------------------------------- | ------------------------------------------------------- |
+| Ingredients with no supplier                       | `WHERE supplier_id IS NULL`                             |
+| Orders from loyalty-card customers                 | `WHERE customer_id IS NOT NULL`                         |
+| Orders still waiting to be collected               | `WHERE collected_at IS NULL AND status <> 'cancelled'`  |
+
+NULL also hides inside other conditions. **A row whose value is NULL fails `=`, `<>`, `<`, `IN`, `NOT IN` and `LIKE` alike**, because each of them gives NULL, and `WHERE` keeps only rows where the condition is true. That makes `NOT IN` easy to get wrong:
+
+```text caption="NOT IN quietly drops the ingredients whose supplier is NULL"
+cafe=# SELECT ingredient FROM stock WHERE supplier_id NOT IN (1, 2, 3, 4, 5);
+ ingredient
+------------
+ avocados
+ oranges
+(2 rows)
+
+cafe=# SELECT ingredient FROM stock WHERE supplier_id NOT IN (1, 2, 3, 4, 5) OR supplier_id IS NULL;
+  ingredient
+---------------
+ avocados
+ oranges
+ cocoa powder
+ vanilla syrup
+(4 rows)
+```
+
+You might expect "not from suppliers 1 to 5" to include the cocoa powder and vanilla syrup, which have no supplier at all. It doesn't, because "is an unknown supplier not in this list?" is unknown. If you want the NULL rows too, say so with `OR … IS NULL`.
+
+In this Terminal Lab you'll use `IN`, `BETWEEN`, `LIKE` and `ILIKE` on the menu and the customers, count June's orders both ways, and find the rows where something is missing.
+
+<TerminalLab id="lists-ranges-patterns" />
+</Step>
+
+<Step id="order-by" title="Sort the answer with ORDER BY">
+Without **`ORDER BY`**, SQL **promises no order at all**. Rows often come back in the order they were added, but that can change after the table is updated or when PostgreSQL picks a different way to run the query. If the order matters, ask for it.
+
+`ORDER BY` goes after `WHERE` and names what to sort by:
+
+| You write                          | Sorted                                                             |
+| ---------------------------------- | ------------------------------------------------------------------ |
+| `ORDER BY price`                   | Smallest first, called **ascending** (`ASC`, the default)          |
+| `ORDER BY price DESC`              | Largest first, called **descending**                               |
+| `ORDER BY category, price DESC`    | By category A to Z; within each category, dearest first            |
+| `ORDER BY phone NULLS FIRST`       | With NULLs at the top instead of the bottom                         |
+| `ORDER BY new_price`               | By an alias from the `SELECT` list                                 |
+
+Some details:
+
+- **Each column gets its own direction.** In `ORDER BY category, price DESC`, only `price` is descending. The second column only matters when two rows tie on the first.
+- **Text sorts A to Z, dates sort oldest first, `false` sorts before `true`.**
+- **NULL sorts as if it were larger than everything**, so NULLs come last going up and first with `DESC`. `NULLS FIRST` and `NULLS LAST` let you choose.
+- **Ties come out in any order.** The flat white and the cappuccino both cost 3.20; `ORDER BY price` doesn't say which comes first. Add another column, such as `name` or the id, to settle ties.
+
+You can sort by something that isn't in the answer, such as `SELECT name FROM menu_items ORDER BY price`, and by an expression's alias, such as `ORDER BY new_price` after `round(price * 1.1, 2) AS new_price`.
+</Step>
+
+<Step id="limit-offset" title="Take a page at a time with LIMIT and OFFSET">
+**`LIMIT n`** keeps only the first `n` rows of the answer. **`OFFSET n`** skips `n` rows first. They come right at the end of the query, after `ORDER BY`:
+
+| You want…                         | Write                                                        |
+| --------------------------------- | ------------------------------------------------------------ |
+| The five dearest items            | `ORDER BY price DESC LIMIT 5`                                |
+| The latest five orders            | `ORDER BY ordered_at DESC LIMIT 5`                           |
+| Page 1 of the menu, 5 per page    | `ORDER BY price, name LIMIT 5`                               |
+| Page 2                            | `ORDER BY price, name LIMIT 5 OFFSET 5`                      |
+| Page n                            | `LIMIT 5 OFFSET (n − 1) × 5`                                 |
+
+Two rules make paging work:
+
+1. **Always use `ORDER BY` with `LIMIT`.** Without it, "the first five" means "any five", and they can change from one run to the next.
+2. **Sort by something unique**, or add a tie-breaker. Sort by `price` alone and items with the same price can swap between pages, so one item appears twice and another never. Sorting by `price, name` gives every item one fixed place, because names are unique.
+
+The SQL standard writes `LIMIT 3` as `FETCH FIRST 3 ROWS ONLY`. PostgreSQL understands both; `LIMIT` is shorter, and MySQL and SQLite use it too.
+
+`OFFSET` still makes PostgreSQL find and throw away every row it skips, so page 4,000 of a big table is slow. For deep pages, apps often remember the last row they showed and ask for the rows after it instead, which is called **keyset pagination**:
+
+```text caption="Two ways to get the same page: OFFSET skips 4,000 rows, WHERE jumps straight there"
+cafe=# SELECT customer_id, name FROM customers ORDER BY customer_id LIMIT 3 OFFSET 4000;
+ customer_id |     name
+-------------+---------------
+        4001 | Lily Thompson
+        4002 | Dev Evans
+        4003 | Kai Green
+(3 rows)
+
+cafe=# SELECT customer_id, name FROM customers WHERE customer_id > 4000 ORDER BY customer_id LIMIT 3;
+ customer_id |     name
+-------------+---------------
+        4001 | Lily Thompson
+        4002 | Dev Evans
+        4003 | Kai Green
+(3 rows)
+```
+
+In this Terminal Lab you'll sort the menu both ways and by two columns, see where NULLs go, take the menu five items at a time, and find the latest orders.
+
+<TerminalLab id="sort-and-page" />
+</Step>
+
+<Step id="clause-order" title="The order you write it, and the order it runs">
+The clauses of a `SELECT` must be **written** in a fixed order. Put `LIMIT` before `ORDER BY` and PostgreSQL stops with a syntax error:
+
+| Written order | Clause       | Job                                 |
+| ------------- | ------------ | ----------------------------------- |
+| 1             | `SELECT`     | Which columns and expressions       |
+| 2             | `FROM`       | Which table                         |
+| 3             | `WHERE`      | Which rows                          |
+| 4             | `ORDER BY`   | In what order                       |
+| 5             | `LIMIT`      | How many                            |
+| 6             | `OFFSET`     | How many to skip first              |
+
+But PostgreSQL **works them out** in a different order, the way you'd do it by hand: go to the shelf (`FROM`), pick out the rows you want (`WHERE`), write down the columns for each (`SELECT`, then `DISTINCT`), sort the list (`ORDER BY`), then skip some and keep a few (`OFFSET`, `LIMIT`).
+
+That explains a puzzle. You can sort by an alias, because `ORDER BY` runs after `SELECT` has named it. But you can't filter by one, because `WHERE` runs before `SELECT`, when the alias doesn't exist yet:
+
+```text caption="WHERE can't see an alias made in SELECT"
+cafe=# SELECT ingredient, quantity - reorder_level AS spare FROM stock WHERE spare < 0;
+ERROR:  column "spare" does not exist
+LINE 1: ...uantity - reorder_level AS spare FROM stock WHERE spare < 0;
+                                                             ^
+cafe=# SELECT ingredient, quantity - reorder_level AS spare FROM stock ORDER BY spare LIMIT 3;
+   ingredient   | spare
+----------------+--------
+ peppermint tea | -20.00
+ avocados       |  -4.00
+ oat milk       |  -3.00
+(3 rows)
+```
+
+In `WHERE`, repeat the expression instead: `WHERE quantity - reorder_level < 0`.
+
+<PreferenceBlock for="visual" title="Picture the query as a production line">
+
+Picture a conveyor belt in the café's kitchen. The whole table is tipped on at one end (`FROM`). A gate lets through only the rows that pass the test (`WHERE`). A stamping machine prints the chosen columns and works out the sums (`SELECT`). A sorter lines the rows up (`ORDER BY`), and at the end someone counts off the first few into a box (`LIMIT`), after throwing away the first handful if asked (`OFFSET`). An alias is stamped on at the third machine, so the gate before it can't read it.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- `WHERE` keeps only the rows whose condition is true. Text and dates go in single quotes and comparisons care about capitals; `AND` is worked out before `OR`, so add brackets whenever you mix them.
+- `IN` checks a list, `BETWEEN` a range including both ends, and `LIKE` a pattern with `%` and `_` (`ILIKE` ignores capitals). For moments in time, use `>=` the start and `<` the next start instead of `BETWEEN`.
+- `IS NULL` and `IS NOT NULL` find missing values. `= NULL` never matches, and NULL rows also fail `<>`, `NOT IN` and `LIKE`.
+- `ORDER BY` sorts (`ASC` by default, `DESC` for largest first, NULLs last going up); without it, SQL promises no order.
+- `LIMIT` and `OFFSET` take a page of a sorted answer: always sort by something unique, and page n of size s is `LIMIT s OFFSET (n − 1) × s`.
+</KeyPoints>

@@ -1,0 +1,157 @@
+---
+title: psql Commands
+description: Connecting to PostgreSQL with psql, the meta-commands for looking around (\d, \dt, \du, \x, \timing and more), running SQL files and saving answers, and pg_dump and pg_restore recipes for backing up and restoring the Learn Café.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    PostgreSQL: '19.0'
+    psql: '19.0'
+    pg_dump: '19.0'
+    pg_restore: '19.0'
+    Docker Compose: '5.8.1'
+---
+
+## Connect
+
+In `learn-sql-practice`, psql runs inside the `db` container, which sets `PGUSER=postgres` and `PGDATABASE=cafe` for you. There's no pager, so answers print straight to the terminal.
+
+| `docker compose exec db …`   | Does                                         |
+| ----------------------------- | -------------------------------------------- |
+| `psql`                        | Open psql on `cafe` as `postgres`            |
+| `psql --username reporting`   | Connect as another role                      |
+| `psql --dbname postgres`      | Connect to another database                  |
+| `psql -c 'SELECT …'`          | Run one command and come back                |
+
+```text caption="One command, then straight back to your laptop's shell"
+you@laptop:~/learn-sql-practice$ docker compose \
+> exec db psql -c 'SELECT count(*) FROM orders'
+ count
+-------
+ 99977
+(1 row)
+```
+
+| Prompt             | Means                                                   |
+| ------------------ | ------------------------------------------------------- |
+| `cafe=#`           | Ready, as a superuser (`cafe=>` for other roles)        |
+| `cafe-#`           | The statement goes on: end it with `;`                  |
+| `cafe(#`, `cafe'#` | A bracket or a quote is still open                      |
+
+Ctrl+C cancels a query; `\q` (or Ctrl+D) quits.
+
+## Look around
+
+Meta-commands start with `\`, are handled by psql itself, and need no `;`. Add `+` for more detail, and a name or pattern to narrow them: `\dt+ stock`, `\di order_lines*`.
+
+| Command          | Shows                                                    |
+| ---------------- | -------------------------------------------------------- |
+| `\l`             | Databases                                                |
+| `\c postgres`    | Connect to another database (`\c cafe` to come back)     |
+| `\conninfo`      | Which database, user and socket you're connected to      |
+| `\dt`            | Tables (`\dt+` adds size and description)               |
+| `\d stock`       | One table: columns, types, `NULL` rules, defaults, indexes, keys |
+| `\d`             | Tables, views and sequences                              |
+| `\di`            | Indexes                                                  |
+| `\dn`, `\df`, `\dx` | Schemas, functions, installed extensions              |
+| `\du`            | Roles and their attributes                               |
+| `\dp orders`     | Who may do what to a table (`reporting=r/postgres`: r is SELECT) |
+| `\?`             | Every meta-command                                       |
+| `\h CREATE INDEX` | The syntax of an SQL command, and a link to its docs    |
+
+```text caption="\dt lists the café's tables"
+cafe=# \dt
+             List of tables
+ Schema |    Name     | Type  |  Owner
+--------+-------------+-------+----------
+ public | customers   | table | postgres
+ public | menu_items  | table | postgres
+ public | order_lines | table | postgres
+ public | orders      | table | postgres
+ public | stock       | table | postgres
+ public | suppliers   | table | postgres
+(6 rows)
+```
+
+## Change how answers look
+
+| Command              | Does                                                      |
+| -------------------- | --------------------------------------------------------- |
+| `\x`                 | Expanded display on or off: one `column \| value` line each |
+| `\x auto`            | Expanded only when a row is too wide for the screen       |
+| `\timing`            | Print how long each statement took (`Time: 3.199 ms`)     |
+| `\pset null '(null)'`| Show `NULL` as `(null)` instead of a blank                |
+| `\g`                 | Run the statement typed so far (like `;`)                 |
+| `\echo text`         | Print some text                                           |
+| `\errverbose`        | The last error, in full                                   |
+
+```text caption="\x shows a wide row as one line per column"
+cafe=# \x
+Expanded display is on.
+cafe=# SELECT name, price, available
+cafe-# FROM menu_items WHERE name = 'Latte';
+-[ RECORD 1 ]----
+name      | Latte
+price     | 3.30
+available | t
+```
+
+## Run files and save answers
+
+Add `-T` (no terminal) whenever you send a file in with `<` or out with `>`.
+
+| `docker compose exec -T db …`         | Does                                  |
+| ------------------------------------- | ------------------------------------- |
+| `psql < low-stock.sql`                | Run every statement in a file         |
+| `psql --set ON_ERROR_STOP=1 < f.sql`  | Stop at the first error (for scripts) |
+| `psql --quiet < f.sql`                | Leave out `INSERT 0 1` and the like   |
+| `psql --csv < f.sql > f.csv`          | Save the answer as CSV on your laptop |
+
+```text caption="A query saved in a file, run and saved as CSV"
+you@laptop:~/learn-sql-practice$ docker compose \
+> exec -T db psql --csv < low-stock.sql > low-stock.csv
+you@laptop:~/learn-sql-practice$ cat low-stock.csv
+ingredient,quantity,reorder_level
+almond milk,4.00,5.00
+avocados,20.00,24.00
+oat milk,9.00,12.00
+peppermint tea,80.00,100.00
+vanilla syrup,3.00,4.00
+```
+
+**Inside psql, files mean files in the container.** `\i file.sql` runs a file, `\o file` sends answers to one, `\copy (SELECT …) TO 'file.csv' WITH (FORMAT csv, HEADER)` saves rows and `\! ls` runs a shell command, all inside the `db` container (where the café's `db/` folder is `/learn-cafe`). To use files on your laptop, redirect from outside, as above.
+
+## Back up with pg_dump
+
+`pg_dump` copies one database while it's in use. With `-T` and `>`, the file lands on your laptop: run `mkdir -p backups` first (Git ignores the folder).
+
+| `docker compose exec -T db …`                     | Writes                                         |
+| ------------------------------------------------- | ---------------------------------------------- |
+| `pg_dump --format=custom cafe > backups/cafe.dump` | A compressed archive, for `pg_restore` (2.5 MB) |
+| `pg_dump cafe > backups/cafe.sql`                 | Plain SQL you can read, for `psql`             |
+| `pg_dump --schema-only cafe > backups/schema.sql` | Just the tables, no rows                       |
+| `pg_dump --data-only cafe > …`                    | Just the rows                                  |
+| `pg_dump --table=menu_items cafe > …`             | One table                                      |
+| `pg_restore --list < backups/cafe.dump`           | What's inside a custom dump                    |
+
+A custom dump starts with the letters `PGDMP`; a plain one with SQL comments. Roles aren't in either: they belong to the server, not the database.
+
+## Restore with pg_restore
+
+The `fresh` server is an empty PostgreSQL to restore into. `docker compose up --detach --wait fresh` starts it; `docker compose --profile restore down` stops everything.
+
+```bash caption="Restore the custom dump into a new, empty cafe database on fresh"
+docker compose exec fresh createdb cafe
+docker compose exec -T fresh \
+  pg_restore --dbname=cafe < backups/cafe.dump
+docker compose exec fresh \
+  psql -c 'SELECT count(*) FROM order_lines'  # 163769
+```
+
+| Recipe                                                              | Does                                       |
+| ------------------------------------------------------------------- | ------------------------------------------ |
+| `pg_restore --dbname=postgres --create --clean --if-exists < backups/cafe.dump` | Drop `cafe` (if it's there) and create it again from the dump |
+| `createdb cafe_plain`, then `psql --dbname=cafe_plain --set ON_ERROR_STOP=1 < backups/cafe.sql` | Restore a plain dump with psql |
+| `pg_restore --table=menu_items --dbname=… < backups/cafe.dump`      | Restore one table, into a database without it |
+| `pg_restore --schema-only …`                                        | Just the tables, no rows                   |
+
+Restoring into a database that already has the tables fails with `relation "menu_items" already exists` or duplicate keys: restore into an empty database, or use `--create --clean --if-exists`. A backup you've never restored isn't a backup: restore it, then count the rows.

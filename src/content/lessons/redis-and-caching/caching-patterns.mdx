@@ -1,0 +1,274 @@
+---
+title: Caching Patterns
+description: Add cache-aside to the Learn Café's slow menu service with redis-py and measure the speed-up, then compare read-through, write-through and write-behind and decide when each one fits.
+estimatedMinutes: 30
+recommendedLessons:
+  - redis-and-caching/why-cache
+  - redis-and-caching/expiry-eviction
+  - redis-and-caching/data-types
+  - http-and-curl/caching-conditional-requests
+  - software-architecture-styles/quality-attributes-and-trade-offs
+  - redis-and-caching/cache-invalidation
+  - redis-and-caching/persistence-durability
+  - redis-and-caching/redis-in-production
+relatedCheatsheets:
+  - caching-patterns-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Redis: '8.12.0'
+    redis-cli: '8.12.0'
+    Python: '3.15.2'
+    redis-py: '8.2.0'
+    curl: '8.7.1'
+    Git: '2.54.0'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+You've measured the café's slow menu, learned Redis's commands and types, and given keys a time to live. Now it's time to make the menu fast for real, by changing the menu service's code so it uses Redis. The question is **how**: when does the service look in the cache, who fetches from the kitchen on a miss, and what happens to the cache when a price changes? The common answers have names, called **caching patterns**.
+
+The most common by far is **cache-aside**: the service looks in Redis first; on a miss, it asks the kitchen itself and keeps a copy in Redis for next time. You'll add it to the menu service in about a dozen lines of Python, using **redis-py**, the Redis library for Python, and watch the menu go from a second to a couple of milliseconds.
+
+Then you'll meet three more patterns. **Read-through** moves the "on a miss, fetch it" job into the cache itself. **Write-through** writes every change to the cache and the database together, so the cache stays up to date. **Write-behind** writes to the cache first and lets the database catch up later: very fast, but riskier. You'll learn what each one costs and when each one fits.
+
+In two Terminal Labs you'll add cache-aside to the menu service and measure the speed-up with `curl`, then look inside the cache with `redis-cli`, count hits and misses, and find the catch that the next Lesson, Cache Invalidation, is all about: a price changes, and the cache doesn't know.
+</Overview>
+
+<Step id="the-patterns" title="Where the cache fits in">
+Every caching pattern answers two questions: **who talks to the database** (the kitchen), and **when does the cache get written**?
+
+| Pattern           | On a read                                                       | On a write (a price change)                                |
+| ----------------- | --------------------------------------------------------------- | ---------------------------------------------------------- |
+| **Cache-aside**   | The service checks the cache; on a miss, the service asks the database and fills the cache | The service writes to the database (and deletes or ignores the copy) |
+| **Read-through**  | The service only asks the cache; on a miss, the **cache** asks the database | Not covered: pairs with one of the write patterns |
+| **Write-through** | Reads come from the cache                                       | Written to the cache **and** the database, together, before answering |
+| **Write-behind**  | Reads come from the cache                                       | Written to the cache now; the database **later**, in batches |
+
+The first two are about **reads**: how a copy gets into the cache. The last two are about **writes**: how a change gets into the cache and the database. Real systems often combine one of each, such as cache-aside for reads with "delete the copy on a write".
+
+The café's menu is read thousands of times for every price change, so reads matter most. That's why you'll start with cache-aside.
+</Step>
+
+<Step id="cache-aside" title="Cache-aside">
+In **cache-aside** (also called lazy loading), the cache sits **to one side** of the service. The cache doesn't know the kitchen exists; the service does all the work:
+
+```text caption="Cache-aside: what the menu service does for every request"
+1. GET menu:all from Redis
+2. Hit?  → send the cached copy. Done, in a millisecond or two.
+3. Miss? → ask the kitchen (1 second)
+           SET menu:all <the menu> EX 60, so the next request is a hit
+           send the menu
+```
+
+It has a lot going for it:
+
+- **Only what's asked for is cached.** Items nobody orders never take up memory.
+- **The cache can fail safely.** If Redis is empty, every request is a miss and goes to the kitchen: slow, but still right. If your code treats a Redis error like a miss, the same is true when Redis is down. (The café's service answers `503` instead, to keep its code short.)
+- **It works with any cache and any database.** The cache is just a key-value store; all the logic is in your code.
+
+And it has costs:
+
+- **The first request after a miss is slow.** It pays the full second, plus a trip to Redis. Popular keys miss rarely, so this matters little for the menu.
+- **Copies can go stale.** If a price changes in the kitchen, the copy in Redis keeps the old price until its TTL runs out, unless your code deletes it.
+- **Every service that reads the data must follow the same rules**, with the same key names and the same TTL.
+
+The TTL from Expiry & Eviction is the safety net here: with `EX 60`, a stale copy can never be more than a minute old.
+</Step>
+
+<Step id="add-cache-aside" title="Add cache-aside to the menu service">
+The menu service is `menu/app.py`. At the top it has two functions that read the menu, `get_menu` and `get_item`. Each returns the data and where it came from, `"kitchen"` or `"cache"`, which the service sends back in the `X-Served-From` header. Today both go straight to the kitchen.
+
+The service already connects to Redis with redis-py. `decode_responses=True` means Redis's answers come back as Python strings rather than bytes:
+
+```python caption="menu/app.py: the connection to the café's Redis, already there"
+cache = redis.Redis(host=os.environ.get("REDIS_HOST", "redis"), port=6379, decode_responses=True)
+```
+
+Add one function, `cache_aside`, that does the three steps for any key, and change the two readers to use it:
+
+```python caption="menu/app.py: cache-aside for the whole menu and for each item"
+CACHE_SECONDS = 60  # how long a copy of the menu stays in the cache
+
+
+def cache_aside(key, load):
+    """Cache-aside: look in the cache first. On a miss, ask the kitchen (load) and keep a copy for next time."""
+    cached = cache.get(key)
+    if cached is not None:
+        return json.loads(cached), "cache"
+    value = load()
+    if value is not None:
+        cache.set(key, json.dumps(value), ex=CACHE_SECONDS)
+    return value, "kitchen"
+
+
+def get_menu():
+    """The whole menu, and where it came from."""
+    return cache_aside("menu:all", kitchen.read_menu)
+
+
+def get_item(item_id):
+    """One item (None if there's no such item), and where it came from."""
+    return cache_aside(f"menu:item:{item_id}", lambda: kitchen.read_item(item_id))
+```
+
+Line by line:
+
+- `cache.get(key)` is Redis's `GET`. redis-py gives back `None` for `(nil)`, a miss.
+- Redis stores strings, so the menu (a Python list) is turned into JSON text with `json.dumps` on the way in, and back with `json.loads` on the way out.
+- `load` is the slow function to call on a miss: `kitchen.read_menu`, or a small `lambda` that reads one item.
+- `cache.set(key, …, ex=CACHE_SECONDS)` is `SET key value EX 60`: the value and its expiry in one command, never a plain `SET`.
+- `if value is not None` means a menu item that doesn't exist, such as item 99, isn't cached, so it can't fill Redis with "nothing here" copies.
+
+The keys follow the café's naming convention: `menu:all` for the whole menu and `menu:item:2` for one item. Because `menu/` is mounted into the container, `docker compose restart menu` runs your new code; there's nothing to rebuild.
+
+<PreferenceBlock for="hands-on" title="Type it yourself">
+
+Open `menu/app.py` in your editor and make the change above, rather than copying the finished file in the Terminal Lab. Then `docker compose restart menu` and `curl -i http://localhost:8090/menu/2` twice. If you get stuck, `git diff lesson-5-start lesson-5-done` shows the answer.
+
+</PreferenceBlock>
+
+In this Terminal Lab you'll start the café at Lesson 5, time the slow menu, bring in the change, restart the service, and time it again.
+
+<TerminalLab id="add-cache-aside" />
+</Step>
+
+<Step id="measure-the-speed-up" title="Measure the speed-up">
+Your Lab showed it: a **miss** still takes about a second, and every **hit** after it takes about **2 milliseconds**, some 500 times faster. And the kitchen was asked once, however many requests followed.
+
+Three numbers tell you how well a cache is working:
+
+| Measure                | Where to find it                                         | What good looks like                     |
+| ---------------------- | -------------------------------------------------------- | ---------------------------------------- |
+| Hit and miss latency   | `curl -w '%{time_total}s\n'`, or the service's log       | Hits far faster than misses              |
+| Trips to the database  | The café's `/stats`, or the database's own monitoring    | Far fewer than requests                  |
+| Hit ratio              | `keyspace_hits` and `keyspace_misses` in `INFO stats`    | As close to 100% as the data allows      |
+
+The **hit ratio** is hits ÷ (hits + misses). Redis counts every key lookup, so `INFO stats` gives you the whole server's ratio, including your own `redis-cli` commands:
+
+```text caption="24 hits and 2 misses: a hit ratio of 24 ÷ 26, about 92%"
+keyspace_hits:24
+keyspace_misses:2
+```
+
+With a 60-second TTL, the menu misses once a minute however busy the café is. At lunchtime, with 100 requests a minute, that's a 99% hit ratio, and the kitchen is asked once a minute instead of 100 times.
+
+There's a catch, though. In this Terminal Lab you'll look inside the cache, send 20 more requests, count the hits, then change a price and find out what the cache does about it.
+
+<TerminalLab id="inside-the-cache" />
+</Step>
+
+<Step id="read-through" title="Read-through">
+In cache-aside, the **service** fetches from the database on a miss. In **read-through**, the **cache** does it. The service only ever talks to the cache, and the cache knows how to load anything it hasn't got:
+
+```text caption="Read-through: the service asks only the cache"
+service ──get("menu:all")──▶ cache ──miss──▶ kitchen
+service ◀──── the menu ───── cache ◀─────── kitchen
+```
+
+Redis on its own doesn't do this: it's a store, and it never calls your database. Read-through comes from a **caching library** or layer that wraps Redis, which you give a "loader" function once. The calling code just asks for a key:
+
+```python caption="Read-through with a caching layer: the loader is given once, and callers never see a miss"
+menu_cache = ReadThroughCache(redis_client, loader=kitchen.read_menu, ttl=60)
+menu = menu_cache.get("menu:all")  # the cache calls kitchen.read_menu() itself on a miss
+```
+
+(`ReadThroughCache` stands for whichever library you use.) Underneath, it does exactly what your `cache_aside` function does. The difference is **where the logic lives**:
+
+| Cache-aside                                    | Read-through                                       |
+| ---------------------------------------------- | -------------------------------------------------- |
+| Every service writes its own "check, load, store" | Written once, in the caching layer             |
+| Easy to see and change                         | Callers can't forget a step or use the wrong TTL   |
+| Works with plain Redis                         | Needs a library or a cache that can load data      |
+
+Your `cache_aside(key, load)` function is already halfway there: one place that knows the steps, which `get_menu` and `get_item` both use.
+</Step>
+
+<Step id="write-through" title="Write-through">
+The patterns so far fill the cache on reads. **Write-through** keeps it up to date on **writes**: every change goes to the cache **and** the database, together, before the service answers.
+
+```python caption="Write-through for a price change: the kitchen and the cache, in one request"
+def change_price(item_id, price):
+    item = kitchen.update_price(item_id, price)  # the database first: it's the source of truth
+    if item is not None:
+        cache.set(f"menu:item:{item_id}", json.dumps(item), ex=CACHE_SECONDS)
+    return item
+```
+
+Now when the flat white goes up to £3.40, the cached copy changes at the same moment, and nobody sees £3.20 again.
+
+| Good                                                    | Costs                                                            |
+| ------------------------------------------------------- | ---------------------------------------------------------------- |
+| Reads straight after a write see the new value          | Every write does two things, so writes are a little slower       |
+| The cache is always warm for data that's written        | Data that's written but never read still fills the cache         |
+| Simple to reason about: the cache matches the database  | If the database write works and the cache write fails, they differ |
+
+Write the database **first**. It's the **source of truth**, the copy that counts. If the database write fails, nothing has changed and the cache is still right. Even so, keep a TTL on every copy, as a safety net for the rare times the two get out of step.
+
+A simpler cousin, used with cache-aside, is to **delete** the cached copy on a write instead of updating it, so the next read fetches it fresh. That's Cache Invalidation, the next Lesson.
+</Step>
+
+<Step id="write-behind" title="Write-behind">
+**Write-behind** (also called write-back) is write-through in a hurry. The service writes the change **only to the cache** and answers straight away. Something else writes the change to the database **later**, often many changes at once.
+
+```text caption="Write-behind: the database catches up later"
+service ──SET──▶ cache  ✓ answered in a millisecond
+                   │
+                   └── a few seconds later, in a batch ──▶ database
+```
+
+It's the fastest pattern for writes, and batching takes load off the database. Think of a till that adds up loyalty points with `ZINCRBY` all day, and a job that copies the totals to the database every minute.
+
+But until the database catches up, **the only copy of the change is in the cache**. If Redis restarts before then, or evicts the key, the change is **lost**. That makes write-behind a poor fit for anything you can't lose:
+
+| Fits write-behind                                  | Doesn't                                         |
+| -------------------------------------------------- | ----------------------------------------------- |
+| Page view counts, "last seen" times, likes         | Payments, orders, prices                        |
+| Loyalty points, if losing a minute's is acceptable | Anything a customer or the law relies on        |
+
+If you do use it, the cache must not lose data: no eviction of those keys, and persistence switched on, which Persistence & Durability covers. A Redis **stream** or list makes a safer queue of changes waiting for the database than loose keys do.
+</Step>
+
+<Step id="choosing-a-pattern" title="Choose a pattern">
+Most systems start with cache-aside and add a write pattern where they need fresher data. Here's how to decide:
+
+| If…                                                              | Use                                                        |
+| ---------------------------------------------------------------- | ---------------------------------------------------------- |
+| Data is read far more than written, and a little staleness is fine | **Cache-aside** with a TTL                               |
+| Many services read the same data, and you want the logic in one place | **Read-through**, from a caching layer                |
+| Readers must see a change straight after it's made               | **Write-through**, or cache-aside that deletes on a write  |
+| Writes are very frequent, and losing a few is acceptable         | **Write-behind**                                           |
+| The data must never be wrong or lost                             | Don't rely on a cache for it at all                        |
+
+For the café:
+
+- **The menu**: cache-aside with a 60-second TTL, which you've built. In the next Lesson you'll add deleting the copy when a price changes, so customers see new prices at once.
+- **Loyalty points**: write-behind would be fast, but customers notice missing points, so keep the database as the source of truth.
+- **Card payments**: never cached at all.
+
+<PreferenceBlock for="reading-writing" title="Pick patterns for your own app">
+
+For three kinds of data in an app you know, write one line each: the pattern you'd use, the TTL, and what would happen if the cache were empty or a minute out of date. If the answer to the last one is "someone loses money", rethink the pattern.
+
+</PreferenceBlock>
+
+<TryIt>
+
+```bash caption="Jump straight to the finished cache-aside code, and compare the slow and fast menus yourself"
+bash learn/src/practice/redis-practice/setup.sh --force --lesson 5
+cd learn-redis-practice
+git switch --detach lesson-5-done
+docker compose restart menu
+for i in 1 2 3; do curl -s -o /dev/null -w '%{time_total}s\n' http://localhost:8090/menu; done
+```
+
+</TryIt>
+</Step>
+
+<KeyPoints>
+- Caching patterns decide who talks to the database and when the cache is written. Cache-aside and read-through are about reads; write-through and write-behind are about writes.
+- Cache-aside: check Redis; on a hit, use the copy; on a miss, ask the database and `SET key value EX seconds`. It caches only what's asked for and fails safely, but copies can go stale until their TTL runs out.
+- Adding cache-aside to the café's menu service took one small function in `menu/app.py`: hits take about 2 ms instead of 1 s, and `/stats` and `INFO stats` (`keyspace_hits`, `keyspace_misses`) show the kitchen asked once.
+- Read-through moves the "load on a miss" logic into a caching layer. Write-through writes the database, then the cache, so reads see changes at once. Write-behind writes the cache now and the database later: fastest, but changes can be lost.
+</KeyPoints>

@@ -1,0 +1,323 @@
+---
+title: Handling Errors Cleanly
+description: Replace a bare except that hides mistakes with specific exceptions, stop swallowing errors, fail early with clear messages and your own exception types, chain errors with raise ... from, and choose on purpose between returning None and raising. The café stops giving away free mochas, and the tests stay green.
+estimatedMinutes: 30
+recommendedLessons:
+  - clean-code/names-that-explain
+  - clean-code/why-readability-matters
+  - tdd/test-driving-a-bug-fix
+  - secure-coding/never-trust-input
+  - solid/liskov-substitution
+  - clean-code/type-hints-for-readers
+  - clean-code/formatting-and-linters
+  - debugging-and-troubleshooting/reading-error-messages-and-stack-traces
+relatedCheatsheets:
+  - clean-code-checklist
+  - python-naming-and-style-quick-reference
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    ruff: '0.17.6'
+    mypy: '2.4.1'
+    Git: '2.54'
+---
+
+<Overview>
+Every program meets things it can't do: an item that isn't on the menu, a number typed as a word, a discount code with a typo in it. In Python, when code can't do what it was asked, it **raises an exception**: it stops and sends up a message saying what went wrong. How your code deals with those messages decides whether a mistake is found in seconds, or quietly costs the café money for months.
+
+The café's code has been hiding its mistakes since Lesson 1. A bare `except:` drops any item it can't price, so a mocha is free. An `except Exception:` turns `latte=two` into one latte. An unknown discount code, such as `STUDNET`, is ignored without a word. The tests pass, because none of them order a mocha. This Lesson is about **handling errors cleanly**: catching only the errors you expect, never swallowing one, **failing early** with a message that says what to do, giving your errors **names** of their own, and deciding on purpose when a function should return `None` and when it should raise.
+
+This matters well beyond the café. Hidden errors are some of the most expensive bugs there are, because nothing tells you they've happened: the data is just quietly wrong. A clear error, raised at the right moment, is one of the most helpful things code can do for its reader and its user.
+
+In four Terminal Labs you'll find the errors the café hides, see which exceptions Python really raises and let `ruff` find the risky `except`s, bring in the fixed code and watch every mistake become a clear message, and compare a function that returns `None` with one that raises.
+</Overview>
+
+<Step id="errors-are-messages" title="An exception is a message about what went wrong">
+When Python can't do something, it doesn't carry on and hope. It **raises an exception**: an object that says what kind of thing went wrong, with a message giving the details. If nothing catches it, the program stops and prints a **traceback**, the list of calls that led to the problem, ending with the exception's type and message.
+
+```text caption="What Python prints when it's asked to turn the word two into a number"
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    int("two")
+    ~~~^^^^^^^
+ValueError: invalid literal for int() with base 10: 'two'
+```
+
+The last line is the important one. `ValueError` is the **type**: the right kind of value (a string) but the wrong content. After the colon is the **message**, which even quotes the value that caused it. That's a lot of help, for free.
+
+When an exception is raised, the code around it has three honest choices:
+
+| Choice                     | What it means                                                  | Café example                                         |
+| -------------------------- | -------------------------------------------------------------- | ---------------------------------------------------- |
+| **Let it go up**           | Don't catch it here; whoever called you can decide             | `price_of` doesn't catch anything                    |
+| **Handle it**              | Catch it, and do something that truly deals with the problem   | The till catches `CafeError` and prints the message  |
+| **Translate it**           | Catch it and raise a clearer one, keeping the original as its cause | `ValueError` from `int` becomes a café error    |
+
+And one dishonest choice: **hide it**. Catch the exception and carry on as if nothing happened. That's what the café's code does, and it's what this Lesson removes.
+</Step>
+
+<Step id="errors-that-vanish" title="A bare except: hides every mistake">
+Here is how the café priced an order at the start of this Lesson:
+
+```python caption="_priced_items in cafe/receipts.py at lesson-7-start"
+def _priced_items(order: dict[str, int]) -> list[tuple[str, int, int]]:
+    items = []
+    for item, quantity in order.items():
+        try:
+            items.append((item, quantity, PRICES[item] * quantity))
+        except:  # noqa: E722 - it hides unknown items; Lesson 7 fixes it
+            continue
+    return items
+```
+
+The writer was thinking of one problem: an item that isn't in `PRICES` raises a `KeyError`. But a **bare `except:`**, with no exception type after it, catches **everything**: a missing price, a typo in the code, even someone pressing Ctrl+C to stop the program (`KeyboardInterrupt`). Then `continue` skips the item and says nothing.
+
+To see how much it hides, we mistyped `quantity` as `quantiy` inside the `try` on a copy of the code. Without the `except`, Python would stop with `NameError: name 'quantiy' is not defined`. With it, the café prints this, and exits as if all is well:
+
+```text caption="python -m cafe latte=2 scone --discount STUDENT, with quantity mistyped inside the try"
+LEARN CAFE
+Subtotal           £0.00
+Total              £0.00
+VAT included       £0.00
+```
+
+Every item has vanished, and so has every penny. The bug that would have taken one second to find, from a traceback naming the exact line, now looks like a pricing problem somewhere else entirely.
+
+`except Exception:` is a little narrower: it doesn't catch Ctrl+C. But it still catches every ordinary mistake, including typos and bugs, which is why `ruff` has a rule against it too. The café's `__main__.py` uses it to turn any quantity it can't read into `1`.
+
+In this Terminal Lab you'll start Lesson 7, ask the till for three things it shouldn't accept, and find the two `try` blocks that let them through.
+
+<TerminalLab id="find-the-hidden-errors" />
+</Step>
+
+<Step id="catch-what-you-expect" title="Catch only the exception you expect">
+The fix for a bare `except:` isn't to delete every `try`. It's to name the **one exception you expect**, and catch only that, around the **one line** that can raise it. Anything else, such as a typo, still stops the program with a traceback, which is exactly what you want.
+
+These are the built-in exceptions you'll catch most often:
+
+| Exception           | Raised when...                                   | Example                            |
+| ------------------- | ------------------------------------------------ | ---------------------------------- |
+| `ValueError`        | A value is the right type but can't be used      | `int("two")`                       |
+| `KeyError`          | A dictionary has no such key                     | `PRICES["mocha"]`                  |
+| `TypeError`         | A value is the wrong type altogether             | `"£" + 320`                        |
+| `FileNotFoundError` | A file you tried to open isn't there             | `open("prices.csv")`               |
+| `AttributeError`    | An object has no such attribute (often a `None`) | `None.stamps`                      |
+
+Some guidelines that follow:
+
+- **Keep the `try` small.** Put only the line that can fail inside it. The more lines in a `try`, the more mistakes its `except` can catch by accident.
+- **Catch the most specific type you can.** `except ValueError:` says to the reader "I know exactly what can go wrong here". `except Exception:` says "something might go wrong, I'm not sure what".
+- **Never use a bare `except:`.** If you truly must catch everything, at the very top of a program to log a crash, write `except Exception:` and then log the error and re-raise it, so it isn't lost.
+- **Let a linter watch for you.** `ruff`'s rule `E722` flags a bare `except:`, and the rules in `BLE` (for "blind except") flag `except Exception:`. The café's `pyproject.toml` silenced `E722` with `# noqa` in Lesson 5, on purpose, until now.
+
+In this Terminal Lab you'll see the exact exceptions the café's two `try` blocks were trying to catch, then ask `ruff` to find both risky `except`s, ignoring the `# noqa`.
+
+<TerminalLab id="name-the-exceptions" />
+</Step>
+
+<Step id="dont-swallow-errors" title="Don't swallow errors">
+**Swallowing** an error means catching it and carrying on as if it never happened. It isn't only `except: pass`. Each of these swallows an error too:
+
+| Swallowing it                                  | What the caller is told        | What really happened                        |
+| ---------------------------------------------- | ------------------------------ | ------------------------------------------- |
+| `except: continue`                             | Here's your receipt            | An item was dropped and not charged         |
+| `except Exception: quantity = 1`               | One latte                      | The customer asked for something else       |
+| `else: return 0` for an unknown discount code  | No discount                    | The code had a typo and the student paid full price |
+| `except ValueError: print("oops")`             | Carry on                       | Something failed, and only a log knows      |
+
+Each one turns a mistake into a **guess**, and then presents the guess as the truth. The third one doesn't even have a `try`: `discount_for` returns `0` for any code it doesn't recognise, so `STUDNET` (a typo for `STUDENT`) is quietly treated as no code at all.
+
+So when you catch an exception, the `except` block must do one of the honest things from the first Step:
+
+1. **Handle it for real**: do something that solves the problem, such as using a default the user asked for, or trying again.
+2. **Translate it**: raise a clearer error that explains the problem in the reader's words.
+3. **Report it and stop**: print a clear message and exit with an error status, at the very edge of the program.
+
+If you can't do any of those, don't catch it. Let it go up to a caller that can.
+
+<PreferenceBlock for="listening" title="Say what the except block does">
+
+Read each `except` block aloud as a sentence: "If the price is missing, skip the item and tell nobody." "If the number can't be read, pretend it's one." Said out loud, a swallowed error sounds like what it is. A good one sounds like "If the number can't be read, tell the customer it must be a whole number."
+
+</PreferenceBlock>
+</Step>
+
+<Step id="fail-early" title="Fail early, with a message that says what to do">
+**Fail early** means: check for a problem as soon as you can see it, and raise straight away, before anything else happens. An error raised at the point where `mocha` is looked up names the mocha. An error discovered three functions later, as a receipt that doesn't add up, names nothing.
+
+So the fix moves the check to where the price is looked up. `cafe/menu.py` gets a small function that every part of the café uses:
+
+```python caption="price_of in cafe/menu.py at lesson-7-done"
+def price_of(item: str) -> int:
+    """Return the price of one of an item, in pence.
+
+    Raises UnknownItemError if the item isn't on the menu.
+    """
+    if item not in PRICES:
+        raise UnknownItemError(f"{item!r} isn't on the menu")
+    return PRICES[item]
+```
+
+Its first line checks, and raises at once. This is called a **guard clause**: the problem is dealt with at the top, so the rest of the function only handles the normal case. `discount_for` does the same for an unknown code, and the command line checks each quantity as it reads it.
+
+A good error message answers three questions: **what** was wrong, **which value** caused it, and, where you can, **what to do** about it.
+
+| Weak message      | Clear message                                                      | Why it's better                               |
+| ----------------- | ------------------------------------------------------------------ | --------------------------------------------- |
+| `invalid input`   | `latte=two: how many must be a whole number, such as latte=2`      | Names the value, and shows the right form      |
+| `error`           | `'STUDNET' isn't a discount code: use STUDENT or STAFF`            | Lists the codes that do work                  |
+| `KeyError: 'mocha'` | `'mocha' isn't on the menu`                                      | Uses the café's words, not Python's           |
+| `bad quantity`    | `latte=0: order at least one latte`                                | Says the rule that was broken                 |
+
+`{item!r}` in an f-string shows the value with quotes round it, as `'mocha'`. That small detail helps: an empty name or a stray space is easy to see between quotes.
+
+<PreferenceBlock for="reading-writing" title="Rewrite three error messages">
+
+Think of three error messages you've seen recently, in an app or at work, that didn't help. Rewrite each one so it says what was wrong, the value that caused it, and what to do next. Keep each under one line.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="custom-exceptions" title="Name your errors with your own exception types">
+`ValueError` and `KeyError` are Python's words. The café has its own: an item that isn't on the menu, a discount code it doesn't have. Making your own **exception types** gives those mistakes names, so the reader of a `raise` or an `except` sees what kind of problem it is at a glance. It takes one small class each:
+
+```python caption="cafe/errors.py at lesson-7-done"
+"""The errors the café raises when it's asked for something it can't do."""
+
+
+class CafeError(Exception):
+    """Something the till can't do. The message says what, in plain words."""
+
+
+class UnknownItemError(CafeError):
+    """Someone ordered an item that isn't on the menu."""
+
+
+class UnknownDiscountError(CafeError):
+    """Someone gave a discount code the café doesn't have."""
+```
+
+Three habits make custom exceptions work well:
+
+- **End the name with `Error`**, as Python's own do (PEP 8 asks for this), and say what went wrong: `UnknownItemError`, not `ItemProblem` or `CafeException2`.
+- **Give them one base class**, here `CafeError`. Code that wants to treat every café mistake the same way catches `CafeError`; code that cares about one kind catches just that kind.
+- **Catch them at the edge.** The till's command line is where a person is waiting for an answer, so that's where `CafeError` is caught and turned into a message:
+
+```python caption="The end of main() in cafe/__main__.py at lesson-7-done"
+    try:
+        print(make_receipt(order, args.discount, card, args.kitchen))
+    except CafeError as error:
+        parser.error(str(error))
+```
+
+`parser.error` prints the usage line and the message, and exits with status `2`, the usual status for "you used this command wrongly".
+
+**Translating an error with `raise ... from`.** Sometimes you catch a low-level error, such as a `ValueError` from `int()`, and raise a café error instead. Write `raise CafeError(...) from error`, and Python keeps the original as the new error's **cause**. A reader debugging it sees both, joined by a line that says one caused the other:
+
+```python caption="Translating a ValueError into a CafeError, keeping the original as its cause"
+def parse_quantity(word: str) -> int:
+    try:
+        return int(word)
+    except ValueError as error:
+        raise CafeError(f"{word!r} isn't a whole number") from error
+```
+
+```text caption="What parse_quantity('two') prints, run with python -c (so the file is called <string>)"
+Traceback (most recent call last):
+  File "<string>", line 6, in parse_quantity
+    return int(word)
+ValueError: invalid literal for int() with base 10: 'two'
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "<string>", line 11, in <module>
+    parse_quantity("two")
+    ~~~~~~~~~~~~~~^^^^^^^
+  File "<string>", line 8, in parse_quantity
+    raise CafeError(f"{word!r} isn't a whole number") from error
+cafe.errors.CafeError: 'two' isn't a whole number
+```
+
+Leave out `from error` and Python still shows both, but says "During handling of the above exception, another exception occurred", which reads like a **second bug** inside the `except`. Write `from None` when the original adds nothing the new message doesn't already say; then only the `CafeError` is shown. Lesson 8's `_parse_quantity` does exactly that. `ruff`'s rule `B904` reminds you to choose one or the other.
+
+In this Terminal Lab you'll bring the finished fix onto your branch and try every mistake again.
+
+<TerminalLab id="see-the-clear-errors" />
+</Step>
+
+<Step id="none-or-raise" title="Return None or raise? Choose on purpose">
+Not every "can't find it" is a mistake. The café has two functions that look things up, and they answer in two different ways, on purpose:
+
+```python caption="find_card in cafe/loyalty.py: not finding a card is normal"
+def find_card(number: str) -> LoyaltyCard | None:
+    """Return the card with this number, or None if there isn't one."""
+```
+
+```python caption="price_of in cafe/menu.py: not finding an item is a mistake"
+def price_of(item: str) -> int:
+    """Return the price of one of an item, in pence.
+
+    Raises UnknownItemError if the item isn't on the menu.
+    """
+```
+
+A customer without a card, or with a card from another shop, is an everyday event. The caller expects it and has something sensible to do, so `find_card` returns `None`, and its type hint, `LoyaltyCard | None`, makes sure the caller deals with it: Lesson 6 showed `mypy` refusing code that forgot. A mocha on a café with no mochas is different. There's no sensible receipt to print, and carrying on would charge the wrong amount, so `price_of` raises.
+
+| Return `None` (or another "nothing" value) when...           | Raise an exception when...                                       |
+| ------------------------------------------------------------ | ---------------------------------------------------------------- |
+| "Not found" is a normal, expected answer                      | It means someone made a mistake, or the program can't go on      |
+| The caller nearly always checks the answer straight away      | Callers would forget to check, and carry on with bad data        |
+| The type hint can say so: `-> LoyaltyCard \| None`            | The normal answer is always a real value: `-> int`               |
+| Like `dict.get(key)`                                          | Like `dict[key]`                                                 |
+
+Two warnings. First, **never return `None` to mean "it went wrong"** from a function whose callers expect a number or a string: sooner or later, one of them adds it up, and fails far from the cause, like the `'NoneType' object has no attribute 'stamps'` crash in Lesson 6. Second, **don't use exceptions for normal flow**: a function that raises `CardNotFoundError` for every customer without a card makes every caller wrap it in a `try`.
+
+The till still tells the customer about an unknown card, because at the command line it **is** a mistake: they asked for that card. The decision belongs to the caller, which is exactly why `find_card` leaves it to them.
+
+In this Terminal Lab you'll ask both functions for something they don't have, and compare the answers.
+
+<TerminalLab id="none-or-raise" />
+</Step>
+
+<Step id="test-the-errors" title="Test the unhappy path too">
+The mocha bug lived for six Lessons because no test ordered something that isn't on the menu. Tests that only try the **happy path**, where everything goes right, can't notice an error being swallowed. So every error the code promises to raise gets a test of its own.
+
+`pytest.raises` checks that a block of code raises a particular exception. Its `match` checks the message too, so a test fails if someone makes the message less helpful:
+
+```python caption="Three new tests in tests/test_receipts.py at lesson-7-done"
+def test_an_item_that_is_not_on_the_menu_is_an_error():
+    with pytest.raises(UnknownItemError, match="'mocha' isn't on the menu"):
+        make_receipt({"latte": 1, "mocha": 1})
+
+
+def test_the_kitchen_is_not_sent_an_item_that_is_not_on_the_menu():
+    with pytest.raises(UnknownItemError, match="'sconne' isn't on the menu"):
+        kitchen_ticket({"sconne": 1})
+
+
+def test_an_unknown_discount_code_is_an_error():
+    with pytest.raises(UnknownDiscountError, match="'STUDNET' isn't a discount code"):
+        make_receipt({"latte": 1}, "STUDNET")
+```
+
+Notice that these tests use the custom exception types. A test that says `pytest.raises(Exception)` would pass for a typo too, which is the very problem this Lesson set out to fix.
+
+At `lesson-7-done`, 18 tests pass, the receipt for a real order is exactly what it always was, and `ruff`'s `BLE` rules are switched on in `pyproject.toml`, so a new `except Exception:` can't sneak back in. Lesson 8 goes on to spot the other small problems in the code, called **code smells**.
+
+<PreferenceBlock for="hands-on" title="Test one more mistake">
+
+On your `lesson-7` branch, add a test to `tests/test_receipts.py` that checks `discount_for(890, "staff")`, in lower case, raises `UnknownDiscountError`. Run `python -m pytest -q`: does it pass? Then decide whether lower-case codes **should** be a mistake, or something the till should accept. Either answer is fine, as long as a test says which.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A bare `except:` (and `except Exception:`) catches every mistake, typos included; catch only the specific exception you expect, around the one line that can raise it.
+- Never swallow an error: handle it for real, translate it into a clearer one with `raise ... from`, or let it go up to a caller that can deal with it.
+- Fail early: check as soon as you can see a problem, and raise straight away with a message that says what was wrong, which value, and what to do.
+- Give your own mistakes names, with exception types ending in `Error` under one base class, and catch them at the edge of the program, where a person is waiting.
+- Return `None` when "not found" is a normal answer the caller expects; raise when it's a mistake, so no caller carries on with bad data.
+</KeyPoints>

@@ -1,0 +1,218 @@
+---
+title: Designing Good Tools
+description: Give the "Ask the Café" agent tools it can use correctly, with clear names, descriptions and inputs, errors that tell the model how to recover, and tools small and narrow enough to be safe to call twice.
+estimatedMinutes: 20
+recommendedLessons:
+  - ai-agents-and-tool-use/the-agent-loop
+  - api-design/errors-that-help
+  - api-design/idempotency-and-safe-retries
+  - secure-coding/never-trust-input
+relatedCheatsheets:
+  - agent-design-checklist
+  - agent-security-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    MCP Python SDK: '2.3.0'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+An agent is only as good as its tools. The model can't see your code: all it knows about a tool is its **name**, its **description** and the **inputs** it takes. If those are vague, the model guesses, and a guessing agent books the wrong table, gives up on an easy job, or orders the same coffee twice. Designing tools is mostly designing for a reader who is clever, fast and has never seen your café.
+
+This matters because tools are where an agent touches the real world. A bad answer from a model is embarrassing; a bad tool call can take money, book a table or send an email. Good tool design is the first and cheapest way to make an agent reliable, long before you reach for bigger models or cleverer prompts. Building with LLMs, Lesson 6, covers tool calling basics: how a model asks for a tool and gets the result back. This Lesson doesn't teach those again. It's about designing the tools themselves.
+
+You'll fix the café's hurried first tools, `stock`, `tables` and `order`, which were written to get the agent going. You'll learn to write names, descriptions and inputs a model can use correctly, to return errors that tell the model how to recover, and to keep each tool small, narrow and **safe to call twice**.
+
+In the Terminal Labs you'll start Lesson 3, list the old tools and watch the agent fail to book a table and order Sam's coffee twice, bring in the tests and the new tools, then watch the same agent recover from a helpful error, retry a timed-out order without ordering twice, and know when to stop trying.
+</Overview>
+
+<Step id="what-the-model-sees" title="The model only sees the name, description and inputs">
+When the agent loop from the last Lesson offers the model a tool, it sends three things: the tool's **name**, a **description** in plain words, and a **schema** for its inputs, saying what each one is called and what type it is. That's the model's whole view of the tool. It never sees the Python behind it.
+
+So a tool definition is really a tiny piece of documentation, written for a model. Here is how the café's agent at `lesson-3-start` describes one of its tools:
+
+```python caption="The table tool at lesson-3-start, in cafe/tools.py"
+Tool("tables", "Tables. action is find or book.", _schema(action="string", data="string"), tables, True),
+```
+
+Put yourself in the model's place. A customer asks "Book a table for 4 at half past seven tonight for Sam". What goes in `data`? A sentence? Commas? What time format? The description doesn't say, so the model guesses. When the guess is wrong, the tool answers `{"error": "invalid input"}`, which doesn't say what was wrong, so the model guesses again.
+
+The **Practice Model** is written to behave the way real models do here: it can only work with what the tool definition and the tool's replies tell it. In this Terminal Lab you'll start Lesson 3, list the agent's tools as the model sees them, and ask it to book Sam's table.
+
+<TerminalLab id="the-hurried-tools" />
+</Step>
+
+<Step id="names-and-descriptions" title="Clear names and descriptions">
+A good **tool name** says what the tool does, as a verb and a noun: `check_stock`, `book_table`, `place_order`. It's the first thing the model reads, and often all it needs to pick the right tool. `tables` could mean anything to do with tables; `find_table` and `book_table` can't be mixed up.
+
+A good **description** says three things:
+
+- **what it does**, in a full sentence, including any units ("its price in pence");
+- **when to use it**, if that isn't obvious ("Use it for any question about prices, ingredients, allergens or vegan food");
+- **what it doesn't do**, or what it changes, where the model might assume otherwise.
+
+Compare the café's tools before and after:
+
+| Before (`lesson-3-start`) | After (`lesson-3-done`)                                                                                         |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `menu`: "Menu."           | `get_menu`: "List everything on the menu with its price in pence, its allergens and whether it is vegan. Use it for any question about prices, ingredients, allergens or vegan food." |
+| `stock`: "Stock."         | `check_stock`: "How many of one menu item are left today."                                                      |
+| `tables`: "Tables. action is find or book." | `find_table`: "Find a free table for a group at a time today. Only looks: it doesn't book anything." |
+| `refund`: "Refund."       | `issue_refund`: "Refund money to the card that paid for an order."                                              |
+
+"Only looks: it doesn't book anything" is there because the model might otherwise worry that finding a table also holds it. One short sentence saves a wrong guess.
+
+The café's new tests check the basics for every tool: the name is lower case with an underscore between words, and the description is at least six words. A test can't tell you a description is **good**, but it stops anyone adding another "Stock.".
+</Step>
+
+<Step id="inputs-the-model-can-fill" title="Inputs the model can fill in">
+Each input should be one plain value with an obvious meaning, not a free-text field the tool has to pick apart. The old `tables(action, data)` asked the model to squeeze a name, a number of people and a time into one string. The new `book_table(name, people, time)` asks for each one separately, with a type and an example:
+
+```python caption="Input schemas with types, descriptions and examples, in cafe/tools.py at lesson-3-done"
+ITEM = {"type": "string", "description": "a menu item's name, such as 'lemon cake'"}
+PEOPLE = {"type": "integer", "description": "how many people, such as 4"}
+TIME_OF_DAY = {"type": "string", "description": "a time today, 24-hour HH:MM, such as 19:30"}
+
+
+def _schema(required: list[str] | None = None, **properties) -> dict:
+    return {"type": "object", "properties": properties, "required": required or [], "additionalProperties": False}
+```
+
+Three things make these inputs easy to fill in:
+
+- **Types**: `people` is an `integer`, so the model sends `4`, not `"four"`.
+- **Descriptions with an example**: "24-hour HH:MM, such as 19:30" says the format, and the example shows it. Models copy examples very well.
+- **Required inputs, and nothing extra**: `required` lists what must be sent, and `"additionalProperties": False` says no other inputs are allowed.
+
+A schema is a promise, not a guarantee: a model can still send the wrong thing. So the café checks every call against the schema before running the tool, and answers with an error instead of crashing:
+
+```python caption="check_inputs in cafe/tools.py at lesson-3-done: an error the model can act on, instead of a crash"
+def check_inputs(tool: Tool, args: dict) -> dict | None:
+    """An error the model can act on if the inputs don't match the tool's schema, or None if they do."""
+    schema = tool.parameters
+    missing = [name for name in schema["required"] if name not in args]
+    if missing:
+        return {"error": f"{tool.name} needs {', '.join(missing)}"}
+    unknown = [name for name in args if name not in schema["properties"]]
+    if unknown:
+        return {"error": f"{tool.name} has no input called {', '.join(unknown)}"}
+    types = {"string": str, "integer": int, "object": dict}
+    for name, value in args.items():
+        want = schema["properties"][name]["type"]
+        if not isinstance(value, types[want]) or isinstance(value, bool):
+            return {"error": f"{name} must be a {want}; you sent {value!r}"}
+    return None
+```
+
+Treat a model's tool inputs like any other input from outside your code: check them before you trust them.
+</Step>
+
+<Step id="errors-that-help" title="Errors that help the model recover">
+When a tool fails, its error goes back to the model as the tool's result, and the model decides what to do next. So an error message is an instruction to the model. `{"error": "invalid input"}` gives it nothing to work with: it can only guess again, or give up. A helpful error says **what was wrong** and **how to put it right**:
+
+```python caption="Checking a time, in cafe/tools.py at lesson-3-done"
+def _check_time(time: str) -> dict | None:
+    if not TIME.match(str(time)):
+        return {"error": f"time must be 24-hour HH:MM, such as 19:30; you sent {time!r}"}
+    if not OPEN <= time <= CLOSE:
+        return {"error": f"the café is open from {OPEN} to {CLOSE}; {time} is outside those hours"}
+    return None
+```
+
+When the model sends `"half past seven"`, it now reads "time must be 24-hour HH:MM, such as 19:30; you sent 'half past seven'", and its next call sends `"19:30"`. Echoing back what was sent helps too: the model can see exactly which value was wrong.
+
+Sometimes the right recovery is to **stop**. Nobody can book a table for 12 at the café, because the biggest table seats 8. A model told only "No table." might try every time of day, one call after another, until it hits the step limit. So the error says so, and says what to do instead:
+
+```python caption="An error that tells the model to stop, and what to tell the customer, in find_table at lesson-3-done"
+biggest = max(TABLES.values())
+if people > biggest:
+    return {
+        "error": f"no table seats {people}: the biggest seats {biggest}. Don't try other times. Ask the "
+        "customer to phone the café on 01632 960123 to arrange a big group"
+    }
+```
+
+Good errors for a model are much like good errors for a person using an API: specific, kind and actionable. The difference is that a model will act on them straight away, so they should say plainly whether to try again, change something, or stop.
+
+<PreferenceBlock for="reading-writing" title="Rewrite three unhelpful errors">
+
+Rewrite each of these as an error a model could act on. Say what was wrong, and whether to retry, change something or stop.
+
+1. `{"error": "invalid input"}` from `check_stock`, when the model asked for "lemon drizzle".
+2. `{"error": "No table."}` from `find_table`, when every table for 4 is booked at 19:30.
+3. `{"error": "failed"}` from `issue_refund`, when the refund is more than the order cost.
+
+Then compare yours with `_unknown_item`, `find_table` and `issue_refund` in `cafe/tools.py` at `lesson-3-done`.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="small-and-narrow" title="Small, narrow tools">
+A **narrow** tool does one job. The old `tables` tool did two, finding and booking, chosen by an `action` input. That's harder for the model to call correctly, and harder for you to keep safe: a tool that can book can't be offered to a part of the agent that should only look.
+
+So the café splits wide tools into narrow ones:
+
+- `tables(action, data)` becomes `find_table(people, time)`, which only looks, and `book_table(name, people, time)`, which changes things;
+- `stock(item)` gets a partner, `list_stock()`, so "what's running low?" doesn't take nine calls;
+- `refund(order, amount)` becomes `issue_refund(order_id, amount_pence, reason)`, with its units in its name and a reason the café can check later.
+
+The café marks every tool that **changes things**, such as booking, ordering or refunding, so the agent and the people watching it can tell them apart from tools that only read. `python -m cafe tools` shows them with `[changes things]`. Later Lessons build on this: Lesson 7 puts `issue_refund` behind a person's approval, and Lesson 8 gives a customer only the tools they need. Both are much easier when each tool does exactly one thing.
+
+Narrow doesn't mean tiny. A tool should match one thing a person at the counter would do, like "check how many scones are left", not one line of code. Too many tiny tools make the model take many steps, and each step is another chance to go wrong.
+</Step>
+
+<Step id="safe-to-call-twice" title="Safe to call twice">
+Calls fail in the middle. A tool can do its work, then the reply gets lost: a network blip, a **time-out**. The agent sees an error saying "It may or may not have worked". The sensible thing is to try again, and agents do. If the tool isn't ready for that, Sam gets four flat whites instead of two.
+
+A tool is **idempotent** when calling it twice with the same inputs has the same effect as calling it once. Reading tools, such as `check_stock`, are idempotent already. Tools that change things need help. The café's fix is a **request id**: the model makes one up for each order, and sends the same one again if it retries. `place_order` remembers which request ids it has already placed, and answers a repeat with the first order instead of placing another:
+
+```python caption="place_order in cafe/tools.py at lesson-3-done: a repeated request_id gets the first order back"
+def place_order(shop: Shop, customer: str, items: dict, request_id: str) -> dict:
+    if request_id in shop.requests:  # a retry of an order we've already placed: don't place it twice
+        order = shop.orders[shop.requests[request_id]]
+        return {"order_id": order.id, "total_pence": order.total_pence, "already_placed": True}
+    for item, quantity in items.items():
+        if item not in MENU:
+            return _unknown_item(item)
+        if shop.stock[item] < quantity:
+            return {"error": f"only {shop.stock[item]} {item} left; you asked for {quantity}"}
+    order = shop.new_order(customer, items)
+    shop.requests[request_id] = order.id
+    return {"order_id": order.id, "total_pence": order.total_pence}
+```
+
+The description tells the model how to use it: "Make up a new request_id for each order, such as 'sam-0815', and send the same request_id again if you retry, so the order is never placed twice." The rule lives in the tool, so it holds even when a model forgets.
+
+`python -m cafe agent --flaky TOOL` makes a tool's first call time out after doing its work, so you can watch a retry. In this Terminal Lab you'll see the old `order` tool order twice, then bring in the Lesson's tests and watch them fail, then bring in the new tools and watch them pass.
+
+<TerminalLab id="fix-the-tools" />
+</Step>
+
+<Step id="watch-it-recover" title="Watch the agent recover">
+Now run the same requests with the new tools, and compare. The model and the agent loop haven't changed at all: only the tools have.
+
+- **Booking Sam's table**: the first call still sends "half past seven", because that's what the customer said. But the error now says how to fix it, so the second call sends "19:30", and the table is booked.
+- **Sam's flat whites, with a time-out**: the retry sends the same `request_id`, and `place_order` answers `"already_placed": true`. One order, not two.
+- **A table for 12**: the error says to stop, so the agent stops after one call and tells the customer to phone the café, instead of trying every time of day.
+
+In this Terminal Lab you'll list the new tools, then try all three.
+
+<TerminalLab id="watch-it-recover" />
+
+<PreferenceBlock for="hands-on" title="Break a description and see what happens">
+
+In your own copy of the Practice Repository, change `book_table`'s `TIME_OF_DAY` description to just `"a time"`, and the error in `_check_time` to `"bad time"`. Run `python -m pytest -q` and see which tests fail, then put them back. Try a real model too, if you've set one up with `PRACTICE_MODEL_URL`, and see whether it still books Sam's table.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- The model only sees a tool's name, description and input schema, so write them for a reader who has never seen your code: a verb-and-noun name, a description that says what it does and doesn't do, and typed inputs with examples.
+- Check every tool call against its schema, and answer wrong inputs with an error, never a crash.
+- An error is an instruction to the model: say what was wrong and how to put it right, or say plainly to stop and what to tell the customer.
+- Keep tools small and narrow, one job each, and mark the ones that change things, so they're easy to call correctly and easy to guard.
+- Make tools that change things safe to call twice: a request id lets a retry after a time-out return the first result instead of acting again.
+</KeyPoints>

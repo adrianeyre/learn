@@ -1,0 +1,254 @@
+---
+title: Producers, Consumers & Queues
+description: Learn the producer-consumer pattern, and pass work between threads with Python's thread-safe `queue.Queue`. Fix the café's tills and baristas, who share a list and a flag and leave four orders on the counter, with a queue, a sentinel per barista, and `task_done` and `join`.
+estimatedMinutes: 30
+recommendedLessons:
+  - concurrency-and-async/locks-and-deadlocks
+  - concurrency-and-async/race-conditions
+  - event-driven-architecture/publish-subscribe-vs-queues
+  - kafka/consumers-and-consumer-groups
+  - data-structures-and-algorithms/stacks-and-queues
+  - concurrency-and-async/executors-with-concurrent-futures
+  - concurrency-and-async/choosing-a-concurrency-model
+relatedCheatsheets:
+  - concurrency-bugs-and-their-fixes
+  - threads-vs-processes-vs-async
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+So far, every barista thread was handed its job when it started: one order, or five lattes. Real work rarely arrives like that. In the café, orders arrive at the tills all day, at their own pace, and the baristas make them as fast as they can. The tills and the baristas need a way to pass orders from one to the other while both are busy. This is one of the most common shapes in concurrent programs, and it's called **producers and consumers**.
+
+The obvious way to build it is a shared list of waiting orders, plus a lock, plus a flag that says "the tills are closed". The café's kitchen does exactly that at the start of this Lesson, and it goes wrong: the tills take six orders, but the baristas only make two and go home, leaving four orders on the counter. Sharing state between threads, even carefully with a lock, is easy to get subtly wrong.
+
+Python's standard library has a better tool: `queue.Queue`, a **thread-safe queue**. Producers put work on one end, consumers take it off the other, and the queue does all the locking and waiting for you. You'll learn how to shut consumers down cleanly with a **sentinel**, a special value that means "no more work", and how to wait until every piece of work is finished with `task_done` and `join`.
+
+In three Terminal Labs you'll run the broken tills, try a queue out on its own, and then bring in the queue version of the kitchen and watch it make all six orders. The last Step explains why passing messages, as a queue does, is often safer than sharing state, and how the same idea powers message brokers such as Kafka.
+</Overview>
+
+<Step id="producers-and-consumers" title="Producers and consumers">
+In the café, the work has two sides:
+
+- The **tills** take orders from customers. They **produce** work.
+- The **baristas** make the drinks. They **consume** work.
+
+Between them is the counter, where the tills leave each order and the baristas pick it up. In code, that's the **producer-consumer** pattern: producer threads make pieces of work and put them in a **buffer**, and consumer threads take them out and do them.
+
+| Café                                   | Producer-consumer                                         |
+| -------------------------------------- | --------------------------------------------------------- |
+| A till taking an order                 | A producer putting an item on the buffer                  |
+| The counter where orders wait          | The buffer, usually a queue                               |
+| A barista picking up the next order    | A consumer taking an item off the buffer                  |
+| "We're closed: no more orders today"   | A shutdown signal, so consumers know when to stop         |
+
+The buffer is what makes the pattern useful. Producers and consumers don't need to know about each other, or work at the same speed. A burst of orders waits on the counter until a barista is free; a quiet spell lets the baristas catch up. You can add more baristas when the queue grows, without changing the tills at all.
+
+You'll meet this pattern everywhere: web servers handing requests to worker threads, a program that downloads files on some threads and processes them on others, and, across computers, message brokers like Kafka and RabbitMQ.
+</Step>
+
+<Step id="a-shared-counter" title="A shared list and a flag">
+At `lesson-5-start`, `kitchen/tills.py` builds this with tools you already know: a shared list called `counter`, a lock to protect it, and a flag that the main thread sets when the tills have closed.
+
+```python caption="kitchen/tills.py at lesson-5-start: the tills append to a shared list, and the baristas keep looking at it"
+def till(orders: list[Order]) -> None:
+    for order in orders:
+        time.sleep(TAKE_SECONDS)
+        with counter_lock:
+            counter.append(order)
+
+
+def barista(made: list[str]) -> None:
+    while not tills_closed:
+        with counter_lock:
+            order = counter.pop(0) if counter else None
+        if order is None:
+            time.sleep(LOOK_AGAIN_SECONDS)  # nothing to make yet: look again in a moment
+            continue
+        made.append(brew(order))
+```
+
+Two tills take three orders each, 0.05 seconds apiece. Two baristas loop: look at the counter, take the oldest order if there is one, brew it (0.2 seconds), and repeat, **until the tills close**. The main thread starts all four threads, joins the tills, sets `tills_closed = True`, and then joins the baristas.
+
+Every access to the list is inside `with counter_lock:`, so there's no lost update. It still goes wrong.
+
+In this Terminal Lab you'll start Lesson 5, read the tills and baristas, and run them twice.
+
+<TerminalLab id="the-shared-counter" />
+</Step>
+
+<Step id="what-went-wrong" title="What went wrong">
+The tills took six orders, and the baristas made two. Here's the timeline:
+
+| Time         | Tills                                  | Baristas                                         |
+| ------------ | -------------------------------------- | ------------------------------------------------ |
+| 0.05s        | Put orders 1 and 2 on the counter      | Each takes one and starts brewing                |
+| 0.10–0.15s   | Put orders 3 to 6 on the counter       | Still brewing                                    |
+| 0.15s        | Finished: the main thread sets the flag | Still brewing                                   |
+| 0.25s        |                                        | Finish orders 1 and 2, see the flag, and go home |
+
+The flag answers the wrong question. "Have the tills closed?" isn't the same as "Is there any work left?". The baristas stop as soon as no **new** orders can arrive, even though four are still waiting. Fixing that with more flags and more checks is possible, but each check is another chance for a check-then-act race.
+
+There's a second, quieter problem: **polling**. When the counter is empty, each barista sleeps for 0.05 seconds and looks again, over and over. Look too often and you waste CPU; look too rarely and orders wait for no reason. Either way, the barista can't simply say "wake me when there's an order".
+
+And all of it depends on everyone remembering to use `counter_lock` every single time. The list, the lock and the flag are three separate things that have to be kept in step by hand.
+
+<PreferenceBlock for="reading-writing" title="Write the shutdown rule">
+
+In one sentence, write the rule a barista should follow to know it's safe to go home. Then check: does your rule still work if the tills close while a barista is halfway through a drink? If a till is slow and closes last?
+
+</PreferenceBlock>
+</Step>
+
+<Step id="queue-queue" title="queue.Queue: a thread-safe counter">
+`queue.Queue` from the standard library is a first-in, first-out (**FIFO**) queue that any number of threads can use at once. It has its own lock inside, so you never need one of your own.
+
+| Method                   | What it does                                                                            |
+| ------------------------ | --------------------------------------------------------------------------------------- |
+| `q.put(item)`            | Add an item to the back of the queue                                                    |
+| `q.get()`                | Take the item at the front. If the queue is empty, **wait** until there is one           |
+| `q.get(timeout=0.5)`     | Wait at most 0.5 seconds, then raise `queue.Empty`                                      |
+| `queue.Queue(maxsize=2)` | A queue that holds at most 2 items: `put` waits while it's full (or raises `queue.Full` after a timeout) |
+| `q.task_done()`          | Tell the queue that one item you took is finished                                       |
+| `q.join()`               | Wait until every item ever put has been marked done                                     |
+| `q.qsize()`, `q.empty()` | How many items wait, and whether there are none. Fine for reports; don't make decisions with them |
+
+`get()` waiting is the big win over polling. A consumer that calls `get()` on an empty queue simply sleeps, using no CPU, and is woken the instant a producer puts something on. No `LOOK_AGAIN_SECONDS`, and no wasted looks.
+
+`maxsize` gives you **back-pressure**: if consumers fall behind, producers are made to wait instead of piling up an endless list of work. A café whose counter only fits ten orders stops taking new ones until the baristas catch up.
+
+```python caption="Two orders in, two orders out, in the order they went in"
+import queue
+
+q = queue.Queue()
+q.put("order 1")
+q.put("order 2")
+print(q.get())  # order 1
+print(q.get())  # order 2
+```
+
+`qsize()` and `empty()` have the same trap as `lock.locked()`: by the time you act on the answer, another thread may have changed it. Use `get` with or without a timeout instead of checking first.
+
+In this Terminal Lab you'll put orders on a queue and take them off, then see what happens when you wait on an empty queue or put onto a full one.
+
+<TerminalLab id="meet-the-queue" />
+</Step>
+
+<Step id="the-tills-on-a-queue" title="The tills and baristas on a queue">
+At `lesson-5-done`, the shared list, the lock and the flag are all gone. The tills `put` each order on a queue, and the baristas `get` from it:
+
+```python caption="kitchen/tills.py at lesson-5-done: producers put, consumers get, and nothing else is shared"
+CLOSED = None  # a sentinel: not an order, but a note that says "go home"
+
+
+def till(orders: list[Order], counter: queue.Queue[Order | None]) -> None:
+    for order in orders:
+        time.sleep(TAKE_SECONDS)
+        counter.put(order)
+
+
+def barista(counter: queue.Queue[Order | None], made: queue.Queue[str]) -> None:
+    while True:
+        order = counter.get()  # waits, without looking again and again, until there's something to take
+        if order is CLOSED:
+            counter.task_done()
+            return
+        made.put(brew(order))
+        counter.task_done()  # tell the queue this order is finished
+```
+
+Compare it with the start of the Lesson:
+
+- **No lock in sight.** The queue locks itself. There's no `counter_lock` to forget.
+- **No polling.** `counter.get()` waits until there's an order, then returns it straight away.
+- **The queue is passed in.** `counter` and `made` are arguments, not global variables, so you can see exactly what each thread uses. Even the finished drinks go on a queue, `made`, instead of a shared list.
+- **A barista stops when it takes `CLOSED` off the queue**, not when a flag changes. The next Step explains why that fixes the shutdown.
+</Step>
+
+<Step id="clean-shutdown" title="Clean shutdown with a sentinel">
+A **sentinel** is a special value that isn't real work, but a message: "there's no more work; stop". The café uses `None`, named `CLOSED` so the code reads well. It must be something that can never be a real order.
+
+When both tills have finished, the main thread puts one `CLOSED` on the queue **for each barista**:
+
+```python caption="kitchen/tills.py at lesson-5-done: in main, one sentinel per barista, behind every real order"
+for thread in tills:
+    thread.join()
+for _ in baristas:
+    counter.put(CLOSED)  # one sentinel per barista, behind every real order
+counter.join()  # wait until task_done has been called for everything put on the queue
+for thread in baristas:
+    thread.join()
+```
+
+This works because of two promises:
+
+1. **First in, first out.** The sentinels go on after every real order, so a barista only reaches a `CLOSED` once every order in front of it has been taken. No order can be left on the counter.
+2. **One each.** Each barista returns as soon as it takes a sentinel, so it takes exactly one. Two baristas need two sentinels. With only one, the second barista would wait in `get()` for ever, and joining it would hang the program.
+
+The tills must be joined **before** the sentinels are put, or a slow till could add an order behind them, and nobody would be left to make it.
+
+<PreferenceBlock for="visual" title="Picture the closing notes">
+
+Picture the counter as a line of order tickets. When the tills shut, the manager adds two cards that say "Go home" to the end of the line. Each barista keeps taking the ticket at the front. They get through every real order first, and each one eventually picks up a "Go home" card and leaves.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="task-done-and-join" title="Wait for the work: task_done and join">
+Joining the barista threads tells you they've gone home. But sometimes you want to know that all the **work** is finished, while the workers stay around for more. That's what `task_done` and `join` on the queue are for.
+
+The queue keeps a count of unfinished items. Every `put` adds one. Every `task_done` takes one away. `q.join()` waits until the count is back to zero: every item that was ever put has been taken **and** marked done.
+
+```python caption="One order: put, get, mark it done, then join returns straight away"
+q = queue.Queue()
+q.put("latte")
+order = q.get()
+q.task_done()  # the latte is made
+q.join()       # every item put has been marked done, so this returns
+```
+
+Three rules keep it working:
+
+- **Call `task_done` once for every `get`**, after the work is finished, not when you take the item. Call it once too often and Python raises `ValueError: task_done() called too many times`.
+- **Sentinels count too.** The café's barista calls `task_done` for the `CLOSED` it takes, or `counter.join()` would wait for ever.
+- **If the work can fail, call `task_done` in a `finally` block**, so a failed order doesn't leave `join` waiting for ever.
+
+In the café, `counter.join()` returns once every order and both sentinels are done, and then joining the baristas is instant, because they've already gone home.
+
+In this Terminal Lab you'll try `task_done` and `join` on their own, bring in the queue version of the kitchen, read it, run it, and run its test 20 times.
+
+<TerminalLab id="queues-in-the-kitchen" />
+</Step>
+
+<Step id="share-by-communicating" title="Pass messages, don't share state">
+Compare the two versions of the tills. At the start, the threads **shared state**: a list, a lock and a flag that every thread read and changed. At the end, they **pass messages**: each order is handed from a till to a barista through the queue, and once a barista takes it, that barista is the only thread using it.
+
+That's a powerful idea, often put as: _don't communicate by sharing memory; share memory by communicating._ Passing messages is often safer because:
+
+- **Each piece of data has one owner at a time.** If only one thread uses an order, it can't race.
+- **The tricky locking lives in one well-tested place**, the queue, instead of being spread through your code.
+- **Waiting is built in.** Consumers sleep until there's work, and producers can be made to wait with `maxsize`.
+- **It scales.** Add more consumers to go faster, without touching the producers.
+
+It isn't free: the queue has its own small cost, and some things, like the stock count from Lessons 3 and 4, really are shared and need a lock. But when you can design threads to hand work to each other rather than all reaching into the same data, most race conditions and deadlocks never get the chance to happen.
+
+You'll meet queues again later in this Course: `concurrent.futures` uses one inside to feed its worker threads (Lesson 7), and `asyncio`, which you'll meet in Lesson 8, has its own `asyncio.Queue` for async code. Between computers, the same pattern becomes a message broker: Kafka and RabbitMQ are queues that producers and consumers on different machines share. Event-Driven Architecture's [Publish-Subscribe vs Queues](/courses/event-driven-architecture/publish-subscribe-vs-queues/) Lesson takes it from there.
+
+<PreferenceBlock for="listening" title="Tell the story of one order">
+
+Tell the story of order 4, from the moment a till takes it to the moment it's made, first in the shared-list kitchen (where it never gets made) and then in the queue kitchen. Say out loud who owns the order at each moment.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- In the producer-consumer pattern, producers put work in a buffer and consumers take it out, so each side can work at its own pace.
+- A shared list, a lock and a "closed" flag is easy to get wrong: the café's baristas went home as soon as the tills closed, leaving four orders on the counter.
+- `queue.Queue` is thread-safe: `put` adds to the back, `get` takes from the front and waits while it's empty, and `maxsize` makes producers wait when consumers fall behind.
+- Shut consumers down with one sentinel each, put after all the real work, and call `task_done` for every `get` so `join` can tell when every item is finished.
+- Passing messages through a queue, so each piece of data has one owner at a time, is often safer than sharing state, and it's the same idea as a message broker.
+</KeyPoints>

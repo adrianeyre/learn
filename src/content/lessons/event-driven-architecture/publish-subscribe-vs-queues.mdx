@@ -1,0 +1,153 @@
+---
+title: Publish/Subscribe vs Queues
+description: Compare the two ways a message can be shared, every subscriber getting its own copy or each job going to just one worker, and use a work queue to get the café through a morning rush.
+estimatedMinutes: 18
+recommendedLessons:
+  - event-driven-architecture/events-commands-and-messages
+  - event-driven-architecture/event-notification-vs-event-carried-state-transfer
+  - kafka/consumers-and-consumer-groups
+relatedCheatsheets:
+  - eda-patterns-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+When one part of a system sends a message, who should get it? Sometimes the answer is "everyone who's interested": when an order is placed, the kitchen, the screen, the stock room and the loyalty scheme all need to know. Sometimes it's "exactly one of you, whoever is free": when ten drinks need making and there are two baristas, each drink should be made once, not twice.
+
+Those are the two basic ways of sharing messages, and every message broker offers both. **Publish/subscribe** (pub/sub) gives every subscriber its own copy of each message, so many different parts can react to the same news. A **work queue** holds jobs for a team of identical workers, and each job goes to just one of them, so the work is shared out and done faster. Mixing them up causes real bugs: a pub/sub topic used for jobs makes every worker do every job, and a queue used for news means only one part ever hears it.
+
+This Lesson builds on the last one, where the till started publishing `OrderPlaced` for every subscriber. Here you'll add a work queue to the café's kitchen, so a team of baristas can share the drinks in a rush, and see both styles working side by side.
+
+In the two Terminal Labs you'll bring in the work queue, run a morning rush with one barista and watch the drinks pile up, then add more baristas and watch the queue share the work.
+</Overview>
+
+<Step id="who-gets-the-message" title="Everyone, or just one?">
+Picture two noticeboards in the café's staff room.
+
+The first is a **news board**. When something happens, such as "order 7 placed", someone pins up a note, and everyone who reads the board sees it. The kitchen reads it, the stock room reads it, the loyalty scheme reads it. Each of them does something different with the same news.
+
+The second is a **job board**. "Make a latte for order 7" is pinned up, and the first barista who's free takes the note down and makes the drink. Once it's taken, nobody else can take it. That's exactly what you want: one latte, made once.
+
+| Compare | Publish/subscribe | Work queue |
+| --- | --- | --- |
+| Who gets each message | Every subscriber gets its own copy | Exactly one worker |
+| The receivers are | Different parts, each doing its own thing | A team of identical workers |
+| Good for | Events: news that several parts care about | Jobs: work to share out |
+| In the café | `OrderPlaced` to kitchen, screen, stock and loyalty | Drinks shared between baristas |
+</Step>
+
+<Step id="publish-subscribe" title="Publish/subscribe: a copy for every subscriber">
+The café's message bus already does **publish/subscribe**. When the till publishes `OrderPlaced`, the bus loops over everyone who subscribed and hands each one the event:
+
+```python caption="Every subscriber gets the event, in MessageBus.deliver at lesson-3-done"
+    def deliver(self, event):
+        for name, handler in self.subscribers.get(type(event), []):
+            self.delivered[type(event).__name__, name] += 1
+            try:
+                handler(event)
+            except Exception as error:
+                # One part failing doesn't stop the others, or the part that published.
+                print(f"✗ {name} failed on {type(event).__name__}: {error}")
+```
+
+One message going out to many receivers is called **fan-out**. The publisher doesn't know how many subscribers there are, and adding one more costs it nothing. The new line counting `self.delivered` keeps a tally of how many events each subscriber has been given, so the café can show you the fan-out in action.
+
+Pub/sub is the natural way to share events. Each subscriber is a different part with a different job, so each one needs to see every event.
+</Step>
+
+<Step id="work-queues" title="Work queues: each job to one worker">
+A **work queue** is different. Jobs wait in a line, and a team of **workers** takes them one at a time. Each job goes to exactly one worker. When several workers take from the same queue like this, they're called **competing consumers**: they compete for the next job, and whoever is free first wins.
+
+Here's the café's work queue. Drinks wait in a `deque` (Python's double-ended queue), and each one goes to the barista who will be free soonest:
+
+```python caption="The café's work queue, in cafe/queues.py at lesson-3-done"
+class WorkQueue:
+    """A queue of jobs shared by several workers. Each job goes to exactly one worker: whoever is free first."""
+
+    def __init__(self):
+        self.jobs = deque()
+
+    def put(self, job):
+        self.jobs.append(job)
+
+    def work(self, workers):
+        """Hands out every job, a minute at a time. Returns how many jobs each worker did, and the minutes it took."""
+        free_at = {worker: 0 for worker in workers}
+        done = {worker: 0 for worker in workers}
+        finished = 0
+        while self.jobs:
+            worker = min(workers, key=lambda w: free_at[w])  # the first one free; ties go in name order
+            drink, order_id = self.jobs.popleft()
+            print(f"  [{free_at[worker]} min] {worker} takes {drink} (order {order_id})")
+            free_at[worker] += MINUTES[drink]
+            done[worker] += 1
+            finished = max(finished, free_at[worker])
+        return done, finished
+```
+
+`popleft()` takes the job off the front of the queue, so no other barista can get it. When two baristas are free at the same moment, `min` picks whoever comes first in the team (Bea, then Sam, then Kit), which is what the comment means by name order. Each drink takes a few pretend minutes (a latte takes 2, a tea takes 1), so you can see how long the rush lasts.
+
+The big win of a work queue is **scaling out**: if the queue is getting longer, add more workers. None of the code that puts jobs on the queue has to change.
+</Step>
+
+<Step id="the-morning-rush" title="The morning rush">
+In a rush, the kitchen still subscribes to `OrderPlaced` like every other part. But instead of making each drink itself, it puts the drinks on a work queue for the baristas:
+
+```python caption="In a rush, the kitchen puts drinks on the work queue, in cafe/kitchen.py at lesson-3-done"
+        if self.queue is not None:
+            for item in order.items:
+                self.queue.put((item, order.order_id))
+            return
+```
+
+`python -m cafe rush` places a number of drink orders at once, then shows both halves: how many `OrderPlaced` events each subscriber got through pub/sub, and how the drinks were shared out through the queue.
+
+In this Terminal Lab you'll bring in the change and run a rush of six orders with just one barista.
+
+<TerminalLab id="morning-rush" />
+</Step>
+
+<Step id="more-baristas" title="Add baristas, not code">
+One barista took 9 minutes for six drinks. The fix in a real café isn't to rebuild the coffee machine: it's to ask another barista to help. Work queues let software do the same. Workers can be added or taken away while the queue keeps going, and nothing else changes.
+
+In this Terminal Lab you'll run the same rush with two and then three baristas, and watch the queue share the work.
+
+<TerminalLab id="more-baristas" />
+
+Notice what didn't change: every subscriber still got all six `OrderPlaced` events. Adding baristas changed how the kitchen's jobs were shared, not how the news was spread.
+
+<PreferenceBlock for="hands-on" title="Make the lattes slower">
+
+On your `lesson-3` branch, change `"latte": 2` to `"latte": 4` in `MINUTES` in `cafe/queues.py`, then run `python -m cafe rush 6 --baristas 2`. Which barista ends up with more drinks, and why? Change it back with `git restore cafe/queues.py`.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="both-together" title="Using both together">
+Real systems use both styles at once, just like the café: pub/sub **between** different parts, and a work queue **inside** a part that needs a team of workers.
+
+Message brokers give the two styles different names:
+
+- **RabbitMQ** has *exchanges* that copy messages to many queues (pub/sub), and *queues* that hand each message to one consumer.
+- **Kafka** has *topics*. Each **consumer group** gets every message in a topic, like a pub/sub subscriber. Inside a group, the messages are shared between the group's members, like workers on a queue. So "kitchen" and "loyalty" would be two consumer groups, and the baristas would be members of the kitchen's group.
+
+Two mistakes to avoid:
+
+- **A queue for news.** If `OrderPlaced` went on a work queue, only one part would ever see each order: the kitchen might make it, but loyalty would never hear.
+- **Pub/sub for jobs.** If every barista subscribed to the drinks, every barista would make every drink: six lattes for one order.
+
+Ask: "Should every receiver see this, or exactly one of them?" Every receiver means pub/sub; exactly one means a queue.
+</Step>
+
+<KeyPoints>
+- Publish/subscribe gives every subscriber its own copy of each message: one message fans out to many receivers.
+- A work queue gives each job to exactly one worker; workers sharing a queue are competing consumers.
+- Use pub/sub for events that several different parts care about, and a work queue for jobs to share out.
+- To get through more work, add workers to the queue; the code that adds jobs doesn't change.
+- Real systems use both: Kafka's consumer groups each get every message, and the members of a group share them.
+</KeyPoints>

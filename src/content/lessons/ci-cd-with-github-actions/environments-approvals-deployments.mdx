@@ -1,0 +1,279 @@
+---
+title: Environments, Approvals & Deployments
+description: Create staging and production environments for the Learn Café, protect production with a required reviewer and a branch rule, give each environment its own secret and URL, then merge a pipeline that deploys to staging by itself and waits for your approval before its pretend deploy to production.
+estimatedMinutes: 30
+recommendedLessons:
+  - ci-cd-with-github-actions/what-is-ci-cd
+  - ci-cd-with-github-actions/workflows-jobs-steps
+  - terraform/workspaces-environments
+  - terraform/terraform-in-ci-cd
+  - docker/registries-and-tags
+  - ci-cd-with-github-actions/secrets-variables
+  - ci-cd-with-github-actions/building-pushing-a-docker-image
+  - ci-cd-with-github-actions/artifacts-reusable-workflows
+relatedCheatsheets:
+  - workflow-syntax
+  - common-workflow-recipes
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Git: '2.47'
+    GitHub CLI: '2.103.3'
+    actions/checkout: 'v7.0.1'
+    docker/login-action: 'v4.8.0'
+    act: '0.2.99'
+    actionlint: '1.7.12'
+---
+
+<Overview>
+The Learn Café's pipeline now tests every change, builds an image and pushes it to GitHub Container Registry. But nobody can buy a coffee from an image sitting in a registry: it has to be **deployed**, which means started somewhere customers can reach it. In this Lesson the pipeline learns to deploy, first to a practice copy of the café called **staging**, then to the real one, **production**.
+
+Deploying to production is the riskiest thing a pipeline does, so GitHub gives you **environments**. An environment is a named place you deploy to, such as `staging` or `production`, with its own secrets and variables and its own **protection rules**. The most useful rule is a **required reviewer**: a job that deploys to production stops and waits until a person you chose looks at it and presses **Approve**. That's continuous delivery from Lesson 1, with the button built in.
+
+This matters because a pipeline that deploys by itself is only as safe as its checks. Staging lets you see the new café running before customers do. An approval puts a human in front of the last step. And because each environment has its own secrets, a job can't even read production's deploy key until it has been approved.
+
+There's no real server to deploy to in this Course, so the deploy step is **pretend**: it checks it has the right secret, then prints the image it would deploy. Everything around it is real. In four Terminal Labs you'll create the two environments and protect production, give each one its own secret and URL, merge the new deploy jobs through a pull request, then watch the run stop at production and approve it from the terminal.
+</Overview>
+
+<Step id="staging-and-production" title="Deploying: staging first, then production">
+**Deploying** means taking a new version of the café and starting it somewhere people can use it. The café deploys to two places:
+
+| Place | Who uses it | Why it exists |
+| ----- | ----------- | ------------- |
+| **Staging** | The café's own team | A practice copy, set up just like the real one. Check the new version works before customers see it |
+| **Production** | Customers | The real café. If it breaks, people can't order |
+
+Think of a new cake recipe. You bake it once in the back kitchen and taste it (staging) before you put it in the shop window (production). Same recipe, same oven, but a mistake only costs you one cake.
+
+The pipeline you'll build deploys **the same image** to both places, the one tagged with the commit's SHA in Lesson 7. It never rebuilds it in between, so what you checked on staging is exactly what reaches production.
+
+| Job | Runs when | What it does |
+| --- | --------- | ------------ |
+| Checks, smoke test, image, push | Every push to `main`, which since Lesson 4 means every merged pull request | Lessons 4 to 8: test it, build it, push it |
+| **Deploy to staging** | After the image is pushed | Deploys by itself |
+| **Deploy to production** | After staging, **and after a person approves** | Waits for you, then deploys |
+
+Pull requests stop after the checks, as they did in Lesson 8: nothing from a pull request is ever deployed.
+</Step>
+
+<Step id="github-environments" title="A GitHub environment: a name, secrets and rules">
+In GitHub, an **environment** is a named place your workflows deploy to. You create it in your repository, under **Settings › Environments**, and give it three kinds of things:
+
+| An environment holds | For example | What it's for |
+| -------------------- | ----------- | ------------- |
+| **Secrets** | `DEPLOY_TOKEN` | Passwords and keys that only this environment's jobs can read |
+| **Variables** | `CAFE_URL` | Settings that aren't secret, such as the address of the site |
+| **Protection rules** | A required reviewer | Checks that must pass before a job can use the environment |
+
+A job says which environment it deploys to with the `environment` key, and only then can it use that environment's secrets and variables:
+
+```yaml caption="A job that deploys to the staging environment"
+  deploy-staging:
+    name: Deploy to staging
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+      url: ${{ vars.CAFE_URL }}
+```
+
+`name` picks the environment. `url` is where people can see what was deployed: GitHub shows it as a link on the run's page and in the repository's **Deployments** list. Here it comes from the environment's own `CAFE_URL` variable, so staging and production each show their own address.
+
+Be careful with the name. If a workflow names an environment that doesn't exist, GitHub quietly **creates it, with no protection rules**. A typo such as `prodution` would deploy with no approval at all, so create your environments before the workflow uses them.
+
+On GitHub's free plan, environments with protection rules work in **public** repositories, which is why your copy of the café is public.
+</Step>
+
+<Step id="protection-rules" title="Protection rules: who and what may deploy">
+**Protection rules** are the checks GitHub makes before a job may use an environment. The job waits until every rule passes:
+
+| Rule | What it does | The café's production |
+| ---- | ------------ | --------------------- |
+| **Required reviewers** | Up to six people or teams; one of them must approve | You |
+| **Prevent self-review** | The person who pushed can't approve their own deploy | Off, because you're the only reviewer |
+| **Wait timer** | Wait a number of minutes before the job can start | Not used |
+| **Deployment branches** | Only runs from these branches may deploy | `main` only |
+
+Staging gets no rules: it deploys as soon as the image is ready. Production gets a required reviewer and a branch rule, so a run from any other branch can't deploy there even if someone approves it. Add the ruleset from Lesson 4, which lets a change reach `main` only through a pull request whose checks pass, and only tested, merged code can ever reach production.
+
+You can set all of this up by clicking through **Settings › Environments › New environment**. The Lab does the same with `gh api`, which sends a request straight to GitHub's API. `gh` fills in `{owner}` and `{repo}` from the repository you're in. The reviewers and the branch rule go in a JSON file:
+
+```json caption="production.json: you as the required reviewer, and only selected branches may deploy"
+{
+  "reviewers": [{ "type": "User", "id": 190000123 }],
+  "prevent_self_review": false,
+  "deployment_branch_policy": {
+    "protected_branches": false,
+    "custom_branch_policies": true
+  }
+}
+```
+
+A reviewer is given by their **user ID**, a number GitHub uses for your account; `gh api user --jq .id` prints yours. `custom_branch_policies: true` means "only the branches I list", and a second request adds `main` to that list.
+
+In this Terminal Lab, you're in your copy of the café and you've saved `production.json`, with your own ID in it. Create both environments, protect production, and check the result.
+
+<TerminalLab id="create-the-environments" />
+</Step>
+
+<Step id="environment-secrets" title="Each environment gets its own secret and URL">
+Staging and production need different deploy keys. If both used the same repository secret, a mistake on staging could reach production. So each environment gets its own `DEPLOY_TOKEN` secret, and its own `CAFE_URL` variable.
+
+Add `--env` to the commands from Lesson 6, Secrets & Variables:
+
+```bash caption="One secret and one variable for each environment"
+gh secret set DEPLOY_TOKEN --env staging
+gh secret set DEPLOY_TOKEN --env production
+gh variable set CAFE_URL --env staging --body "https://staging.learn-cafe.example"
+gh variable set CAFE_URL --env production --body "https://learn-cafe.example"
+```
+
+Without `--body`, `gh secret set` asks you to paste the value, so it never appears in your shell's history. That's the right way for a real key. The café's deploy is pretend, so in the Lab you'll pass pretend values with `--body` to keep things quick.
+
+Three rules decide what a job sees:
+
+| Rule | What it means |
+| ---- | ------------- |
+| Only jobs that name the environment | `secrets.DEPLOY_TOKEN` is empty in any job without `environment: production` |
+| Only after the protection rules pass | The production job can't read production's secrets until it's approved |
+| The environment wins | If the repository and the environment both have a secret called `DEPLOY_TOKEN`, the job gets the environment's |
+
+In this Terminal Lab, give both environments their secret and URL, then list what production has.
+
+<TerminalLab id="environment-secrets" />
+</Step>
+
+<Step id="the-deploy-job" title="A pretend deploy, and a summary on the run's page">
+Here is the whole staging job. It waits for the image to be pushed, names its environment, and has one step: the pretend deploy.
+
+```yaml caption=".github/workflows/ci.yml: the job that deploys to staging"
+  deploy-staging:
+    name: Deploy to staging
+    needs: [image, publish]
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+      url: ${{ vars.CAFE_URL }}
+    concurrency: staging
+    steps:
+      - name: Deploy the image (pretend)
+        env:
+          IMAGE: ${{ needs.image.outputs.image }}
+          ENVIRONMENT: staging
+          DEPLOY_TOKEN: ${{ secrets.DEPLOY_TOKEN }}
+        run: |
+          if [ -z "$DEPLOY_TOKEN" ]; then
+            echo "::error::The $ENVIRONMENT environment has no DEPLOY_TOKEN secret. Run: gh secret set DEPLOY_TOKEN --env $ENVIRONMENT"
+            exit 1
+          fi
+          echo "Deploying $IMAGE:$GITHUB_SHA to $ENVIRONMENT"
+          echo "### Deployed \`$IMAGE:$GITHUB_SHA\` to $ENVIRONMENT" >> "$GITHUB_STEP_SUMMARY"
+```
+
+| Part | What it does |
+| ---- | ------------ |
+| `needs: [image, publish]` | Waits for the image to be pushed, and reads the image's name from the `image` job's output (Lesson 8) |
+| `if [ -z "$DEPLOY_TOKEN" ]` | Stops with a clear error if the environment has no deploy secret, instead of failing in a confusing way later |
+| `echo "Deploying ..."` | The pretend deploy. A real one would call your hosting service here, using `DEPLOY_TOKEN` |
+| `$GITHUB_STEP_SUMMARY` | A file whose Markdown GitHub shows on the run's page, so anyone can see what was deployed |
+
+Because `publish` only runs on a push to `main`, and this job needs it, a pull request never gets this far.
+
+If the secret is missing, the job stops straight away. This is the real error from running the job without `DEPLOY_TOKEN`:
+
+```text caption="The deploy step's error when staging has no DEPLOY_TOKEN secret"
+Error: The staging environment has no DEPLOY_TOKEN secret. Run: gh secret set DEPLOY_TOKEN --env staging
+```
+
+**`concurrency: staging`** puts every deploy to staging in a queue called `staging`. Only one can run at a time, so two quick pushes can't deploy over each other halfway through. If a third push comes while one is waiting, GitHub cancels the older waiting one: there's no point deploying a version that's already out of date.
+</Step>
+
+<Step id="staging-then-production" title="Production waits for staging, and for you">
+The production job is the same as staging's, with three differences:
+
+```yaml caption=".github/workflows/ci.yml: the job that deploys to production"
+  deploy-production:
+    name: Deploy to production
+    needs: [image, deploy-staging]
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ vars.CAFE_URL }}
+    concurrency: production
+    steps:
+      - name: Deploy the image (pretend)
+        env:
+          IMAGE: ${{ needs.image.outputs.image }}
+          ENVIRONMENT: production
+          DEPLOY_TOKEN: ${{ secrets.DEPLOY_TOKEN }}
+        run: |
+          # ...the same script as staging
+```
+
+| Difference | Why |
+| ---------- | --- |
+| `needs: [image, deploy-staging]` | Production only starts if staging succeeded |
+| `environment: name: production` | Production's own secret and URL, **and its protection rules** |
+| `concurrency: production` | A queue of its own, so a deploy waiting for approval doesn't hold up staging |
+
+Notice that nothing in the workflow says "wait for approval". The rule lives in the **environment**, not in the YAML. When the job reaches `environment: production`, GitHub checks the rules, sees a required reviewer, and pauses the job until one approves. That's on purpose: someone who can change the workflow can't remove the approval by editing a file in a pull request.
+
+<PreferenceBlock for="visual" title="Picture two gates">
+
+Picture the pipeline as a road with two gates. The staging gate is always open: every image that passed its checks drives straight through. The production gate has a guard (you). The image stops, the guard checks the staging café, and only then lifts the barrier.
+
+</PreferenceBlock>
+
+In this Terminal Lab, you've added both deploy jobs to `ci.yml`, as above. (To start from here, run `start-lesson.sh --done 9` on your copy.) Put them on a branch, open a pull request, and merge it once the checks pass. Watch which jobs the pull request skips.
+
+<TerminalLab id="push-the-deploy-jobs" />
+</Step>
+
+<Step id="approve-the-deploy" title="Approve the deploy">
+Merging the pull request pushes to `main`, which starts a new run. It goes through the checks, pushes the image and deploys to staging by itself. Then it stops. The run's status is **Waiting**, and GitHub emails the reviewers.
+
+To approve in your browser, open the run and press **Review deployments**. Tick **production**, add a comment if you like, and press **Approve and deploy**. **Reject** stops the job instead, and the run fails. If nobody answers for 30 days, the job fails by itself.
+
+You can also approve from the terminal, with two requests to GitHub's API:
+
+| Command | What it does |
+| ------- | ------------ |
+| `gh api repos/{owner}/{repo}/actions/runs/RUN-ID/pending_deployments` | Lists the environments this run is waiting for, with each one's ID |
+| `gh api --method POST ... /pending_deployments -F "environment_ids[]=ID" -f state=approved` | Approves them; `state=rejected` rejects them |
+
+Only a required reviewer can approve, whichever way you do it.
+
+In this Terminal Lab, your merge has started a run. Watch it stop at production, approve it, and read what the pretend deploys printed. Your run, job and environment IDs will be different.
+
+<TerminalLab id="approve-the-deploy" />
+
+<TryIt>
+
+```bash caption="Open the run in your browser, to see the Review deployments button and the staging URL (use your own run ID)"
+gh run view 20187345216 --web
+```
+
+</TryIt>
+</Step>
+
+<Step id="when-it-goes-wrong" title="When a deploy goes wrong">
+Approvals and staging catch most problems before customers see them. When one gets through anyway, the pipeline helps you put it right.
+
+| What happens | What you see | What to do |
+| ------------ | ------------ | ---------- |
+| Staging fails | `Deploy to staging` is red, and production is **skipped** | Fix it in a new pull request. Production never saw the broken version |
+| You reject production | The run fails at `Deploy to production` | Nothing was deployed. Merge a fix |
+| A secret is missing | `The staging environment has no DEPLOY_TOKEN secret` | Run the `gh secret set` command the error prints |
+| A bad version reached production | The café is broken for customers | Re-run an older, good run's **Deploy to production** job |
+
+The last one is a **rollback**. Every run deploys the image tagged with **its own** commit's SHA, so re-running last week's production job deploys last week's image again. On the old run's page, open the job and press **Re-run this job**, or use `gh run rerun RUN-ID --job JOB-ID`. It still needs a reviewer's approval, because the rules belong to the environment.
+
+The repository's **Deployments** page lists every deploy to each environment: which commit, when, and who approved it. That history is often the fastest way to answer "what changed?" when something breaks.
+</Step>
+
+<KeyPoints>
+- An environment, such as `staging` or `production`, is a named place to deploy to, with its own secrets, variables and protection rules; a job uses it with `environment: name`, and `url` links to what was deployed.
+- Protection rules live in the environment, not the workflow: a required reviewer makes the job wait for approval, and a deployment branch rule lets only `main` deploy to production.
+- Each environment gets its own secret (`gh secret set DEPLOY_TOKEN --env production`), which a job can read only if it names that environment, and only after its rules have passed.
+- The café deploys the same SHA-tagged image to staging by itself, then to production after `needs: deploy-staging` and a reviewer's approval; `concurrency` lets only one deploy per environment run at a time.
+- Approve a waiting deploy with **Review deployments** on the run's page, or through `gh api` and `pending_deployments`; re-running an older run's deploy job is a rollback.
+</KeyPoints>

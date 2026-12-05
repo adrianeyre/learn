@@ -1,0 +1,208 @@
+# Terminal Labs for Concurrency & Async › Producers, Consumers & Queues
+labs:
+  - id: the-shared-counter
+    title: Run the tills on a shared list
+    intro: You're in the kitchen's practice repository with its virtual environment active, on your `lesson-4` branch. Start Lesson 5, read how the tills and baristas share a list, and run them twice.
+    prompt: '(.venv) you@laptop:~/learn-concurrency-practice (lesson-4)$'
+    points: 30
+    steps:
+      - guide: '`lesson-5-start` adds the tills. Make a `lesson-5` branch there and switch to it.'
+        task: Type `git switch --create lesson-5 lesson-5-start` and press Enter.
+        hint: The branch name, `lesson-5`, comes first, then the tag.
+        accept:
+          - git switch --create lesson-5 lesson-5-start
+          - git switch -c lesson-5 lesson-5-start
+          - git checkout -b lesson-5 lesson-5-start
+        output: |
+          Switched to a new branch 'lesson-5'
+        prompt: '(.venv) you@laptop:~/learn-concurrency-practice (lesson-5)$'
+        explain: You're on a new `lesson-5` branch, at the start of this Lesson.
+
+      - guide: Read the producer and the consumer, lines 21 to 35 of `kitchen/tills.py`.
+        task: Type `sed -n '21,35p' kitchen/tills.py` and press Enter.
+        hint: The line numbers and the `p` go inside quotes.
+        accept:
+          - sed -n '21,35p' kitchen/tills.py
+          - sed -n "21,35p" kitchen/tills.py
+        output: |
+          def till(orders: list[Order]) -> None:
+              for order in orders:
+                  time.sleep(TAKE_SECONDS)
+                  with counter_lock:
+                      counter.append(order)
+
+
+          def barista(made: list[str]) -> None:
+              while not tills_closed:
+                  with counter_lock:
+                      order = counter.pop(0) if counter else None
+                  if order is None:
+                      time.sleep(LOOK_AGAIN_SECONDS)  # nothing to make yet: look again in a moment
+                      continue
+                  made.append(brew(order))
+        explain: "A till appends each order to the shared `counter` list, inside the lock. A barista takes the oldest order if there is one, or sleeps and looks again, and keeps going **while the tills aren't closed**. Every list access is locked, so there's no lost update."
+
+      - guide: Run the tills and the baristas.
+        task: Type `python -m kitchen.tills` and press Enter.
+        hint: '`kitchen.tills`, with a dot.'
+        accept:
+          - python -m kitchen.tills
+          - python3 -m kitchen.tills
+        output: |
+          Tills took 6 orders, and the baristas made 2
+          Left on the counter: order 3 (cappuccino), order 4 (tea), order 5 (mocha), order 6 (hot chocolate)
+        explain: 'Six orders taken, two made, and four still waiting. The tills finished taking orders while both baristas were brewing their first drink, so the main thread set `tills_closed`. When the baristas looked up, the flag said "closed", so they went home.'
+
+      - guide: Run it again. Is it the same every time?
+        task: Type `python -m kitchen.tills` again and press Enter.
+        hint: The same command again.
+        accept:
+          - python -m kitchen.tills
+          - python3 -m kitchen.tills
+        output: |
+          Tills took 6 orders, and the baristas made 2
+          Left on the counter: order 3 (cappuccino), order 4 (tea), order 5 (mocha), order 6 (hot chocolate)
+        explain: "The same four orders are left every time. Brewing (0.2 seconds) takes longer than the tills need to take every order (0.15 seconds), so the flag is always set before the first drinks are done. It isn't a lost update; it's a shutdown bug: the flag answers the wrong question."
+
+  - id: meet-the-queue
+    title: Meet queue.Queue
+    intro: You're on your `lesson-5` branch with the virtual environment active. Try `queue.Queue` on its own with `python -c`, before you use it in the kitchen.
+    prompt: '(.venv) you@laptop:~/learn-concurrency-practice (lesson-5)$'
+    points: 30
+    steps:
+      - guide: Put two orders on a queue, then print its size, take both off, and ask whether it's empty.
+        task: 'Type `python -c ''import queue; q = queue.Queue(); q.put("order 1"); q.put("order 2"); print(q.qsize()); print(q.get()); print(q.get()); print(q.empty())''` and press Enter.'
+        hint: Single quotes around the Python program, and double quotes around each order.
+        accept:
+          - 'python -c ''import queue; q = queue.Queue(); q.put("order 1"); q.put("order 2"); print(q.qsize()); print(q.get()); print(q.get()); print(q.empty())'''
+          - 'python3 -c ''import queue; q = queue.Queue(); q.put("order 1"); q.put("order 2"); print(q.qsize()); print(q.get()); print(q.get()); print(q.empty())'''
+        output: |
+          2
+          order 1
+          order 2
+          True
+        explain: 'Two items waiting. They come off in the order they went on: first in, first out. Then the queue is empty. No lock anywhere: the queue has its own inside.'
+
+      - guide: What does `get` do on an empty queue? On its own it would wait for ever, because nothing will ever be put, so give it a half-second timeout.
+        task: "Type `python -c 'import queue; q = queue.Queue(); print(q.get(timeout=0.5))'` and press Enter."
+        hint: '`timeout=0.5` goes inside the brackets of `get`.'
+        accept:
+          - "python -c 'import queue; q = queue.Queue(); print(q.get(timeout=0.5))'"
+          - "python3 -c 'import queue; q = queue.Queue(); print(q.get(timeout=0.5))'"
+        output: |
+          Traceback (most recent call last):
+            File "<string>", line 1, in <module>
+              import queue; q = queue.Queue(); print(q.get(timeout=0.5))
+                                                     ~~~~~^^^^^^^^^^^^^
+            File "/opt/homebrew/Cellar/python@3.15/3.15.2/Frameworks/Python.framework/Versions/3.15/lib/python3.15/queue.py", line 209, in get
+              raise Empty
+          _queue.Empty
+        explain: '`get` waited half a second for an item, then gave up and raised `queue.Empty` (shown as `_queue.Empty`, its real home). In the kitchen a barista calls `get()` with no timeout, so it simply sleeps until a till puts an order on, without polling. (The path in the traceback depends on where your Python is installed.)'
+
+      - guide: '`maxsize=2` makes a counter that fits only two orders. Fill it, check `full()`, then try to put a third, waiting at most half a second.'
+        task: 'Type `python -c ''import queue; q = queue.Queue(maxsize=2); q.put("order 1"); q.put("order 2"); print(q.full()); q.put("order 3", timeout=0.5)''` and press Enter.'
+        hint: '`maxsize=2` goes inside the brackets of `Queue`.'
+        accept:
+          - 'python -c ''import queue; q = queue.Queue(maxsize=2); q.put("order 1"); q.put("order 2"); print(q.full()); q.put("order 3", timeout=0.5)'''
+          - 'python3 -c ''import queue; q = queue.Queue(maxsize=2); q.put("order 1"); q.put("order 2"); print(q.full()); q.put("order 3", timeout=0.5)'''
+        output: |
+          True
+          Traceback (most recent call last):
+            File "<string>", line 1, in <module>
+              import queue; q = queue.Queue(maxsize=2); q.put("order 1"); q.put("order 2"); print(q.full()); q.put("order 3", timeout=0.5)
+                                                                                                             ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+            File "/opt/homebrew/Cellar/python@3.15/3.15.2/Frameworks/Python.framework/Versions/3.15/lib/python3.15/queue.py", line 169, in put
+              raise Full
+          queue.Full
+        explain: "The queue was full, so the third `put` waited for a consumer to make room. Nobody did, so after half a second it raised `queue.Full`. Without a timeout, the producer would just wait until there was space. That's back-pressure: producers slow down to match the consumers."
+
+  - id: queues-in-the-kitchen
+    title: Put the kitchen on a queue
+    intro: You're on your `lesson-5` branch at `lesson-5-start`, with the virtual environment active. Try `task_done` and `join`, bring in the queue version of the tills from `lesson-5-done`, read it, run it, and test it.
+    prompt: '(.venv) you@laptop:~/learn-concurrency-practice (lesson-5)$'
+    points: 30
+    steps:
+      - guide: 'Put one order on, take it off, mark it done with `task_done()`, and then call `join()`, which waits until every item put has been marked done.'
+        task: 'Type `python -c ''import queue; q = queue.Queue(); q.put("latte"); print(q.get()); q.task_done(); q.join(); print("every order finished")''` and press Enter.'
+        hint: Single quotes around the Python program, double quotes around the strings.
+        accept:
+          - 'python -c ''import queue; q = queue.Queue(); q.put("latte"); print(q.get()); q.task_done(); q.join(); print("every order finished")'''
+          - 'python3 -c ''import queue; q = queue.Queue(); q.put("latte"); print(q.get()); q.task_done(); q.join(); print("every order finished")'''
+        output: |
+          latte
+          every order finished
+        explain: "One `put`, one `get`, one `task_done`, so the queue has no unfinished items and `join()` returns at once. Leave out `task_done()` and `join()` would wait for ever, even though the queue is empty: taking an item isn't the same as finishing it."
+
+      - guide: Bring in `lesson-5-done`, one commit ahead, with a fast-forward merge.
+        task: Type `git merge lesson-5-done` and press Enter.
+        hint: '`git merge`, then the tag name.'
+        accept:
+          - git merge lesson-5-done
+          - git merge --ff-only lesson-5-done
+        output: |
+          Updating 0c9e377..985912c
+          Fast-forward
+           kitchen/tills.py    | 50 +++++++++++++++++++++++---------------------------
+           tests/test_tills.py | 13 ++++++++++---
+           2 files changed, 33 insertions(+), 30 deletions(-)
+        explain: '`tills.py` is rewritten to use a queue, and its test is updated. It stays about the same length, but a queue now does the job of the list, the lock, the flag and the polling.'
+
+      - guide: Read the new producer and consumer, lines 18 to 31.
+        task: Type `sed -n '18,31p' kitchen/tills.py` and press Enter.
+        hint: The line numbers and the `p` go inside quotes.
+        accept:
+          - sed -n '18,31p' kitchen/tills.py
+          - sed -n "18,31p" kitchen/tills.py
+        output: |
+          def till(orders: list[Order], counter: queue.Queue[Order | None]) -> None:
+              for order in orders:
+                  time.sleep(TAKE_SECONDS)
+                  counter.put(order)
+
+
+          def barista(counter: queue.Queue[Order | None], made: queue.Queue[str]) -> None:
+              while True:
+                  order = counter.get()  # waits, without looking again and again, until there's something to take
+                  if order is CLOSED:
+                      counter.task_done()
+                      return
+                  made.put(brew(order))
+                  counter.task_done()  # tell the queue this order is finished
+        explain: "A till just `put`s. A barista `get`s, which waits until there's an order, and keeps going until it takes the `CLOSED` sentinel. It calls `task_done` for every item it takes, the sentinel included. No lock, no flag, no polling."
+
+      - guide: Run the queue version of the tills.
+        task: Type `python -m kitchen.tills` and press Enter.
+        hint: The same command as in the first Lab.
+        accept:
+          - python -m kitchen.tills
+          - python3 -m kitchen.tills
+        output: |
+          Tills took 6 orders, and the baristas made 6
+          Left on the counter: nothing
+        explain: 'All six made, nothing left. The sentinels went on behind every real order, so each barista only went home after the counter was cleared.'
+
+      - guide: The updated test runs the whole kitchen 20 times, with very short brews, and checks every order is made every time.
+        task: Type `python -m pytest -q tests/test_tills.py` and press Enter.
+        hint: The test file path goes at the end.
+        accept:
+          - python -m pytest -q tests/test_tills.py
+          - python -m pytest --quiet tests/test_tills.py
+          - pytest -q tests/test_tills.py
+        output: |
+          ....................                                                     [100%]
+          20 passed in 0.83s
+        explain: "20 runs, 20 passes. Like Lesson 4's race test, one passing run of concurrent code isn't enough, so the test repeats it."
+
+      - guide: Finally, run every test in the kitchen.
+        task: Type `python -m pytest -q` and press Enter.
+        hint: The same command as in earlier Lessons.
+        accept:
+          - python -m pytest -q
+          - python -m pytest --quiet
+          - pytest -q
+          - python -m pytest
+        output: |
+          ........................................................................ [ 84%]
+          .............                                                            [100%]
+          85 passed in 8.34s
+        explain: "85 passed: Lesson 4's 65, plus the 20 runs of the tills test. Everything still works together."

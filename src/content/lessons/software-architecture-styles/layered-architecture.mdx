@@ -1,0 +1,177 @@
+---
+title: Layered Architecture
+description: Arrange an app in four layers, presentation, application, domain and data, where calls only go downwards. Reorganise the café's tangled file into layers with the tests still passing, then see the two risks of layers, pass-through layers and features that cut across every layer.
+estimatedMinutes: 22
+recommendedLessons:
+  - software-architecture-styles/quality-attributes-and-trade-offs
+  - software-architecture-styles/the-monolith
+  - software-architecture-styles/the-modular-monolith
+  - solid/single-responsibility
+  - ddd/repositories-and-domain-services
+  - ddd/hexagonal-architecture-ports-and-adapters
+relatedCheatsheets:
+  - architecture-styles-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+    curl: '8.7'
+---
+
+<Overview>
+So far the Learn Café's app is one file, `cafe/app.py`, that does every job at once. The same few lines read a web request, look up a price in the database, work out loyalty stamps and take milk out of the stockroom. It works, and its tests pass. But to change anything, you have to read all of it, because anything might touch anything else.
+
+This Lesson teaches the oldest and most common way to bring order to code like that: **layered architecture**. You split the code by the kind of job it does into four **layers**, stacked like the floors of a building. The **presentation** layer talks to the outside world, the **application** layer says what the app can do, the **domain** layer holds the business's rules, and the **data** layer reads and writes the database. One rule holds it together: **calls only go downwards**. A layer may use the layers below it, never the ones above.
+
+It matters because layers are everywhere. Most web frameworks nudge you towards them, and most codebases you join will have some version of them. Knowing what each layer is for, and what layers can't do, helps you put new code in the right place and spot when a design is fighting you.
+
+In the Terminal Labs you'll look at the tangled file, then bring in the change that arranges it in four layers and check every test still passes. You'll check the imports really do point downwards. Last, you'll look at one small feature, oat milk, and see that it needs a change in every single layer.
+</Overview>
+
+<Step id="a-tangled-file" title="One file that does every job">
+At the start of this Lesson, the café's whole app lives in `cafe/app.py`. Its biggest method, `do_POST`, places an order. Here is part of it:
+
+```python caption="Part of CafeHandler.do_POST in cafe/app.py at lesson-3-start"
+            for item in items:
+                row = self.db.execute("SELECT * FROM menu WHERE id = ?", (item,)).fetchone()
+                if row is None:
+                    self.db.rollback()
+                    self.send_json(400, {"error": f"unknown item: {item}"})
+                    return
+                total += row["price_pence"]
+                if row["kind"] == "drink":
+                    drinks += 1
+```
+
+In nine lines it reads the database with SQL (Structured Query Language, the language databases understand), writes an HTTP answer, adds up a price and counts drinks for the loyalty stamps. Four kinds of job, all knotted together. A rule such as "a free drink for every 8 stamps" sits next to SQL and next to the code that writes JSON (the text format the café's answers use).
+
+The trouble isn't that it's wrong. It's that every change means reading everything. Want to try a different database? The SQL is spread through the web code. Want to test the stamps rule? You have to start a web server and a database first, just to reach it.
+
+In this Terminal Lab you'll start a branch for Lesson 3, look at how the file is laid out, and run the tests so you know they pass before anything moves.
+
+<TerminalLab id="see-the-tangle" />
+</Step>
+
+<Step id="four-layers" title="Four layers, one kind of job each">
+A **layer** is a group of code that does one kind of job. Most layered apps have these four, from the top down:
+
+| Layer            | Its job                                                    | In the café                                  |
+| ---------------- | ---------------------------------------------------------- | -------------------------------------------- |
+| **Presentation** | Talks to the outside world: reads requests, writes answers | Reads HTTP requests, writes JSON             |
+| **Application**  | Says what the app can do, one **use case** at a time       | "Place an order", "Change a menu item"       |
+| **Domain**       | Holds the business's rules, in plain code                  | Prices add up; 8 stamps earn a free drink    |
+| **Data**         | Reads and writes the database                              | SQLite tables and SQL                        |
+
+A **use case** is one thing a user can ask the app to do, such as placing an order. The application layer doesn't do the sums itself. It fetches what it needs, asks the domain to apply its rules, and saves the result.
+
+The **domain** is the heart of the app: the rules that would still be true if the café took orders on paper. "An order's total is the sum of its prices" doesn't care about HTTP or SQLite. Keeping those rules in a layer of their own means they're easy to find, read and test.
+
+Think of a restaurant. The waiter (presentation) takes your order and brings your food. The head chef (application) decides what needs doing for each order. The recipes (domain) say how each dish is made. The storeroom (data) holds the ingredients. The waiter never goes into the storeroom.
+</Step>
+
+<Step id="calls-go-one-way" title="Calls go one way: downwards">
+The one rule that makes layers work: **a layer may only call the layers below it**. Presentation may call application. Application may call domain and data. Nothing calls upwards. The data layer never asks the web code anything.
+
+Why does one direction matter so much? Because a change can only ripple **upwards**:
+
+- Swap SQLite for another database, and only the data layer changes. The layers above it call the same methods as before.
+- Change how the answers look, say a new field in the JSON, and only presentation changes. Nothing below it even knows JSON exists.
+- Test the domain's rules on their own, with no web server and no database, because the domain imports nothing else.
+
+If calls went both ways, every layer would depend on every other one, and you'd be back to the tangle with extra folders.
+
+Some teams use **strict layering**, where a layer may only call the one directly below it. Others, like the café, use **relaxed layering**, where a layer may call any layer below it. Either way, the arrows only point down.
+
+<PreferenceBlock for="visual" title="Draw the four floors">
+
+Draw a building with four floors. Label them, from the top: presentation, application, domain, data. On the left, draw arrows pointing down from each floor to the ones below. Now try to draw an arrow pointing up: that's the one thing the rule forbids. Next, draw a tangle of string in a single box beside the building: that's the café before this Lesson.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="reorganise-into-layers" title="Reorganise the café into layers">
+The change at `lesson-3-done` moves every line of `cafe/app.py` into one of four folders, without changing what the café does:
+
+| Layer        | File                                                 | What it holds                                         |
+| ------------ | ---------------------------------------------------- | ----------------------------------------------------- |
+| Presentation | `cafe/presentation/http.py`                          | `CafeHandler`: requests in, JSON out                  |
+| Application  | `cafe/application/services.py`                       | `CafeService`: `place_order`, `change_menu_item`, ... |
+| Domain       | `cafe/domain/models.py`                              | `MenuItem`, `Order`, `LoyaltyCard`, `StockLevel`      |
+| Data         | `cafe/data/database.py`, `cafe/data/repositories.py` | The tables, and one **repository** per table          |
+
+A **repository** is a class that reads and writes one kind of thing in the database, so the layers above never see SQL. `cafe/app.py` is now tiny: it builds the layers, plugs them together and starts the server. It's the only file that knows about all four.
+
+Changing how code is arranged without changing what it does is called **refactoring**. The tests are what make it safe. They talk to the café over HTTP, the way a till would, so they don't care which file a line lives in. If they pass before and after, the café still behaves the same.
+
+The stamps rule now lives on its own, in plain Python, with no SQL or HTTP anywhere near it:
+
+```python caption="LoyaltyCard in cafe/domain/models.py at lesson-3-done"
+@dataclass
+class LoyaltyCard:
+    customer: str
+    stamps: int = 0
+    free_drinks: int = 0
+
+    def add_stamps(self, count):
+        self.stamps += count
+        self.free_drinks += self.stamps // STAMPS_FOR_A_FREE_DRINK
+        self.stamps %= STAMPS_FOR_A_FREE_DRINK
+```
+
+In this Terminal Lab you'll read the change, bring it into your branch, check that every import points downwards, and run the tests: all of them, then just the domain's.
+
+<TerminalLab id="arrange-in-layers" />
+</Step>
+
+<Step id="anaemic-layers" title="Risk one: layers that only pass things on">
+Layers have a cost: every request now walks down through several files and back up. That's worth it when each layer adds something. It isn't when a layer just hands the call on.
+
+Look at how the café shows one order:
+
+```python caption="CafeService.get_order in cafe/application/services.py at lesson-3-done"
+    def get_order(self, order_id):
+        row = self.orders.get(order_id)
+        if row is None:
+            raise NotFound("no such order")
+        return row
+```
+
+Apart from turning "nothing found" into an error, this method passes the database row straight up to presentation. A method like this is a **pass-through method**. One or two are fine. But when most of a layer looks like this, it's an **anaemic layer** (anaemic means pale and weak): it has the shape of a layer but no real job. You pay for an extra file to read on every change and get nothing back.
+
+The same thing can happen to the domain. If the domain's classes only hold data and every rule lives in the application layer, that's called an **anaemic domain model**. The café's domain isn't like that: `Order` adds up its own total and `LoyaltyCard` applies the stamps rule.
+
+What to do about it:
+
+- **Put each rule where it belongs.** Rules about orders go on the order, in the domain, not in the service that happens to use them.
+- **Don't add a layer the app doesn't need yet.** A tiny app with one screen and one table may be clearer as two layers than four.
+- **Allow relaxed layering** where a layer has nothing to add, rather than writing a method that only passes the call on.
+</Step>
+
+<Step id="changes-that-cut-across" title="Risk two: one feature, every layer">
+Layers split code by **technical job**: web, use cases, rules, database. But people ask for features by **part of the business**: "let customers choose oat milk". A feature like that usually needs a change on every floor of the building.
+
+The `oat-milk` branch adds exactly that feature: oat milk costs 30p more on any drink with milk, and comes out of its own stock. Here's where the changes landed:
+
+- **Presentation** reads `"milk"` from the request and puts it in the answer.
+- **Application** passes the milk choice through and takes oat milk from stock instead of dairy.
+- **Domain** knows oat milk costs 30p more.
+- **Data** adds a `milk` column to the orders table and an `oat_ml` row to the stock.
+
+One small idea, four layers, five files, plus the tests. On a team where each layer has its own owner, that's four people to agree with for one feature. And notice what's still mixed together: Ordering, Loyalty and Supplies all live side by side inside each layer. Layers don't tell you where one part of the café ends and the next begins.
+
+That's not a reason to throw layers away. It's a reason to know their limit. Lesson 5, The Modular Monolith, cuts the café the other way, into Ordering, Loyalty and Supplies, and you can keep layers inside each one.
+
+In this Terminal Lab you'll read the oat milk change, switch to its branch, run the tests, and order a latte with oat milk. When you've finished, stop the café with Ctrl+C in the first terminal and type `git switch lesson-3` to go back to your branch.
+
+<TerminalLab id="oat-milk-in-every-layer" />
+</Step>
+
+<KeyPoints>
+- A layered architecture splits code by the kind of job it does: presentation (requests and answers), application (use cases), domain (the business's rules) and data (the database).
+- Calls only go downwards, so a change can only ripple upwards: you can swap the database or reshape the answers without touching the layers in between.
+- Reorganising code into layers is a refactor: tests that check behaviour from the outside, such as over HTTP, show that nothing changed.
+- Watch out for anaemic layers, full of pass-through methods that add nothing, and put each rule in the domain where it belongs.
+- Layers split code by technical job, not by part of the business, so a feature such as oat milk often needs a change in every layer.
+</KeyPoints>

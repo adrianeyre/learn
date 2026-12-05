@@ -1,0 +1,110 @@
+# The Learn Café behind Nginx, for the Nginx & HTTPS Course.
+#   docker compose -f compose.nginx.yaml up --detach --build --wait      start Nginx and two copies of the café
+#   curl http://localhost:8080/                                          Nginx answers on port 8080 (and 8443 for HTTPS)
+#   docker compose -f compose.nginx.yaml exec nginx nginx -t             test the config
+#   docker compose -f compose.nginx.yaml exec nginx nginx -s reload      load the changed config, without a restart
+#   docker compose -f compose.nginx.yaml run --rm tools                  a shell with curl, openssl and jq, where
+#                                                                         localhost:8080 and :8443 are Nginx too
+#   docker compose -f compose.nginx.yaml run --rm make-certs             make a local certificate authority and a
+#                                                                         certificate for localhost in nginx/certs/
+#   scripts/nginx-lesson.sh 5                                            start a Lesson from its starting config
+#   docker compose -f compose.nginx.yaml down                            stop everything
+#
+#   curl ──▶ Nginx (:8080, :8443) ──┬──▶ nginx/html/         the café's web pages (static files)
+#                                   └──▶ cafe-1, cafe-2       two copies of the Sample App (:8000 inside the network)
+#
+# Its own project name and ports, so it runs beside compose.yaml and compose.http.yaml. The café copies aren't
+# published: you reach them through Nginx. Nginx listens on 8080 and 8443 inside its container too, so every address
+# is the same on your computer and in the tools shell.
+name: learn-cafe-nginx
+
+x-cafe: &cafe
+  build: .
+  # Its own tag, so an older learn-cafe:1.0 from the Docker Course (without /api/) is never used by mistake.
+  image: learn-cafe:nginx
+  # As in the Dockerfile, but each access log line also shows the headers Nginx passed on, so you can see what the
+  # app was told: `docker compose -f compose.nginx.yaml logs cafe-1`.
+  command:
+    - gunicorn
+    - --bind=0.0.0.0:8000
+    - --workers=2
+    - --no-control-socket
+    - --access-logfile=-
+    - '--access-logformat=%(h)s "%(r)s" %(s)s xff=%({x-forwarded-for}i)s proto=%({x-forwarded-proto}i)s host=%({host}i)s'
+    - app.main:app
+  healthcheck:
+    test:
+      - CMD
+      - python
+      - -c
+      - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)
+    interval: 5s
+    timeout: 3s
+    retries: 10
+    start_period: 5s
+
+services:
+  nginx:
+    image: nginx:1.30.8-alpine
+    ports:
+      - '${NGINX_HTTP_PORT:-8080}:8080'
+      - '${NGINX_HTTPS_PORT:-8443}:8443'
+    volumes:
+      # The main config: the image's own, with 2 worker processes. It includes every conf.d/*.conf in `http { … }`.
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      # The config you write, Lesson by Lesson: scripts/nginx-lesson.sh puts each Lesson's starting point here.
+      - ./nginx/conf.d:/etc/nginx/conf.d
+      # The café's web pages and pictures (Serving Static Files).
+      - ./nginx/html:/usr/share/nginx/html:ro
+      # Made on your computer by make-certs (below), never committed (HTTPS with Your Own Certificate).
+      - ./nginx/certs:/etc/nginx/certs:ro
+      # Where an ACME client would leave its HTTP-01 tokens (Real Certificates: Let's Encrypt & ACME).
+      - ./nginx/acme:/var/www/acme:ro
+    depends_on:
+      cafe-1:
+        condition: service_healthy
+      cafe-2:
+        condition: service_healthy
+    # Healthy once Nginx answers anything at all on port 8080: a page, a redirect or an error.
+    healthcheck:
+      test: ['CMD', 'curl', '--silent', '--output', '/dev/null', 'http://127.0.0.1:8080/']
+      interval: 3s
+      timeout: 3s
+      retries: 10
+      start_period: 2s
+
+  # Two copies of the café. Every Lesson uses cafe-1; Load Balancing & Health Checks adds cafe-2. Each answers
+  # GET / with `"served_by": "cafe-1"` (or cafe-2), so you can see which one Nginx picked.
+  cafe-1:
+    <<: *cafe
+    hostname: cafe-1
+
+  cafe-2:
+    <<: *cafe
+    hostname: cafe-2
+
+  # curl 8.23.0, openssl 3.5.9 and jq, sharing Nginx's network: localhost:8080 and localhost:8443 are Nginx, as on
+  # your computer. The nginx/ folder is the working folder, so certs/ca.crt is the certificate authority.
+  # Only started by `docker compose -f compose.nginx.yaml run --rm tools`.
+  tools:
+    image: nicolaka/netshoot:v0.17
+    network_mode: service:nginx
+    volumes:
+      - ./nginx:/work
+    working_dir: /work
+    depends_on:
+      nginx:
+        condition: service_healthy
+    profiles: [tools]
+    command: ['bash']
+
+  # Runs nginx/make-certs.sh with openssl 3.5.9, so the certificates are the same on macOS, Linux and Windows.
+  # It needs no network and doesn't start Nginx.
+  make-certs:
+    image: nicolaka/netshoot:v0.17
+    network_mode: none
+    volumes:
+      - ./nginx:/work
+    working_dir: /work
+    profiles: [tools]
+    command: ['bash', 'make-certs.sh']

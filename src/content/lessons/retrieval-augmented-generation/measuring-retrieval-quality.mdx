@@ -1,0 +1,220 @@
+---
+title: Measuring Retrieval Quality
+description: Stop judging retrieval by eye and put numbers on it. Label the café's questions with the chunks that answer them, work out recall@k, precision@k and mean reciprocal rank by hand and then in code, compare two chunking choices with the numbers, and add a quality gate that fails the tests when retrieval gets worse.
+estimatedMinutes: 30
+recommendedLessons:
+  - retrieval-augmented-generation/chunking-documents
+  - retrieval-augmented-generation/hybrid-search-and-re-ranking
+  - retrieval-augmented-generation/evaluating-answers
+  - tdd/why-test-first
+relatedCheatsheets:
+  - rag-debugging-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.54.0'
+---
+
+<Overview>
+Ask the Café has come a long way. It chunks by headings, searches by meaning and by keyword, and re-ranks what it finds. Each of those changes was checked the same way: run a few questions through `search` and look at the top three. That's fine for one question. It doesn't tell you whether a change made the other forty questions better or worse, and a change that fixes the brownie can quietly break the latte.
+
+This Lesson puts numbers on retrieval. You'll build a **labelled set**: questions customers really ask, each with the words a chunk must contain to answer it. Then you'll measure how well retrieval finds those chunks with three numbers that search engines have used for decades: **recall@k** (did the answer make it into the prompt?), **precision@k** (how much of the prompt is useful?) and **mean reciprocal rank** (how near the top is the first useful chunk?). Building with LLMs' Your First Evals Lesson covers what an eval is and why you write them; this Lesson applies the idea to one part of a RAG system, the retrieval.
+
+Measuring retrieval on its own matters because it's where most RAG answers go wrong. If the right chunk never reaches the prompt, the best model in the world can only say "I don't know", or worse, guess. And retrieval is cheap to measure: no model writes anything, so the numbers come back in a moment and are the same every run.
+
+In the Terminal Labs you'll read the café's eight labelled questions and add one of your own, work out the three numbers by hand from real `search` output and check them against `python -m cafe evals retrieval`, compare Chunking Documents' fixed-size chunks with chunking by headings, and bring in a test that fails if a change makes retrieval worse.
+</Overview>
+
+<Step id="why-measure" title="Why measure retrieval?">
+A RAG answer goes through two stages, and each can fail on its own:
+
+| Stage | What can go wrong | Café example |
+| --- | --- | --- |
+| **Retrieve** | The chunk with the answer isn't in the top k, so it never reaches the prompt | The latte question gets three chunks about cakes |
+| **Generate** | The right chunk is there, but the model misreads it, adds to it or ignores it | The prompt has the hummus wrap's chunk, and the answer still says "no sesame" |
+
+This Lesson measures the first stage; Evaluating Answers measures the second. Keeping them apart tells you where to look. If retrieval scores well and the answers are still wrong, the problem is the prompt or the model. If retrieval scores badly, no amount of prompt-writing will fix it.
+
+So far you've checked retrieval by eye, one question at a time. That has three problems:
+
+1. **It doesn't add up.** Hybrid Search & Re-Ranking fixed the lupin question. Did it break any of the others? You'd have to rerun and reread every one.
+2. **It's not repeatable.** Two people looking at the same top three can disagree about whether it's "good".
+3. **It can't stop a mistake.** Nobody rereads forty searches before every change. A number in a test can be checked on every change, for free.
+
+The fix is the same idea as a unit test: decide the right answers once, write them down, and let code check them every time. Building with LLMs' Your First Evals Lesson calls that an **eval**, and covers how to write one in general. Here you'll write one for retrieval.
+</Step>
+
+<Step id="a-labelled-set" title="Label questions with the chunks that answer them">
+A **labelled set** is a list of questions, each with a note of which chunks answer it. In the practice repository it's `evals/retrieval.jsonl`, one JSON object a line:
+
+```json caption="Two lines of evals/retrieval.jsonl at lesson-8-start"
+{"question": "Is the chocolate brownie safe for someone with a nut allergy?", "evidence": ["hazelnuts"]}
+{"question": "Is there milk in the hot chocolate?", "evidence": ["hot chocolate", "whipped cream"]}
+```
+
+You might expect each question to name its chunk's id, such as `allergens#chocolate-brownie`. But ids come from the chunking: with Chunking Documents' 40-token fixed chunks the same text is in `allergens#4`. Labels by id would break the moment you try a different chunking, which is exactly what you want to compare. So each question lists **evidence** instead: short phrases copied exactly from the document. A chunk is **relevant** if it contains every phrase.
+
+```python caption="cafe/evals.py: a chunk answers a labelled question if it holds every piece of its evidence"
+def relevant(chunk: Chunk, evidence: list[str]) -> bool:
+    """A chunk answers a labelled question if it holds every piece of its evidence."""
+    return all(e.lower() in chunk.text.lower() for e in evidence)
+```
+
+Good evidence is **enough to answer the question on its own**, and **found only where the answer is**. "hazelnuts" works for the brownie because only the brownie's chunk says it (the supplier notes say it too, but they're staff-only and never searched for a customer). "milk" would be a poor label for the hot chocolate: half the allergen sheet mentions milk.
+
+Where do the questions come from?
+
+- **Real questions.** What customers actually type, from the app's logs or the staff at the counter. Lesson 8's finished set adds four: lupin, coeliac, egg in the fruit scone, and lunch times.
+- **The costly ones.** Allergens, for the café. A wrong answer here is the one that matters most.
+- **The ones that went wrong before.** The brownie, the orange cake, lupin. Once fixed, keep them in the set so they stay fixed.
+
+Start small. Ten to twenty well-chosen questions catch most mistakes, and you'll add more as customers find new ways to ask. In this Terminal Lab you'll start Lesson 8, read the labels, see how the brownie's label picks out exactly one chunk, and label a customer's question about lupin.
+
+<TerminalLab id="label-the-questions" />
+</Step>
+
+<Step id="recall-and-precision" title="Recall@k and precision@k">
+The assistant puts the top **k** chunks into the prompt; in the café, k is 3. Two numbers say how good those three are. For each question, mark every chunk in the top k as relevant (✓) or not (✗), and count how many relevant chunks there are in all:
+
+- **Recall@k**: of all the relevant chunks, the share that made it into the top k. "Did the answer reach the prompt?"
+- **Precision@k**: of the top k chunks, the share that are relevant. "How much of the prompt is useful?"
+
+Here's the brownie, from real `search` output. Only one chunk in the café's public documents holds "hazelnuts":
+
+| Rank | Chunk | Relevant? |
+| --- | --- | --- |
+| 1 | `allergens#chocolate-brownie` | ✓ |
+| 2 | `faq#are-your-bakes-nut-free` | ✗ |
+| 3 | `menu#bakes` | ✗ |
+
+Recall@3 = 1 relevant found ÷ 1 relevant in all = **1.00**. Precision@3 = 1 relevant ÷ 3 chunks = **0.33**.
+
+Now the almond croissant, whose evidence is "almonds (nuts)". Two chunks hold it, the croissant's and the orange cake's, and search puts them at ranks 1 and 2. Recall@3 = 2 ÷ 2 = **1.00**. Precision@3 = 2 ÷ 3 = **0.67**.
+
+```python caption="cafe/evals.py: found is the ✓ and ✗ for each ranked chunk, best first"
+def recall_at_k(found: list[bool], total: int, k: int) -> float:
+    """Of all the relevant chunks, the share in the top k."""
+    return sum(found[:k]) / total if total else 0.0
+
+
+def precision_at_k(found: list[bool], k: int) -> float:
+    """Of the top k chunks, the share that are relevant."""
+    return sum(found[:k]) / k
+```
+
+**For RAG, recall matters most.** If the relevant chunk isn't in the top k, the model can't use it. A chunk that isn't relevant costs tokens and can distract the model, but it doesn't stop a right answer.
+
+**Precision@3 can't reach 1 here, and that's fine.** Most of the café's questions have exactly one relevant chunk. With three chunks in the prompt, the best precision@3 for those questions is 1 ÷ 3 = 0.33, however good the search. So the café's precision@3 of about 0.37 is already the best it can be. Read precision against that ceiling, not against 1. If you wanted precision to mean more, you'd lower k (fewer chunks), or label more chunks as relevant.
+
+<PreferenceBlock for="visual" title="Picture the net and the catch">
+
+Picture the relevant chunks as fish in a pond, and the top k as a net. Recall asks what share of the fish you caught. Precision asks what share of your net is fish rather than weed. A bigger net (a bigger k) catches more fish and more weed: recall goes up and precision goes down. With only one fish in the pond and a net that always holds three things, at least two of them are weed.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="mean-reciprocal-rank" title="Mean reciprocal rank">
+Recall@3 says whether the relevant chunk is somewhere in the top 3. It doesn't care if it's 1st or 3rd. But position matters: the token budget leaves out the last chunks when they don't fit, and a fact at the top of the context is harder for the model to miss. **Reciprocal rank** rewards being near the top:
+
+> reciprocal rank = 1 ÷ the rank of the first relevant chunk, or 0 if there isn't one
+
+So first place scores 1, second 0.5, third 0.33, tenth 0.1. **Mean reciprocal rank (MRR)** is the average over every question in the set.
+
+Work it out for the hot chocolate. Its evidence is "hot chocolate" and "whipped cream":
+
+| Rank | Chunk | Relevant? |
+| --- | --- | --- |
+| 1 | `menu#tea-and-other-drinks` | ✗ |
+| 2 | `allergens#drinks` | ✓ |
+| 3 | `allergens#chocolate-brownie` | ✗ |
+
+The first relevant chunk is at rank 2, so the reciprocal rank is 1 ÷ 2 = **0.5**. Its recall@3 is still 1.00: the two numbers notice different things.
+
+Look closely at rank 1, though. The menu's chunk says the hot chocolate is "made with whole milk": it does answer the question. It isn't counted because in `menu.md` the words "whipped" and "cream" are on two lines, and the exact-phrase check doesn't match across a line break. That's a labelling slip, not a search problem. **When a number surprises you, check the label before you change the search.**
+
+```python caption="cafe/evals.py: 1 / the rank of the first relevant chunk"
+def reciprocal_rank(found: list[bool]) -> float:
+    """1 / the rank of the first relevant chunk: 1 if it's first, 0.5 if second, 0 if it's not found at all."""
+    return next((1 / rank for rank, hit in enumerate(found, 1) if hit), 0.0)
+```
+
+`python -m cafe evals retrieval` does all of this for every question in `evals/retrieval.jsonl`. It chunks and embeds the public documents in memory (it never touches `index.json`), runs the search for each question, marks every chunk, and prints a row a question and the averages. With your lupin label added there are nine questions. Seven have their first relevant chunk at rank 1, the hot chocolate at rank 2 and lupin at rank 3, so:
+
+> MRR = (7 × 1 + 1/2 + 1/3) ÷ 9 = 7.83 ÷ 9 = **0.87**
+
+In this Terminal Lab you'll mark two more searches by hand, then run the evals and check your sums against the code's.
+
+<TerminalLab id="work-out-the-numbers" />
+
+<PreferenceBlock for="hands-on" title="Work it out before you run it">
+
+Before you run `python -m cafe evals retrieval -k 1`, predict each question's recall@1 and precision@1 from the `first` column of the k = 3 run. Hint: with k = 1, only questions whose first relevant chunk is at rank 1 score anything, and the croissant has two relevant chunks. Then run it and see how many you got right.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="compare-choices" title="Compare two choices with the numbers">
+Now the numbers earn their keep. In Chunking Documents you saw that 40-token fixed chunks broke the brownie and orange-cake answers, and you switched to chunking by headings. You judged that from two questions. The evals can judge it from all of them, in one command each:
+
+| Chunking | Search | recall@3 | precision@3 | MRR |
+| --- | --- | --- | --- | --- |
+| Fixed, 40 tokens | Hybrid, re-ranked | 0.67 | 0.26 | 0.61 |
+| By headings | Hybrid, re-ranked | **1.00** | **0.37** | **0.87** |
+| By headings | Vector only | 0.83 | 0.30 | 0.72 |
+
+Chunking by headings wins on every number. The rows show you why. Fixed chunks cut "Oat milk and" from "soya milk are free.", so **no** chunk holds the latte's answer: its row shows `-`. You can also measure Hybrid Search & Re-Ranking's change the same way: on its own, vector search ranks the lupin chunk 7th, and hybrid search with re-ranking lifts it to 3rd.
+
+Three rules make a comparison fair:
+
+- **Change one thing at a time.** The first two rows differ only in chunking; the last two only in search. Change both at once and you can't tell which helped.
+- **Look at the rows, not just the averages.** An average can hide a change that helps three questions and breaks one allergen question. For the café, that one matters more than the three.
+- **Know what your labels can't see.** With fixed chunks the brownie's row still scores 1.00, yet Chunking Documents showed the answer goes wrong: the chunk holding "hazelnuts" has lost the words "Chocolate brownie", so the model can't tell which bake it's about. The label only asks for "hazelnuts". A stricter label, `["chocolate brownie", "hazelnuts"]`, makes that row show `-` and 0.00. Labels are only as good as the evidence you choose.
+
+**The numbers must print the same every run.** If running the evals twice could give 0.87 and then 0.85, you couldn't tell whether a change to 0.85 was your doing or chance. The practice repository's numbers are steady because the embeddings and re-ranker give the same scores every time, and ties are always broken the same way, by chunk id. With real models, keep them steady the same way: pin the embedding model's version, don't use anything that samples randomly in retrieval, keep the labelled set fixed while you compare, and sort ties by something stable. If one part can't be made steady, run it several times and compare averages, never single runs.
+
+In this Terminal Lab you'll compare fixed chunks with chunking by headings, see the latte's answer cut in two, measure vector search on its own, and check that the numbers don't move.
+
+<TerminalLab id="compare-chunking" />
+</Step>
+
+<Step id="a-quality-gate" title="Make it a quality gate">
+Numbers you have to remember to run don't protect anything. The last step is to put them in the tests, so every change is measured whether anyone thinks of it or not. At `lesson-8-done`, `tests/test_evals.py` has a **quality gate**:
+
+```python caption="tests/test_evals.py at lesson-8-done: fail the tests if retrieval gets worse"
+def test_retrieval_is_good_enough(cafe):
+    """A quality gate: if a change makes retrieval worse than this, the tests fail."""
+    _, summary = evaluate_retrieval(k=3)
+    assert summary["recall@3"] >= 0.9
+    assert summary["MRR"] >= 0.8
+```
+
+How to set the thresholds:
+
+- **Just below where you are now.** With the 12 labelled questions, recall@3 is 1.00 and MRR is 0.90. A gate at exactly those numbers would fail on any change at all, even a fair trade-off. A gate at 0.5 would let real damage through.
+- **Only on numbers that can move.** Precision@3 isn't gated: it's stuck near its ceiling of a third.
+- **Raise them as you improve.** When a change lifts MRR to 0.95, move the gate up, so the gain can't be lost quietly later.
+
+The gate runs with the rest of the tests, so it runs in CI too: a change that makes retrieval worse can't be merged without someone deciding it's worth it. Test-Driven Development's Why Test First? explains why a test that fails before the damage is done is worth so much more than one written after.
+
+The labelled set grows the same way. When a customer's question goes wrong, label it before you fix it. You'll see it fail, fix it, and from then on the gate keeps it fixed.
+
+In this Terminal Lab you'll bring in the four real questions and the gate, then play a colleague who changes the default chunking, and watch the gate catch it.
+
+<TerminalLab id="the-quality-gate" />
+
+<PreferenceBlock for="reading-writing" title="Write the label for a new question">
+
+A customer asks: "Is the soup safe for someone with a celery allergy?" Open `docs/allergens.md` and, in **Take notes**, write the line you'd add to `evals/retrieval.jsonl`. Choose evidence that's enough to answer on its own and found only in the right chunk. Then say what you'd expect its recall@3 to be, and why.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A labelled set lists real and costly questions with the evidence a chunk must contain to answer them; evidence phrases, unlike chunk ids, still work when you change the chunking.
+- Recall@k is the share of the relevant chunks that reach the top k, precision@k is the share of the top k that are relevant, and reciprocal rank is 1 ÷ the rank of the first relevant chunk, averaged over the set as MRR.
+- For RAG, recall matters most, and precision@3 can't go above a third when a question has only one relevant chunk.
+- Compare choices such as fixed chunks against chunking by headings by changing one thing at a time and reading every row, with numbers that print the same on every run.
+- A quality gate in the tests, set just below today's numbers, fails any change that makes retrieval worse.
+</KeyPoints>

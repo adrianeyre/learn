@@ -1,0 +1,117 @@
+---
+title: PromQL Essentials
+description: The PromQL you need day to day, with the Learn Café's metrics. Selectors and label matchers, range vectors, rate and increase, aggregations with by and without, operators, histogram_quantile, and copy-ready RED queries for request rate, errors and latency.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Prometheus: '3.16.0'
+    promtool: '3.16.0'
+    Docker Compose: '5.8'
+---
+
+## How to run a query
+
+Every query here was run against the Sample App's stack (`compose.monitoring.yaml`), whose café and kitchen expose `http_requests_total{method,route,status}`, the histogram `http_request_duration_seconds`, `http_requests_in_progress` and `cafe_orders_total{item}`. Run them in Prometheus (`http://localhost:9090`), in Grafana's **Explore**, or from a terminal:
+
+```bash caption="Run one PromQL query from the command line, with promtool on the stack's network"
+docker compose run --rm promtool query instant http://prometheus:9090 'sum(rate(http_requests_total{job="cafe"}[5m]))'
+```
+
+## Selectors
+
+| Query | Selects |
+| --- | --- |
+| `http_requests_total` | Every series of the metric |
+| `http_requests_total{job="cafe", route="/orders"}` | Labels equal (`=`) |
+| `http_requests_total{status!="200"}` | Not equal (`!=`) |
+| `http_requests_total{status=~"5.."}` | Matches a regular expression (`=~`), anchored |
+| `http_requests_total{job="cafe", status!~"2.."}` | Doesn't match (`!~`) |
+| `http_requests_total{job=~"cafe\|kitchen"}` | Either value |
+| `{__name__=~"cafe:.+"}` | Every metric whose name matches |
+| `http_requests_total{job="cafe"}[5m]` | A **range vector**: every sample in the last 5 minutes |
+| `rate(http_requests_total[5m] offset 10m)` | The same, but 10 minutes ago |
+
+An **instant vector** has one value per series; a **range vector** has many and must go into a function.
+
+## Counters, gauges and histograms
+
+| Type | Example | Use it with |
+| --- | --- | --- |
+| **Counter**: only goes up (resets to 0 on restart) | `http_requests_total`, `cafe_orders_total` | `rate`, `irate`, `increase`. Never graph it raw |
+| **Gauge**: goes up and down | `http_requests_in_progress`, `fault_error_rate` | As it is, or `avg_over_time`, `max_over_time` |
+| **Histogram**: counts in buckets | `http_request_duration_seconds_bucket{le="0.25"}`, `_sum`, `_count` | `histogram_quantile` over `rate(…_bucket[5m])` |
+
+## Functions
+
+| Function | What it gives |
+| --- | --- |
+| `rate(c[5m])` | Per-second rate of a counter, averaged over 5 minutes. Copes with restarts |
+| `irate(c[1m])` | Per-second rate from the last two samples: spiky, for fast graphs |
+| `increase(c[10m])` | How much a counter went up in 10 minutes (`rate × 600`, may be a fraction) |
+| `avg_over_time(g[5m])`, `max_over_time(g[1h])` | Average or maximum of a gauge over a window |
+| `histogram_quantile(0.95, …)` | The 95th percentile from histogram buckets (needs `le`) |
+| `absent(up{job="cafe"})` | 1 when no such series exists: alert on missing data |
+| `vector(0)` | A single 0, to fill a gap: `… or vector(0)` |
+
+Use a window of at least 4 scrape intervals: with a 10-second scrape, `[1m]` or more.
+
+## Aggregation
+
+| Query | Result |
+| --- | --- |
+| `sum(rate(http_requests_total{job="cafe"}[5m]))` | One number: all of the café's requests a second |
+| `sum by (route) (rate(…[5m]))` | One series per route; every other label dropped |
+| `sum without (instance) (rate(http_requests_total[5m]))` | Keep every label except `instance` |
+| `topk(3, sum by (route) (rate(…[5m])))` | The 3 busiest routes |
+| `count by (job) (up)` | How many targets each job has |
+
+Others: `avg`, `min`, `max`, `count`, `bottomk`, `quantile`. Always `rate` first, then `sum`: summing counters before `rate` breaks when one restarts.
+
+## Operators
+
+| Query | Does |
+| --- | --- |
+| `sum(rate(…[5m])) * 60` | Arithmetic (`+ - * / % ^`): per second to per minute |
+| `up == 0` | Filter: keep series where the comparison is true |
+| `sum(rate(…[5m])) > bool 1` | `bool` returns 1 or 0 instead of filtering |
+| `a / b` | Matches series with the **same labels** on both sides |
+| `a and b`, `a or b`, `a unless b` | Set operations on series: both, either, and in `a` but not `b` |
+
+## More useful queries
+
+| Question | Query |
+| --- | --- |
+| Is any target down? | `up == 0` |
+| Has the café vanished? | `absent(up{job="cafe"})` |
+| Orders per item in the last hour | `sum by (item) (increase(cafe_orders_total[1h]))` |
+| Requests being handled now | `sum(http_requests_in_progress)` |
+| Errors, or 0 if there are none | `sum(rate(http_requests_total{job="cafe", status=~"5.."}[5m])) or vector(0)` |
+| The café's SLO burn rate (1 hour) | `cafe:http_errors:ratio_rate1h / (1 - 0.995)` |
+| Restarts on Kubernetes | `max by (pod) (kube_pod_container_status_restarts_total{namespace="cafe"}) > 0` |
+
+## Copy-ready RED queries
+
+**R**ate, **E**rrors and **D**uration for the café (change `job="cafe"` to `"kitchen"` for the kitchen):
+
+```promql caption="Rate: requests a second, in all and by route"
+sum(rate(http_requests_total{job="cafe"}[5m]))
+sum by (route) (rate(http_requests_total{job="cafe"}[5m]))
+```
+
+```promql caption="Errors: the share of requests that answered 5xx, in all and by route"
+sum(rate(http_requests_total{job="cafe", status=~"5.."}[5m]))
+  / sum(rate(http_requests_total{job="cafe"}[5m]))
+sum by (route) (rate(http_requests_total{job="cafe", status=~"5.."}[5m]))
+  / sum by (route) (rate(http_requests_total{job="cafe"}[5m]))
+```
+
+```promql caption="Duration: the 95th percentile, the 95th by route, the average, and the share under 250 ms"
+histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{job="cafe"}[5m])))
+histogram_quantile(0.95, sum by (le, route) (rate(http_request_duration_seconds_bucket{job="kitchen"}[5m])))
+sum(rate(http_request_duration_seconds_sum{job="cafe"}[5m]))
+  / sum(rate(http_request_duration_seconds_count{job="cafe"}[5m]))
+sum(rate(http_request_duration_seconds_bucket{job="cafe", le="0.25"}[5m]))
+  / sum(rate(http_request_duration_seconds_count{job="cafe"}[5m]))
+```
+
+Keep `le` in the `by (…)` for `histogram_quantile`, or it can't work out the percentile.

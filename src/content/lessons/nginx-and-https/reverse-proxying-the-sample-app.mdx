@@ -1,0 +1,167 @@
+---
+title: Reverse-Proxying the Sample App
+description: Pass the Learn Café's /api/ requests to the Sample App with proxy_pass, forward the client's host, address and scheme with Host, X-Real-IP, X-Forwarded-For and X-Forwarded-Proto, predict how a trailing slash in proxy_pass changes the path, and set proxy timeouts that turn a stuck app into a quick 504.
+estimatedMinutes: 25
+recommendedLessons:
+  - networking-for-developers/proxies-reverse-proxies
+  - nginx-and-https/serving-static-files
+  - http-and-curl/methods-status-codes
+  - http-and-curl/curl-in-depth
+relatedCheatsheets:
+  - nginx-config-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    nginx: '1.30.8'
+    curl: '8.23.0'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+Nginx now serves the Learn Café's web pages from disk. But the café's real work, the menu, the orders and the coffee machine, is done by its app, which runs in two containers that you can't reach from your computer. In this Lesson you make Nginx a **reverse proxy** for the app: it takes requests for `/api/`, passes them to the app, and hands the app's answers back to the visitor.
+
+One directive does the passing on: **`proxy_pass`**. But a proxy that only passes requests on hides things from the app. The app sees every request coming from Nginx, not from the visitor, and it can't tell which name or scheme the visitor used. So you'll add four **`proxy_set_header`** lines that tell it. You'll also learn the rule that trips up almost everyone once: a single `/` at the end of `proxy_pass` changes the path the app receives. And you'll set **timeouts**, so a stuck app gives a quick `504` instead of keeping visitors waiting for a minute.
+
+This is the most common Nginx config there is: static files from disk, and everything dynamic passed to an app. Why reverse proxies exist, and what the `X-Forwarded-For` header means on the wire, are explained in Networking for Developers' [Proxies & Reverse Proxies](/courses/networking-for-developers/proxies-reverse-proxies/). This Lesson is about writing the Nginx config for it.
+
+In the Terminal Labs you'll proxy `/api/` to the café and read the app's own log to see what it's told, first without the forwarded headers and then with them. You'll follow two paths through `proxy_pass`, one with a trailing slash and one without, and watch a slow coffee machine hit the timeout. If you're starting here, run `scripts/nginx-lesson.sh 3` in the `sample-app` folder first.
+</Overview>
+
+<Step id="proxy-pass" title="Pass /api/ to the café with proxy_pass">
+Inside a `location`, **`proxy_pass`** says "don't look for a file: send this request to another server, and send its answer back". The other server is called the **upstream** (the answer flows down from it to the visitor). Here the upstream is the first copy of the café:
+
+```nginx caption="The café's API, from this Lesson's end config"
+    location /api/ {
+        proxy_pass http://cafe-1:8000;
+    }
+```
+
+`http://cafe-1:8000` is the address of the upstream. `cafe-1` is the name of the café's container: Docker Compose gives each service a name that other containers on the same network can look up, like a phone book. `8000` is the port the café listens on inside its container.
+
+So when a visitor asks for `/api/menu`, the `location /api/` matches (its path starts with `/api/`), and Nginx opens its own connection to `cafe-1:8000`, sends `GET /api/menu`, waits for the answer, and passes it back. Paths that don't start with `/api/` still go to `location /` and the files on disk. (Lesson 7 shares the work between `cafe-1` and `cafe-2`; this Lesson uses only `cafe-1`.)
+
+A proxied answer keeps the app's status, body and most headers. Nginx swaps in its own `Server` and `Date`, so a visitor never sees what the app runs on.
+
+This Lab starts from the end config **without** its four `proxy_set_header` lines, so you can see the difference they make in the next Step. `grep -v` prints every line of a file except those that match, and `>` saves the result as your config: one command, the same on every computer.
+
+<TerminalLab id="proxy-the-api" />
+
+The last line of the Lab is the café's own log. The café prints one line per request: the address it came from, the request, the status, then three headers it was sent: `xff=` (`X-Forwarded-For`), `proto=` (`X-Forwarded-Proto`) and `host=` (`Host`). A `-` means the header wasn't sent.
+</Step>
+
+<Step id="forwarded-headers" title="Tell the app who really asked">
+Look at what the café was told in that log line:
+
+```text caption="One line of the café's log, with no forwarded headers"
+cafe-1-1  | 172.18.0.4 "GET /api/ HTTP/1.1" 200 xff=- proto=- host=cafe-1:8000
+```
+
+- The request came from `172.18.0.4`: that's Nginx's own address on the Compose network, not the visitor's.
+- `host=cafe-1:8000`: by default Nginx sends the name from `proxy_pass` as the `Host`, not the name the visitor typed.
+- `xff=-` and `proto=-`: no word about who the visitor was or whether they used HTTPS.
+
+An app needs these facts. It logs and rate-limits by the visitor's address. It builds links and redirects with the visitor's host name. And it must know whether the visitor used HTTPS, so it doesn't send them to an `http://` address or set a secure cookie on the wrong scheme. **`proxy_set_header`** adds or replaces a header on the request Nginx sends upstream. The café's end config sets four, in the `server` block so every proxying `location` inherits them:
+
+```nginx caption="The forwarded headers, in the server block of this Lesson's end config"
+    # Tell the app who really asked. Every location below that proxies inherits these.
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+```
+
+| Header              | Set to                       | What the app learns                                                                              |
+| ------------------- | ---------------------------- | ------------------------------------------------------------------------------------------------ |
+| `Host`              | `$host`                      | The name the visitor asked for, such as `localhost` (without the port)                           |
+| `X-Real-IP`         | `$remote_addr`               | The address of whoever connected to Nginx: the visitor                                           |
+| `X-Forwarded-For`   | `$proxy_add_x_forwarded_for` | The chain of addresses: any `X-Forwarded-For` the request arrived with, plus the visitor's address |
+| `X-Forwarded-Proto` | `$scheme`                    | `http` or `https`: how the visitor reached Nginx                                                  |
+
+Each `$` name is an Nginx variable, filled in for every request. What these headers mean, and why you should only trust the addresses your own proxies added, is covered in [Proxies & Reverse Proxies](/courses/networking-for-developers/proxies-reverse-proxies/); here, what matters is setting them.
+
+One catch: if a `location` sets even one `proxy_set_header` of its own, it no longer inherits **any** from the `server` block. Keep them all together, in one place.
+
+In this Terminal Lab you'll put the full end config in place, ask again, and compare the two lines in the café's log.
+
+<TerminalLab id="forward-the-headers" />
+</Step>
+
+<Step id="trailing-slash" title="The trailing-slash rule">
+Look closely at the two `proxy_pass` lines in the end config. One ends with the port; the other has a `/` after it:
+
+```nginx caption="Two locations, with and without a path in proxy_pass"
+    # The café's API: /api/menu goes to http://cafe-1:8000/api/menu (no slash after the port: the path is kept).
+    location /api/ {
+        proxy_pass http://cafe-1:8000;
+    }
+
+    # The app's own home page at /cafe/: /cafe/healthz goes to http://cafe-1:8000/healthz
+    # (a slash after the port: /cafe/ is swapped for /).
+    location /cafe/ {
+        proxy_pass http://cafe-1:8000/;
+    }
+```
+
+That one character changes the path the app receives. The rule:
+
+- **No path** after the address (`http://cafe-1:8000`): Nginx sends the request's path **as it is**. `/api/menu` arrives as `/api/menu`.
+- **Any path** after the address, even just `/` (`http://cafe-1:8000/`): Nginx **swaps** the part of the path that matched the `location` for that path. With `location /cafe/` and `proxy_pass http://cafe-1:8000/;`, `/cafe/healthz` loses `/cafe/` and gains `/`, so it arrives as `/healthz`.
+
+| Visitor asks for       | `location` | `proxy_pass`                    | The app receives       |
+| ---------------------- | ---------- | ------------------------------- | ---------------------- |
+| `/api/menu`            | `/api/`    | `http://cafe-1:8000`            | `/api/menu`            |
+| `/cafe/healthz`        | `/cafe/`   | `http://cafe-1:8000/`           | `/healthz`             |
+| `/cafe/`               | `/cafe/`   | `http://cafe-1:8000/`           | `/`                    |
+| `/cafe/healthz`        | `/cafe/`   | `http://cafe-1:8000` (no slash) | `/cafe/healthz` (a 404) |
+
+The café's app has its API under `/api/`, so `/api/` keeps the path. Its home page and health check are at `/` and `/healthz`, which the café's website already uses for its own home page, so they're published under `/cafe/` and the prefix is taken off on the way in. It's like a café's back door marked "Deliveries": the driver uses that door, but the kitchen just sees the parcel.
+
+A good habit: make the `location` and the path in `proxy_pass` both end in `/`, or both not. Mixing them, such as `location /cafe` with `proxy_pass http://cafe-1:8000/;`, can turn `/cafeteria` into `/teria`.
+
+In this Terminal Lab you'll ask for one path through each `location`, then read the café's log to see the path it really received.
+
+<TerminalLab id="trailing-slash" />
+
+<PreferenceBlock for="reading-writing" title="Predict the path">
+
+Write down the path the café receives for each request, then check with the café's log: `/api/orders` (through `location /api/`), `/cafe/` and `/cafe/api/menu` (both through `location /cafe/`). (Answers: `/api/orders`, `/` and `/api/menu`.)
+
+</PreferenceBlock>
+</Step>
+
+<Step id="timeouts" title="Sensible proxy timeouts">
+When Nginx passes a request on, it waits for the app. How long? That's set by three timeouts:
+
+| Directive               | What it waits for                                                   | Default | The café's |
+| ----------------------- | ------------------------------------------------------------------- | ------- | ---------- |
+| `proxy_connect_timeout` | To open a connection to the app                                     | 60s     | 2s         |
+| `proxy_send_timeout`    | Between two writes while sending the request to the app             | 60s     | 10s        |
+| `proxy_read_timeout`    | Between two reads of the app's answer, starting with the first byte | 60s     | 3s         |
+
+```nginx caption="The café's proxy timeouts, in the server block of this Lesson's end config"
+    # How long to wait for the app: to connect, and between bits of its answer.
+    proxy_connect_timeout 2s;
+    proxy_send_timeout 10s;
+    proxy_read_timeout 3s;
+```
+
+If a timeout runs out, Nginx gives up and answers **`504 Gateway Time-out`**: "the server behind me didn't answer in time". It writes `upstream timed out` in its error log, with the request and the upstream's address.
+
+Why shorten the defaults? A minute is a long time to stare at a spinning page. While they wait, visitors hit refresh, adding more requests to an app that's already struggling. A short timeout fails fast: the visitor gets a clear error, and the app isn't buried under retries. On a container network, connecting takes far less than a second, so 2 seconds is plenty.
+
+But don't make it shorter than your slowest real request. The café's `/api/coffee-machine/brew?seconds=5` takes 5 seconds on purpose. With `proxy_read_timeout 3s` it always fails: a good test, but a real slow page, such as a monthly report, would need its own `location` with a longer timeout. And a timeout doesn't stop the app: it carries on and finishes the work, but nobody is waiting for the answer. That's worth remembering for anything that changes data, such as placing an order.
+
+In this Terminal Lab you'll read the timeouts, brew a 2-second coffee and a 5-second one, time the 5-second one, and find the timeout in both logs.
+
+<TerminalLab id="timeouts" />
+
+When you've finished, your config matches this Lesson's end point. Leave Nginx running for the next Lesson, `location` Blocks & Routing, or stop everything with `docker compose -f compose.nginx.yaml down`.
+</Step>
+
+<KeyPoints>
+- `proxy_pass http://cafe-1:8000;` in `location /api/` sends matching requests to the café's app and passes its answers back; other paths still come from disk.
+- Without help, the app sees Nginx's address and `Host: cafe-1:8000`; `proxy_set_header` with `Host $host`, `X-Real-IP $remote_addr`, `X-Forwarded-For $proxy_add_x_forwarded_for` and `X-Forwarded-Proto $scheme` tells it the visitor's host, address and scheme.
+- With no path after the address, `proxy_pass` keeps the request's path; with any path, even `/`, it swaps the matched `location` prefix for it, so `/cafe/healthz` reaches the app as `/healthz`.
+- `proxy_connect_timeout`, `proxy_send_timeout` and `proxy_read_timeout` (60 seconds by default) decide how long Nginx waits for the app; when one runs out it answers `504 Gateway Time-out`, so set them short enough to fail fast but longer than your slowest real request.
+</KeyPoints>

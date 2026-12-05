@@ -1,0 +1,109 @@
+# Question Pool for Redis & Caching › Caching Patterns (PRD §5.6).
+questions:
+  - prompt: In cache-aside, what does the menu service do when `GET menu:all` answers `(nil)`?
+    options:
+      - text: Asks the kitchen for the menu, stores a copy with `SET menu:all … EX 60`, then answers
+        correct: true
+      - text: Answers with an error, because the cache is empty
+      - text: Waits for Redis to fetch the menu from the kitchen
+      - text: Answers with an empty menu
+    explanation: In cache-aside the service does the work on a miss. Redis never fetches anything itself; a cache layer that does is read-through. An empty cache should never mean an error or an empty menu.
+
+  - prompt: Why does the café's `cache_aside` function call `json.dumps` before `cache.set`?
+    options:
+      - text: Redis stores strings, so the menu, a Python list, has to be turned into text first
+        correct: true
+      - text: To make the menu smaller
+      - text: Because redis-py only accepts JSON
+      - text: To give the key an expiry
+    explanation: A Redis string holds text, so the list is turned into JSON on the way in and back into data with `json.loads` on the way out. The expiry comes from `ex=`, and JSON isn't a compression format.
+
+  - prompt: 'Which Redis command does `cache.set(key, value, ex=60)` in redis-py send?'
+    options:
+      - text: '`SET key value EX 60`'
+        correct: true
+      - text: '`SET key value`, then `EXPIRE key 60` an hour later'
+      - text: '`SET key value KEEPTTL`'
+      - text: '`SETEX 60`, which has no value'
+    explanation: The `ex` argument becomes the `EX` option, setting the value and its expiry in one command, so there's never a copy without a TTL. `KEEPTTL` would keep an old expiry instead.
+
+  - prompt: Why doesn't the café's `cache_aside` store anything when the kitchen answers `None` for item 99?
+    options:
+      - text: So requests for items that don't exist can't fill Redis with "nothing here" copies
+        correct: true
+      - text: Because Redis can't store the word None
+      - text: Because item 99 is too slow to fetch
+      - text: Because `SET` fails for a key with a number in it
+    explanation: '`if value is not None` skips the `SET` for a missing item, so `menu:item:99` is never created. Redis could store the text "null", and numbers in key names are fine.'
+
+  - prompt: After adding cache-aside, `curl -i` for `/menu/2` twice in a row shows which `X-Served-From` headers?
+    options:
+      - text: '`kitchen`, then `cache`'
+        correct: true
+      - text: '`cache`, then `cache`'
+      - text: '`kitchen`, then `kitchen`'
+      - text: '`cache`, then `kitchen`'
+    explanation: Redis starts empty, so the first request is a miss and goes to the kitchen, which fills the cache. The second finds the copy, a hit.
+
+  - prompt: Redis's `INFO stats` shows `keyspace_hits:90` and `keyspace_misses:10`. What's the hit ratio?
+    options:
+      - text: 90%
+        correct: true
+      - text: 9%
+      - text: 10%
+      - text: 900%
+    explanation: The hit ratio is hits ÷ (hits + misses) = 90 ÷ 100 = 90%. Nine out of every ten lookups were answered from the cache.
+
+  - prompt: With cache-aside and a 60-second TTL, the flat white's price changes in the kitchen. What do customers see?
+    options:
+      - text: The old price, for up to 60 seconds, until the cached copy expires
+        correct: true
+      - text: The new price at once, because Redis notices the kitchen changed
+      - text: An error until the cache is cleared by hand
+      - text: The old price for ever
+    explanation: Cache-aside only writes the cache on a miss, and Redis knows nothing about the kitchen. The TTL limits how long the copy is stale; deleting the copy on a change (Cache Invalidation) fixes it at once.
+
+  - prompt: What's the main difference between cache-aside and read-through?
+    options:
+      - text: In read-through, the cache layer loads from the database on a miss, so callers only ever ask the cache
+        correct: true
+      - text: Read-through never uses a TTL
+      - text: Cache-aside writes every change to the cache
+      - text: Read-through only works for writes
+    explanation: Both load on a miss; the difference is where that logic lives. Read-through puts it in a caching layer, given a loader once. Both use TTLs, and neither says anything about writes.
+
+  - prompt: In write-through, why write the kitchen's database before the cache?
+    options:
+      - text: The database is the source of truth; if its write fails, the cache hasn't been changed to something wrong
+        correct: true
+      - text: Redis refuses writes for keys that aren't in the database
+      - text: It makes the cache write faster
+      - text: So the cache copy never needs a TTL
+    explanation: If you updated the cache first and the database then failed, customers would see a price that was never saved. A TTL is still a good safety net, and Redis doesn't check the database at all.
+
+  - prompt: What's the big risk of write-behind?
+    options:
+      - text: Until the database catches up, the only copy of a change is in the cache, so a restart or eviction can lose it
+        correct: true
+      - text: Reads become slower
+      - text: Every write takes twice as long
+      - text: The database is written twice
+    explanation: Write-behind answers as soon as the cache has the change, which makes writes fast but leaves a window when the change exists nowhere else. That's why it suits view counts, not payments.
+
+  - prompt: Which café data is the best fit for cache-aside with a TTL?
+    options:
+      - text: The menu, read thousands of times a day, where a minute-old price is acceptable
+        correct: true
+      - text: Whether a card payment went through
+      - text: The till's running total for today, changed with every sale
+      - text: A customer's password
+    explanation: Cache-aside suits data that's read far more than it's written and can be a little stale. Payments and passwords must never be stale or shared, and a total changed on every sale would be out of date almost at once.
+
+  - prompt: Redis is down, and the menu service uses cache-aside. What happens to menu requests?
+    options:
+      - text: If the code treats a Redis error like a miss, they all go to the kitchen, slow but still right
+        correct: true
+      - text: Customers see the last cached menu
+      - text: Redis's copy is read from disk instead
+      - text: Every request is answered instantly from memory
+    explanation: In cache-aside the cache is only a shortcut, so the service can fall back to the database. The café's menu service answers 503 when Redis can't be reached, which a production service would usually change to "ask the kitchen".

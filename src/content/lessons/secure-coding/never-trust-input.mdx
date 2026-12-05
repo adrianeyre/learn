@@ -1,0 +1,160 @@
+---
+title: Never Trust Input
+description: See why everything a client sends is untrusted, and compare allow-lists with deny-lists and validation with sanitisation. Order minus ten lattes from the café with curl, then prove the hole with a failing test and close it with validation.
+estimatedMinutes: 25
+recommendedLessons:
+  - secure-coding/thinking-like-an-attacker
+  - api-design/request-and-response-shapes
+  - api-design/errors-that-help
+  - tdd/test-driving-a-bug-fix
+relatedCheatsheets:
+  - secure-code-review-checklist
+  - owasp-top-10-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    FastAPI: '0.165.1'
+    pytest: '9.2.0'
+    Git: '2.54'
+    curl: '8.7'
+---
+
+<Overview>
+**Input** is anything that comes into your program from outside it: the body of a request, the words in a search, the headers, an uploaded file. The café's app only lets customers pick a quantity from 1 to 20, but the API never sees the app. It only sees a request, and anyone with `curl` can write a request that says anything at all.
+
+That's why the first rule of secure coding is **never trust input**. Every value that crosses a trust boundary must be checked against what you allow, on the server, before you use it. Most of the weaknesses in this Course, from injection to cross-site scripting, start with a value the code trusted when it shouldn't have.
+
+In the last Lesson's threat model, the first threat at boundary B1 was "an order with a negative quantity makes a negative total: a free refund". In this Lesson you'll find out it's real. You'll learn where input hides, the difference between an **allow-list** and a **deny-list**, and between **validation** and **sanitisation**.
+
+In the Terminal Labs you'll log in as Sam and order minus ten lattes with `curl`, then bring in a test that proves the hole, watch it fail, add the validation that closes it, watch it pass, and finally replay the attack to see the café turn it away.
+</Overview>
+
+<Step id="all-input-is-untrusted" title="All input is untrusted">
+Think about what the café's API actually receives. Not a customer tapping buttons in an app, but a stream of text over the network. Every part of that text is **input**, and every part of it can be changed by whoever sends it:
+
+- **The body**: the JSON of a new order, with its item ids, quantities and note.
+- **The query string**: the part of a URL after the `?`, such as `?q=latte` in a menu search.
+- **The path**: the parts of the URL itself, such as the `2` in `/orders/2`.
+- **The headers**: lines such as `Authorization`, `Content-Type`, `User-Agent` and cookies. They feel like plumbing, but the client writes every one of them.
+- **Files**: an uploaded photo's name, its size, its type and what's actually inside it can all lie. A file called `cat.jpg` doesn't have to be a picture.
+
+Input also comes from places that feel safer: another company's API, a message from a queue, a row someone else put in a shared database. If you didn't make it, check it.
+
+The trap is to think the app protects you. The café's app has a quantity picker that only goes from 1 to 20, so a developer might think "quantities are always 1 to 20". But checks in the app (or in a web page's JavaScript) are there to help honest customers. An attacker skips the app and talks to the API directly. **Only checks on the server count.**
+</Step>
+
+<Step id="exploit-the-quantity" title="Order minus ten lattes">
+At `lesson-2-start`, here is everything the café checks about an order line:
+
+```python caption="NewOrderLine in cafe/models.py at lesson-2-start"
+class NewOrderLine(BaseModel):
+    item_id: str
+    quantity: int = 1
+```
+
+FastAPI uses **Pydantic** models like this one to read the request body. It checks that `quantity` is a whole number, and the endpoint checks the item is on the menu. But nobody checks that the whole number makes sense. Minus ten is a whole number. So is a million.
+
+The café works out each line's price as price × quantity. A latte is £3.20, so ten lattes are £32.00 and minus ten lattes are **minus £32.00**: a refund for coffee nobody drank.
+
+Remember the rule: you're about to attack **your own local copy**, and nothing else.
+
+In this Terminal Lab you'll start the café at `lesson-2-start`, log in as Sam, place an ordinary order, then the attack.
+
+<TerminalLab id="exploit-negative-quantity" />
+</Step>
+
+<Step id="allow-lists-and-deny-lists" title="Allow-lists beat deny-lists">
+There are two ways to decide what to let in.
+
+A **deny-list** (also called a block-list) lists what's **bad** and lets everything else through. "Quantity must not be negative." "Item ids must not contain a quote mark or a semicolon." The trouble is that you have to think of every bad thing in advance. Ban negative quantities and someone sends zero, or a million. Ban quotes and someone uses a character you hadn't heard of. Attackers are very good at finding the thing you didn't list.
+
+An **allow-list** lists what's **good** and turns away everything else. "Quantity is from 1 to 20." "An item id is up to 30 lowercase letters and hyphens." Anything you didn't think of is turned away by default. If you got the list too tight, an honest customer gets a clear error and you widen it: an annoyance, not a free refund.
+
+| Field              | Deny-list (weak)                     | Allow-list (strong)                                    |
+| ------------------ | ------------------------------------ | ------------------------------------------------------ |
+| `quantity`         | not negative                         | a whole number from 1 to 20                            |
+| `item_id`          | no quotes, semicolons or `--`        | 1 to 30 characters, only `a` to `z` and `-`            |
+| `note`             | no `<script>`                        | up to 200 characters                                   |
+| fields in the body | no `price` or `total` field | only `lines` and `note`: anything else is turned away |
+
+Use an allow-list wherever you can. An allow-list also checks **size**: a note of a million characters isn't dangerous because of what it says, but it can fill the café's memory and slow everyone else down, a denial of service.
+</Step>
+
+<Step id="validation-and-sanitisation" title="Validation or sanitisation?">
+Once you've found a bad value, what do you do with it? There are two different jobs here, and they're easy to mix up.
+
+**Validation** checks a value and **rejects** it if it doesn't fit: "a quantity of minus ten isn't allowed, here's why". Nothing is changed. The client gets a clear error, and can fix their request and try again. For an API, validation at the trust boundary is the main defence.
+
+**Sanitisation** **changes** a value to make it safe: trimming spaces, taking out characters, cutting it to a maximum length. It sounds helpful, but it's risky as a security defence:
+
+- It hides mistakes. If the café quietly turned minus ten into ten, the customer would pay for ten lattes they didn't mean to order.
+- It's easy to get wrong. Take `<script>` out of `<scr<script>ipt>` and what's left is `<script>`.
+- It guesses what the value is for. What's safe in a web page isn't the same as what's safe in a database query or a file name.
+
+So: **validate input when it arrives, and reject what doesn't fit.** Then, when you use a value somewhere special, make it safe **for that place**, at that moment: a database query parameter (Lesson 3, Injection) or escaping text for a web page (Lesson 7). That second job is called **output encoding**, and it's the safe kind of "making it safe".
+
+A little tidying is fine where it can't hide a mistake, such as trimming the spaces from either end of an email address before you check it. Just make sure you validate **after** you tidy, so you check what you'll actually use.
+</Step>
+
+<Step id="test-then-fix" title="Prove it with a test, then fix it">
+A fix without a test can quietly come undone. Someone tidies up the model next year, the check disappears, and the free refunds are back. So the fix comes in this order: first a test that **fails** because the hole is there, then the fix, then the test **passes**.
+
+The test for this Lesson is `tests/test_input.py` at `lesson-2-done`. It logs in as Sam and sends orders the café should turn away: quantities of -10, 0, 21 and a million, an order with no lines, a note of 201 characters, an item id with a quote in it, and a line with an extra `price` field. It also checks a sensible order still works, so the fix can't be "turn everything away".
+
+```python caption="One of the tests in tests/test_input.py"
+@pytest.mark.parametrize("quantity", [-10, 0, 21, 1_000_000])
+def test_a_quantity_outside_1_to_20_is_turned_away(quantity):
+    response = order({"lines": [{"item_id": "latte", "quantity": quantity}]})
+    assert response.status_code == 422
+    assert response.json()["errors"][0]["pointer"] == "#/lines/0/quantity"
+```
+
+The fix is an allow-list for every field of a new order, in `cafe/models.py`. Pydantic's `Field` sets the limits: `ge=1, le=20` means "greater than or equal to 1, and less than or equal to 20", and `pattern` is a **regular expression** (a pattern for text) that the whole value must match. `extra="forbid"` turns away any field the café doesn't expect.
+
+In this Terminal Lab you'll stop the café, bring in the test and watch it fail, look at the fix, then bring the fix in and watch every test pass.
+
+<TerminalLab id="test-then-fix" />
+</Step>
+
+<Step id="replay-the-attack" title="Replay the attack">
+The tests pass, but the real proof is to try the attack again, exactly as before, against the fixed café.
+
+When a request doesn't fit the model, FastAPI stops it before the endpoint's code runs at all, and the café answers `422 Unprocessable Content` with a **Problem Details** body (a standard shape for API errors, which the API Design Course covers in Errors That Help). Its `errors` list says which field was wrong and why, using a **JSON Pointer** such as `#/lines/0/quantity`: the `quantity` of the first line.
+
+Notice that the error says what's allowed, not what the attacker did wrong in detail, and it doesn't echo back anything dangerous. A good error helps an honest client fix their request without giving an attacker a map.
+
+In this Terminal Lab you'll start the fixed café, send the minus ten lattes again, try to slip in a `price` of your own, and check an ordinary order still works.
+
+<TerminalLab id="replay-the-attack" />
+
+<PreferenceBlock for="hands-on" title="Try to get past the gate">
+
+With the fixed café running, send your own bad orders and read each 422: a quantity of `21`, an item id of `"latte'; --"`, an order with `"lines": []`, or a note of 201 characters. Then try a quantity of `20`, the most the café allows: it should be accepted, with a total of £64.00. For each one, ask which part of the allow-list caught it.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="check-every-door" title="Check every door, the same way">
+A check on one endpoint doesn't protect the others. The safest place for validation is the **edge** of your program, at the trust boundary, in one place that every request goes through, so a new endpoint gets it without anyone remembering.
+
+That's what the café's fix does. The rules live in the models, `NewOrder` and `NewOrderLine`, and FastAPI applies them to every request body that uses them, before the endpoint's code runs. The endpoint never sees a quantity of minus ten.
+
+When you check input, ask these questions about every value:
+
+- **Type**: is it the kind of thing you expect, such as a whole number?
+- **Range and size**: is it between the smallest and largest you allow? Is the text, the list or the file a sensible size?
+- **Format**: does it match the pattern you allow, such as letters and hyphens for an item id?
+- **Extras**: did the client send anything you didn't ask for? Turn it away.
+- **Business rules**: does it make sense for the café? An item has to be on the menu; a customer can only order for themselves.
+
+Do the same for headers, query strings and files, not only bodies. For a file, check its size before you read it all, check what's inside it rather than trusting its name, and save it under a name **you** choose.
+</Step>
+
+<KeyPoints>
+- All input is untrusted: the body, query string, path, headers, cookies and files can all be changed by whoever sends the request. Only checks on the server count.
+- Prefer an allow-list (what's allowed, everything else turned away) to a deny-list (what's banned), because you can't think of every bad value.
+- Validate input when it arrives and reject what doesn't fit; don't quietly sanitise it. Make values safe for where they're used later, with output encoding.
+- Prove a weakness with a test that fails, fix it, and keep the test so it stays fixed.
+- At `lesson-2-done` every field of a new order has limits, and anything else gets a 422 with Problem Details pointing at the field.
+</KeyPoints>

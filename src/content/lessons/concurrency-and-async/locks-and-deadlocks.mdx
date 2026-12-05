@@ -1,0 +1,272 @@
+---
+title: Locks & Deadlocks
+description: Fix the café's lost updates with a `threading.Lock` in a `with` block, and learn what a lock costs. Then cause a deadlock between two baristas and two locks, fix it with a fixed lock order or with timeouts, and prove the fix with a test that runs it 50 times.
+estimatedMinutes: 30
+recommendedLessons:
+  - concurrency-and-async/race-conditions
+  - concurrency-and-async/threads
+  - databases-and-data-modelling/isolation-and-lost-updates
+  - databases-and-data-modelling/transactions-and-acid
+  - debugging-and-troubleshooting/bugs-that-hide
+  - concurrency-and-async/choosing-a-concurrency-model
+relatedCheatsheets:
+  - concurrency-bugs-and-their-fixes
+  - threads-vs-processes-vs-async
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+In the last Lesson, four baristas lost 15 updates to the milk count on every run of the Saturday rush. The cause was a gap: each barista read the count, poured, and wrote it back, and other baristas slipped in between the read and the write. The fix is to close the gap, so only **one barista at a time** can read and write the count. In code, the tool for that is a **lock**.
+
+A lock is simple to use, and Python's `with` statement makes it hard to use wrongly. But locks bring two new problems. They make threads queue up, so the code they protect runs one thread at a time again, which costs speed. And as soon as a program has two locks, threads can get stuck for ever, each holding one lock and waiting for the other. That's a **deadlock**, and it's the second classic concurrency bug.
+
+In this Lesson you'll lock the café's stock count, watch the 15 lost updates drop to 0, and measure what that costs. Then you'll meet Ana and Ben at the mocha station, where each grabs one tool and waits for the other's, and the kitchen freezes. You'll fix it two ways: by always picking up locks in the same order, and by giving up after a timeout and trying again.
+
+In five short Terminal Labs you'll try a lock out, lock the stock count, cause a deadlock by going back to the code before the fix, and untangle it. Last, you'll run a test that checks the fixed rush 50 times in a row, because one passing run proves very little when the bug depends on timing.
+</Overview>
+
+<Step id="one-at-a-time" title="One barista at a time">
+The Saturday rush lost updates because four baristas were inside the same **critical section** at once: the steps between reading the count and writing it back. If only one barista could be in there at a time, every barista would read the count after the last one had written it, and no update could be lost.
+
+That rule, "only one at a time", is called **mutual exclusion**. In a café you'd do it with a key: the milk fridge is locked, there's one key, and you can only take milk while you hold it. Everyone else who wants milk waits until you hand the key back.
+
+| Café                                         | Code                                        |
+| -------------------------------------------- | ------------------------------------------- |
+| The one key to the milk fridge               | A lock                                      |
+| Taking the key, waiting if someone else has it | Acquiring the lock                        |
+| Reading the count, pouring, writing the count | The critical section                       |
+| Handing the key back                         | Releasing the lock                          |
+
+A lock doesn't make the critical section any faster. It just makes sure it's never shared: the read-modify-write becomes one step as far as every other thread can see, which is what **atomic** means.
+
+<PreferenceBlock for="visual" title="Picture the key on a hook">
+
+Picture a hook by the milk fridge with one key on it. A barista who wants milk takes the key; if the hook is empty, they stand and wait. When they've read the count, poured and written the new count, they hang the key back, and the next barista in line takes it.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="threading-lock" title="threading.Lock and the with block">
+Python's lock is `threading.Lock`. It has two main methods:
+
+- `lock.acquire()` takes the lock. If another thread holds it, the calling thread **waits** until it's free.
+- `lock.release()` gives it back, so one waiting thread can take it.
+
+```python caption="Acquire and release by hand: easy to get wrong"
+lock = threading.Lock()
+
+lock.acquire()
+left = counts["milk"]
+counts["milk"] = left - 1
+lock.release()  # never reached if the line above raises an error
+```
+
+Calling them by hand has a trap: if anything between `acquire` and `release` raises an exception, `release` is never called. The lock stays taken for ever, and every other thread that wants it waits for ever.
+
+So in real code you almost always use a lock in a `with` block. `with lock:` acquires the lock at the start of the block and **always** releases it at the end, even when the block raises an exception or returns early:
+
+```python caption="The safe way: with acquires the lock, and always releases it"
+lock = threading.Lock()
+
+with lock:
+    left = counts["milk"]
+    counts["milk"] = left - 1
+```
+
+Two more things are worth knowing:
+
+- `lock.locked()` tells you whether someone holds the lock right now. It's handy for exploring, but don't make decisions with it: by the time you act on the answer, it may have changed (check-then-act again).
+- A `Lock` doesn't remember **who** holds it. If a thread holding a lock tries to acquire it again, it waits for itself for ever. `threading.RLock`, a **re-entrant** lock, lets the same thread take it again, but needing one usually means the code should be rearranged.
+
+`acquire` can also take a `timeout`, in seconds. It then waits at most that long and returns `True` if it got the lock, or `False` if it didn't. That's useful later in this Lesson.
+
+In this Terminal Lab you'll start Lesson 4, try a lock out, and check the rush still loses updates before you fix it.
+
+<TerminalLab id="first-lock" />
+</Step>
+
+<Step id="lock-the-stock-count" title="Lock the stock count">
+At `lesson-4-done`, the kitchen's `Stock` gets a lock of its own. Each `Stock` makes one `threading.Lock` when it's created, and `take` does its whole read, pour and write inside `with self._lock:`.
+
+```python caption="kitchen/stock.py at lesson-4-done: the whole read-modify-write happens inside the lock"
+class Stock:
+    def __init__(self, counts: dict[str, int], pour_seconds: float = POUR_SECONDS) -> None:
+        self.counts = dict(counts)
+        self.pour_seconds = pour_seconds
+        self._lock = threading.Lock()  # one barista at a time may read and write the count
+
+    def take(self, item: str, amount: int = 1) -> None:
+        """Take some of an item: read the count, pour, then write the new count."""
+        with self._lock:
+            left = self.counts[item]  # 1. read the count off the board
+            if self.pour_seconds:
+                time.sleep(self.pour_seconds)  # 2. pour (slow, like any I/O)
+            self.counts[item] = left - amount  # 3. write the new count back
+
+    def left(self, item: str) -> int:
+        with self._lock:
+            return self.counts[item]
+```
+
+Three things make this right:
+
+1. **The lock lives with the data.** The lock is part of `Stock`, next to `counts`, so every barista using that `Stock` uses the same lock. A lock only protects data if **every** thread that touches the data uses the same lock.
+2. **The whole read-modify-write is inside it.** Locking only the read, or only the write, would leave the gap open.
+3. **Reading uses it too.** `left` takes the lock, so nobody reads a count that's halfway through being changed.
+
+The underscore in `_lock` is a Python habit: it tells other code "this is private, don't touch it".
+
+In this Terminal Lab you'll look at exactly what changed, bring the fix in, and run the rush and the threaded kitchen again.
+
+<TerminalLab id="lock-the-count" />
+</Step>
+
+<Step id="the-price-of-a-lock" title="The price of a lock">
+The fix worked, but look at the times. Every pour is now inside the lock, so only one barista can pour at a time:
+
+| Run                       | Before the lock   | With the lock     |
+| ------------------------- | ----------------- | ----------------- |
+| Saturday rush, 20 pours   | wrong: 15 lost    | right, about 2s   |
+| Threaded morning rush     | 0.3s, milk 19     | 0.8s, milk 14     |
+
+Twenty pours of 0.1 seconds, one after another, take 2 seconds. The threaded morning rush still brews all six drinks at once (0.2 seconds), but the six pours now queue for the lock: 0.2 + 6 × 0.1 = 0.8 seconds. Correct, but slower.
+
+That's the deal with every lock: **the code inside it runs one thread at a time.** A few habits keep the price low:
+
+- **Keep the critical section small.** Lock only the lines that read and write the shared data. In the café, brewing happens outside the lock, which is why the morning rush still overlaps its brews.
+- **Never wait on something slow while holding a lock** if you can avoid it. Here the pour has to stay inside, because it sits between the read and the write. In real code you can often do the slow part first, then take the lock just for the update.
+- **Fewer shared things means fewer locks.** Lesson 5 shows how to avoid sharing the data at all.
+
+A correct, slower program beats a fast, wrong one every time. But a lock around everything can make a threaded program no faster than a plain one, so always measure.
+</Step>
+
+<Step id="what-is-a-deadlock" title="Deadlock: each holds what the other needs">
+At the mocha station, two drinks need the same two tools. Ana makes a mocha and Ben makes a hot chocolate, and each needs **both** the milk jug and the chocolate tin. Only one barista can hold a tool at a time, so each tool is a lock.
+
+```python caption="kitchen/mocha.py at lesson-4-start: pick up the first tool, then reach for the second"
+def barista(name: str, drink: str, first: str, second: str) -> None:
+    with tools[first]:
+        holding[first] = name
+        print(f"{name} picks up the {first}")
+        time.sleep(REACH_SECONDS)
+        print(f"{name} reaches for the {second}")
+        with tools[second]:
+            print(f"{name} picks up the {second} and makes a {drink}")
+        del holding[first]
+```
+
+Ana's recipe lists the milk jug first. Ben's lists the chocolate tin first. So Ana picks up the jug, Ben picks up the tin, and then each reaches for the tool the other is holding. Neither will put theirs down until they've made their drink. They wait for each other for ever. That's a **deadlock**: two or more threads each holding a lock and waiting for a lock another of them holds, so none can ever go on.
+
+A deadlock needs all four of these at once:
+
+1. **Only one at a time**: each tool can be held by one barista.
+2. **Hold and wait**: a barista keeps one tool while waiting for another.
+3. **No snatching**: nobody can take a tool out of someone else's hands.
+4. **A circle of waiting**: Ana waits for Ben, and Ben waits for Ana.
+
+Break any one of them and the deadlock can't happen. The two usual fixes break number 4 (always pick tools up in the same order) or number 2 (put the first tool down if you can't get the second).
+
+A deadlocked program doesn't crash or print an error. It just stops, using no CPU, for ever. So the café's `mocha.py` makes its baristas daemon threads and waits for them with `join(timeout=...)`: if they're not done after a second, it reports the deadlock and exits with status 1, rather than hanging your terminal.
+
+In this Terminal Lab you'll go back to the code from before the fix, run the mocha station and watch it deadlock, then come back to your branch.
+
+<TerminalLab id="cause-a-deadlock" />
+</Step>
+
+<Step id="lock-ordering" title="Fix it: always take locks in the same order">
+The simplest fix is a kitchen rule: **always pick up the tools in the same order**, milk jug first, then chocolate tin, whatever the recipe says. Then there can never be a circle of waiting. Whoever gets the jug first gets the tin next; the other barista waits for the jug while holding nothing, so nobody is stuck holding what someone else needs.
+
+```python caption="kitchen/mocha.py at lesson-4-done: sort the two tools into the kitchen's order before picking them up"
+TOOLS = ("milk jug", "chocolate tin")  # the kitchen's rule: always pick tools up in this order
+tools = {name: threading.Lock() for name in TOOLS}
+
+
+def barista(name: str, drink: str, first: str, second: str) -> None:
+    """Pick up both tools in the kitchen's order, whichever order the recipe lists them in."""
+    first, second = sorted((first, second), key=TOOLS.index)
+    with tools[first]:
+        ...
+```
+
+`sorted(..., key=TOOLS.index)` puts the two tool names into the order they appear in `TOOLS`. Ben's recipe still says "chocolate tin, then milk jug", but he now picks up the jug first.
+
+**Lock ordering** is the most common way to prevent deadlocks in real systems. It works for any number of locks, as long as everyone agrees on one order and sticks to it: sort by name, by ID, or by a list like `TOOLS`. Databases use the same idea: two transactions that update rows in the same order can't deadlock on them.
+
+An even blunter fix is **one lock** for the whole mocha station instead of one per tool. With only one lock there's nothing to wait for in a circle, but then only one barista can use either tool at a time, even for a drink that needs just one of them.
+</Step>
+
+<Step id="timeouts-and-back-off" title="Fix it another way: give up and try again">
+Sometimes you can't make everyone agree on an order: the locks belong to different libraries, or the order depends on the data. The other fix is to **stop holding and waiting**: wait a limited time for the second lock, and if you don't get it, put the first one down, step back, and try again.
+
+```python caption="kitchen/mocha.py at lesson-4-done: wait 0.3 seconds for the second tool, then back off"
+def barista_with_timeouts(name: str, drink: str, first: str, second: str) -> None:
+    """Pick up the tools in the recipe's order, but put the first one down if the second doesn't come free."""
+    while True:
+        with tools[first]:
+            holding[first] = name
+            print(f"{name} picks up the {first}")
+            time.sleep(REACH_SECONDS)
+            print(f"{name} reaches for the {second}")
+            if tools[second].acquire(timeout=WAIT_SECONDS):
+                try:
+                    print(f"{name} picks up the {second} and makes a {drink}")
+                finally:
+                    tools[second].release()
+                del holding[first]
+                return
+            print(f"{name} gives up on the {second} and puts the {first} down")
+            del holding[first]
+        time.sleep(BACK_OFF_SECONDS)
+```
+
+`acquire(timeout=0.3)` can't go in a `with` statement, so it's paired with `try` and `finally`, which makes sure `release` runs whatever happens: the same promise `with` gives you.
+
+Timeouts are a useful safety net, but they have costs. Work is thrown away and done again. And if both baristas give up at the same moment, back off for the same time and try again together, they can keep getting in each other's way for ever without either making a drink. That's a **livelock**: everyone's busy, but nobody makes progress. Real code backs off for slightly different, random times to break the tie. Prefer lock ordering where you can, and use timeouts where you can't.
+
+In this Terminal Lab you'll find the ordering fix, run the mocha station both ways, and watch Ana give up and try again.
+
+<TerminalLab id="untangle-the-deadlock" />
+</Step>
+
+<Step id="prove-it-many-times" title="Prove it: run it many times">
+How do you know a race is really fixed? Running the rush once and getting 20 proves very little, because Lesson 3 showed that racy code can give the right answer when the timing is kind. So the fixed test runs the rush **50 times**:
+
+```python caption="tests/test_race.py at lesson-4-done: the xfail mark is gone, and the fix is checked 50 times"
+def test_the_rush_counts_every_portion_of_milk():
+    assert rush() == 20  # 40 to start with, and 4 baristas pour 5 lattes each
+
+
+@pytest.mark.parametrize("run", range(50))
+def test_the_rush_is_right_every_time(run):
+    # One run passing proves little: a race can hide. So run the fixed code 50 times, with a pour short enough
+    # to be quick but long enough to let other threads in, and expect the right count every time.
+    assert rush(pour_seconds=0.001) == 20
+```
+
+Three choices make this a good test:
+
+1. **The `xfail` mark is gone.** The race is fixed, so the strict `xfail` from Lesson 3 would now fail the suite. Removing it turns the test into a normal one that guards the fix.
+2. **`parametrize` with `range(50)`** makes pytest run the same test 50 times, each reported separately.
+3. **The pour is short but not zero.** One millisecond is enough to force the race if the lock were missing, but quick enough that 50 runs take a few seconds. A zero pour would hide the race and prove nothing.
+
+The mocha tests work the same way: each runs `kitchen.mocha` three times, with and without `--timeouts`, in a separate Python process, and checks both drinks are made.
+
+Repeating a test can't **prove** there's no race, but a test that would fail every time without the fix, and passes 50 times with it, is strong evidence. That's the standard to aim for with any concurrency fix.
+
+In this Terminal Lab you'll run the race tests and then the whole suite.
+
+<TerminalLab id="prove-it" />
+</Step>
+
+<KeyPoints>
+- A lock lets only one thread at a time into a critical section. Use `threading.Lock` in a `with` block, which always releases it, even when an error is raised.
+- Every thread that touches the shared data must use the same lock, around the whole read-modify-write. Locking the café's stock count turns 15 lost updates into 0.
+- Code inside a lock runs one thread at a time, so keep critical sections small: the locked Saturday rush takes about 2 seconds.
+- A deadlock is threads each holding a lock and waiting for one another holds. Prevent it by always taking locks in the same order, or by waiting with a timeout and backing off.
+- Prove a concurrency fix by running it many times with the race forced: the café's race test runs 50 times and passes every time.
+</KeyPoints>

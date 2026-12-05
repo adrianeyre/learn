@@ -1,0 +1,153 @@
+# Question Pool for Concurrency & Async › Async in Practice (PRD §5.7).
+# At least 8 Questions; each has 3–4 Options, exactly one `correct: true`, and an Explanation.
+questions:
+  - prompt: |
+      The client orders six drinks with this loop, and the rush takes 1.8 seconds, as long as one barista. Why?
+
+      ```python
+      for drink in drinks:
+          print(await order(drink, port))
+      ```
+    options:
+      - text: Each `await` waits for that drink before the loop asks for the next, so only one is ever in progress
+        correct: true
+      - text: The kitchen server can only serve one customer at a time
+      - text: '`await` blocks the whole event loop, like `time.sleep`'
+      - text: Network connections are always slower than threads
+    explanation: "`await` pauses this coroutine until the order is finished; it doesn't start anything else. To overlap the waits, run the orders as tasks with a `TaskGroup` or `asyncio.gather`. The server serves every customer as its own task, and `await` lets the loop run other tasks, if there are any."
+
+  - prompt: What is the difference between a coroutine object, such as `order("latte", port)`, and a task?
+    options:
+      - text: A coroutine object does nothing until it's awaited or wrapped in a task; a task is already being run by the event loop
+        correct: true
+      - text: A coroutine runs on a thread, and a task runs in a process
+      - text: There is no difference; they are two names for the same thing
+      - text: A task can only be created inside a TaskGroup
+    explanation: Calling an `async def` function only makes a coroutine object, like a recipe card. `asyncio.create_task`, `group.create_task` or `gather` turn it into a task, which the event loop runs alongside the others. Tasks can be made with `asyncio.create_task` too, not only in a TaskGroup.
+
+  - prompt: In what order does `asyncio.gather` return its results?
+    options:
+      - text: In the order the coroutines were passed in, whatever order they finished in
+        correct: true
+      - text: In the order they finished, fastest first
+      - text: In a random order
+      - text: Sorted alphabetically
+    explanation: "`gather` lines the results up with the arguments, so `gather(a(), b(), c())` always gives `[result_a, result_b, result_c]`. That's why the client can zip the answers back to the drinks it ordered."
+
+  - prompt: |
+      What does this print?
+
+      ```python
+      results = await asyncio.gather(
+          brew("latte", 0.3), brew("milkshake", 0.1), brew("tea", 0.2), return_exceptions=True
+      )
+      print(results)
+      ```
+
+      (`brew` raises `ValueError("we don't make milkshake")` for a milkshake.)
+    options:
+      - text: '`[''READY latte'', ValueError("we don''t make milkshake"), ''READY tea'']`'
+        correct: true
+      - text: It raises the ValueError, and nothing is printed
+      - text: "`['READY latte', 'READY tea']`"
+      - text: "`['READY latte', None, 'READY tea']`"
+    explanation: With `return_exceptions=True`, `gather` doesn't raise. Every coroutine's result comes back in order, and a failure is returned in its place as the exception object. Without it, `gather` would raise the ValueError and the other results would be lost.
+
+  - prompt: Three tasks run in an `asyncio.TaskGroup`, and one of them raises an error. What happens?
+    options:
+      - text: The group cancels the other tasks, waits for them to stop, and raises the error inside an ExceptionGroup
+        correct: true
+      - text: The other tasks keep running in the background, and the error is raised straight away
+      - text: The error is ignored, and the other results are returned
+      - text: The whole program exits immediately
+    explanation: A TaskGroup never leaves tasks running behind it. When one fails, it cancels the rest, waits for them, and raises every error together in an `ExceptionGroup`. Plain `gather` (without `return_exceptions`) is the one that raises at once and leaves the others running.
+
+  - prompt: How do you catch a `ValueError` raised by a task inside an `asyncio.TaskGroup`?
+    options:
+      - text: With `except* ValueError`, because the TaskGroup raises an ExceptionGroup
+        correct: true
+      - text: With `except ValueError`, the same as any other error
+      - text: You can't; errors in tasks are always lost
+      - text: By calling `group.result()` after the block
+    explanation: A TaskGroup wraps its tasks' errors in an `ExceptionGroup`, which a plain `except ValueError` doesn't match. `except*` (Python 3.11+) picks the matching errors out of the group. The kitchen client uses `except* ConnectionRefusedError` when the server isn't running.
+
+  - prompt: The client orders a latte, a cold brew (2 seconds) and a milkshake, with a 1-second timeout on each order. How long does the whole order take, and what happens to the cold brew?
+    options:
+      - text: About 1 second; the client gives up on the cold brew, and the other two answers come back as normal
+        correct: true
+      - text: About 2 seconds; the client waits for the cold brew because it's in a TaskGroup
+      - text: About 1 second, and the whole TaskGroup fails with a TimeoutError
+      - text: About 3 seconds, because each drink is ordered after the last
+    explanation: Each order runs in its own task, and each catches its own `TimeoutError` inside `order_or_give_up`, so the slow cold brew becomes one answer, "GAVE UP on cold brew after 1s", and the group finishes when the timeout runs out.
+
+  - prompt: When `asyncio` cancels a task, what actually happens inside it?
+    options:
+      - text: At the task's current `await`, an `asyncio.CancelledError` is raised, so `finally` blocks and `async with` blocks run their clean-up
+        correct: true
+      - text: The task's thread is killed immediately, and nothing else in it runs
+      - text: The task finishes its current work, then stops before the next line
+      - text: The task is paused, and resumes later when the timeout is over
+    explanation: Cancellation is an exception raised where the task is waiting. It travels up through the task like any error, so clean-up code runs on the way out. That's why the client closes its connection in a `finally`.
+
+  - prompt: |
+      What's wrong with this coroutine?
+
+      ```python
+      async def order(drink: str) -> str:
+          try:
+              return await ask_the_kitchen(drink)
+          except asyncio.CancelledError:
+              return "cancelled"
+      ```
+    options:
+      - text: It swallows CancelledError, so the task carries on as if nothing happened, and whatever cancelled it can wait for ever
+        correct: true
+      - text: Nothing; returning a value is the right way to handle cancellation
+      - text: CancelledError can't be caught at all
+      - text: It should catch TimeoutError instead, because that's what a cancelled task sees
+    explanation: Catching CancelledError is fine for tidying up, but you must `raise` it again. Swallowing it breaks timeouts and TaskGroups, which rely on the task really stopping. Inside the cancelled code the error is CancelledError; TimeoutError only appears outside an `asyncio.timeout` block.
+
+  - prompt: Where should you catch the `TimeoutError` from `asyncio.timeout`?
+    options:
+      - text: Outside the `async with asyncio.timeout(...)` block, around it
+        correct: true
+      - text: Inside the block, around the `await` that might be slow
+      - text: Only in `main`, never near the timeout
+      - text: Nowhere; asyncio handles it for you
+    explanation: Inside the block, the code being timed out sees a `CancelledError`. When the block exits, the timeout turns that cancellation into a `TimeoutError`, so that's where you catch it, as `order_or_give_up` does with a `try` around the whole block.
+
+  - prompt: Why does the kitchen's client close its connection in a `finally` block?
+    options:
+      - text: So the connection is closed however the order ends, including when it's cancelled by a timeout
+        correct: true
+      - text: Because `writer.close()` only works inside `finally`
+      - text: To make the order faster
+      - text: Because the server can't close connections itself
+    explanation: A timeout cancels the order while it waits in `reader.readline()`. Without `finally`, the clean-up after that line would never run, and connections would pile up. `finally` and `async with` run on every way out of a block.
+
+  - prompt: Which are Python libraries for making HTTP requests with `asyncio`?
+    options:
+      - text: httpx and aiohttp
+        correct: true
+      - text: threading and queue
+      - text: multiprocessing and concurrent.futures
+      - text: pytest and git
+    explanation: "`httpx` (with `AsyncClient`) and `aiohttp` (with `ClientSession`) both talk HTTP on top of `asyncio`, so TaskGroups, gather, timeouts and cancellation all work with them. They aren't in the standard library: install them with pip."
+
+  - prompt: An async program needs to call an old library function that blocks for half a second. What's the best way to call it?
+    options:
+      - text: '`await asyncio.to_thread(old_function)`, so it runs on a separate thread and the event loop carries on'
+        correct: true
+      - text: Call it directly; one blocking call can't hurt
+      - text: Wrap it in `async def`, which makes it non-blocking
+      - text: Put it inside `asyncio.timeout`, which stops it blocking
+    explanation: Calling a blocking function from a coroutine stops every task on the loop. `asyncio.to_thread` runs it on a worker thread and gives you something to await. Putting it in `async def` changes nothing about the blocking call inside, and a timeout can't interrupt code that never reaches an `await`.
+
+  - prompt: Your program will fetch 5,000 pages from one small server with asyncio. Why might you add an `asyncio.Semaphore(20)`?
+    options:
+      - text: To let only 20 requests run at once, so you don't overwhelm the server
+        correct: true
+      - text: To make each request use 20 threads
+      - text: To retry every failed request 20 times
+      - text: To give every request a 20-second timeout
+    explanation: "`async with semaphore:` lets only so many tasks into the block at once; the rest wait their turn. Async makes it easy to start thousands of requests at once, which can overload the server you're calling. It has nothing to do with threads, retries or timeouts."

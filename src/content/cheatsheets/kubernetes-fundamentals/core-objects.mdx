@@ -1,0 +1,164 @@
+---
+title: Core Objects
+description: The Kubernetes objects the Course uses, at a glance. What each one is for, its short name and apiVersion, and the YAML the Sample App uses for Deployments, Services, configuration, storage, Ingress and autoscaling.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    kind: '0.33'
+    Kubernetes: '1.37'
+    kubectl: '1.36'
+---
+
+## Every object has the same shape
+
+```yaml caption="The top-level fields of every object"
+apiVersion: apps/v1 # API group and version
+kind: Deployment # what sort of object
+metadata: # its name and labels
+  name: cafe
+  labels:
+    app.kubernetes.io/name: learn-cafe
+spec: # the desired state you ask for
+  replicas: 2
+# status: the actual state, filled in for you
+```
+
+A **label** is a `key: value` tag. A **selector** picks objects by label: that's how Deployments and Services find their Pods.
+
+
+## Service
+
+```yaml caption="Part of k8s/service.yaml, the café's stable address"
+spec:
+  selector:
+    app.kubernetes.io/name: learn-cafe
+  ports:
+    - name: http
+      port: 80 # the Service's own port
+      targetPort: http # the container's port
+```
+
+| `type`                   | Who can reach it                   |
+| ------------------------ | ---------------------------------- |
+| `ClusterIP` (default)    | Pods in the cluster                |
+| `NodePort`               | Also a high port on every Node     |
+| `LoadBalancer`           | Also a cloud load balancer         |
+
+Pods call a Service by name: `http://cafe/`, or `cafe.default.svc.cluster.local` in full.
+
+## Objects at a glance
+
+| Kind (short name)                | What it's for                                  |
+| -------------------------------- | ---------------------------------------------- |
+| Pod (`po`)                       | Containers that share an IP address and volumes |
+| Deployment (`deploy`)            | Keeps Pods running and rolls out changes       |
+| ReplicaSet (`rs`)                | The Pods for one version of a Deployment       |
+| Service (`svc`)                  | One stable name and address for a set of Pods  |
+| EndpointSlice                    | The Pod addresses behind a Service             |
+| ConfigMap (`cm`)                 | Settings that aren't secret                    |
+| Secret                           | Passwords and tokens                           |
+| PersistentVolumeClaim (`pvc`)    | A request for storage                          |
+| PersistentVolume (`pv`)          | The storage made to meet a claim               |
+| StorageClass (`sc`)              | How storage is made: `standard` on kind        |
+| Ingress (`ing`)                  | Web routes from outside to Services            |
+| HorizontalPodAutoscaler (`hpa`)  | Adds and removes Pods as CPU use changes       |
+| Namespace (`ns`)                 | A group of objects inside the cluster          |
+| Node (`no`)                      | A machine that runs Pods                       |
+
+The `apiVersion` is `apps/v1` for Deployment and ReplicaSet, `networking.k8s.io/v1` for Ingress, `autoscaling/v2` for HPA, `storage.k8s.io/v1` for StorageClass, `discovery.k8s.io/v1` for EndpointSlice, and `v1` for the rest.
+
+## Deployment
+
+```yaml caption="Part of k8s/deployment.yaml: the selector, Pod template, probes and resources"
+spec:
+  replicas: 2
+  selector: # must match the template's labels
+    matchLabels:
+      app.kubernetes.io/name: learn-cafe
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  template: # the Pod to make
+    metadata:
+      labels:
+        app.kubernetes.io/name: learn-cafe
+    spec:
+      containers:
+        - name: cafe
+          image: learn-cafe:1.0
+          ports:
+            - name: http
+              containerPort: 8000
+          readinessProbe: # ready for traffic?
+            httpGet: { path: /healthz, port: http }
+          livenessProbe: # restart if this fails
+            httpGet: { path: /healthz, port: http }
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 256Mi } # or OOMKilled
+```
+
+## HorizontalPodAutoscaler
+
+```yaml caption="Part of k8s/hpa.yaml: 1 to 5 Pods, aiming for 70% of the requested CPU"
+scaleTargetRef:
+  apiVersion: apps/v1
+  kind: Deployment
+  name: cafe
+minReplicas: 1
+maxReplicas: 5
+metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 70
+```
+
+An HPA needs the metrics-server add-on, and CPU `requests` to measure against.
+
+## ConfigMaps and Secrets
+
+```yaml caption="How the café container reads cafe-config and a key of cafe-secret"
+envFrom:
+  - configMapRef:
+      name: cafe-config # each key is a variable
+env:
+  - name: ADMIN_TOKEN
+    valueFrom:
+      secretKeyRef:
+        name: cafe-secret
+        key: ADMIN_TOKEN
+```
+
+Variables are read when a container starts, so run `kubectl rollout restart` after a change. Mounted as a volume, each key is a file that updates by itself. Secrets are only base64-encoded, not encrypted.
+
+## Storage
+
+```yaml caption="Part of k8s/pvc.yaml: ask for 1 GiB from the default StorageClass"
+spec:
+  accessModes: [ReadWriteOnce] # one Node at a time
+  resources:
+    requests:
+      storage: 1Gi
+```
+
+A Pod's `volumes` name the claim (`claimName: cafe-data`). On kind, a claim is `Pending` until a Pod uses it, then `Bound`. An `emptyDir` volume lasts only as long as its Pod.
+
+## Ingress
+
+```yaml caption="Part of k8s/ingress.yaml: send cafe.localtest.me to the cafe Service"
+rules:
+  - host: cafe.localtest.me
+    http:
+      paths:
+        - path: /
+          pathType: Prefix
+          backend:
+            service:
+              name: cafe
+              port: { name: http }
+```
+
+An Ingress does nothing until an **Ingress controller** runs in the cluster. `ingressClassName` picks one; leave it out for the default.

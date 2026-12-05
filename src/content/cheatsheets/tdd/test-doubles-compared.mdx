@@ -1,0 +1,94 @@
+---
+title: Test Doubles Compared
+description: Dummies, stubs, spies, mocks and fakes side by side. What each one does, when to use it, the unittest.mock code for it, and when to stop mocking, with examples from the Learn Café till.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+## What is a test double?
+
+A **test double** stands in for a real part of the program in a test, like a stunt double in a film. The Learn Café's `LoyaltyService` is given a card reader, a card store and text messages. The real `CardReader` and `TextMessages` only work on the till (and every text costs 4p), so tests pass in doubles instead. The five names below come from Gerard Meszaros.
+
+## The five kinds
+
+| Double | What it does | Use it when | In the Learn Café |
+| --- | --- | --- | --- |
+| **Dummy** | Fills a slot; never used | A parameter is needed but this test never touches it | `messages=None` when no free drink is earned |
+| **Stub** | Gives set answers to calls | The code needs data from outside | A card reader that always reads `"card-42"` |
+| **Spy** | Records the calls it gets, then you check them | You want a real part, plus a record of how it was used | `Mock(wraps=InMemoryCardStore())` |
+| **Mock** | Expects certain calls, and the test checks them | The outcome _is_ a call to the outside, such as sending a text | `messages.send.assert_called_once_with(...)` |
+| **Fake** | A real, working but simpler version | You need real behaviour without a database, file or clock | `InMemoryCardStore`, `FakeClock` in `tests/fakes.py` |
+
+Check **state** (what the code returned or stored) where you can. Check **calls** only when the call is the point.
+
+## Stub, mock and fake together
+
+```python caption="A stub card reader, a mock for text messages and a fake card store"
+from unittest.mock import Mock
+
+reader = Mock(spec=CardReader)  # a stub: it only answers
+reader.read_card_id.return_value = "card-42"
+store = InMemoryCardStore()  # a fake: a real, simpler store
+store.save("card-42", LoyaltyCard(stamps=7))
+messages = Mock(spec=TextMessages)  # a mock: we check how it was called
+
+LoyaltyService(reader, store, messages).record_purchase(drinks=1)
+
+messages.send.assert_called_once_with("card-42", FREE_DRINK_MESSAGE)
+assert store.load("card-42").rewards == 1
+```
+
+## A fake clock
+
+```python caption="FakeClock from tests/fakes.py: move time on without waiting 91 days"
+clock = FakeClock(date(2026, 3, 2))
+card = LoyaltyCard(clock=clock)
+card.buy_drink()
+
+clock.advance(days=91)
+
+assert card.stamps == 0
+```
+
+## unittest.mock in one table
+
+| Code | What it does |
+| --- | --- |
+| `Mock(spec=TextMessages)` | A double with only `TextMessages`'s methods: a typo such as `.sned` raises `AttributeError` |
+| `create_autospec(TextMessages, instance=True)` | Also checks arguments: `send("card-42")` raises `TypeError` |
+| `reader.read_card_id.return_value = "card-42"` | What the call returns, every time |
+| `reader.read_card_id.side_effect = ["card-1", "card-2"]` | A different answer on each call |
+| `reader.read_card_id.side_effect = RuntimeError("card read failed")` | The call raises the error instead |
+| `messages.send.assert_called_once_with("card-42", FREE_DRINK_MESSAGE)` | Fails unless it was called once, with exactly these arguments |
+| `messages.send.assert_not_called()` | Fails if it was called at all |
+| `messages.send.call_args.args` | The arguments of the last call, such as `("card-42", "You've earned…")` |
+| `messages.send.call_count` | How many times it was called |
+| `Mock(wraps=InMemoryCardStore())` | A spy: calls go through to the real object and are recorded |
+
+## patch: the last resort
+
+Pass doubles in (dependency injection) whenever you can. Use `patch` only when the code builds its own parts and you can't change it yet. Patch the name **where it's looked up**, not where it's defined.
+
+```python caption="main() makes its own JsonCardStore, so patch it in loyalty.__main__"
+from unittest.mock import patch
+
+with (
+    patch("loyalty.__main__.JsonCardStore", return_value=InMemoryCardStore()),
+    patch("sys.argv", ["loyalty", "--card", "card-42", "--drinks", "2"]),
+):
+    main()  # prints "Stamps: 2 of 8" and "Free drinks: 0"; no cards.json written
+```
+
+## Don't overuse mocks
+
+1. **Use the real thing when it's quick**: the real `LoyaltyCard`, not a mock of it.
+2. **Don't mock what you don't own**: wrap a library in your own small class (like `TextMessages`) and double that.
+3. **Mock roles, not values**: mock the card reader and text messages, never a `Purchase` or a list.
+4. **One mock per test** is usually enough; stubs and fakes for everything else.
+5. **Always use a spec** (`spec=` or `create_autospec`), so a double can't drift from the real class.
+6. **If a test needs lots of mocks**, the code probably does too much: split it up.
+7. **Check outcomes, not every step**: a test that repeats the code's calls line by line breaks on every refactor.

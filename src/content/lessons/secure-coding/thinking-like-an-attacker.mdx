@@ -1,0 +1,173 @@
+---
+title: Thinking Like an Attacker
+description: Learn the one rule of this Course, build the café's practice repository, and draw a threat model of the café's API with trust boundaries and STRIDE. Then list the threats to one endpoint yourself.
+estimatedMinutes: 25
+recommendedLessons:
+  - secure-coding/never-trust-input
+  - api-design/what-makes-a-good-api
+  - docker/container-security-basics
+relatedCheatsheets:
+  - owasp-top-10-at-a-glance
+  - secure-code-review-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    FastAPI: '0.165.1'
+    pytest: '9.2.0'
+    Git: '2.54'
+    curl: '8.7'
+---
+
+<Overview>
+Most security problems in real software aren't clever hacks. They're ordinary mistakes: trusting a number a customer typed, forgetting to check who is asking, or leaving a password where anyone can read it. An **attacker** (someone trying to make software do what it shouldn't) looks for exactly these mistakes. The best defence is a developer who knows how to look for them first.
+
+This Lesson teaches you to look at your own code the way an attacker would. You'll learn **threat modelling**: drawing a map of your system, marking the **trust boundaries** where data comes in from somewhere you don't control, and asking what could go wrong at each one. To make sure you don't miss anything, you'll use **STRIDE**, a checklist of six kinds of threat.
+
+Before any of that comes the one rule of this whole Course: **only ever attack your own local copy**. You'll see why, and how the café's practice repository makes that easy.
+
+In the Terminal Labs you'll build the café's practice repository and run its tests, start the café's API and visit its entrances with `curl`, and then compare the threats you listed for one endpoint with the café's own threat model, `THREATS.md`.
+</Overview>
+
+<Step id="the-attackers-question" title="Ask what could go wrong">
+When you build a feature, you ask "how do I make this work?". An attacker asks a different question: "how can I make this do something it shouldn't?". Thinking like an attacker means asking that second question about your own code, on purpose, before anyone else does.
+
+Take the Learn Café's ordering API. It's the same API you may know from the API Design Course: customers log in, look at the menu and place orders, and the staff see the orders on a screen in the kitchen. A developer reads `POST /orders` and thinks "it takes an order". An attacker reads it and thinks:
+
+- What if I order **minus ten** lattes? Do I get money back?
+- What if I put someone else's customer number in the request?
+- What if I send a million orders a second?
+- What if my order's note is a little computer program?
+
+None of these needs special tools. Each one is just a request the developer didn't expect. Every place a request can get into a program is part of its **attack surface**: the more entrances, the more there is to check.
+
+Through this Course you'll find one weakness like these in the café's code in each Lesson. You'll **exploit** it (use it to make the café misbehave), then **fix** it, then add a test so it stays fixed.
+</Step>
+
+<Step id="ethics-first" title="The one rule: only attack your own copy">
+> **Only ever attack your own local copy of the café.** Never try these techniques on a system you don't own, or haven't been given **written permission** to test. Doing so is against the law in most countries, even if you mean no harm and even if you only "have a look".
+
+In the UK the law is the **Computer Misuse Act 1990**; most countries have one like it. It doesn't matter that the website was easy to get into, or that you were curious, or that you were going to tell them. Getting into a computer without permission is the crime.
+
+So how do professional security testers work? They get written permission first, from someone who has the right to give it. That permission says exactly what they may test, how, and when. This is called the **scope**. Anything outside the scope is off limits, even if it's on the same network.
+
+If you stumble across a weakness in someone else's system, don't use it and don't show it off. Tell the owner privately, through their security contact if they have one. This is called **responsible disclosure**.
+
+The café's practice repository is built to keep you on the right side of the rule:
+
+- It runs on **your own computer**, and only **listens on `127.0.0.1`**, an address that means "this computer". Nothing else on your network can reach it.
+- If you try to make it listen anywhere else, it refuses to start. You'll see that in the next Lab.
+- Everything is kept in memory, so stopping the server puts the café back as it was. You can't break anything that matters.
+</Step>
+
+<Step id="get-the-practice-repo" title="Build the café's practice repository">
+This Course uses a **Practice Repository**: the café's ordering API, written in Python with **FastAPI** (a library for building web APIs), with one weakness planted on purpose for each Lesson. One script builds it on your own computer. If you break it, make it again with `--force`.
+
+The repository's history has a **tag** (a fixed name for a commit) wherever a Lesson starts and ends, such as `lesson-2-start` and `lesson-2-done`. So you can take the Lessons in any order: make a branch from a Lesson's starting tag and you have exactly the code that Lesson expects.
+
+You need Git, `curl` and Python 3.12 or newer. On Windows, use WSL (the Windows Subsystem for Linux) and run everything inside it. To set it up for real, run these commands:
+
+<TryIt>
+
+```bash caption="Download the Learn repository, build the café's practice repository and set up Python"
+git clone https://github.com/adrianeyre/learn.git
+bash learn/src/practice/secure-practice/setup.sh
+cd learn-secure-practice
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+</TryIt>
+
+`python3 -m venv .venv` makes a **virtual environment**: a private folder of Python packages just for this project, so installing FastAPI here doesn't affect anything else on your computer. `source .venv/bin/activate` switches your terminal into it; run that line again whenever you open a new terminal. `requirements.txt` lists every package with its exact version, so everyone gets the same results.
+
+In this Terminal Lab you'll build the repository, set up Python, then start Lesson 1 and run the café's tests.
+
+<TerminalLab id="build-practice-repo" />
+</Step>
+
+<Step id="trust-boundaries" title="Draw the trust boundaries">
+A **threat model** is a list of what could go wrong with a system, written down before an attacker finds it. It starts with a simple map: what talks to what.
+
+Here is the café's API. The customers' app, the till and the kitchen screen send it requests. It keeps the menu and the accounts in a database. And it runs on code other people wrote: FastAPI and the other packages in `requirements.txt`.
+
+Now draw a line wherever data comes in from somewhere you don't control. That line is a **trust boundary**. On your side of it, you know what the code does. On the other side, anyone could be sending anything. Everything that crosses a trust boundary must be checked.
+
+The café has five:
+
+| Boundary | Where                             | What crosses it                                          |
+| -------- | --------------------------------- | -------------------------------------------------------- |
+| B1       | Customer's app or browser → API   | logins, tokens, orders, notes, search words, order ids   |
+| B2       | API → database                    | database queries built from what came in at B1           |
+| B3       | API → kitchen screen (a browser)  | a web page showing customers' notes to the staff         |
+| B4       | Packages from PyPI → our code     | other people's code, running with all our permissions    |
+| B5       | Our code and its history → anyone | everything in the repository, including any secret in it |
+
+B1 is the big one. Every **endpoint** (a URL and method the API answers, such as `POST /orders`) is a door in it. An easy way to find the doors is to ask the code which routes it has.
+
+In this Terminal Lab you'll check the café refuses to listen beyond your computer, list its endpoints, start it, and knock on a few of its doors with `curl`, a tool that sends web requests from the terminal.
+
+<TerminalLab id="knock-on-the-doors" />
+</Step>
+
+<Step id="stride" title="Use STRIDE to find the threats">
+Staring at a map and asking "what could go wrong?" is hard. You think of one or two things and then get stuck. **STRIDE** helps. It's a checklist of six kinds of threat, made at Microsoft in 1999. Each letter is the opposite of something you want to be true:
+
+| Letter | Threat                     | What it means                     | At the café                                               |
+| ------ | -------------------------- | --------------------------------- | --------------------------------------------------------- |
+| S      | **Spoofing**               | pretending to be someone else     | logging in as Sam by guessing their password              |
+| T      | **Tampering**              | changing data you shouldn't       | an order for minus ten lattes, so the total goes negative |
+| R      | **Repudiation**            | doing something, then denying it  | "I never placed that order", and no record to prove it    |
+| I      | **Information disclosure** | seeing what you shouldn't         | reading Priya's order by changing the number in the URL   |
+| D      | **Denial of service**      | stopping other people using it    | sending so many requests that the café's API falls over   |
+| E      | **Elevation of privilege** | doing more than you're allowed to | a customer opening the staff-only kitchen screen          |
+
+To use it, take one boundary at a time, and for each thing that crosses it, ask all six questions: could someone spoof this? Tamper with it? Deny they sent it? See something they shouldn't? Stop it working? Do more than they should? Not every letter fits every crossing, and one threat can be more than one letter. That's fine: the checklist is there so you don't forget to ask.
+</Step>
+
+<Step id="threat-model-an-endpoint" title="List the threats to one endpoint">
+Now it's your turn. Pick one door: **`POST /orders`**, where a logged-in customer places an order. It crosses boundary B1. A request to it carries:
+
+- an `Authorization` header with the customer's token, which says who they are;
+- a body with the order's lines (a menu item's id and a quantity for each) and a note for the kitchen.
+
+The café then works out the prices from its own menu, saves the order, and shows the note on the kitchen screen (crossing B3).
+
+Go through STRIDE for this one endpoint and write down a threat for as many letters as you can. A good threat is one sentence that says **who** does **what**, and **what goes wrong**: "A customer sends a negative quantity, so the total is negative and the café owes them money."
+
+<PreferenceBlock for="reading-writing" title="Write your own threat list">
+
+Make a table with three columns: **Threat**, **STRIDE letter** and **What crosses the boundary**. Fill in at least four rows for `POST /orders`. Think about the token, each field of the body, and the note's trip to the kitchen screen. Keep your list next to you: the Lab below shows the café's own list, and the Challenges after the Key Points check your sorting.
+
+</PreferenceBlock>
+
+When you've written yours, compare it with the café's threat model. It's in a file called `THREATS.md`, added by the commit tagged `lesson-1-done`. It follows four questions that most threat models use: **What are we building? What can go wrong? What will we do about it? Did we do a good enough job?**
+
+In this Terminal Lab you'll bring `THREATS.md` into your branch and pick out the threats that cross boundary B1.
+
+<TerminalLab id="read-the-threat-model" />
+</Step>
+
+<Step id="what-to-do-about-it" title="Decide what to do about each threat">
+A threat list is only useful if it leads to action. For each threat, the team decides one of four things:
+
+- **Fix it** (sometimes called **mitigate**): change the code so the threat can't happen, or does less harm. Most of this Course is fixing.
+- **Remove it**: take away the feature that causes it, if nobody needs it.
+- **Pass it on**: let someone better placed handle it, such as a payment company handling card numbers.
+- **Accept it**: decide, out loud and in writing, that the risk is small enough to live with for now.
+
+You can't fix everything at once, so put the worst first. Ask two questions of each threat: **how likely** is it, and **how bad** would it be? A negative total that hands out free money is both likely (it needs nothing but `curl`) and bad, so it comes first. It's the weakness you'll exploit and fix in the next Lesson, Never Trust Input.
+
+Look again at the café's table: the last row, "nobody can tell who placed or changed an order", has no Lesson. That's a repudiation threat, and the fix is an **audit log**: a record of who did what, and when. It's left for you to think about.
+
+Finally, a threat model is never finished. Read it again whenever the system changes: a new endpoint, a new field, a new package or a new kind of user can each add a row. Ten minutes with STRIDE before you build something is much cheaper than finding out from an attacker afterwards.
+</Step>
+
+<KeyPoints>
+- Only ever attack your own local copy. Testing a system you don't own, or haven't been given written permission to test, is against the law in most countries.
+- A threat model lists what could go wrong before an attacker finds it: draw the system, mark the trust boundaries, and ask what could go wrong where data crosses them.
+- A trust boundary is where data comes in from somewhere you don't control; everything that crosses one must be checked.
+- STRIDE is a checklist of six threats: Spoofing, Tampering, Repudiation, Information disclosure, Denial of service and Elevation of privilege.
+- For each threat, fix it, remove it, pass it on or accept it, worst first, and look at the model again whenever the system changes.
+</KeyPoints>

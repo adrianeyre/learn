@@ -1,0 +1,351 @@
+# Terminal Labs for HTTP & curl › Authentication on the Wire.
+# Every output was captured from a real run against the Sample App's /api/ (sample-app/compose.http.yaml) with
+# curl 8.23.0 and jq 1.8.2, after POST /api/reset, in the order the Labs run. Only the Date header changes between
+# runs. The key, passwords and token are the public practice values from compose.http.yaml.
+labs:
+  - id: call-with-an-api-key
+    title: Call the partner route with an API key
+    intro: The café is running on your laptop. Reset it and place Sam's order, then ask for the ready orders as the delivery partner, with no key, a wrong key and the right one.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 30
+    steps:
+      - guide: Start from an empty café, so Sam's order is number 1 in all three Labs.
+        task: Type `curl -X POST http://localhost:8000/api/reset` and press Enter.
+        hint: '`-X POST` and the `/api/reset` address.'
+        accept:
+          - curl -X POST http://localhost:8000/api/reset
+          - curl --request POST http://localhost:8000/api/reset
+          - curl -X POST localhost:8000/api/reset
+        output: ''
+        explain: Nothing printed, because the café answered `204 No Content`. It's empty.
+
+      - guide: Place Sam's order for two flat whites. Placing an order needs no credentials, so anyone can order.
+        task: 'Type `curl --json ''{"item": "flat-white", "customer": "Sam", "quantity": 2}'' http://localhost:8000/api/orders` and press Enter.'
+        hint: Single quotes around the JSON, double quotes inside it.
+        accept:
+          - 'curl --json ''{"item": "flat-white", "customer": "Sam", "quantity": 2}'' http://localhost:8000/api/orders'
+          - 'curl --json ''{"item":"flat-white","customer":"Sam","quantity":2}'' http://localhost:8000/api/orders'
+        output: |
+          {
+            "id": 1,
+            "item": "flat-white",
+            "quantity": 2,
+            "customer": "Sam",
+            "status": "placed",
+            "total_pence": 640
+          }
+        explain: Order 1, two flat whites for £6.40. You'll meet it again on the staff and kitchen routes.
+
+      - guide: Now be the delivery partner, asking for the ready orders, but forget the key. `-i` shows the headers, where the challenge is.
+        task: Type `curl -i http://localhost:8000/api/partner/orders` and press Enter.
+        hint: '`-i`, then the `/api/partner/orders` address.'
+        accept:
+          - curl -i http://localhost:8000/api/partner/orders
+          - curl --include http://localhost:8000/api/partner/orders
+          - curl -i localhost:8000/api/partner/orders
+        output: |
+          HTTP/1.1 401 UNAUTHORIZED
+          Server: gunicorn
+          Date: Thu, 03 Dec 2026 18:33:35 GMT
+          Connection: close
+          WWW-Authenticate: ApiKey realm="Learn Cafe partners", header="X-API-Key"
+          Content-Type: application/json
+          Content-Length: 106
+          Cache-Control: no-store
+          Vary: Origin
+
+          {
+            "status": 401,
+            "error": "Unauthorized",
+            "message": "Send your API key in the X-API-Key header."
+          }
+        explain: "`401`: the café doesn't know who you are. The `WWW-Authenticate` challenge says how to prove it: an API key, in the `X-API-Key` header. `Cache-Control: no-store` stops anyone keeping a copy of private answers."
+
+      - guide: Send a key, but the wrong one. `-H` adds the header, written exactly as it goes on the wire.
+        task: "Type `curl -i -H 'X-API-Key: partner-key-999' http://localhost:8000/api/partner/orders` and press Enter."
+        hint: "`-H 'X-API-Key: partner-key-999'` goes before the address."
+        accept:
+          - "curl -i -H 'X-API-Key: partner-key-999' http://localhost:8000/api/partner/orders"
+          - "curl -H 'X-API-Key: partner-key-999' -i http://localhost:8000/api/partner/orders"
+        output: |
+          HTTP/1.1 401 UNAUTHORIZED
+          Server: gunicorn
+          Date: Thu, 03 Dec 2026 18:33:35 GMT
+          Connection: close
+          WWW-Authenticate: ApiKey realm="Learn Cafe partners", header="X-API-Key"
+          Content-Type: application/json
+          Content-Length: 89
+          Cache-Control: no-store
+          Vary: Origin
+
+          {
+            "status": 401,
+            "error": "Unauthorized",
+            "message": "That API key isn't valid."
+          }
+        explain: Still `401`, because a wrong key proves nothing. The message changed, so you know the header arrived but its value didn't match.
+
+      - guide: Now the right key, `partner-key-123`.
+        task: "Type `curl -i -H 'X-API-Key: partner-key-123' http://localhost:8000/api/partner/orders` and press Enter."
+        hint: '`123` at the end, not `999`.'
+        accept:
+          - "curl -i -H 'X-API-Key: partner-key-123' http://localhost:8000/api/partner/orders"
+          - "curl -H 'X-API-Key: partner-key-123' -i http://localhost:8000/api/partner/orders"
+          - "curl -i -H 'x-api-key: partner-key-123' http://localhost:8000/api/partner/orders"
+        output: |
+          HTTP/1.1 200 OK
+          Server: gunicorn
+          Date: Thu, 03 Dec 2026 18:33:35 GMT
+          Connection: close
+          X-RateLimit-Limit: 5
+          X-RateLimit-Remaining: 4
+          Content-Type: application/json
+          Content-Length: 19
+          Cache-Control: no-store
+          Vary: Origin
+
+          {
+            "orders": []
+          }
+        explain: "`200 OK`: the café knows it's the partner. The list is empty because Sam's order is still `placed`, not `ready`. The rate-limit headers say the partner may make 5 requests in each 30 seconds, and has 4 left."
+
+  - id: call-with-basic-auth
+    title: Sign in to the staff routes with Basic auth
+    intro: Look at the staff rota with no credentials, then as the barista, and see the header curl builds and what's really inside it. Then try the takings, which only the manager may see.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: Ask for the staff rota without signing in.
+        task: Type `curl -i http://localhost:8000/api/staff/rota` and press Enter.
+        hint: '`-i`, then the `/api/staff/rota` address.'
+        accept:
+          - curl -i http://localhost:8000/api/staff/rota
+          - curl --include http://localhost:8000/api/staff/rota
+          - curl -i localhost:8000/api/staff/rota
+        output: |
+          HTTP/1.1 401 UNAUTHORIZED
+          Server: gunicorn
+          Date: Thu, 03 Dec 2026 18:33:35 GMT
+          Connection: close
+          WWW-Authenticate: Basic realm="Learn Cafe staff", charset="UTF-8"
+          Content-Type: application/json
+          Content-Length: 124
+          Cache-Control: no-store
+          Vary: Origin
+
+          {
+            "status": 401,
+            "error": "Unauthorized",
+            "message": "Staff only: sign in with Basic auth (curl -u user:password)."
+          }
+        explain: 'This challenge asks for `Basic` auth. The `realm` names the area you''re signing in to, and a browser would show it in its sign-in box. `charset="UTF-8"` says how to encode a password with letters like `é`.'
+
+      - guide: '`-u` (for "user") takes `name:password` and builds the `Authorization` header. `-v` would show everything, so `2>&1 | grep ''^>''` keeps only the request lines, which start with `>`. (`-v` writes to the error stream, and `2>&1` sends that into the pipe too.)'
+        task: "Type `curl -sv -u barista:espresso http://localhost:8000/api/staff/rota 2>&1 | grep '^>'` and press Enter."
+        hint: '`-sv` is silent and verbose together. Mind the `2>&1` before the `|`.'
+        accept:
+          - "curl -sv -u barista:espresso http://localhost:8000/api/staff/rota 2>&1 | grep '^>'"
+          - "curl -s -v -u barista:espresso http://localhost:8000/api/staff/rota 2>&1 | grep '^>'"
+          - "curl -vs -u barista:espresso http://localhost:8000/api/staff/rota 2>&1 | grep '^>'"
+        output: |
+          > GET /api/staff/rota HTTP/1.1
+          > Host: localhost:8000
+          > Authorization: Basic YmFyaXN0YTplc3ByZXNzbw==
+          > User-Agent: curl/8.23.0
+          > Accept: */*
+          >
+        explain: "There it is on the wire: `Authorization: Basic` and some jumbled-looking text. It's the only thing in the request that says who you are."
+
+      - guide: 'That text is Base64, which anyone can decode. `base64 -d` (for "decode") turns it back. Some systems spell it `base64 --decode`.'
+        task: Type `echo YmFyaXN0YTplc3ByZXNzbw== | base64 -d` and press Enter.
+        hint: Copy the text after `Basic` exactly, including the two `=` signs.
+        accept:
+          - echo YmFyaXN0YTplc3ByZXNzbw== | base64 -d
+          - echo YmFyaXN0YTplc3ByZXNzbw== | base64 --decode
+          - echo 'YmFyaXN0YTplc3ByZXNzbw==' | base64 -d
+        output: |
+          barista:espresso
+        explain: The barista's name and password, in plain text, with no key needed. Base64 is an encoding, not encryption. Anyone who sees this header has the password, which is why Basic auth must only ever travel over HTTPS.
+
+      - guide: Now ask for the takings as the barista. The password is right, but this route is for the manager only.
+        task: Type `curl -i -u barista:espresso http://localhost:8000/api/staff/takings` and press Enter.
+        hint: '`-u barista:espresso`, then the `/api/staff/takings` address.'
+        accept:
+          - curl -i -u barista:espresso http://localhost:8000/api/staff/takings
+          - curl -u barista:espresso -i http://localhost:8000/api/staff/takings
+          - curl -i --user barista:espresso http://localhost:8000/api/staff/takings
+        output: |
+          HTTP/1.1 403 FORBIDDEN
+          Server: gunicorn
+          Date: Thu, 03 Dec 2026 18:33:35 GMT
+          Connection: close
+          Content-Type: application/json
+          Content-Length: 124
+          Cache-Control: no-store
+          Vary: Origin
+
+          {
+            "status": 403,
+            "error": "Forbidden",
+            "message": "Signed in as barista, but only the manager can see the takings."
+          }
+        explain: "`403 Forbidden`, with no challenge: the café knows it's the barista (authenticated) but the barista isn't allowed (not authorised). Signing in again won't help."
+
+      - guide: Try the manager, but with the wrong password.
+        task: Type `curl -i -u manager:latte http://localhost:8000/api/staff/takings` and press Enter.
+        hint: '`manager:latte`, a wrong password on purpose.'
+        accept:
+          - curl -i -u manager:latte http://localhost:8000/api/staff/takings
+          - curl -u manager:latte -i http://localhost:8000/api/staff/takings
+          - curl -i --user manager:latte http://localhost:8000/api/staff/takings
+        output: |
+          HTTP/1.1 401 UNAUTHORIZED
+          Server: gunicorn
+          Date: Thu, 03 Dec 2026 18:33:35 GMT
+          Connection: close
+          WWW-Authenticate: Basic realm="Learn Cafe staff", charset="UTF-8"
+          Content-Type: application/json
+          Content-Length: 124
+          Cache-Control: no-store
+          Vary: Origin
+
+          {
+            "status": 401,
+            "error": "Unauthorized",
+            "message": "Staff only: sign in with Basic auth (curl -u user:password)."
+          }
+        explain: Back to `401` and a challenge. A wrong password means the café can't tell who you are, so it's an authentication failure, not a "not allowed".
+
+      - guide: Now the manager's real password, `flat-white`.
+        task: Type `curl -i -u manager:flat-white http://localhost:8000/api/staff/takings` and press Enter.
+        hint: '`manager:flat-white`, with a hyphen.'
+        accept:
+          - curl -i -u manager:flat-white http://localhost:8000/api/staff/takings
+          - curl -u manager:flat-white -i http://localhost:8000/api/staff/takings
+          - curl -i --user manager:flat-white http://localhost:8000/api/staff/takings
+        output: |
+          HTTP/1.1 200 OK
+          Server: gunicorn
+          Date: Thu, 03 Dec 2026 18:33:35 GMT
+          Connection: close
+          Content-Type: application/json
+          Content-Length: 42
+          Cache-Control: no-store
+          Vary: Origin
+
+          {
+            "orders": 1,
+            "takings_pence": 640
+          }
+        explain: Authenticated and authorised. One order so far, Sam's, for 640 pence (£6.40).
+
+  - id: call-with-a-bearer-token
+    title: Show the kitchen queue with a Bearer token
+    intro: The kitchen screen shows the orders still to make. It proves who it is with a Bearer token. Call it with no token, the right token and a wrong one, then let curl write the header for you.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: Ask for the kitchen queue with no token.
+        task: Type `curl -i http://localhost:8000/api/kitchen/queue` and press Enter.
+        hint: '`-i`, then the `/api/kitchen/queue` address.'
+        accept:
+          - curl -i http://localhost:8000/api/kitchen/queue
+          - curl --include http://localhost:8000/api/kitchen/queue
+          - curl -i localhost:8000/api/kitchen/queue
+        output: |
+          HTTP/1.1 401 UNAUTHORIZED
+          Server: gunicorn
+          Date: Thu, 03 Dec 2026 18:33:35 GMT
+          Connection: close
+          WWW-Authenticate: Bearer realm="Learn Cafe kitchen"
+          Content-Type: application/json
+          Content-Length: 120
+          Cache-Control: no-store
+          Vary: Origin
+
+          {
+            "status": 401,
+            "error": "Unauthorized",
+            "message": "Send the kitchen's token: Authorization: Bearer <token>."
+          }
+        explain: This time the challenge asks for a `Bearer` token.
+
+      - guide: "Send the kitchen's token in the `Authorization` header, after the word `Bearer` and a space."
+        task: "Type `curl -i -H 'Authorization: Bearer kitchen-token-456' http://localhost:8000/api/kitchen/queue` and press Enter."
+        hint: "`-H 'Authorization: Bearer kitchen-token-456'`, all inside one pair of quotes."
+        accept:
+          - "curl -i -H 'Authorization: Bearer kitchen-token-456' http://localhost:8000/api/kitchen/queue"
+          - "curl -H 'Authorization: Bearer kitchen-token-456' -i http://localhost:8000/api/kitchen/queue"
+          - "curl -i -H 'authorization: Bearer kitchen-token-456' http://localhost:8000/api/kitchen/queue"
+        output: |
+          HTTP/1.1 200 OK
+          Server: gunicorn
+          Date: Thu, 03 Dec 2026 18:33:35 GMT
+          Connection: close
+          Content-Type: application/json
+          Content-Length: 173
+          Cache-Control: no-store
+          Vary: Origin
+
+          {
+            "queue": [
+              {
+                "id": 1,
+                "item": "flat-white",
+                "quantity": 2,
+                "customer": "Sam",
+                "status": "placed",
+                "total_pence": 640
+              }
+            ]
+          }
+        explain: Sam's two flat whites are waiting to be made. The café didn't ask who is holding the token; holding it was enough.
+
+      - guide: Now a token the café never gave out.
+        task: "Type `curl -i -H 'Authorization: Bearer kitchen-token-000' http://localhost:8000/api/kitchen/queue` and press Enter."
+        hint: '`000` at the end, not `456`.'
+        accept:
+          - "curl -i -H 'Authorization: Bearer kitchen-token-000' http://localhost:8000/api/kitchen/queue"
+          - "curl -H 'Authorization: Bearer kitchen-token-000' -i http://localhost:8000/api/kitchen/queue"
+        output: |
+          HTTP/1.1 401 UNAUTHORIZED
+          Server: gunicorn
+          Date: Thu, 03 Dec 2026 18:33:35 GMT
+          Connection: close
+          WWW-Authenticate: Bearer realm="Learn Cafe kitchen", error="invalid_token"
+          Content-Type: application/json
+          Content-Length: 87
+          Cache-Control: no-store
+          Vary: Origin
+
+          {
+            "status": 401,
+            "error": "Unauthorized",
+            "message": "That token isn't valid."
+          }
+        explain: '`error="invalid_token"` is the standard Bearer way to say "that token is no good". An expired token gets the same answer, which tells a well-written app to go and get a new one.'
+
+      - guide: '`--oauth2-bearer` writes the `Authorization: Bearer` header for you. Check what it sends with the same `-sv` and `grep` as in the Basic auth Lab.'
+        task: "Type `curl -sv --oauth2-bearer kitchen-token-456 http://localhost:8000/api/kitchen/queue 2>&1 | grep '^>'` and press Enter."
+        hint: '`--oauth2-bearer` has two hyphens, and the token comes straight after it.'
+        accept:
+          - "curl -sv --oauth2-bearer kitchen-token-456 http://localhost:8000/api/kitchen/queue 2>&1 | grep '^>'"
+          - "curl -s -v --oauth2-bearer kitchen-token-456 http://localhost:8000/api/kitchen/queue 2>&1 | grep '^>'"
+        output: |
+          > GET /api/kitchen/queue HTTP/1.1
+          > Host: localhost:8000
+          > Authorization: Bearer kitchen-token-456
+          > User-Agent: curl/8.23.0
+          > Accept: */*
+          >
+        explain: The same header you wrote by hand. Unlike Basic auth, there's no encoding at all, so the token is plain to anyone who sees the request.
+
+      - guide: 'Most of the time you want the data, not the headers. `-s` hides the progress bar and `jq -r` turns each order in the queue into one line of text.'
+        task: "Type `curl -s -H 'Authorization: Bearer kitchen-token-456' http://localhost:8000/api/kitchen/queue | jq -r '.queue[] | \"\\(.id): \\(.quantity) x \\(.item) for \\(.customer)\"'` and press Enter."
+        hint: 'Inside the `jq` program, `\(.item)` puts a field into the text.'
+        accept:
+          - "curl -s -H 'Authorization: Bearer kitchen-token-456' http://localhost:8000/api/kitchen/queue | jq -r '.queue[] | \"\\(.id): \\(.quantity) x \\(.item) for \\(.customer)\"'"
+          - "curl -s --oauth2-bearer kitchen-token-456 http://localhost:8000/api/kitchen/queue | jq -r '.queue[] | \"\\(.id): \\(.quantity) x \\(.item) for \\(.customer)\"'"
+        output: |
+          1: 2 x flat-white for Sam
+        explain: One line per order still to make, which is just what a kitchen screen shows. Calling APIs from the Shell does much more with `jq`.

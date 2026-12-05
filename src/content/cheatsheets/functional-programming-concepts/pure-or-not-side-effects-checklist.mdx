@@ -1,0 +1,122 @@
+---
+title: 'Pure or Not? Side Effects Checklist'
+description: How to tell in a minute whether a Python function is pure. The two tests, a checklist of side effects and hidden inputs with the Python that causes each, what is still fine inside a pure function, the traps that hide in ordinary code, three moves that make a function pure, and how to test what you get.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    hypothesis: '6.170.27'
+---
+
+## The two tests
+
+A function is **pure** when both are true:
+
+1. **Same arguments, same answer.** Its result depends only on its arguments: no **hidden inputs**.
+2. **No side effects.** Calling it changes nothing outside itself; its only effect is the value it returns.
+
+Quick check: could you replace every call, such as `money(9286)`, with its answer, `"£92.86"`, and the program would behave exactly the same? If yes, it's pure (**referentially transparent**).
+
+## Side effects: does it change anything outside itself?
+
+| ✓ | Does it… | Python that does it |
+| --- | --- | --- |
+| ☐ | Print, or write to a file, a log or a socket? | `print(...)`, `open(path, "a")`, `logging.info(...)` |
+| ☐ | Change a module-level (global) variable? | `global grand_total`, `sold[item] += 1` on a module dict |
+| ☐ | Change an argument it was given? | `sales.sort()`, `totals[item] = ...`, `row["item"] = ...`, `items.append(...)` |
+| ☐ | Change an attribute of an object passed in? | `card.stamps += 1` |
+| ☐ | Read from an iterator it was given? | `next(sales)`: the caller's iterator is now further on |
+| ☐ | Save to a database, send a request or an email? | `cursor.execute(...)`, `requests.post(...)` |
+| ☐ | Stop the whole program? | `sys.exit()` |
+
+## Hidden inputs: does its answer depend on anything but its arguments?
+
+| ✓ | Does it read… | Python that does it |
+| --- | --- | --- |
+| ☐ | The clock or today's date? | `datetime.now()`, `date.today()`, `time.time()` |
+| ☐ | A file, the keyboard or the network? | `open(path)`, `input()`, `requests.get(...)` |
+| ☐ | A global that can change? | `best_seller()` reading a module-level `sold` |
+| ☐ | Random numbers? | `random.choice(...)`, `uuid.uuid4()` |
+| ☐ | The environment or settings? | `os.environ["PRICES_FILE"]`, `os.getcwd()` |
+
+Any tick means it isn't pure. That's fine for the shell of a program; it's a problem inside a calculation.
+
+## Still pure: these are fine
+
+| Fine | Why |
+| --- | --- |
+| Changing **local** variables: `cost = cost - discount` | Made fresh on every call; nobody outside can see them |
+| Building a new list, dict or tuple and returning it | The caller gets a new value; nothing old changes |
+| Reading a **constant**: `WIDTH = 32`, `DISCOUNTS` | It never changes, so it's like part of the code |
+| Raising the same error for the same bad input | `prices["mocha"]` always raises `KeyError` |
+| Calling other pure functions | Pure all the way down |
+| Caching with `functools.cache`, on a pure function | The answer is the same; only the speed changes |
+
+## Traps in everyday Python
+
+```python caption="A mutable default argument: one list, shared by every call"
+def add_line(line, lines=[]):
+    lines.append(line)
+    return lines
+
+
+add_line("latte")  # ['latte']
+add_line("tea")  # ['latte', 'tea']: the same list as last time
+```
+
+```python caption="Sorting in place changes the caller's list; sorted makes a new one"
+sales = [3, 1, 2]
+biggest = sorted(sales, reverse=True)[0]  # 3
+sales  # [3, 1, 2]: unchanged, because sorted made a new list
+sales.sort(reverse=True)
+sales  # [3, 2, 1]: .sort() changed it in place
+```
+
+```python caption="Banker's rounding: round(x.5) goes to the nearest even number"
+round(4.5), round(5.5), round(262.5)  # (4, 6, 262)
+350 - 350 * 25 // 100  # 263: whole pence, rounded down with //
+```
+
+## Make it pure: three moves
+
+| Move | Before | After |
+| --- | --- | --- |
+| **Pass in what it reads** | `prices = load_prices()` inside | `line_price(unit_price, quantity, discount)` |
+| **Return what it would change** | `grand_total = grand_total + cost` | `return cost`; the caller adds it up |
+| **Move the effects out, and name them honestly** | `price_line` also writes `audit.log` | `write_audit(...)`, or the shell's `append_lines` |
+
+```python caption="Impure, then pure: the clock becomes an argument"
+from datetime import date, datetime
+
+
+def is_weekend_today():  # hidden input: the clock
+    return date.today().weekday() >= 5
+
+
+def is_weekend(day):  # pure: the day is passed in
+    return day.weekday() >= 5
+
+
+is_weekend(datetime(2026, 12, 5))  # True: a Saturday
+```
+
+## Test what you get
+
+| Pure function | Impure function |
+| --- | --- |
+| Values in, check the value out: `assert line_price(480, 2, "STAFF") == 720` | Set up files, reset globals, capture output (`capsys`), tidy up |
+| `hypothesis` can try hundreds of inputs a second | Each run changes the world, so only a few |
+| No mocks needed | Mock or pass in the clock, files and network |
+
+```python caption="A property: for every input, the rule holds"
+from hypothesis import given
+from hypothesis import strategies as st
+
+
+@given(st.integers(1, 1000), st.integers(1, 20), st.sampled_from(["", "STAFF", "STUDENT", "TWOFORONE"]))
+def test_a_line_never_costs_more_than_full_price(unit_price, quantity, discount):
+    assert 0 <= line_price(unit_price, quantity, discount) <= unit_price * quantity
+```
+
+If a function must do I/O, keep it in a thin **imperative shell** that reads, calls the pure core, and writes, with no decisions of its own.

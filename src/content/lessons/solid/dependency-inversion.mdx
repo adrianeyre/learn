@@ -1,0 +1,149 @@
+---
+title: Dependency Inversion
+description: Learn the Dependency Inversion Principle by making the café's OrderService depend on a ReceiptPrinter abstraction, so the tests can use a fake printer instead of printing real receipts.
+estimatedMinutes: 18
+recommendedLessons:
+  - solid/single-responsibility
+  - solid/open-closed
+  - solid/interface-segregation
+relatedCheatsheets:
+  - solid-at-a-glance
+  - code-smells-and-fixes
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+Every program has two kinds of code. **High-level** code holds the rules of the business: take an order, price it, take payment, print a receipt. **Low-level** code holds the details: which printer, which file, which database. The **Dependency Inversion Principle**, the "D" in SOLID, says the rules shouldn't depend on the details. Both should depend on an **abstraction**: a simple promise, such as "anything that can print a receipt".
+
+This matters every time you want to swap a detail. Real projects swap printers, payment providers, databases and email services, and above all they swap real ones for fakes in tests. If the business rules create the real thing themselves, you can't swap it without editing them, and every test drags the real thing along.
+
+This Lesson builds on Single Responsibility and Open/Closed. The Learn Café's `OrderService` makes its own `ReceiptPrinter`, which writes every receipt to a real file, `receipts.txt`. So every time the tests run, test receipts end up in the café's real receipts. You'll turn the dependency round: `OrderService` will be given a printer, and the tests will hand it a fake one.
+
+In the two Terminal Labs you'll run the tests and find the test receipts they left behind, then switch to the inverted version, see where the real printer is now chosen, and prove the tests leave nothing behind.
+</Overview>
+
+<Step id="policy-and-details" title="Business rules and details">
+Here's the café's `OrderService` at the start of this Lesson. Its job is the business rule for taking an order:
+
+```python caption="OrderService at lesson-6-start makes every part it uses itself"
+class OrderService:
+    def __init__(self):
+        self.menu = Menu()
+        self.pricing = PriceCalculator(self.menu, ALL_DISCOUNTS)
+        self.printer = ReceiptPrinter()
+
+    def place_order(self, items, discount_code, payment):
+        price = self.pricing.price(items, discount_code)
+        result = payment.pay(price.total)
+        if not result.approved:
+            raise ValueError(f"payment declined: {result.message}")
+        menu_items = [self.menu.find(item) for item in items]
+        receipt = format_receipt(menu_items, price, discount_code, result.message)
+        self.printer.print(receipt)
+        return receipt
+```
+
+`place_order` is the important, high-level part. But look at `__init__`: it creates a `ReceiptPrinter()`, a low-level detail that saves receipts to the file `receipts.txt` and shows them on screen. A **dependency** is anything a piece of code needs in order to work. Here the business rule depends directly on one particular printer, and it can't take an order without it.
+</Step>
+
+<Step id="tests-print-real-receipts" title="The tests print real receipts">
+Because `OrderService` always makes the real printer, the tests can't avoid it. Every test that places an order writes a receipt into the real `receipts.txt`. In a real café that could be a real paper printer, spitting out test receipts every time a developer runs the tests.
+
+This is a common smell: tests that leave files behind, send real emails, or need a real database running. It usually means the code creates its own details instead of being given them.
+
+In this Terminal Lab you'll run the tests and look for what they left behind.
+
+<TerminalLab id="receipts-everywhere" />
+</Step>
+
+<Step id="depend-on-an-abstraction" title="Depend on an abstraction">
+The fix starts with an abstraction: a small interface that says what `OrderService` needs, and nothing about how it's done.
+
+```python caption="The ReceiptPrinter abstraction and the real TillPrinter, in cafe/receipts.py at lesson-6-done"
+class ReceiptPrinter(ABC):
+    """Anything that can print a receipt. OrderService depends on this, not on a real printer."""
+
+    @abstractmethod
+    def print(self, receipt): ...
+
+
+class TillPrinter(ReceiptPrinter):
+    """The real printer at the till: saves each receipt to receipts.txt and shows it on the screen."""
+
+    def print(self, receipt):
+        with open(RECEIPT_FILE, "a", encoding="utf-8") as file:
+            file.write(receipt + "\n\n")
+        print(receipt)
+```
+
+Before, the arrow went straight down: `OrderService` → the real printer. Now both point at the abstraction: `OrderService` → `ReceiptPrinter` ← `TillPrinter`. The detail now depends on the promise, instead of the business rule depending on the detail. That change of direction is the **inversion**.
+
+In bigger systems the abstraction often lives with the high-level code that needs it, so the business rules own the promise and the details sign up to it. In the café it sits in `receipts.py`, next to the real printer, to keep things small.
+</Step>
+
+<Step id="pass-the-parts-in" title="Pass the parts in">
+Now `OrderService` stops making its parts and is given them instead:
+
+```python caption="OrderService at lesson-6-done is given its menu, pricing and printer"
+class OrderService:
+    def __init__(self, menu, pricing, printer):
+        self.menu = menu
+        self.pricing = pricing
+        self.printer = printer
+```
+
+Handing a class the things it needs, instead of letting it create them, is called **dependency injection**. Somebody still has to choose the real parts. That job moves to one place, called the **composition root**: the spot where the whole app is put together.
+
+```python caption="cafe/app.py, the composition root, chooses the real parts"
+def build_order_service():
+    menu = Menu()
+    return OrderService(menu, PriceCalculator(menu, ALL_DISCOUNTS), TillPrinter())
+```
+
+`python -m cafe` calls `build_order_service()`, so the real till still prints real receipts. `OrderService` no longer knows or cares which printer it has.
+</Step>
+
+<Step id="fake-printer" title="A fake printer for the tests">
+The payoff comes in the tests. They can now hand `OrderService` a **fake**: a stand-in that keeps the promise in the simplest way possible.
+
+```python caption="FakePrinter in tests/test_orders.py keeps receipts in a list"
+class FakePrinter(ReceiptPrinter):
+    """Keeps receipts in a list instead of printing them, so tests leave nothing behind."""
+
+    def __init__(self):
+        self.printed = []
+
+    def print(self, receipt):
+        self.printed.append(receipt)
+```
+
+Tests also get better at checking things. They can now ask "was exactly one receipt printed?" or "was nothing printed when the payment was declined?", just by looking at `printer.printed`.
+
+In this Terminal Lab you'll switch to the inverted version, see where the real printer is chosen, and check the tests leave no receipts behind.
+
+<TerminalLab id="inject-a-fake-printer" />
+</Step>
+
+<Step id="inversion-vs-injection" title="Inversion isn't the same as injection">
+The two names sound alike, but they mean different things:
+
+- **Dependency inversion** is about the _direction_ of the dependency: the business rules depend on an abstraction, not on a detail.
+- **Dependency injection** is _how_ a class gets its parts: they are passed in, usually to `__init__`, instead of being created inside.
+
+You'll usually use injection to achieve inversion, as the café does. But you can inject a concrete class and still depend on the detail, and you don't need a big framework for either one. A plain function such as `build_order_service()` is enough.
+
+Don't put an abstraction in front of everything. `Menu` and `PriceCalculator` are passed in too, but nobody needed a fake menu, so they have no abstract base class. Add an abstraction where there's a real reason to swap: a printer, a payment provider, a database, the clock.
+</Step>
+
+<KeyPoints>
+- High-level business rules shouldn't depend on low-level details; both should depend on an abstraction.
+- Code that creates its own details, like a real printer, can't swap them, so its tests drag the real thing along.
+- Dependency injection passes the parts in; a composition root such as `build_order_service()` chooses the real ones.
+- With the dependency inverted, tests can hand in a fake, such as `FakePrinter`, and leave nothing behind.
+- Inversion is the direction of the dependency; injection is how the parts arrive.
+</KeyPoints>

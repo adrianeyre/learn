@@ -1,0 +1,112 @@
+---
+title: Data Modelling & Normal Forms
+description: How to design the tables for a database, with the Learn Café as the example. Entities, attributes and relationships, the kinds of key, crow's-foot ER notation with the café's diagram, the update, insert and delete anomalies a messy table causes, first, second and third normal form, and when to denormalise on purpose.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    SQLite: '3.54.1'
+---
+
+## The words
+
+| Word                  | Means                                              | In the café                                         |
+| --------------------- | -------------------------------------------------- | --------------------------------------------------- |
+| **Entity**            | A kind of thing you keep data about: one table     | customers, menu items, orders, allergens            |
+| **Attribute**         | One fact about each thing: one column              | a customer's `email`, an item's `price_pence`       |
+| **Relationship**      | How two entities are linked                        | a customer **places** orders                        |
+| **Cardinality**       | How many on each side: one, or many                | one customer, many orders                           |
+| **Schema**            | All the tables, columns and rules: the model, built | `migrations/001_create_tables.sql` onwards        |
+
+## Keys
+
+| Key                | What it is                                          | Café example                                     |
+| ------------------ | --------------------------------------------------- | ------------------------------------------------ |
+| **Primary key**    | Names each row: unique, never empty, stable         | `customers.id`                                   |
+| **Surrogate key**  | A made-up number with no meaning; never changes     | every `id` column                                |
+| **Natural key**    | A real-world value that is unique; may change       | `email`: kept `UNIQUE`, but not the primary key  |
+| **Composite key**  | Two or more columns that are unique together        | `order_lines (order_id, menu_item_id)`           |
+| **Foreign key**    | A column holding another table's primary key        | `orders.customer_id` → `customers.id`            |
+
+## Relationships, and how tables hold them
+
+| Kind         | Example                                     | How the tables hold it                                         |
+| ------------ | ------------------------------------------- | -------------------------------------------------------------- |
+| One-to-one   | a menu item has one stock count             | `stock.menu_item_id` is its primary key **and** a foreign key  |
+| One-to-many  | a customer places many orders               | a foreign key on the **many** side: `orders.customer_id`       |
+| Many-to-many | an order has many items; an item is on many orders | a **join table** with two foreign keys: `order_lines`   |
+| Many-to-many | an item contains many allergens, and back   | the join table `menu_item_allergens`                           |
+
+A join table can carry facts about the pair itself: `order_lines` holds the `quantity` and the price it was sold at.
+
+## ER diagrams: crow's-foot notation
+
+![The Learn Café's ER diagram in crow's-foot notation. A customer places zero or more orders. An order has one or more order lines. A menu item is sold on zero or more order lines. A menu item has exactly one stock count. A menu item contains zero or more allergens, and an allergen is in zero or more menu items, through the join table menu_item_allergens. Primary keys are marked PK and foreign keys FK.](/cheatsheets/databases-and-data-modelling/cafe-er-diagram.svg)
+
+| Line end    | Mermaid | Means         |
+| ----------- | ------- | ------------- |
+| two bars    | `\|\|`  | exactly one   |
+| circle, bar | `o\|`   | zero or one   |
+| bar, crow   | `\|{`   | one or more   |
+| circle, crow | `o{`   | zero or more  |
+
+Read each end from the far box: "a customer places **zero or more** orders; an order is placed by **exactly one** customer". The café's diagram is in `docs/model.md` as a Mermaid `erDiagram`.
+
+## Model in five steps
+
+1. **Nouns become entities**: customer, menu item, order, allergen.
+2. **Facts become attributes**, each on the entity it describes; pick a type and `NOT NULL`, `UNIQUE` or `CHECK`.
+3. **Give each entity a primary key**: a surrogate `id` unless a stable natural key exists.
+4. **Find each relationship's cardinality**, and hold it: a foreign key on the many side, or a join table for many-to-many.
+5. **Check it against the normal forms** below, then draw the ER diagram.
+
+## Anomalies: why one wide table goes wrong
+
+The café's old spreadsheet, loaded as `order_sheet`, had one row per order line and repeated everything else:
+
+```text caption="Two of Priya's orders in the spreadsheet: her name and email on every row"
+(.venv) you@laptop:~/learn-db-practice$ python -m sqlite3 sheet.db "SELECT order_id, customer_name, customer_email, item, category, price_pence, quantity FROM order_sheet WHERE order_id IN (1, 6) ORDER BY order_id"
+(1, 'Priya Shah', 'priya@example.com', 'Latte', 'drink', 280, 1)
+(1, 'Priya Shah', 'priya@example.com', 'Croissant', 'food', 250, 1)
+(6, 'Priya Shah', 'priya@example.com', 'Flat White', 'drink', 300, 1)
+(6, 'Priya Shah', 'priya@example.com', 'Brownie', 'food', 300, 1)
+```
+
+| Anomaly    | What goes wrong                                                  | In `order_sheet`                                          |
+| ---------- | ---------------------------------------------------------------- | --------------------------------------------------------- |
+| **Update** | One fact is in many rows; miss one and they disagree             | Priya's email is on 9 rows                                |
+| **Insert** | You can't add one fact without another                           | no row for Zara (no orders) or Peppermint Tea (never sold) |
+| **Delete** | Deleting one fact deletes another                                | deleting Sam's 4 rows loses his name and email            |
+
+## Normal forms: 1NF, 2NF, 3NF
+
+Each form includes the ones before it. "Every column depends on **the key, the whole key, and nothing but the key**."
+
+| Form    | Rule                                                                 | Breaks it in the café                                     | Fix                                                        |
+| ------- | -------------------------------------------------------------------- | --------------------------------------------------------- | ---------------------------------------------------------- |
+| **1NF** | One value per cell; no lists or repeating columns; a key for each row | `items = 'Latte, Croissant'`, or `item1`, `item2` columns | one row per item: the `order_lines` table                  |
+| **2NF** | No column depends on only **part** of a composite key                | in a table keyed `(order_id, item)`, `category` depends on `item` alone | move it to `menu_items`, keyed by the item         |
+| **3NF** | No column depends on another **non-key** column                      | in `orders` keyed by `id`, `customer_name` depends on `customer_email`, not on the order | move both to `customers`; the order keeps `customer_id` |
+
+```text caption="Normalising the spreadsheet: 46 repetitive rows become four tables, each fact once"
+(.venv) you@laptop:~/learn-db-practice$ python -m cafe.sheet --normalise
+Made sheet.db: order_sheet has 46 rows.
+  customers    7 rows
+  menu_items   11 rows
+  orders       27 rows
+  order_lines  46 rows
+```
+
+Zara and Peppermint Tea are still missing afterwards: the sheet never had anywhere to keep them (the insert anomaly).
+
+## When to denormalise
+
+**Denormalising** means storing a fact more than once on purpose, to make reading quicker or to keep history. Normalise first; then copy only with a reason.
+
+| Copy                                     | Why it's fine                                                    |
+| ---------------------------------------- | ---------------------------------------------------------------- |
+| `order_lines.price_pence`                | Not a copy at all: the price **when sold**, which mustn't change when the menu does |
+| Orders as JSON documents (`order_documents`) | Read whole with no joins; made **from** the tables, which stay the source of truth |
+| A stored total or count                  | Saves adding up every time, if it's updated in the same transaction |
+
+Rules: keep **one source of truth**; make copies from it, never edit them separately; and only copy when a measured read is too slow, or you need a snapshot. Try it all in the [practice repository](https://github.com/adrianeyre/learn/tree/main/src/practice/db-practice).

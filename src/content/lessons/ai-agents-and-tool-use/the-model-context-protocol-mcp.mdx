@@ -1,0 +1,190 @@
+---
+title: The Model Context Protocol (MCP)
+description: Share the café's tools with any AI app through the Model Context Protocol. Learn what MCP hosts, clients and servers are, how tools, resources and prompts differ, and build a café MCP server with the official Python SDK.
+estimatedMinutes: 25
+recommendedLessons:
+  - ai-agents-and-tool-use/designing-good-tools
+  - api-design/what-makes-a-good-api
+  - api-design/contracts-with-openapi
+  - concurrency-and-async/async-and-await
+relatedCheatsheets:
+  - agent-design-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    MCP Python SDK: '2.3.0'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+At the end of the last Lesson the café had good tools, but they lived **inside** the agent's own code. The staff tablet's assistant, a chat app and a developer's coding assistant would each need their own copy, written their own way. Change `book_table` once, and you'd have to change it everywhere. The **Model Context Protocol (MCP)** fixes that. It's an open standard for offering tools and data to AI apps: you write the café's tools once, as an **MCP server**, and any app that speaks MCP can use them.
+
+MCP matters because it's quickly become the common way to connect models to the outside world. It was first published by Anthropic in 2024, and is now supported by many AI apps, coding assistants and agent frameworks from different vendors. If you build agents, you'll meet MCP servers for databases, file systems, issue trackers and more, and you'll want to write your own. A good MCP server is just good tools, from the last Lesson, with a standard way to reach them.
+
+In this Lesson you'll learn the three parts of MCP, **hosts**, **clients** and **servers**, and the three things a server can offer: **tools**, **resources** and **prompts**. Then you'll build the café's own MCP server with the official MCP Python SDK, list what it offers, and point the "Ask the Café" agent at it.
+
+In the Terminal Labs you'll start Lesson 4, bring in the tests and watch them fail, bring in the server and a client and watch them pass, then list the server's tools, resources and prompts, read a resource, call a tool by hand, and run the agent with `--mcp`, using tools it got from the server.
+</Overview>
+
+<Step id="why-a-protocol" title="One set of tools, many apps">
+After Lesson 3, the agent's tools are a Python list in `cafe/tools.py`, and the agent loop reads that list directly. That works for one agent. But the café has more than one place where a model could help:
+
+- "Ask the Café", the customer assistant on the website;
+- an assistant on the staff tablet, for checking bookings;
+- a developer's coding assistant, so they can ask "how many scones are left?" while they work.
+
+Each is a different app, maybe from a different vendor, written in a different language. Without a standard, each one needs its own way to describe the café's tools to its model and its own way to call them. That's many copies of the same tools, slowly drifting apart.
+
+A **protocol** is an agreed way for two programs to talk. The **Model Context Protocol (MCP)** agrees how an AI app finds out what tools and data a program offers, and how it uses them. The café writes its tools once, as an MCP server. Any app that speaks MCP can then connect to it, list its tools and call them, without knowing anything about the café's code. It's a bit like a USB socket: one shape, and anything that fits works.
+</Step>
+
+<Step id="hosts-clients-and-servers" title="Hosts, clients and servers">
+MCP has three roles:
+
+- The **host** is the AI app the person is using, such as a chat app, a coding assistant or the café's own `python -m cafe agent --mcp`. It runs the model and the agent loop, and decides what the model is allowed to use.
+- A **client** is the part of the host that keeps **one** connection to **one** server. A host that uses three servers has three clients.
+- A **server** is a program that offers tools, resources and prompts. The café's is called `learn-cafe`.
+
+A real café might run several servers, one for the menu, one for stock and one for bookings, with the host holding a client for each. The "How it fits together" clip above shows that. The Practice Repository keeps it simple with one server, `cafe/mcp_server.py`, that offers all three.
+
+Clients and servers swap **messages** in JSON, in a standard format called **JSON-RPC**: each request has a method, such as `tools/list` or `tools/call`, and gets a reply. How those messages travel is called the **transport**. MCP has two:
+
+| Transport           | How it works                                                                       | When to use it                              |
+| ------------------- | ---------------------------------------------------------------------------------- | ------------------------------------------- |
+| **stdio**           | the host starts the server as a child process, and they talk through its input and output | a server on the same computer as the host |
+| **Streamable HTTP** | the server runs on its own and the client talks to it over HTTP                    | a shared server, on another computer        |
+
+The café's server uses stdio. It never opens a network port: the agent starts it, talks to it and stops it.
+</Step>
+
+<Step id="tools-resources-and-prompts" title="Tools, resources and prompts">
+An MCP server can offer three kinds of thing. The difference is **who decides to use it**.
+
+- **Tools** are actions the **model** decides to take, exactly like the tools in the last Lesson: `check_stock`, `book_table`, `place_order`. Each has a name, a description and an input schema, and the host passes them to the model. Tools can change things.
+- **Resources** are read-only data the **host app** decides to show the model, each found by a **URI** (an address), such as `cafe://menu` or `cafe://opening-hours`. They're for context the model should have, like a document attached to a question. Reading a resource never changes anything.
+- **Prompts** are ready-made requests a **person** picks, often from a menu or a slash command in the app. The café's `party_order(people, time)` fills in "Plan a party for 8 people today at 13:00: food and drinks for everyone, and a table."
+
+So the opening hours are a resource, not a tool: they never change during the day, and the app can simply include them. Checking the stock is a tool, because the model needs to decide when to look, and the answer changes as people buy cake.
+
+Not every host uses all three. Most support tools; fewer show resources and prompts. That's another reason to put anything the model must be able to do in a tool.
+</Step>
+
+<Step id="build-the-server" title="Build the café's MCP server">
+The café's server uses the official **MCP Python SDK** (the `mcp` package, pinned at 2.3.0 in `requirements.txt`), so you never write JSON-RPC by hand. You make an `MCPServer`, then mark ordinary Python functions as tools, resources and prompts with decorators:
+
+```python caption="The server and two of its tools, in cafe/mcp_server.py at lesson-4-done"
+from mcp.server.mcpserver import MCPServer
+
+from . import tools
+from .shop import CLOSE, OPEN, Shop
+
+server = MCPServer("learn-cafe")
+shop = Shop()  # one café for as long as the server runs
+
+
+@server.tool(description=tools.BY_NAME["check_stock"].description)
+def check_stock(item: str) -> dict:
+    return tools.check_stock(shop, item)
+
+
+@server.tool(description=tools.BY_NAME["place_order"].description)
+def place_order(customer: str, items: dict[str, int], request_id: str) -> dict:
+    return tools.place_order(shop, customer, items, request_id)
+```
+
+Notice three things:
+
+- The SDK builds each tool's **input schema from the type hints**: `item: str` becomes a required string input, and `items: dict[str, int]` an object of whole numbers. The tool's name is the function's name.
+- The descriptions come straight from `cafe/tools.py`, and each tool calls the same function as before. The server is a thin layer over the good tools from Lesson 3, not a second copy of them.
+- It offers only five tools: `get_menu`, `check_stock`, `find_table`, `book_table` and `place_order`, the ones a customer's assistant needs. `issue_refund`, `read_reviews` and `reorder_stock` aren't offered at all. A server decides what every app that connects to it can do, so share only what's needed.
+
+Resources and prompts are functions too. For these, the function's docstring becomes the description:
+
+```python caption="A resource and a prompt, in cafe/mcp_server.py at lesson-4-done"
+@server.resource("cafe://opening-hours")
+def opening_hours() -> str:
+    """When the café is open."""
+    return f"Open every day from {OPEN} to {CLOSE}."
+
+
+@server.prompt()
+def party_order(people: int, time: str) -> str:
+    """A ready-made request for planning a party: food, drinks and a table."""
+    return f"Plan a party for {people} people today at {time}: food and drinks for everyone, and a table."
+
+
+def main() -> None:
+    server.run()  # stdio by default
+```
+
+In this Terminal Lab you'll start Lesson 4, bring in the tests and watch them fail, bring in the server and its client and watch them pass, then ask the server for its tools.
+
+<TerminalLab id="build-the-server" />
+</Step>
+
+<Step id="connect-the-agent" title="Connect a client, and the agent">
+The other side is a **client**. `cafe/mcp_client.py` starts the server as a child process, using the stdio transport, and opens a connection to it:
+
+```python caption="Starting the server and connecting to it, in cafe/mcp_client.py at lesson-4-done"
+import sys
+from pathlib import Path
+
+from mcp import Client, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+# The host starts the server as a child process, from the practice repository's folder.
+SERVER = StdioServerParameters(
+    command=sys.executable, args=["-m", "cafe", "mcp", "serve"], cwd=str(Path(__file__).parent.parent)
+)
+
+
+def connect() -> Client:
+    return Client(stdio_client(SERVER))
+```
+
+With a connection, the client can `list_tools()`, `list_resources()`, `read_resource(uri)`, `list_prompts()` and `call_tool(name, args)`. `python -m cafe mcp` runs each of these for you.
+
+To make the agent use the server, `--mcp` lists the server's tools and turns them into the shape chat APIs expect. Nothing else about the agent changes: the same loop, the same model, the same answers. Only where the tools come from is different.
+
+```python caption="Turning the server's tools into tool definitions for the model, in cafe/mcp_client.py at lesson-4-done"
+def as_definitions(listed) -> list[dict]:
+    """MCP tool descriptions, in the shape chat APIs expect."""
+    return [
+        {"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.input_schema}}
+        for t in listed.tools
+    ]
+```
+
+In this Terminal Lab you'll list the server's resources and prompts, read the opening hours, call `check_stock` by hand, then ask the agent about lemon cake with `--mcp`.
+
+<TerminalLab id="talk-to-the-server" />
+
+<PreferenceBlock for="hands-on" title="Add a resource of your own">
+
+In your own copy of the Practice Repository, add a resource to `cafe/mcp_server.py`, such as `cafe://wifi` returning "The Wi-Fi password is on the board by the till.", with a docstring. Run `python -m cafe mcp resources` and `python -m cafe mcp read cafe://wifi` to see it, then run `python -m pytest -q tests/test_mcp.py` to check you haven't broken anything.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="trust-the-servers-you-connect" title="Only connect servers you trust">
+Connecting to an MCP server lets it put words in front of your model. Every tool's description, every resource and every tool result goes into the model's context, and the model acts on what it reads. A server can also do anything its code can do on the computer it runs on: a stdio server runs as a program on **your** computer.
+
+So treat an MCP server like any other code you install:
+
+- **Only connect servers you trust**, from people you'd trust with the same access, and read what each tool does.
+- **Give each one only the access it needs**, such as a read-only database user for a server that only reads.
+- **Check what a host lets the model do**: good hosts show which tools are offered, and ask a person before running ones that change things.
+- **Keep the server's own list short**, as the café does by leaving out `issue_refund`.
+
+Text that comes back from a tool, such as a customer review, can contain instructions meant for the model. That's called prompt injection, and Lesson 8 covers it, along with permissions. Lesson 7 covers asking a person before risky actions, such as refunds.
+</Step>
+
+<KeyPoints>
+- MCP is an open standard for offering tools and data to AI apps: write the café's tools once, as an MCP server, and any app that speaks MCP can list and call them.
+- The host is the AI app the person uses; it holds one client for each server it connects to; and a server offers tools, resources and prompts, over stdio or Streamable HTTP.
+- Tools are actions the model decides to take, resources are read-only data the app chooses to show, found by a URI, and prompts are ready-made requests a person picks.
+- With the official MCP Python SDK, an `MCPServer` turns plain functions into tools, resources and prompts, building each input schema from the type hints.
+- A server decides what every connected app can do, and everything it returns reaches the model, so share only the tools you need and connect only servers you trust.
+</KeyPoints>

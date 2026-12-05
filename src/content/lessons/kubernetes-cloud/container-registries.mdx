@@ -1,0 +1,249 @@
+---
+title: Container Registries
+description: Build the café image for cloud computers, then push it to Google Artifact Registry, Amazon ECR and Azure Container Registry, and see how each provider's clusters get permission to pull it.
+estimatedMinutes: 20
+recommendedLessons:
+  - docker/registries-and-tags
+  - docker/images-and-layers
+  - kubernetes-fundamentals/pods
+  - kubernetes-cloud/managed-kubernetes-explained
+relatedCheatsheets:
+  - gke
+  - eks
+  - aks
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    Google Cloud CLI: '594.0'
+    AWS CLI: '2.39'
+    Azure CLI: '2.94'
+cloud: true
+---
+
+<CostCallout>
+
+This Lesson stores the café image, about 50 MB, in up to three cloud registries. If you clean up on the same day, expect to pay **less than 20p in total**, and nothing at all for a provider you skip:
+
+- **Artifact Registry (Google Cloud):** the first 0.5 GB of storage is free each month, so the café image should cost nothing.
+- **Amazon ECR (AWS):** about 8p per GB a month, so well under 1p. New AWS customers get 500 MB a month free for their first year.
+- **Azure Container Registry:** the Basic tier costs about **13p for each day** the registry exists, even when it's empty. There's no always-free tier, although new Azure free accounts include a registry free for their first 12 months.
+
+Pulling images into a cluster in the same region is free with all three. Prices are approximate (converted from US dollars) and change over time, so check the [Artifact Registry](https://cloud.google.com/artifact-registry/pricing), [Amazon ECR](https://aws.amazon.com/ecr/pricing/) and [Azure Container Registry](https://azure.microsoft.com/en-gb/pricing/details/container-registry/) pricing pages.
+
+</CostCallout>
+
+<Overview>
+A **container registry** is where images live so that other computers can pull them. In the Docker Course you pushed the café image to a registry on your own computer. That was fine for kind, but a cluster in Google's, Amazon's or Microsoft's cloud can't reach your laptop. It needs the image somewhere it *can* reach: a private registry run by the same provider, close to its clusters.
+
+This is the step that joins your laptop to the cloud in every real project. A build system builds an image, pushes it to the team's cloud registry, and the cluster pulls it from there. Getting it wrong shows up in two common ways: an image built for the wrong kind of computer, which fails with `exec format error`, and a cluster that isn't allowed to pull, which fails with `ImagePullBackOff`. This Lesson covers both.
+
+It follows Managed Kubernetes Explained, and it gets the café ready for the next three Lessons, which each push the image again and deploy it to GKE, EKS and AKS. You'll meet the same three-part pattern with every provider: create a repository, sign Docker in with the provider's CLI, then tag and `docker push`.
+
+In the first Terminal Lab you check your computer's CPU type, create an Artifact Registry repository with `gcloud`, build the café for cloud Nodes and push it. In the second you do the same with Amazon ECR and the `aws` CLI. Both Labs are free and safe to repeat. If you have cloud accounts, each Step also has the real commands to run, and the Clean-up Step deletes everything.
+</Overview>
+
+<Step id="why-a-cloud-registry" title="Why a cloud registry?">
+In the Docker Course you pushed the café image to a registry running on your own computer. A cluster in the cloud can't reach your computer, so it needs the image somewhere it *can* reach. That place is a **cloud registry**: a private registry run by the cloud provider, close to its clusters.
+
+Each provider has its own:
+
+| Provider | Registry | Short name |
+| --- | --- | --- |
+| Google Cloud | **Artifact Registry** | AR |
+| AWS | **Elastic Container Registry** | ECR |
+| Azure | **Azure Container Registry** | ACR |
+
+All three work the same way you already know: you give the image a name that starts with the registry's host, sign Docker in, and `docker push`. What's new is that they're **private** by default. Only people and machines that the provider's **IAM** (Identity and Access Management: its rules about who may do what) allows can push or pull.
+
+You can follow this Lesson for one provider, two or all three. Each provider has its own Step, and the Clean-up Step covers all three. You'll need that provider's command-line tool installed and signed in: `gcloud init` for Google Cloud, `aws configure` (or `aws login`) for AWS, and `az login` for Azure.
+</Step>
+
+<Step id="get-ready" title="Get ready: names and computer types">
+Every registry path below uses a value that's unique to you, so save each one in a **shell variable** first. Set only the ones for the providers you'll use. They last until you close the terminal, so do every Step of this Lesson in the same terminal window.
+
+<TryIt>
+
+```bash caption="Save your Google Cloud project ID, AWS account ID and a unique Azure registry name"
+PROJECT_ID=$(gcloud config get-value project)
+ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+ACR_NAME=learncafe$RANDOM$RANDOM
+echo $PROJECT_ID $ACCOUNT_ID $ACR_NAME
+```
+
+</TryIt>
+
+`$RANDOM` makes up a number, because every Azure registry name in the world must be different. The name can only use letters and numbers.
+
+There's one more thing to check before you build. Computers have different kinds of **CPU** (the chip that runs programs), and an image built for one kind won't run on another. Ask Docker which kind yours is:
+
+<TryIt>
+
+```bash caption="Show which kind of CPU Docker is running on"
+docker info --format '{{.Architecture}}'
+```
+
+</TryIt>
+
+An Apple silicon Mac prints `aarch64`, which is the **Arm** kind. Most Windows and Linux PCs print `x86_64`. But cloud Nodes are usually x86-64 computers, which Docker calls **`amd64`**. If you push an Arm image and a Node tries to run it, the Pod fails with an `exec format error`.
+
+So in this Course you always build with **`--platform linux/amd64`**. It tells Docker to build for x86-64 Linux, whatever your own computer is. On an Arm Mac the first build is slower, because Docker has to pretend to be an x86-64 computer while it builds.
+</Step>
+
+<Step id="artifact-registry" title="Push to Artifact Registry (Google Cloud)">
+In Artifact Registry you make a **repository** called `learn` in the London region, `europe-west2`. One repository can hold many images, so the café image goes inside it as `learn-cafe`. The image's full name reads just like the ones in the Docker Course, with a longer host:
+
+| Part | Example |
+| --- | --- |
+| Registry host (region) | `europe-west2-docker.pkg.dev` |
+| Project | `$PROJECT_ID` |
+| Repository | `learn` |
+| Image and tag | `learn-cafe:1.0` |
+
+Getting the image there takes four moves. Turn on the Artifact Registry service for your project (that's free), create the repository, let Docker sign in through `gcloud`, then build, tag and push.
+
+Signing in works differently from the Docker Course. `gcloud auth configure-docker` doesn't save a password. It adds a **credential helper** to Docker's settings: whenever Docker talks to `europe-west2-docker.pkg.dev`, it asks `gcloud` for a short-lived token. That's safer than a password in a file, because a token that leaks stops working within the hour.
+
+Walk through it in the Lab. It uses a made-up project called `learn-cafe-480312`, and explains each command before you type it:
+
+<TerminalLab id="push-to-artifact-registry" />
+
+To do it in your own Google Cloud project, run these from the `learn/sample-app` folder. Type `Y` if `gcloud` asks you to confirm:
+
+<TryIt title="Run it in your own Google Cloud project">
+
+```bash caption="Turn on Artifact Registry, create the learn repository and sign Docker in"
+cd learn/sample-app
+gcloud services enable artifactregistry.googleapis.com
+gcloud artifacts repositories create learn --repository-format=docker --location=europe-west2
+gcloud auth configure-docker europe-west2-docker.pkg.dev
+```
+
+```bash caption="Build the café for x86-64, check it, push it and list its tags"
+docker build --platform linux/amd64 --tag europe-west2-docker.pkg.dev/$PROJECT_ID/learn/learn-cafe:1.0 .
+docker image inspect --format '{{.Os}}/{{.Architecture}}' europe-west2-docker.pkg.dev/$PROJECT_ID/learn/learn-cafe:1.0
+docker push europe-west2-docker.pkg.dev/$PROJECT_ID/learn/learn-cafe:1.0
+gcloud artifacts docker tags list europe-west2-docker.pkg.dev/$PROJECT_ID/learn/learn-cafe
+```
+
+</TryIt>
+</Step>
+
+<Step id="amazon-ecr" title="Push to Amazon ECR (AWS)">
+In ECR, each image gets its own repository, so you make one called `learn-cafe` in the London region, `eu-west-2`. Here the registry host holds your **account ID** and the region: `ACCOUNT_ID.dkr.ecr.eu-west-2.amazonaws.com`. Every AWS account has its own registry in every region.
+
+Then sign Docker in. `aws ecr get-login-password` prints a password that lasts **12 hours**, and the `|` (a **pipe**) hands it straight to `docker login`, so you never see or save it. `--password-stdin` tells `docker login` to read it from the pipe, rather than from the command line where it would end up in your shell history.
+
+`create-repository` prints the new repository's details, including its `repositoryUri`: the address you push to. If you already built the image for Artifact Registry, the build takes only a moment, because Docker reuses its **build cache**: every layer is marked `CACHED`, and only the new name is added.
+
+Walk through it in the Lab. It uses a made-up AWS account, `123456789012`:
+
+<TerminalLab id="push-to-ecr" />
+
+<TryIt title="Run it in your own AWS account">
+
+```bash caption="Create the learn-cafe repository and sign Docker in to ECR"
+aws ecr create-repository --repository-name learn-cafe --region eu-west-2
+aws ecr get-login-password --region eu-west-2 | docker login --username AWS --password-stdin $ACCOUNT_ID.dkr.ecr.eu-west-2.amazonaws.com
+```
+
+```bash caption="Build the café for x86-64, push it and show the image tagged 1.0"
+docker build --platform linux/amd64 --tag $ACCOUNT_ID.dkr.ecr.eu-west-2.amazonaws.com/learn-cafe:1.0 .
+docker push $ACCOUNT_ID.dkr.ecr.eu-west-2.amazonaws.com/learn-cafe:1.0
+aws ecr describe-images --repository-name learn-cafe --image-ids imageTag=1.0 --region eu-west-2
+```
+
+</TryIt>
+</Step>
+
+<Step id="azure-acr" title="Push to Azure Container Registry">
+Azure keeps related things together in a **resource group**: a named folder for cloud resources. Make one called `learn-rg` in the UK South region, `uksouth`, then create a registry inside it on the cheapest tier, **Basic**:
+
+<TryIt>
+
+```bash caption="Create the learn-rg resource group and a Basic registry, then sign Docker in"
+az group create --name learn-rg --location uksouth
+az acr create --resource-group learn-rg --name $ACR_NAME --sku Basic
+az acr login --name $ACR_NAME
+```
+
+```bash caption="Build the café for x86-64, push it and list its tags"
+docker build --platform linux/amd64 --tag $ACR_NAME.azurecr.io/learn-cafe:1.0 .
+docker push $ACR_NAME.azurecr.io/learn-cafe:1.0
+az acr repository show-tags --name $ACR_NAME --repository learn-cafe --output table
+```
+
+</TryIt>
+
+If `az acr create` says the name is already taken, set `ACR_NAME` again and retry. `az acr login` signs Docker in with a token that lasts about three hours, and prints `Login Succeeded`. The last command prints a small table with one tag, `1.0`.
+
+In ACR the registry *is* the host: `$ACR_NAME.azurecr.io`. A repository, `learn-cafe`, appears inside it the first time you push.
+
+<PreferenceBlock for="reading-writing" title="The three registries side by side">
+
+| | Artifact Registry | Amazon ECR | Azure Container Registry |
+| --- | --- | --- | --- |
+| You create first | A repository (`learn`) | A repository per image (`learn-cafe`) | A registry (`$ACR_NAME`), in a resource group |
+| Image path | `europe-west2-docker.pkg.dev/PROJECT_ID/learn/learn-cafe:1.0` | `ACCOUNT_ID.dkr.ecr.eu-west-2.amazonaws.com/learn-cafe:1.0` | `ACR_NAME.azurecr.io/learn-cafe:1.0` |
+| Sign Docker in | `gcloud auth configure-docker` | `aws ecr get-login-password` piped to `docker login` | `az acr login` |
+| How you pay | Storage, first 0.5 GB free | Storage | A daily price per tier, plus extra storage |
+
+</PreferenceBlock>
+</Step>
+
+<Step id="how-clusters-pull" title="How clusters get permission to pull">
+Your image is private, so how will a cluster pull it? You don't give the cluster a password. Instead, each provider gives the cluster's **Nodes** a cloud identity, and IAM lets that identity pull:
+
+- **GKE:** Nodes run as a Google Cloud **service account**. If it has the **Artifact Registry Reader** role, they can pull from any repository in the same project. Many projects give the default one this permission already. Newer ones may not, and then you grant it the role yourself.
+- **EKS:** Nodes have an IAM **role**. When `eksctl` creates Nodes, it gives that role a policy that lets them pull from ECR in your account.
+- **AKS:** `az aks create … --attach-acr` gives the cluster's identity the **AcrPull** role on your registry.
+
+Two more habits help in real projects:
+
+1. **Keep the registry in the same region as the cluster.** Pulls inside one region are faster, and free.
+2. **Pin what you run.** A tag can be moved, as you saw in the Docker Course. Use clear version tags, or the digest that the registry printed when you pushed. ECR and Artifact Registry can also make tags **immutable**, so a tag such as `1.0` can never be pushed again.
+
+Lessons 3, 4 and 5 put this to work. Each one pushes the café to its provider's registry, creates a cluster and points the café's Deployment at the image with `kubectl set image`.
+</Step>
+
+<CleanUpStep id="clean-up" title="Clean up">
+Delete everything this Lesson made, for each provider you used. Deleting the Azure resource group deletes the registry inside it. `--force` lets ECR delete a repository that still holds images, and `--quiet` stops `gcloud` asking you to confirm:
+
+<TryIt>
+
+```bash caption="Delete the Artifact Registry repository, the ECR repository and the Azure resource group"
+gcloud artifacts repositories delete learn --location=europe-west2 --quiet
+aws ecr delete-repository --repository-name learn-cafe --region eu-west-2 --force
+az group delete --name learn-rg --yes
+```
+
+```bash caption="Remove the local registry names and sign Docker out of ECR and ACR"
+docker image rm europe-west2-docker.pkg.dev/$PROJECT_ID/learn/learn-cafe:1.0 $ACCOUNT_ID.dkr.ecr.eu-west-2.amazonaws.com/learn-cafe:1.0 $ACR_NAME.azurecr.io/learn-cafe:1.0
+docker logout $ACCOUNT_ID.dkr.ecr.eu-west-2.amazonaws.com
+docker logout $ACR_NAME.azurecr.io
+```
+
+</TryIt>
+
+`az group delete` can take a few minutes. Leave out any line for a provider you didn't use. To check nothing is left:
+
+<TryIt>
+
+```bash caption="Check that no Learn repositories, registries or resource groups are left"
+gcloud artifacts repositories list --location=europe-west2
+aws ecr describe-repositories --region eu-west-2
+az group list --output table
+```
+
+</TryIt>
+
+None of them should list `learn`, `learn-cafe` or `learn-rg`. Turning on the Artifact Registry service costs nothing, so you can leave it on. When you deploy the café in the next Lessons, you create a registry and push the image again, which takes about a minute.
+</CleanUpStep>
+
+<KeyPoints>
+- A cloud registry is a private registry near the provider's clusters: Artifact Registry on Google Cloud, ECR on AWS and ACR on Azure.
+- Cloud Nodes are usually x86-64, so build with `--platform linux/amd64`, or an Arm image fails with `exec format error`.
+- Sign Docker in with the provider's CLI (`gcloud auth configure-docker`, `aws ecr get-login-password`, `az acr login`), then tag with the registry's path and `docker push`.
+- Clusters pull private images through a cloud identity on their Nodes that IAM allows to read the registry, never a stored password.
+- Keep the registry in the cluster's region, and delete it when you're done, because ACR charges every day it exists.
+</KeyPoints>

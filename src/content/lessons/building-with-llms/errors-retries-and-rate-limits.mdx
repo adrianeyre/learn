@@ -1,0 +1,226 @@
+---
+title: Errors, Retries & Rate Limits
+description: Learn the ways a call to a model API fails, from rate limits and overloaded servers to timeouts and refusals. Add retries with exponential backoff and jitter and a timeout to Ask the Café, and a fallback answer so the till keeps working when the model can't answer.
+estimatedMinutes: 25
+recommendedLessons:
+  - building-with-llms/your-first-model-call
+  - building-with-llms/validating-what-comes-back
+  - building-with-llms/streaming-responses
+  - http-and-curl/methods-status-codes
+  - api-design/idempotency-and-safe-retries
+  - api-design/errors-that-help
+relatedCheatsheets:
+  - production-llm-call-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+So far, every call Ask the Café has made to the model has worked. Real model APIs don't always answer. They limit how much you can send each minute, they get overloaded at busy times, a request sometimes hangs with no answer, and now and then the model **refuses** to answer at all. If the assistant crashes every time that happens, a customer standing at the till sees an error message instead of their answer.
+
+This Lesson makes the model call dependable. You'll learn the handful of errors a model API gives back and which of them are worth another try. You'll add **retries** that wait a little longer each time, with a pinch of randomness called **jitter**, and a **timeout** so a stuck request can't hold everything up. Then you'll add a **fallback**: a sensible thing to do when the model can't answer, so the till keeps working.
+
+You meet this in every app that calls a model, or any other busy API. The HTTP & curl Course explains status codes, and API Design explains why retrying is only safe for some requests; this Lesson links to both and uses them for model calls.
+
+In three Terminal Labs you'll make the Practice Model fail on purpose and watch the assistant crash, take the finished code and watch it wait and retry, then see it give up gracefully, refuse to retry a bad key, handle a refusal and time out.
+</Overview>
+
+<Step id="the-ways-a-call-fails" title="The ways a model call fails">
+A model call is a web request, so most failures come back as an HTTP **status code**: a number saying how the request went. The HTTP & curl Course explains them; here are the ones a model API uses, and what each one means for Ask the Café:
+
+| What went wrong | Status code | Is another try worth it? |
+| --- | --- | --- |
+| **Bad request**: a setting is wrong, or the prompt is too long | 400 | No. The same request fails the same way. |
+| **Authentication**: the API key is missing or wrong | 401 (or 403) | No. Fix the key. |
+| **Rate limit**: too many requests or tokens for now | 429 | Yes, after waiting. |
+| **Server error**: something broke at the provider | 500 | Yes, usually fine a moment later. |
+| **Overloaded**: the provider is too busy | 503 (some use 529) | Yes, after waiting. |
+| **Timeout**: no answer in time | none | Usually, once or twice. |
+| **Refusal**: the model chose not to answer | 200 | No. It isn't an error at all. |
+
+The pattern is simple. Errors that are about **your request** (400, 401) will happen again however often you try. Errors that are about **right now** (429, 500, 503, a timeout) often go away by themselves. Those are called **transient** errors, and they are the ones worth retrying.
+
+The Practice Model can fail in each of these ways on purpose. Set `PRACTICE_MODEL_FAULTS` to a list such as `429,500`, and each call uses up the next fault in the list. Nothing is really broken, so you can practise without a real outage.
+
+In this Terminal Lab you'll start Lesson 8 and see what the assistant does today when a call fails.
+
+<TerminalLab id="see-it-fail" />
+</Step>
+
+<Step id="rate-limits" title="Rate limits and Retry-After">
+Every provider puts a **rate limit** on your account: a cap on how much you can send in a period of time. There are usually two:
+
+- **Requests per minute**: how many calls you may make.
+- **Tokens per minute**: how many tokens those calls may use, prompts and replies together. A few huge prompts can hit this before you reach the request limit.
+
+Go over either and the provider answers `429 Too Many Requests` instead of answering the question. Busy moments, such as the breakfast rush with every customer asking at once, are exactly when this happens.
+
+A 429 usually tells you how long to wait. The **`Retry-After`** header gives a number of seconds, and many providers also send **rate-limit headers** saying how much you have left, with names such as `x-ratelimit-remaining-requests` and `x-ratelimit-remaining-tokens` (the exact names differ between providers). When the provider says "wait 1 second", wait 1 second: it knows better than your guess. Retrying straight away just earns another 429.
+
+The Practice Model's 429 carries a `retry_after` of 1 second, or N seconds if you write `429:N`. Ask the Café's retry code uses that wait when it's there, and its own backoff when it isn't.
+
+<PreferenceBlock for="listening" title="A queue at the counter">
+
+Picture a barista who can make 20 drinks a minute. Customer 21 is told "give me a minute". If they shout their order again every second, nothing gets faster; they just annoy the barista. If they wait the minute they were told, they get served. That's a 429 with a `Retry-After`.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="overload-and-timeouts" title="Server errors, overload and timeouts">
+A **500** means something went wrong inside the provider. A **503** means the provider is **overloaded**: too many people are asking its models at once. Neither is your fault, and both usually clear within seconds, so they are worth a short wait and another try.
+
+A **timeout** is different: no error comes back at all, just silence. Without a timeout, the till would sit and wait for ever. So Ask the Café now gives up on one attempt after 10 seconds:
+
+```python caption="The timeout and the retries in cafe/llm.py at lesson-8-done"
+# Give up on one attempt after this long. A stuck request should fail fast, so a retry or a fallback can take over.
+TIMEOUT_SECONDS = 10.0
+# The Practice Model's waits use a seed, so the Terminal Labs show the same numbers. With a real model the jitter is
+# truly random, which is the point of it.
+_jitter = random.Random(None if os.environ.get("LEARN_MODEL_URL") else 5)
+
+
+@cache
+def model() -> Any:
+    """The model to talk to: the Practice Model, or a real one if LEARN_MODEL_URL is set."""
+    return connect()
+
+
+def complete(messages: list[dict[str, Any]], *, timeout: float = TIMEOUT_SECONDS, **settings: Any) -> Any:
+    """Send messages to the model and return its response, retrying the errors that are worth retrying."""
+    return with_retries(lambda: model().chat(messages, timeout=timeout, **settings), rng=_jitter, log=_log)
+```
+
+Choose the timeout from how long a good answer really takes, plus room to spare. Too short, and long answers (such as "What can I have for breakfast?", which takes about 2 seconds) time out every time. Too long, and the customer gives up first.
+
+One thing catches people out: **a request that timed out may still be running**. Your code stopped waiting, but the provider may finish the work, and charge you for it. For a question that's harmless. For anything with a **side effect**, something that changes the world, such as placing an order or taking a payment, a retry could do it twice. A request that's safe to repeat is called **idempotent**; API Design's idempotency Lesson shows how to make one safe with an **idempotency key**. Ask the Café's model calls only read, so retrying them is safe; placing the order in the till stays outside the retry.
+</Step>
+
+<Step id="backoff-and-jitter" title="Retry with exponential backoff and jitter">
+Here is how Ask the Café decides how long to wait between tries:
+
+```python caption="The settings and backoff in cafe/retry.py at lesson-8-done"
+ATTEMPTS = 3  # the first try, then up to two retries
+BASE_SECONDS = 0.5  # the first wait is up to this long...
+MAX_SECONDS = 8.0  # ...each wait up to twice as long as the one before, but never longer than this
+
+
+def backoff(attempt: int, rng: random.Random) -> float:
+    """How long to wait after failed attempt number `attempt`: a random time up to an exponentially growing cap."""
+    return rng.uniform(0, min(MAX_SECONDS, BASE_SECONDS * 2 ** (attempt - 1)))
+```
+
+Two ideas work together:
+
+- **Exponential backoff**: each wait may be up to twice as long as the last: up to 0.5 seconds, then 1, then 2, never more than 8. A provider that's struggling gets more and more room to recover.
+- **Jitter**: instead of waiting exactly that long, wait a **random** time between 0 and that cap. This version is called **full jitter**.
+
+Why randomness? Imagine the provider has a hiccup at 8:00 and a thousand tills all get a 500 at the same moment. Without jitter, they all wait exactly 0.5 seconds and all retry at exactly the same moment, and knock the provider over again. With jitter, their retries spread out across the half-second, and most get through. (The Practice Model uses a fixed seed for its random numbers, so the Terminal Labs show the same waits on every computer. With a real model the waits are truly random.)
+
+Retries also need a limit, called a **retry budget**. Ask the Café makes **3 attempts** at most, then stops. Endless retries turn one slow minute into a queue of customers, and during an outage they add to the very load that's causing it. Some apps also cap the total time across all attempts, or the share of all calls that may be retries.
+
+Here's the loop that uses all of this. It retries only errors marked as worth retrying, uses `Retry-After` when the provider gave one, and logs each failure to standard error:
+
+```python caption="The retry loop in with_retries, cafe/retry.py at lesson-8-done"
+    rng = rng or random.Random()
+    for attempt in range(1, attempts + 1):
+        try:
+            return call()
+        except ModelError as error:
+            reason = f"{error.status} {error}" if error.status else str(error)
+            if not error.retryable:
+                log(f"attempt {attempt} failed: {reason} (not worth retrying)")
+                raise
+            if attempt == attempts:
+                log(f"attempt {attempt} failed: {reason}; giving up")
+                raise
+            wait = error.retry_after if error.retry_after is not None else backoff(attempt, rng)
+            log(f"attempt {attempt} failed: {reason}; waiting {wait:.1f}s")
+            (sleep or time.sleep)(wait)
+```
+
+In this Terminal Lab you'll take the finished code into your branch and watch it wait out a rate limit and retry past two server errors.
+
+<TerminalLab id="retry-with-backoff" />
+
+<PreferenceBlock for="visual" title="Draw the waits on a timeline">
+
+Draw two bars, one under the other: the first 0.5 seconds long, the second 1 second. Each bar is the window a wait can fall in after the first and second failure. Now draw ten tills as dots on the first bar. Without jitter, all ten dots sit on the right-hand end, in one pile. With jitter, they're scattered along the bar. The pile is what knocks a provider over.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="refusals" title="A refusal is an answer, not an error">
+Sometimes the call works perfectly, with status 200, but the model declines to answer. That's a **refusal**. Many providers mark it with a `finish_reason` such as `content_filter`, and put the reason in a `refusal` field instead of `content`:
+
+```json caption="Part of the Practice Model's response with PRACTICE_MODEL_FAULTS=refusal"
+"message": {
+  "role": "assistant",
+  "content": null,
+  "refusal": "I can't help with that request."
+},
+"finish_reason": "content_filter"
+```
+
+At `lesson-8-start` the assistant only reads `content`, finds nothing, and prints an empty line: the customer gets a blank answer. At `lesson-8-done` it checks the finish reason first and says something useful instead:
+
+```python caption="Checking for a refusal in ask(), cafe/assistant.py at lesson-8-done"
+            if finish == "content_filter":
+                answer.text, answer.status = REFUSED, "refused"
+                return answer
+```
+
+Don't retry a refusal. Nothing went wrong in the network or at the provider: the model looked at the request and decided. Asking the same thing again usually gets the same answer, costs tokens each time and, if the request really was something it shouldn't answer, looks like an attempt to get round its rules. Treat a refusal as one more kind of answer and show a polite message.
+</Step>
+
+<Step id="fall-back" title="Fall back so the till keeps working">
+Retries fix most hiccups, but not all. When all three attempts fail, or the key is wrong, the assistant still has to do something. That something is a **fallback**: a plan B that keeps the café working without the model.
+
+At `lesson-8-done`, `ask()` catches every `ModelError` and hands back a fixed message instead of crashing:
+
+```python caption="The fallback messages in cafe/assistant.py at lesson-8-done"
+FALLBACK = "Sorry, Ask the Café can't answer right now. Please ask at the counter."
+REFUSED = "Sorry, I can't help with that. Please ask at the counter."
+```
+
+```python caption="Catching the model's errors in ask(), cafe/assistant.py at lesson-8-done"
+        answer.text, answer.status = FALLBACK, "fallback"
+    except ModelError:
+        answer.text, answer.status = FALLBACK, "fallback"
+    return answer
+```
+
+Taking orders falls back too: if the call fails, `take_order` says "Please order at the counter", the same fallback you met in Validating What Comes Back.
+
+Ask the Café's fallback is the simplest kind. Others you'll see:
+
+| Fallback | When it fits |
+| --- | --- |
+| A **canned answer**, such as "Please ask at the counter" | Always works; the least helpful |
+| **Send them to a person**: the counter, a phone number, a form | When a human can do the job instead |
+| A **smaller or second model**, from the same or another provider | When an answer matters and you can afford a second set-up |
+| A **cached answer** to the same question from earlier | Answers that don't change often (see the next Lesson) |
+
+Whatever you choose, the customer should never see a stack trace. Log the real error for yourself (Ask the Café logs each attempt to standard error), and show the customer something calm and useful.
+
+In this Terminal Lab you'll watch the assistant give up gracefully, refuse to retry a bad key, handle a refusal, time out on a long answer, and run the tests.
+
+<TerminalLab id="fall-back-and-time-out" />
+
+<PreferenceBlock for="hands-on" title="Try your own list of faults">
+
+Make up your own lists and predict what happens before you press Enter: `PRACTICE_MODEL_FAULTS=429:3 python -m cafe ask "What time do you open?"` (a 3-second Retry-After), `PRACTICE_MODEL_FAULTS=timeout,ok` or `PRACTICE_MODEL_FAULTS=400`. Try `order` too: `PRACTICE_MODEL_FAULTS=500,503,500 python -m cafe order "Two oat flat whites and a muffin, please"`.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A model API fails in a few ways: 400 and 401 are about your request and won't fix themselves; 429 (rate limit), 500, 503 (overloaded) and timeouts are transient and worth retrying.
+- Rate limits cap requests and tokens per minute; when a 429 says how long to wait with `Retry-After`, wait that long.
+- Retry with exponential backoff and full jitter, so waits grow and thousands of clients don't retry at the same moment, and keep a retry budget: Ask the Café makes 3 attempts at most.
+- A timeout stops a stuck request holding up the till, but the request may still be running, so only retry calls that are safe to repeat; anything with side effects needs an idempotency key.
+- A refusal is an answer, not an error: don't retry it. When the model can't answer, fall back (a canned answer, the counter, another model) so the till keeps working.
+</KeyPoints>

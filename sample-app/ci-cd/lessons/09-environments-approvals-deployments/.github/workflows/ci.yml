@@ -1,0 +1,169 @@
+# The café's CI/CD pipeline (CI/CD with GitHub Actions › Environments, Approvals & Deployments): after the checks,
+# a push to main publishes the image, deploys it to staging, then waits for a reviewer to approve production.
+# The deploys are pretend: they print what a real deploy would do. Create the environments first (Settings ›
+# Environments): "staging", and "production" with yourself as a required reviewer, each with a DEPLOY_TOKEN secret:
+#   gh secret set DEPLOY_TOKEN --env staging
+#   gh secret set DEPLOY_TOKEN --env production
+# The smoke test needs a variable and a secret (Secrets & Variables):
+#   gh variable set CAFE_NAME --body "Learn Café (CI)"
+#   gh secret set ADMIN_TOKEN
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  checks:
+    name: Checks
+    uses: ./.github/workflows/python-checks.yml
+    with:
+      python-versions: '["3.13", "3.14", "3.15"]'
+
+  smoke:
+    name: Smoke test
+    needs: checks
+    runs-on: ubuntu-latest
+    env:
+      CAFE_NAME: ${{ vars.CAFE_NAME || 'Learn Café' }}
+      ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
+    steps:
+      - name: Check the secret is set
+        run: |
+          if [ -z "$ADMIN_TOKEN" ]; then
+            echo "::error::The ADMIN_TOKEN secret isn't set. Run: gh secret set ADMIN_TOKEN"
+            exit 1
+          fi
+      - name: Check out the code
+        uses: actions/checkout@v7
+      - name: Set up the café
+        uses: ./.github/actions/setup-cafe
+        with:
+          requirements: requirements.txt
+      - name: Start the café
+        env:
+          DATA_DIR: ${{ runner.temp }}/cafe-data
+        run: gunicorn --bind 127.0.0.1:8000 --daemon app.main:app
+      - name: Say hello to the café
+        run: curl --silent --show-error --fail --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8000/
+      - name: Clearing orders needs the admin token
+        run: |
+          without="$(curl --silent --output /dev/null --write-out '%{http_code}' -X DELETE http://127.0.0.1:8000/orders)"
+          with="$(curl --silent --output /dev/null --write-out '%{http_code}' -X DELETE \
+            --header "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8000/orders)"
+          echo "Without the token: $without. With the token: $with."
+          [ "$without" = 401 ] && [ "$with" = 204 ]
+
+  image:
+    name: Docker image
+    needs: checks
+    runs-on: ubuntu-latest
+    # A job's outputs can be read by the jobs that need it.
+    outputs:
+      image: ${{ steps.name.outputs.image }}
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+      - name: Name the image
+        id: name
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - name: Build the image, tagged with the commit SHA
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+        run: |
+          docker build --tag "$IMAGE:$GITHUB_SHA" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" .
+      - name: Check the image runs
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+        run: docker run --rm "$IMAGE:$GITHUB_SHA" python -c "import app.main; print('The image can load the café')"
+      - name: Save the image to a file
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+        run: docker save "$IMAGE:$GITHUB_SHA" | gzip > learn-cafe-image.tar.gz
+      - name: Upload the image as an artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: learn-cafe-image
+          path: learn-cafe-image.tar.gz
+          retention-days: 1
+
+  publish:
+    name: Push the image
+    needs: [image, smoke]
+    # Only pushes to main publish an image; pull requests stop after the checks.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ${{ needs.image.outputs.image }}
+    steps:
+      - name: Download the image the image job built
+        uses: actions/download-artifact@v8
+        with:
+          name: learn-cafe-image
+      - name: Load the image into Docker
+        run: docker load --input learn-cafe-image.tar.gz
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push the image
+        run: |
+          docker tag "$IMAGE:$GITHUB_SHA" "$IMAGE:latest"
+          docker push "$IMAGE:$GITHUB_SHA"
+          docker push "$IMAGE:latest"
+
+  deploy-staging:
+    name: Deploy to staging
+    needs: [image, publish]
+    runs-on: ubuntu-latest
+    # The job uses the staging environment's secrets and variables, and waits for its protection rules.
+    environment:
+      name: staging
+      url: ${{ vars.CAFE_URL }}
+    # One deploy to staging at a time; a newer one waits rather than running alongside.
+    concurrency: staging
+    steps:
+      - name: Deploy the image (pretend)
+        env:
+          IMAGE: ${{ needs.image.outputs.image }}
+          ENVIRONMENT: staging
+          DEPLOY_TOKEN: ${{ secrets.DEPLOY_TOKEN }}
+        run: |
+          if [ -z "$DEPLOY_TOKEN" ]; then
+            echo "::error::The $ENVIRONMENT environment has no DEPLOY_TOKEN secret. Run: gh secret set DEPLOY_TOKEN --env $ENVIRONMENT"
+            exit 1
+          fi
+          echo "Deploying $IMAGE:$GITHUB_SHA to $ENVIRONMENT"
+          echo "### Deployed \`$IMAGE:$GITHUB_SHA\` to $ENVIRONMENT" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-production:
+    name: Deploy to production
+    needs: [image, deploy-staging]
+    runs-on: ubuntu-latest
+    # Give production a required reviewer, and this job waits for their approval before it starts.
+    environment:
+      name: production
+      url: ${{ vars.CAFE_URL }}
+    concurrency: production
+    steps:
+      - name: Deploy the image (pretend)
+        env:
+          IMAGE: ${{ needs.image.outputs.image }}
+          ENVIRONMENT: production
+          DEPLOY_TOKEN: ${{ secrets.DEPLOY_TOKEN }}
+        run: |
+          if [ -z "$DEPLOY_TOKEN" ]; then
+            echo "::error::The $ENVIRONMENT environment has no DEPLOY_TOKEN secret. Run: gh secret set DEPLOY_TOKEN --env $ENVIRONMENT"
+            exit 1
+          fi
+          echo "Deploying $IMAGE:$GITHUB_SHA to $ENVIRONMENT"
+          echo "### Deployed \`$IMAGE:$GITHUB_SHA\` to $ENVIRONMENT" >> "$GITHUB_STEP_SUMMARY"

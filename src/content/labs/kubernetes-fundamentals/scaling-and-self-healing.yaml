@@ -1,0 +1,318 @@
+# Terminal Labs for Kubernetes Fundamentals › Scaling & Self-healing. See docs/templates/labs.yaml.
+labs:
+  - id: break-and-heal
+    title: 'Break the café and watch it heal'
+    intro: 'You are in the learn/sample-app folder with the learn cluster running and nothing else in it, and bad-probe.yaml saved from Step 3. Start the café, crash a container, delete a Pod, then roll out a broken readiness probe.'
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 30
+    steps:
+      - guide: "Start the café with the Sample App's files, as in the last Lessons: its settings, its storage claim, the Deployment and the Service."
+        task: 'Type `kubectl apply -f k8s/configmap.yaml -f k8s/secret.yaml -f k8s/pvc.yaml -f k8s/deployment.yaml -f k8s/service.yaml` and press Enter.'
+        hint: Five files, each with its own -f, in this order.
+        accept:
+          - kubectl apply -f k8s/configmap.yaml -f k8s/secret.yaml -f k8s/pvc.yaml -f k8s/deployment.yaml -f k8s/service.yaml
+          - kubectl apply -f k8s/configmap.yaml,k8s/secret.yaml,k8s/pvc.yaml,k8s/deployment.yaml,k8s/service.yaml
+        output: |
+          configmap/cafe-config created
+          secret/cafe-secret created
+          persistentvolumeclaim/cafe-data created
+          deployment.apps/cafe created
+          service/cafe created
+        explain: 'Five objects created. The Deployment asks for two café Pods, each with a liveness and a readiness probe.'
+
+      - guide: "Wait for the café's Pods. `kubectl rollout status` only reports success once every Pod passes its readiness probe."
+        task: 'Type `kubectl rollout status deployment/cafe` and press Enter.'
+        hint: There is a slash between deployment and cafe.
+        accept:
+          - kubectl rollout status deployment/cafe
+          - kubectl rollout status deployment cafe
+          - kubectl rollout status deploy/cafe
+          - kubectl rollout status deploy cafe
+        output: |
+          Waiting for deployment "cafe" rollout to finish: 0 of 2 updated replicas are available...
+          Waiting for deployment "cafe" rollout to finish: 1 of 2 updated replicas are available...
+          deployment "cafe" successfully rolled out
+        explain: 'Both Pods are ready: their readiness probes got "ok" from /healthz.'
+
+      - guide: "Make the café crash. `kubectl exec deployment/cafe` runs a command in one of the café's Pods, and `sh -c 'kill 1'` stops process number 1, which is always the container's main program."
+        task: "Type `kubectl exec deployment/cafe -- sh -c 'kill 1'` and press Enter."
+        hint: kill 1 goes inside sh -c and single quotes.
+        accept:
+          - "kubectl exec deployment/cafe -- sh -c 'kill 1'"
+          - "kubectl exec deploy/cafe -- sh -c 'kill 1'"
+        output: ''
+        explain: 'No output. The café program in one Pod got the stop signal and shut down, so its container stopped.'
+
+      - guide: List the Pods a few seconds later, and look at the RESTARTS column.
+        task: 'Type `kubectl get pods` and press Enter.'
+        hint: Just kubectl get pods.
+        accept:
+          - kubectl get pods
+          - kubectl get pod
+          - kubectl get po
+        output: |
+          NAME                    READY   STATUS    RESTARTS     AGE
+          cafe-68b959678f-gp9pd   1/1     Running   1 (4s ago)   13s
+          cafe-68b959678f-v8dfs   1/1     Running   0            13s
+        explain: "cafe-68b959678f-gp9pd kept its name and age, but its **restart count** is 1. The kubelet started a new container inside the same Pod, because a Pod's restart policy is Always."
+
+      - guide: Self-healing also works one level up. Delete the restarted Pod by name and its ReplicaSet will notice one Pod is missing.
+        task: 'Type `kubectl delete pod cafe-68b959678f-gp9pd` and press Enter.'
+        hint: Copy the Pod name exactly, including the ending gp9pd.
+        accept:
+          - kubectl delete pod cafe-68b959678f-gp9pd
+          - kubectl delete pods cafe-68b959678f-gp9pd
+          - kubectl delete pod/cafe-68b959678f-gp9pd
+          - kubectl delete po cafe-68b959678f-gp9pd
+        output: |
+          pod "cafe-68b959678f-gp9pd" deleted from default namespace
+        explain: The Pod has gone, container and all.
+
+      - guide: List the Pods again, the same way as before.
+        task: 'Type `kubectl get pods` and press Enter.'
+        hint: Press the up arrow key to find it.
+        accept:
+          - kubectl get pods
+          - kubectl get pod
+          - kubectl get po
+        output: |
+          NAME                    READY   STATUS    RESTARTS   AGE
+          cafe-68b959678f-tk4mv   1/1     Running   0          5s
+          cafe-68b959678f-v8dfs   1/1     Running   0          36s
+        explain: 'A brand-new Pod, cafe-68b959678f-tk4mv, with a new name and no restarts. A lost container is restarted by the kubelet; a lost Pod is replaced by its ReplicaSet.'
+        featured: true
+
+      - guide: "Now roll out a bug. `kubectl patch` with `--patch-file bad-probe.yaml` applies the changes in that file, which point the readiness probe at a page the café doesn't have. Changing the Pod template starts a rolling update."
+        task: 'Type `kubectl patch deployment cafe --patch-file bad-probe.yaml` and press Enter.'
+        hint: bad-probe.yaml is in the current folder.
+        accept:
+          - kubectl patch deployment cafe --patch-file bad-probe.yaml
+          - 'kubectl patch deployment cafe --patch-file=bad-probe.yaml'
+          - kubectl patch deploy cafe --patch-file bad-probe.yaml
+          - kubectl patch deployment/cafe --patch-file bad-probe.yaml
+        output: |
+          deployment.apps/cafe patched
+        explain: The Deployment has a new Pod template, so it has started a new ReplicaSet and a new Pod.
+
+      - guide: 'Wait about 20 seconds, then list the Pods with `-o wide` to see their IP addresses too.'
+        task: 'Type `kubectl get pods -o wide` and press Enter.'
+        hint: A lower-case o, a space, then wide.
+        accept:
+          - kubectl get pods -o wide
+          - kubectl get pods --output wide
+          - 'kubectl get pods --output=wide'
+          - kubectl get pod -o wide
+          - kubectl get pod --output wide
+          - 'kubectl get pod --output=wide'
+        output: |
+          NAME                    READY   STATUS    RESTARTS   AGE   IP           NODE            NOMINATED NODE   READINESS GATES
+          cafe-68b959678f-tk4mv   1/1     Running   0          30s   10.244.2.5   learn-worker2   <none>           <none>
+          cafe-68b959678f-v8dfs   1/1     Running   0          61s   10.244.2.3   learn-worker2   <none>           <none>
+          cafe-74d5c4754c-ztsjh   0/1     Running   0          20s   10.244.2.6   learn-worker2   <none>           <none>
+        explain: 'The new Pod, cafe-74d5c4754c-ztsjh, is Running but 0/1 ready, and its RESTARTS stays 0: a failing readiness probe means "not yet", not "broken". The two old Pods are still there.'
+
+      - guide: 'Check which Pods the café Service is sending customers to. The EndpointSlice for a Service carries the label `kubernetes.io/service-name`.'
+        task: 'Type `kubectl get endpointslices --selector kubernetes.io/service-name=cafe` and press Enter.'
+        hint: '--selector, or -l for short, then the label.'
+        accept:
+          - 'kubectl get endpointslices --selector kubernetes.io/service-name=cafe'
+          - 'kubectl get endpointslices -l kubernetes.io/service-name=cafe'
+          - 'kubectl get endpointslices --selector=kubernetes.io/service-name=cafe'
+          - 'kubectl get endpointslice -l kubernetes.io/service-name=cafe'
+        output: |
+          NAME         ADDRESSTYPE   PORTS   ENDPOINTS               AGE
+          cafe-k8r2m   IPv4          8000    10.244.2.3,10.244.2.5   61s
+        explain: 'Only the two old Pods. The unready Pod, 10.244.2.6, gets no customers, and because the Deployment has maxUnavailable: 0, the rollout has stopped rather than remove a working Pod.'
+
+      - guide: Fix it by applying the real Deployment file again. The file is the truth, so this puts the right probe back.
+        task: 'Type `kubectl apply -f k8s/deployment.yaml` and press Enter.'
+        hint: The file is in the k8s folder.
+        accept:
+          - kubectl apply -f k8s/deployment.yaml
+          - kubectl apply --filename k8s/deployment.yaml
+        output: |
+          deployment.apps/cafe configured
+        explain: The template matches the old ReplicaSet again, so Kubernetes removes the broken Pod and keeps the two good ones. Customers never noticed a thing.
+    extras:
+      - accept:
+          - cat bad-probe.yaml
+        output: |
+          spec:
+            template:
+              spec:
+                containers:
+                  - name: cafe
+                    readinessProbe:
+                      httpGet:
+                        path: /not-here
+
+  - id: autoscale-the-cafe
+    title: 'Scale the café automatically'
+    intro: "The café from the first Lab is running with two healthy Pods. Install metrics-server, add the café's HorizontalPodAutoscaler, then send it a rush of customers."
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 30
+    steps:
+      - guide: "`kubectl apply -f` also takes a web address. This one is metrics-server's official file for version 0.9.1, which creates metrics-server and the permissions it needs in the `kube-system` namespace."
+        task: 'Type `kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.9.1/components.yaml` and press Enter.'
+        hint: 'Copy the address carefully: it ends with components.yaml.'
+        accept:
+          - 'kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.9.1/components.yaml'
+          - 'kubectl apply --filename https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.9.1/components.yaml'
+        output: |
+          serviceaccount/metrics-server created
+          clusterrole.rbac.authorization.k8s.io/system:aggregated-metrics-reader created
+          clusterrole.rbac.authorization.k8s.io/system:metrics-server created
+          rolebinding.rbac.authorization.k8s.io/metrics-server-auth-reader created
+          clusterrolebinding.rbac.authorization.k8s.io/metrics-server:system:auth-delegator created
+          clusterrolebinding.rbac.authorization.k8s.io/system:metrics-server created
+          service/metrics-server created
+          deployment.apps/metrics-server created
+          apiservice.apiregistration.k8s.io/v1beta1.metrics.k8s.io created
+        explain: Nine objects. The last one, an APIService, adds the metrics API to the cluster, which kubectl top and the HPA read from.
+
+      - guide: "kind's kubelets use certificates metrics-server can't check, so it needs one extra setting, `--kubelet-insecure-tls`. This JSON patch adds it to the end of the container's `args` list. Use it on a practice cluster only."
+        task: 'Type `kubectl patch deployment metrics-server --namespace kube-system --type json --patch ''[{"op": "add", "path": "/spec/template/spec/containers/0/args/-", "value": "--kubelet-insecure-tls"}]''` and press Enter.'
+        hint: 'This one is long: Show me fills it in if you get stuck.'
+        accept:
+          - 'kubectl patch deployment metrics-server --namespace kube-system --type json --patch ''[{"op": "add", "path": "/spec/template/spec/containers/0/args/-", "value": "--kubelet-insecure-tls"}]'''
+          - 'kubectl patch deployment metrics-server -n kube-system --type json --patch ''[{"op": "add", "path": "/spec/template/spec/containers/0/args/-", "value": "--kubelet-insecure-tls"}]'''
+          - 'kubectl patch deployment metrics-server --namespace kube-system --type json -p ''[{"op": "add", "path": "/spec/template/spec/containers/0/args/-", "value": "--kubelet-insecure-tls"}]'''
+        output: |
+          deployment.apps/metrics-server patched
+        explain: The change to the Pod template starts a rolling update of metrics-server.
+
+      - guide: 'Wait for metrics-server to be ready. It lives in `kube-system`, so give the namespace.'
+        task: 'Type `kubectl rollout status deployment/metrics-server --namespace kube-system` and press Enter.'
+        hint: '--namespace kube-system, or -n kube-system.'
+        accept:
+          - kubectl rollout status deployment/metrics-server --namespace kube-system
+          - kubectl rollout status deployment/metrics-server -n kube-system
+          - 'kubectl rollout status deployment/metrics-server --namespace=kube-system'
+          - kubectl -n kube-system rollout status deployment/metrics-server
+          - kubectl rollout status deployment metrics-server --namespace kube-system
+          - kubectl rollout status deployment metrics-server -n kube-system
+          - 'kubectl rollout status deployment metrics-server --namespace=kube-system'
+          - kubectl -n kube-system rollout status deployment metrics-server
+          - kubectl rollout status deploy/metrics-server --namespace kube-system
+          - kubectl rollout status deploy/metrics-server -n kube-system
+          - 'kubectl rollout status deploy/metrics-server --namespace=kube-system'
+          - kubectl -n kube-system rollout status deploy/metrics-server
+          - kubectl rollout status deploy metrics-server --namespace kube-system
+          - kubectl rollout status deploy metrics-server -n kube-system
+          - 'kubectl rollout status deploy metrics-server --namespace=kube-system'
+          - kubectl -n kube-system rollout status deploy metrics-server
+        output: |
+          Waiting for deployment "metrics-server" rollout to finish: 1 old replicas are pending termination...
+          deployment "metrics-server" successfully rolled out
+        explain: The patched metrics-server is running. Its first readings take about a minute.
+
+      - guide: '`kubectl top pods` shows how much CPU and memory each Pod is using right now, from metrics-server.'
+        task: 'Type `kubectl top pods` and press Enter.'
+        hint: top, then pods.
+        accept:
+          - kubectl top pods
+          - kubectl top pod
+          - kubectl top po
+        output: |
+          NAME                    CPU(cores)   MEMORY(bytes)
+          cafe-68b959678f-tk4mv   1m           64Mi
+          cafe-68b959678f-v8dfs   1m           68Mi
+        explain: 'CPU is counted in millicores: 1000m is one whole core, so 1m is a thousandth of one. Nobody is ordering, so the café is nearly asleep.'
+
+      - guide: "`k8s/hpa.yaml` is the café's **HorizontalPodAutoscaler**: keep average CPU near 70% of each Pod's request, with 1 to 5 Pods."
+        task: 'Type `kubectl apply -f k8s/hpa.yaml` and press Enter.'
+        hint: The file is in the k8s folder.
+        accept:
+          - kubectl apply -f k8s/hpa.yaml
+          - kubectl apply --filename k8s/hpa.yaml
+        output: |
+          horizontalpodautoscaler.autoscaling/cafe created
+        explain: "The HPA is in charge of the café's replica count from now on."
+
+      - guide: "`kubectl get hpa` shows each HPA's target and how many replicas it wants."
+        task: 'Type `kubectl get hpa` and press Enter.'
+        hint: hpa, in lower case.
+        accept:
+          - kubectl get hpa
+          - kubectl get hpa cafe
+          - kubectl get horizontalpodautoscalers
+        output: |
+          NAME   REFERENCE         TARGETS       MINPODS   MAXPODS   REPLICAS   AGE
+          cafe   Deployment/cafe   cpu: 2%/70%   1         5         2          20s
+        explain: 'TARGETS is the average CPU use now, 2% of the request, against the 70% target. Too quiet to need more Pods.'
+
+      - guide: 'Start a **load generator**: a Pod that asks the café for its welcome page again and again, as fast as it can. Everything after `--` is the shell loop it runs.'
+        task: "Type `kubectl run load --image=curlimages/curl:8.23.0 --restart=Never -- sh -c 'while true; do curl --silent --output /dev/null http://cafe/; done'` and press Enter."
+        hint: 'This one is long: Show me fills it in if you get stuck.'
+        accept:
+          - "kubectl run load --image=curlimages/curl:8.23.0 --restart=Never -- sh -c 'while true; do curl --silent --output /dev/null http://cafe/; done'"
+          - "kubectl run load --image=curlimages/curl:8.23.0 --restart=Never -- sh -c 'while true; do curl -s -o /dev/null http://cafe/; done'"
+        output: |
+          pod/load created
+        explain: The lunchtime rush has started. Without -it, kubectl returns straight away and the Pod keeps running.
+
+      - guide: Give the HPA about three minutes to react, then look at it again, the same way as before.
+        task: 'Type `kubectl get hpa` and press Enter.'
+        hint: The same command as before.
+        accept:
+          - kubectl get hpa
+          - kubectl get hpa cafe
+          - kubectl get horizontalpodautoscalers
+        output: |
+          NAME   REFERENCE         TARGETS        MINPODS   MAXPODS   REPLICAS   AGE
+          cafe   Deployment/cafe   cpu: 64%/70%   1         5         5          3m21s
+        explain: 'CPU use shot above the target, so the HPA added Pods: first to 4, then to 5, its maximum. With the work shared by five Pods, the average has settled below 70%.'
+
+      - guide: "See each Pod's share of the work."
+        task: 'Type `kubectl top pods` and press Enter.'
+        hint: The same command as before.
+        accept:
+          - kubectl top pods
+          - kubectl top pod
+          - kubectl top po
+        output: |
+          NAME                    CPU(cores)   MEMORY(bytes)
+          cafe-68b959678f-c94pn   32m          65Mi
+          cafe-68b959678f-jf7pz   32m          66Mi
+          cafe-68b959678f-tk4mv   33m          65Mi
+          cafe-68b959678f-v8dfs   31m          76Mi
+          cafe-68b959678f-zh6c2   33m          66Mi
+          load                    903m         8Mi
+        explain: 'Five café Pods, each using about 32m, just under 70% of the 50m they request. The load Pod is the busiest of all: starting curl again and again is hard work too.'
+
+      - guide: 'The rush is over. Delete the load generator. `--now` stops it straight away, instead of waiting politely for it to finish.'
+        task: 'Type `kubectl delete pod load --now` and press Enter.'
+        hint: pod, then load, then --now.
+        accept:
+          - kubectl delete pod load --now
+          - kubectl delete pods load --now
+          - kubectl delete pod/load --now
+        output: |
+          pod "load" deleted from default namespace
+        explain: CPU use drops within a minute, but the HPA keeps 5 Pods for about five more minutes before it scales back down to 1.
+    extras:
+      - accept:
+          - cat k8s/hpa.yaml
+        output: |
+          # Adds and removes Pods as CPU use changes (Kubernetes Fundamentals › Scaling & Self-healing).
+          # Needs the metrics-server add-on to read CPU use; without it the HPA just waits.
+          apiVersion: autoscaling/v2
+          kind: HorizontalPodAutoscaler
+          metadata:
+            name: cafe
+            labels:
+              app.kubernetes.io/name: learn-cafe
+          spec:
+            scaleTargetRef:
+              apiVersion: apps/v1
+              kind: Deployment
+              name: cafe
+            minReplicas: 1
+            maxReplicas: 5
+            metrics:
+              - type: Resource
+                resource:
+                  name: cpu
+                  target:
+                    type: Utilization
+                    averageUtilization: 70

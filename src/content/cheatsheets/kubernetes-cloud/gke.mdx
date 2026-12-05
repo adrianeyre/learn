@@ -1,0 +1,122 @@
+---
+title: GKE
+description: The gcloud and kubectl commands for running the café on Google Kubernetes Engine. Set up a project, push to Artifact Registry, create and change Autopilot and Standard clusters, expose the café, use Workload Identity Federation and clean up.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Google Cloud CLI: '594.0'
+    Docker Engine: '29.10'
+    kubectl: '1.36'
+    Kubernetes: '1.37'
+---
+
+## How GKE fits together
+
+Google runs the control plane. In **Autopilot** mode it runs the Nodes too, and you pay for what your Pods request. In **Standard** mode you manage **node pools** yourself. Everything lives in a **project** and costs money until you delete it. Examples use the cluster `learn` and the repository `learn` in London, `europe-west2`.
+
+
+## Set up
+
+| Command                                                  | What it does                                     |
+| -------------------------------------------------------- | ------------------------------------------------ |
+| `gcloud init`                                            | Sign in, choose a project and a default region   |
+| `gcloud config set project PROJECT_ID`                   | Switch to another project                        |
+| `gcloud config set compute/region europe-west2`          | Default region for `gcloud container`            |
+| `export PROJECT_ID=$(gcloud config get-value project)`   | Save the project id                              |
+| `gcloud services enable container.googleapis.com artifactregistry.googleapis.com` | Switch on GKE and Artifact Registry |
+| `gcloud components install gke-gcloud-auth-plugin`       | Lets kubectl sign in to GKE                      |
+
+The tables below leave out `--region europe-west2`, so set the default region first.
+
+## Push to Artifact Registry
+
+```bash caption="Make the learn repository, sign Docker in, then build for x86-64 Nodes and push"
+gcloud artifacts repositories create learn --repository-format=docker --location=europe-west2
+gcloud auth configure-docker europe-west2-docker.pkg.dev
+docker build --platform linux/amd64 --tag europe-west2-docker.pkg.dev/$PROJECT_ID/learn/learn-cafe:1.0 .
+docker push europe-west2-docker.pkg.dev/$PROJECT_ID/learn/learn-cafe:1.0
+```
+
+`gcloud artifacts docker images list europe-west2-docker.pkg.dev/$PROJECT_ID/learn --include-tags` lists tags and digests. If a Pod's pull gets `403 Forbidden`, give the Nodes' service account `roles/artifactregistry.reader` with `gcloud projects add-iam-policy-binding`.
+
+## Create and connect
+
+| Command                                                         | What it does                                  |
+| --------------------------------------------------------------- | --------------------------------------------- |
+| `gcloud container clusters create-auto learn`                   | Make an Autopilot cluster (5–10 minutes)      |
+| `gcloud container clusters create learn --num-nodes 1 --machine-type e2-standard-2` | Or Standard: 1 Node in each zone of the region |
+| `gcloud container clusters get-credentials learn`               | Add it to kubeconfig and switch to it         |
+| `gcloud container clusters list`                                | List clusters, versions and status            |
+| `gcloud container clusters describe learn`                      | Every setting of one cluster                  |
+
+The context is called `gke_PROJECT_ID_europe-west2_learn`.
+
+## Versions and upgrades
+
+| Command                                                         | What it does                                  |
+| --------------------------------------------------------------- | --------------------------------------------- |
+| `gcloud container get-server-config`                            | Versions each release channel offers          |
+| `gcloud container clusters update learn --release-channel stable` | Change channel: `rapid`, `regular`, `stable`, `extended` |
+| `gcloud container clusters upgrade learn --master`              | Upgrade the control plane now                 |
+
+GKE upgrades the control plane, and Autopilot's Nodes, for you through the cluster's release channel.
+
+## Node pools (Standard only)
+
+| Command                                                         | What it does                                  |
+| --------------------------------------------------------------- | --------------------------------------------- |
+| `gcloud container node-pools list --cluster learn`              | List node pools                               |
+| `gcloud container node-pools create cafe-pool --cluster learn --machine-type e2-standard-2 --num-nodes 1` | Add a pool          |
+| `gcloud container clusters resize learn --node-pool cafe-pool --num-nodes 2` | Set a pool's Nodes per zone      |
+| `gcloud container node-pools update cafe-pool --cluster learn --enable-autoscaling --min-nodes 1 --max-nodes 3` | Let GKE scale it |
+| `gcloud container clusters upgrade learn --node-pool cafe-pool` | Upgrade a pool to the control plane's version |
+| `gcloud container node-pools delete cafe-pool --cluster learn`  | Delete a pool and its Nodes                   |
+
+## Deploy and expose the café
+
+```bash caption="From sample-app: one Pod that recreates (its disk fits one Node), the image from Artifact Registry, then a load balancer"
+kubectl apply -f k8s/configmap.yaml -f k8s/secret.yaml -f k8s/pvc.yaml -f k8s/deployment.yaml -f k8s/service.yaml
+kubectl scale deployment/cafe --replicas=1
+kubectl patch deployment cafe --patch '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}'
+kubectl set image deployment/cafe cafe=europe-west2-docker.pkg.dev/$PROJECT_ID/learn/learn-cafe:1.0
+kubectl patch service cafe --patch '{"spec":{"type":"LoadBalancer"}}'
+export CAFE_IP=$(kubectl get service cafe --output jsonpath='{.status.loadBalancer.ingress[0].ip}')
+```
+
+The café's storage claim gets a persistent disk from the default StorageClass, `standard-rwo`.
+
+## Load balancers, Ingress and Gateway
+
+| Way in                 | What GKE makes                                                          |
+| ---------------------- | ----------------------------------------------------------------------- |
+| `LoadBalancer` Service | A network load balancer with a public IP, one per Service               |
+| Ingress                | An Application Load Balancer, from GKE's built-in controller            |
+| Gateway API            | `gatewayClassName: gke-l7-global-external-managed`; always on in Autopilot |
+
+On Standard, switch the Gateway API on with `gcloud container clusters update learn --gateway-api=standard`. `gcloud compute forwarding-rules list` shows the load balancers.
+
+## Workload Identity Federation for GKE
+
+A Kubernetes ServiceAccount is itself an IAM **principal**, so its Pods read cloud resources with no key. It's always on in Autopilot. On Standard, add `--workload-pool=$PROJECT_ID.svc.id.goog` to `clusters create` or `update`.
+
+```bash caption="Let the ServiceAccount specials-reader, in namespace default, read one bucket"
+PROJECT_NUMBER=$(gcloud projects describe $PROJECT_ID --format="value(projectNumber)")
+MEMBER=principal://iam.googleapis.com/projects/$PROJECT_NUMBER/locations/global/workloadIdentityPools/$PROJECT_ID.svc.id.goog/subject/ns/default/sa/specials-reader
+gcloud storage buckets add-iam-policy-binding gs://$BUCKET --member=$MEMBER --role=roles/storage.objectViewer --condition=None
+```
+
+The Pod needs only `serviceAccountName: specials-reader`.
+
+## Clean up
+
+Delete the Service and storage claim **before** the cluster, or the load balancer or disk is left behind, still costing money.
+
+```bash caption="Delete the Service and claim, check the load balancer and disk have gone, then delete the cluster and repository"
+kubectl delete service cafe
+kubectl delete -f k8s/deployment.yaml -f k8s/pvc.yaml
+gcloud compute forwarding-rules list
+gcloud compute disks list --filter="name~^pvc-"
+gcloud container clusters delete learn --region europe-west2
+gcloud artifacts repositories delete learn --location europe-west2
+gcloud container clusters list
+```

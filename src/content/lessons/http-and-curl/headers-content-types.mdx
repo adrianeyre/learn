@@ -1,0 +1,292 @@
+---
+title: Headers & Content Types
+description: Read and set HTTP headers with curl, label a request body with Content-Type, ask for the format you want with Accept, see the café's menu come back as JSON, plain text or CSV by content negotiation, and learn why charset=utf-8 keeps Café and £ in one piece.
+estimatedMinutes: 30
+recommendedLessons:
+  - http-and-curl/methods-status-codes
+  - api-design/request-and-response-shapes
+  - command-line/searching
+  - http-and-curl/anatomy-of-an-http-request
+  - http-and-curl/cookies-sessions
+  - http-and-curl/caching-conditional-requests
+  - http-and-curl/authentication-on-the-wire
+relatedCheatsheets:
+  - curl-essentials
+  - http-headers-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    curl: '8.23.0'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+Between the first line of an HTTP message and its body sit the **headers**: short `Name: value` lines that describe the message. They say who is asking, what kind of answer they'd like, what the body is, how long it is, how long it can be kept, and much more. A request with the right method and URL can still fail because of one wrong header, and a lot of the "it works in the browser but not in my script" puzzles come down to headers.
+
+This Lesson teaches you to read and set them. You'll see the headers `curl` sends without being asked, and add, replace and remove your own with `-H`. You'll meet the response headers the café sends back, and learn which ones matter most. Then you'll focus on the two headers that decide what a body means: **`Content-Type`**, which labels the body that's being sent, and **`Accept`**, which says what kind of body you'd like back. Together they make **content negotiation**, where one address, the café's `/api/menu`, answers in JSON, plain text or CSV depending on who asks. Last, you'll see how **character encodings** turn bytes into letters, and why `charset=utf-8` keeps `Café` and `£` from turning into `CafÃ©` and `Â£`.
+
+You'll use this every time you call an API. The most common mistake people make with `curl` is sending JSON without saying it's JSON, and the café will show you exactly what that looks like: a `415` answer that tells you how to fix it.
+
+In three Terminal Labs you'll read and change the headers on a request, send an order with the wrong `Content-Type` and then the right one, and ask the menu for every format it has, and one it hasn't. Start the café first: in the `sample-app` folder, run `docker compose -f compose.http.yaml up --detach --build --wait`.
+</Overview>
+
+<Step id="what-headers-are" title="Headers are labels on a message">
+In Anatomy of an HTTP Request you saw that every HTTP message, the request and the answer, has the same shape: a first line, then **headers**, then a blank line, then the body (if there is one). This Lesson is about the middle part. Each header is one line: a **name**, a colon, and a **value**. Here are both sets for one cup of tea:
+
+```text caption="The request's headers, starting with >, and the answer's, starting with <"
+you@laptop:~/learn/sample-app$ curl -v http://localhost:8000/api/menu/tea
+...
+> GET /api/menu/tea HTTP/1.1
+> Host: localhost:8000
+> User-Agent: curl/8.23.0
+> Accept: */*
+>
+* Request completely sent off
+< HTTP/1.1 200 OK
+< Server: gunicorn
+< Date: Thu, 03 Dec 2026 17:56:17 GMT
+< Connection: close
+< Content-Type: application/json
+< Content-Length: 99
+< Cache-Control: public, max-age=300
+< Expires: Thu, 03 Dec 2026 18:01:17 GMT
+< Last-Modified: Tue, 01 Dec 2026 09:00:00 GMT
+< ETag: "98091dffbcb513bd"
+< Vary: Accept, Origin
+<
+{
+  "id": "tea",
+  "name": "English breakfast tea",
+  "category": "drinks",
+  "price_pence": 250
+}
+* shutting down connection #0
+```
+
+The `...` stands for curl's lines about connecting. The request had three headers and the answer had ten. The empty `>` and `<` lines are the blank lines that end each set of headers. Everything after the answer's blank line is the body.
+
+A few rules hold for every header:
+
+- **Names don't care about capitals.** `Content-Type`, `content-type` and `CONTENT-TYPE` are the same header. HTTP/2 always sends them in lower case, so you'll often see `content-type` in browser tools.
+- **Values can.** `application/json` is the usual way to write a value, and some values, like an `ETag`, must be copied exactly.
+- **The order doesn't matter**, and a header can appear more than once, or carry a list separated by commas, such as `Vary: Accept, Origin`.
+
+Think of the headers as the label on a parcel. The body is what's inside. The label says what it is, how big it is, who sent it and how to handle it, so whoever receives it knows what to do before opening it.
+</Step>
+
+<Step id="request-headers" title="The headers curl sends, and your own">
+`curl` sent three request headers without being asked:
+
+| Header       | What it says                                   | curl's value     |
+| ------------ | ---------------------------------------------- | ---------------- |
+| `Host`       | Which website you want on this server          | `localhost:8000` |
+| `User-Agent` | Which program is asking                        | `curl/8.23.0`    |
+| `Accept`     | What kind of body you'd like back              | `*/*`, anything  |
+
+`Host` is the only header HTTP/1.1 insists on. One server can host many websites at one address, so the request has to say which one it wants. `User-Agent` is a name tag: the café can see that `curl` is calling, rather than a browser or the till. `Accept: */*` means "any type of any kind", which is curl's way of saying "whatever you've got".
+
+You can add your own headers with **`-H`** (short for `--header`), written exactly as they appear on the wire, in quotes: `-H 'Name: value'`. If curl was going to send a header with the same name, yours **replaces** it. `-A` is a shortcut for `User-Agent`. And `-H 'Accept:'`, with nothing after the colon, **removes** a header curl would normally send.
+
+Some headers you'll add often:
+
+| Header                    | Used for                                              | Taught in                     |
+| ------------------------- | ----------------------------------------------------- | ----------------------------- |
+| `Accept`                  | Asking for a format                                   | this Lesson                   |
+| `Content-Type`            | Labelling the body you send                           | this Lesson                   |
+| `Authorization`           | Saying who you are                                    | Authentication on the Wire    |
+| `Cookie`                  | Sending back what the server asked you to keep        | Cookies & Sessions            |
+| `If-None-Match`           | "Only send it if it's changed"                        | Caching & Conditional Requests |
+
+Many APIs also invent their own, such as the café's `X-API-Key` for its delivery partner. The `X-` at the start was once the way to mark a home-made header. It's no longer recommended for new ones (RFC 6648 explains why), but you'll still see it everywhere.
+
+In this Terminal Lab you'll watch the request headers change as you set them, then look only at the answer's headers.
+
+<TerminalLab id="read-and-set-headers" />
+</Step>
+
+<Step id="response-headers" title="The headers the café sends back">
+The answer's headers tell you about the body, and about how the server wants it treated. Here are the café's menu headers again, sorted by what they're for:
+
+| Header           | Example from the café             | What it tells you                                         |
+| ---------------- | --------------------------------- | --------------------------------------------------------- |
+| `Content-Type`   | `application/json`                | What kind of body this is                                 |
+| `Content-Length` | `897`                             | How many **bytes** the body is                            |
+| `Date`           | `Thu, 03 Dec 2026 17:56:17 GMT`   | When the server sent it                                   |
+| `Server`         | `gunicorn`                        | The web server software that answered                     |
+| `Connection`     | `close`                           | The server will hang up after this answer                 |
+| `Cache-Control`  | `public, max-age=300`             | Anyone may keep a copy for 300 seconds                    |
+| `ETag`           | `"682f40b31d37f9fb"`              | A fingerprint of this exact body                          |
+| `Vary`           | `Accept, Origin`                  | The answer depends on these request headers               |
+
+Other answers bring other headers. You've already met `Location` on `201 Created` and on redirects, `Allow` on `405` and `OPTIONS`, and `Retry-After` on the coffee machine's `503`. Later Lessons cover `Set-Cookie`, the caching headers and `WWW-Authenticate` in detail.
+
+Three ways to see the answer's headers with `curl`, each useful in its own way:
+
+| Command                              | What you get                                            |
+| ------------------------------------ | ------------------------------------------------------- |
+| `curl -i URL`                        | The headers, then the body                              |
+| `curl -I URL`                        | Only the headers, from a `HEAD` request                 |
+| `curl -s -o /dev/null -D - URL`      | Only the headers of a real `GET`: `-D -` dumps them to the screen, `-o /dev/null` throws the body away |
+
+To pick out one header, pipe the headers into `grep -i`, which ignores capitals just as HTTP does:
+
+```text caption="Just the Content-Type"
+you@laptop:~/learn/sample-app$ curl -sI http://localhost:8000/api/menu | grep -i content-type
+Content-Type: application/json
+```
+
+`-s` (silent) stops curl printing a progress bar when its output goes into a pipe.
+</Step>
+
+<Step id="content-type" title="Content-Type says what the body is">
+**`Content-Type`** labels the body of the message it's in. It's a **media type** (sometimes called a MIME type): a type and a subtype with a `/` between them, and sometimes extra settings after a `;`.
+
+| Media type                           | What the body is                                         |
+| ------------------------------------ | -------------------------------------------------------- |
+| `application/json`                   | JSON                                                     |
+| `text/plain; charset=utf-8`          | Plain text, written in UTF-8                             |
+| `text/csv; charset=utf-8`            | Rows of comma-separated values, like a spreadsheet       |
+| `text/html; charset=utf-8`           | A web page                                               |
+| `application/x-www-form-urlencoded`  | A form, as `item=tea&customer=Sam`                       |
+| `multipart/form-data`                | A form with files in it                                  |
+| `application/merge-patch+json`       | A JSON change to apply; the `+json` means it's JSON underneath |
+
+It works **both ways**. On an answer, it tells the client how to read the body. On a request that has a body, such as a `POST`, it tells the server how to read yours. The server doesn't guess: it reads the label and decides what to do.
+
+This is where `curl` catches people out. `-d` sends a body, but labels it **`application/x-www-form-urlencoded`**, the type for an HTML form, because that's what `-d` was made for. Send the café some JSON with `-d` and it refuses with **`415 Unsupported Media Type`**: "I don't take that kind of body". It even adds an `Accept: application/json` header to the answer, saying what it does take.
+
+There are two fixes. Add the label yourself with `-H 'Content-Type: application/json'`, or use **`--json`**, which sends the body with `Content-Type: application/json` **and** `Accept: application/json`, all in one go. That's why every order in the last Lesson used `--json`.
+
+A label is a promise, not magic. Label a broken body `application/json` and the café will try to read it as JSON, fail, and answer `400 Bad Request`. In this Terminal Lab you'll get the label wrong, then right.
+
+<TerminalLab id="send-the-right-content-type" />
+
+<PreferenceBlock for="visual" title="Picture the parcel label">
+
+Picture Sam's order as a parcel and `Content-Type` as the sticker on the box. `-d` puts a "FORM" sticker on it, so the café's post room sends it back unopened, with a note saying "we only take JSON parcels" (`415`). `--json` puts a "JSON" sticker on it, and the parcel goes straight in. A "JSON" sticker on a box of broken JSON gets opened, and then sent back with "we couldn't read this" (`400`).
+
+</PreferenceBlock>
+</Step>
+
+<Step id="accept" title="Accept says what you'd like back">
+`Content-Type` describes a body that's there. **`Accept`** is a request header that describes the body you'd **like back**. It's a list of media types the client can handle.
+
+| `Accept` you send                     | What it means                                    |
+| ------------------------------------- | ------------------------------------------------ |
+| `*/*`                                 | Anything at all (curl's default)                 |
+| `application/json`                    | JSON, please (what `--json` sends)               |
+| `text/plain`                          | Plain text, please                               |
+| `text/*`                              | Any kind of text                                 |
+| `application/xml, text/csv;q=0.9`     | XML best, CSV almost as good                     |
+
+That last one has a **quality value**, `q=`. It's a number from 0 to 1 saying how much you'd like that type. A type with no `q` counts as `q=1`, the most. So `text/csv;q=0.5, text/plain` means "plain text, please, or CSV if you must".
+
+The café's `/api/menu` can answer in three formats: JSON, plain text and CSV. If you ask for something it can't make, such as XML, it answers **`406 Not Acceptable`**, with the formats it does have listed in the body. Its single menu items, such as `/api/menu/tea`, only come as JSON, so asking for plain text there gets a `406` too.
+
+Not every server is that strict. HTTP also lets a server ignore `Accept` and send its usual format anyway. So always check the answer's `Content-Type` to see what you actually got, rather than assuming you got what you asked for.
+
+`Accept` has cousins that work the same way: `Accept-Language` (`en-GB`, `fr;q=0.5`) asks for a language, and `Accept-Encoding` (`gzip, br`) says the client can unzip a compressed body. `curl --compressed` sends `Accept-Encoding` for you, then unzips the answer.
+</Step>
+
+<Step id="content-negotiation" title="Content negotiation: one address, many formats">
+**Content negotiation** is the name for the conversation `Accept` starts. The client says what it can handle, the server looks at what it can offer, and it picks the best match. The address stays the same: `/api/menu` is always the menu. Only the **format** changes.
+
+The café's till wants JSON, a staff member reading in a terminal wants plain text, and the manager wants CSV for a spreadsheet. All three ask the same URL:
+
+| Who's asking  | Sends                         | Gets back                      |
+| ------------- | ----------------------------- | ------------------------------ |
+| The till      | `Accept: application/json`    | `application/json`             |
+| A barista     | `Accept: text/plain`          | `text/plain; charset=utf-8`    |
+| The manager   | `Accept: text/csv`            | `text/csv; charset=utf-8`      |
+| A robot wanting XML | `Accept: application/xml` | `406 Not Acceptable`       |
+
+How does the café pick? It takes the types you listed, crosses off any it can't make, and chooses the one you gave the highest `q`. When two tie, it picks its own favourite: JSON, then plain text, then CSV.
+
+Each answer has its own `Content-Type`, its own `Content-Length` and its own `ETag`, because they're different bodies. And every one carries **`Vary: Accept`**. That header warns any cache between you and the café: "my answer depends on the request's `Accept` header, so don't hand the CSV you kept for the manager to the till". The Caching & Conditional Requests Lesson goes further into that.
+
+In this Terminal Lab you'll ask the menu for every format, give it a choice, and ask for one it doesn't have.
+
+<TerminalLab id="ask-for-a-format" />
+
+<PreferenceBlock for="hands-on" title="Try your own Accept lists">
+
+Try a few more `Accept` lists with `curl -sI -H 'Accept: …' http://localhost:8000/api/menu | grep -i content-type` and guess the answer before you press Enter. What does `text/*` get? What about `text/csv, */*;q=0.1`? And `image/png`? (The café prefers plain text for `text/*`, picks CSV for the second, and answers `406` for a picture, so `grep` finds `application/json`, the type of the error body.)
+
+</PreferenceBlock>
+</Step>
+
+<Step id="character-encodings" title="charset: turning bytes into letters">
+A body travels as **bytes**: numbers from 0 to 255. A **character encoding** is the rule for turning bytes into letters. Plain English letters are easy: `C`, `a` and `f` are one byte each in nearly every encoding. But the café sells a `Café au lait` and a `Crème brûlée`, and prices them in `£`, and those letters need more care.
+
+Almost the whole web now uses **UTF-8**. It stores plain English letters in one byte, and other letters in two, three or four bytes. In UTF-8, `é` is two bytes and so is `£`. That's why `Café` is four letters but five bytes.
+
+The answer has to say which encoding it used, or the client has to guess. For text, that's the **`charset`** setting on the `Content-Type`:
+
+```text caption="Plain text with charset=utf-8, so the client knows how to read é and £"
+you@laptop:~/learn/sample-app$ curl -I -H 'Accept: text/plain' http://localhost:8000/api/menu
+...
+Content-Type: text/plain; charset=utf-8
+Content-Length: 239
+...
+```
+
+Read the same bytes with the wrong rule and you get **mojibake**, jumbled letters. `iconv` converts text between encodings. Here it's told, wrongly, that the menu is in Latin-1, an older encoding where every byte is one letter, so each two-byte letter comes out as two wrong ones:
+
+```text caption="The UTF-8 menu read as if it were Latin-1"
+you@laptop:~/learn/sample-app$ curl -s -H 'Accept: text/plain' http://localhost:8000/api/menu | iconv -f latin1 -t utf-8
+Learn CafÃ© menu
+
+Flat white              Â£3.20
+CafÃ© au lait            Â£3.10
+English breakfast tea   Â£2.50
+Hot chocolate           Â£3.50
+Croissant               Â£2.80
+Carrot cake             Â£3.75
+CrÃ¨me brÃ»lÃ©e            Â£4.50
+```
+
+If you've ever seen `Ã©` or `Â£` on a web page or in an email, now you know why: UTF-8 bytes were read with the wrong `charset`.
+
+JSON is different: it **must** be UTF-8 (RFC 8259 says so), so `application/json` has no `charset` setting, and the café doesn't send one. That's why its JSON can say `"name": "Café au lait"` with a real `é` in it.
+
+One more thing follows from all this. **`Content-Length` counts bytes, not letters.** The café au lait's JSON body is 99 characters long, but its `Content-Length` is 100, because the `é` takes two bytes:
+
+```text caption="99 characters, but 100 bytes"
+you@laptop:~/learn/sample-app$ curl -i http://localhost:8000/api/menu/cafe-au-lait
+HTTP/1.1 200 OK
+Server: gunicorn
+Date: Thu, 03 Dec 2026 17:56:19 GMT
+Connection: close
+Content-Type: application/json
+Content-Length: 100
+Cache-Control: public, max-age=300
+Expires: Thu, 03 Dec 2026 18:01:19 GMT
+Last-Modified: Tue, 01 Dec 2026 09:00:00 GMT
+ETag: "667d0243f60bdfc2"
+Vary: Accept, Origin
+
+{
+  "id": "cafe-au-lait",
+  "name": "Café au lait",
+  "category": "drinks",
+  "price_pence": 310
+}
+```
+
+If you ever build a body by hand and count its letters for `Content-Length`, a single `é` or `£` makes you one byte short, and the server stops reading before the end. Let `curl` count for you.
+
+<PreferenceBlock for="reading-writing" title="Write the label for each body">
+
+For each body, write the `Content-Type` you'd send with it: the café's menu as a spreadsheet; an order as JSON; a feedback form filled in on a web page; a note that says "Crème brûlée is off today". Then check: did every text type get `charset=utf-8`, and did the JSON one go without? (Answers: `text/csv; charset=utf-8`, `application/json`, `application/x-www-form-urlencoded`, `text/plain; charset=utf-8`.)
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Headers are `Name: value` lines between the first line and the body. Names ignore capitals; `curl -v` shows them, `-H 'Name: value'` adds or replaces one, and `-i`, `-I` or `-D -` show the answer's.
+- `Content-Type` labels the body of the message it's in. `curl -d` labels it as a form, so send JSON with `--json` or `-H 'Content-Type: application/json'`, or the café answers `415`.
+- `Accept` says which formats you'd like back, best first by `q` value. The server picks one it can make and says which in `Content-Type`, or answers `406 Not Acceptable`.
+- Content negotiation gives one address several formats, and `Vary: Accept` tells caches the answer depends on `Accept`.
+- `charset=utf-8` says how text bytes become letters, JSON is always UTF-8, and `Content-Length` counts bytes, so `é` and `£` count as two.
+</KeyPoints>

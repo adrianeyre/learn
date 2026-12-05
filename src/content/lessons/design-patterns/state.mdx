@@ -1,0 +1,285 @@
+---
+title: State
+description: "Move the café's order rules out of scattered status checks and into one class per stage, placed, brewing, ready, collected or cancelled, with the State pattern."
+estimatedMinutes: 25
+recommendedLessons:
+  - design-patterns/command
+  - design-patterns/strategy
+  - design-patterns/patterns-the-pythonic-way
+relatedCheatsheets:
+  - patterns-at-a-glance
+  - which-pattern-when
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+Every order at the café goes on a journey. It's **placed** at the till, then **brewing** in the kitchen, then **ready** on the counter, and finally **collected** by the customer. It can be **cancelled** too, but only before it's ready. At each stage the till lights up different buttons, and some things aren't allowed: you can't add a drink to an order that's already brewing, or collect one that isn't ready.
+
+Right now those rules are spread through the `Order` class as checks on a `status` string. The **State** pattern gathers them up: one small class for each stage, which knows what that stage allows and which stage comes next. The order just hands each request to whichever stage it's in. You meet this anywhere something moves through stages: traffic lights, network connections, documents going from draft to published, parcel tracking and characters in games.
+
+In the last Lesson, Command, you turned each till button into an object. State uses the same trick on the order's journey: each stage becomes an object. It also has exactly the same shape as Strategy from Lesson 2, an object the order hands work to, with one twist you'll see in this Lesson. The next Lesson, Patterns the Pythonic Way, looks at when Python lets you write patterns with less code, and when a simpler tool than State will do.
+
+In the Terminal Labs you'll read the order's status checks, then go to the end of the Lesson to read the stage classes and prove that the order's tests didn't change at all. Finally, you'll walk an order through its journey in the Python shell, watching its buttons change, and try to collect it too early.
+</Overview>
+
+<Step id="status-strings-everywhere" title="The order's rules are scattered">
+Here is the order at the start of the Lesson. Its journey lives in a `status` string, and almost every method checks it:
+
+```python caption="The order's journey, in cafe/orders.py at lesson-8-start"
+class Order:
+    def __init__(self, number):
+        self.number = number
+        self.drinks = []
+        self.discount = NoDiscount()
+        self.status = "placed"
+
+    def add(self, drink):
+        if self.status != "placed":
+            raise OrderError(f"can't add drinks to an order that is {self.status}")
+        self.drinks.append(drink)
+
+    def remove(self, drink):
+        self.drinks.remove(drink)
+
+    def subtotal(self):
+        return sum(drink.cost() for drink in self.drinks)
+
+    def total(self):
+        return self.discount.apply(self.subtotal())
+
+    # The order's journey: placed, brewing, ready, collected (or cancelled before it's ready).
+    def start_brewing(self):
+        if self.status != "placed":
+            raise OrderError(f"can't start brewing an order that is {self.status}")
+        self.status = "brewing"
+
+    def mark_ready(self):
+        if self.status != "brewing":
+            raise OrderError(f"can't mark an order ready when it is {self.status}")
+        self.status = "ready"
+
+    def collect(self):
+        if self.status != "ready":
+            raise OrderError(f"can't collect an order that is {self.status}")
+        self.status = "collected"
+
+    def cancel(self):
+        if self.status not in ("placed", "brewing"):
+            raise OrderError(f"can't cancel an order that is {self.status}")
+        self.status = "cancelled"
+
+    def buttons(self):
+        """The till buttons to light up for this order."""
+        if self.status == "placed":
+            return ["start brewing", "cancel"]
+        elif self.status == "brewing":
+            return ["mark ready", "cancel"]
+        elif self.status == "ready":
+            return ["collect"]
+        else:
+            return []
+```
+
+It works, and every test passes. But try answering one question: "what can happen to an order that is brewing?" You have to read **six** methods to find out. `add` says no, `start_brewing` says no, `mark_ready` says yes, `collect` says no, `cancel` says yes, and `buttons()` has its own branch. The rules for one stage are scattered across the whole class, and the rules for every stage are tangled together in each method.
+
+Now the café wants a new stage: **refunded**, for a collected order the customer brings back. You'd edit `collect`, `cancel`, `buttons()` and probably add a `refund` method that checks `status` too. Every new stage means touching every method, and a typo in one string (`"brewed"` instead of `"brewing"`) fails quietly.
+
+In this Terminal Lab you'll start the Lesson, read the order and run the tests.
+
+<TerminalLab id="read-the-order" />
+</Step>
+
+<Step id="one-class-per-stage" title="State: one class for each stage">
+The **State** pattern says: when an object behaves differently depending on what stage it's in, give each stage its own class. It's another of the 23 patterns from the 1994 "Gang of Four" book *Design Patterns* by Gamma, Helm, Johnson and Vlissides, which describes it as letting an object change its behaviour when its inner state changes, as if it had changed its class.
+
+The pattern has two parts:
+
+- The **context** is the object the rest of the code talks to. For the café, that's the `Order`. It holds a reference to its current state object and hands every request to it.
+- Each **state** is a small class for one stage, such as `Brewing`. It knows which requests that stage allows, what each one does, and which stage comes next. When a move is allowed, the state **swaps itself**: it sets the context's state to the next stage's object.
+
+Think of the till's buttons. At each stage a different set of buttons is lit, and pressing one moves the order on. In the State pattern, each stage carries its own set of lit buttons and its own rules, so "what can a brewing order do?" is answered by reading one class: `Brewing`.
+
+One more piece makes it safe: a **base class** that refuses everything. Each stage only writes the moves it *allows*; anything it doesn't mention falls through to the base class, which raises an error. A new stage starts out refusing everything until you say otherwise.
+</Step>
+
+<Step id="the-order-hands-it-on" title="The order hands each request to its stage">
+At `lesson-8-done`, the stages live in their own file. The base class comes first:
+
+```python caption="The base stage, in cafe/order_states.py at lesson-8-done"
+class OrderState:
+    """A stage in an order's journey. Nothing is allowed unless a stage says so."""
+
+    name = "unknown"
+    buttons = []
+
+    def add(self, order, drink):
+        raise OrderError(f"can't add drinks to an order that is {self.name}")
+
+    def start_brewing(self, order):
+        raise OrderError(f"can't start brewing an order that is {self.name}")
+
+    def mark_ready(self, order):
+        raise OrderError(f"can't mark an order ready when it is {self.name}")
+
+    def collect(self, order):
+        raise OrderError(f"can't collect an order that is {self.name}")
+
+    def cancel(self, order):
+        raise OrderError(f"can't cancel an order that is {self.name}")
+```
+
+Then each stage overrides only what it allows. Here are the first two:
+
+```python caption="Two of the stages, in cafe/order_states.py at lesson-8-done"
+class Placed(OrderState):
+    name = "placed"
+    buttons = ["start brewing", "cancel"]
+
+    def add(self, order, drink):
+        order.drinks.append(drink)
+
+    def start_brewing(self, order):
+        order.state = Brewing()
+
+    def cancel(self, order):
+        order.state = Cancelled()
+
+
+class Brewing(OrderState):
+    name = "brewing"
+    buttons = ["mark ready", "cancel"]
+
+    def mark_ready(self, order):
+        order.state = Ready()
+
+    def cancel(self, order):
+        order.state = Cancelled()
+```
+
+Everything about a brewing order is now in one place: its name, its buttons, and the two moves it allows. `Ready` allows only `collect`, and `Collected` and `Cancelled` allow nothing at all, so they're just a name. `OrderError` moved into this file too, and `cafe/orders.py` imports it, so `from cafe.orders import OrderError` still works.
+
+The order, the context, becomes very simple. It starts in `Placed()` and passes every request on:
+
+```python caption="The order as the context, in cafe/orders.py at lesson-8-done"
+    def __init__(self, number):
+        self.number = number
+        self.drinks = []
+        self.discount = NoDiscount()
+        self.state = Placed()
+
+    @property
+    def status(self):
+        return self.state.name
+
+    def add(self, drink):
+        self.state.add(self, drink)
+```
+
+```python caption="Every move is passed on, in cafe/orders.py at lesson-8-done"
+    # The order's journey: each stage decides what happens, so the order just passes the request on.
+    def start_brewing(self):
+        self.state.start_brewing(self)
+
+    def mark_ready(self):
+        self.state.mark_ready(self)
+
+    def collect(self):
+        self.state.collect(self)
+
+    def cancel(self):
+        self.state.cancel(self)
+
+    def buttons(self):
+        """The till buttons to light up for this order."""
+        return list(self.state.buttons)
+```
+
+Look at `status`. It used to be a plain attribute; now it's a **property**: a method that Python runs when you read `order.status`, written without brackets. It returns the current stage's name, so the café's shift in `cafe/__main__.py` and every test can still read `order.status` exactly as before. That's why `tests/test_orders.py` didn't change at all. The tests check what an order *does*, not how it's built inside, so they kept passing while its insides were rebuilt. Not a single `if` or `elif` is left in `cafe/orders.py`.
+
+Adding "refunded" now means one new `Refunded` class, one `refund` method on `Collected` that swaps to it, and a `refund` that refuses in the base class. `Placed`, `Brewing` and `Ready` stay as they are.
+
+In this Terminal Lab you'll go to the end of the Lesson, read the stages, prove the order's tests are unchanged and run the new stage tests.
+
+<TerminalLab id="stages-as-classes" />
+</Step>
+
+<Step id="draw-the-state-machine" title="Draw the state machine">
+Something with a fixed set of stages and rules for moving between them is called a **state machine**. Each stage is a **state**, and each allowed move is a **transition**. State machines are easiest to understand as a picture: a box for each state and an arrow for each transition, labelled with what causes it.
+
+```text caption="The order's state machine at lesson-8-done"
+                 start brewing           mark ready             collect
+    [ placed ] ----------------> [ brewing ] ----------> [ ready ] ----------> [ collected ]
+        |                            |
+        | cancel                     | cancel
+        v                            v
+    [ cancelled ] <------------------+
+```
+
+Read it like a map. From `placed`, there are two arrows out: `start brewing` and `cancel`. Those are exactly the buttons `Placed` lights up. From `ready` there's only `collect`. `collected` and `cancelled` have no arrows out at all, so they're the **final states**: the journey ends there. Any move without an arrow, such as collecting a placed order, is refused.
+
+Drawing the machine first is a great habit. It shows gaps (should a ready order be cancellable?) before you write any code, and each box becomes one State class with one method for each arrow out of it. Many teams sketch these in tools such as Mermaid, which turns a few lines of text into a diagram.
+
+In this Terminal Lab you'll walk an order along the arrows in the Python shell, checking its buttons at each stage, and try a move that has no arrow.
+
+<TerminalLab id="walk-an-order" />
+
+<PreferenceBlock for="visual" title="Draw it yourself">
+
+On paper, draw a box for each of the five states and an arrow for each move, then add a sixth box, `refunded`, with one arrow from `collected`. Beside each box, write the buttons it should light up. You've just designed the `Refunded` class and the change to `Collected`.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="state-vs-strategy" title="State and Strategy: same shape, different driver">
+Look back at Strategy from Lesson 2. The order held a discount object and handed work to it: `self.discount.apply(self.subtotal())`. Now the order holds a state object and hands work to it: `self.state.collect(self)`. In a class diagram, the two patterns look **exactly the same**: a context holding an object it **delegates** to (hands the job to), with several classes to choose from.
+
+The difference is **who changes the object, and when**:
+
+- A **strategy** is chosen from **outside**. The till decides it's happy hour and sets `order.discount = HappyHour()`. The discounts don't know about each other, and a discount never swaps itself for another.
+- A **state** changes **itself**. Nobody outside sets `order.state = Ready()`. The `Brewing` state does it, as part of `mark_ready`. Each state knows which states can come next.
+
+So ask: "does the thing I'm swapping decide what comes next?" If the caller picks it and it stays put, it's a Strategy. If it moves itself along a journey, it's a State. Patterns are named for what they're *for*, not only their shape, which is why two patterns can share a diagram.
+</Step>
+
+<Step id="when-not-to-use-state" title="When a dictionary or an Enum is enough">
+State gives you one class per stage, plus a base class. That's worth it when each stage has **real behaviour of its own**: several moves, different buttons, rules that differ in more than one place, and more stages likely to come.
+
+If you have **two or three stages with simple rules**, it can be too much. A light that's only on or off doesn't need an `On` class and an `Off` class. Often a small table of allowed moves does the job:
+
+```python caption="A dictionary of allowed moves (not in the practice repository)"
+NEXT = {
+    "placed": {"start brewing": "brewing", "cancel": "cancelled"},
+    "brewing": {"mark ready": "ready", "cancel": "cancelled"},
+    "ready": {"collect": "collected"},
+}
+```
+
+The keys of `NEXT[status]` are the buttons, and looking a move up either gives the next status or fails. Python's `enum` module adds an **Enum**: a fixed set of named values, such as `Status.PLACED`, so a typo like `"brewed"` becomes an error instead of a silent bug. A dictionary plus an `Enum` covers a lot of state machines with no classes at all.
+
+Reach for the State pattern when that table starts growing `if` statements of its own, because stages need to *do* different things, not just allow different moves. Lesson 9, Patterns the Pythonic Way, comes back to this choice.
+</Step>
+
+<Step id="where-you-meet-state" title="Where you meet State">
+Once you know to look for stages, state machines are everywhere:
+
+- **Traffic lights** go red, red-and-amber, green, amber, red, and each light allows different moves.
+- **Network connections.** A TCP connection, the kind behind almost every web page, moves through states such as listening, established and closing, and the same incoming message means different things in each. The Gang of Four book used a TCP connection as its example.
+- **Document workflows.** A blog post or a pull request goes from draft to in review to published or merged. Content management systems and GitHub both decide which buttons to show from the current state.
+- **Order tracking.** Online shops and parcel firms move orders through placed, packed, shipped and delivered, just like the café.
+- **Game characters** stand, walk, jump and fall, and the jump button does something different in each.
+
+Python libraries such as `transitions` and `python-statemachine` build state machines for you from a list of states and moves. Under the hood, they're the same idea as the café's `order_states.py`.
+</Step>
+
+<KeyPoints>
+- The State pattern gives each stage of an object's life its own class, which knows what that stage allows and which stage comes next.
+- The context (the café's `Order`) hands each request to its current state object, and the state swaps itself for the next one; a base class refuses anything a stage doesn't allow.
+- Keeping `status` as a property meant `tests/test_orders.py` didn't change at all while the order's insides were rebuilt.
+- State has the same shape as Strategy, but a strategy is chosen from outside while a state changes itself.
+- Draw the state machine first; for two or three stages with simple rules, a dictionary of moves or an `Enum` may be enough.
+</KeyPoints>

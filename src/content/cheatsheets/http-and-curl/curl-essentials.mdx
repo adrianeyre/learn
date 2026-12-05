@@ -1,0 +1,129 @@
+---
+title: curl Essentials
+description: The curl options and recipes for everyday HTTP work (seeing what was said, sending JSON, forms and files, cookies, sign-ins, saving, timing, scripting and retrying) plus the jq filters that turn an API's JSON into plain values, run against the Learn Café's API.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    curl: '8.23.0'
+    jq: '1.8.2'
+    Docker Compose: '5.8.1'
+---
+
+## Where to run them
+
+Every example calls the Learn Café's API: `docker compose -f compose.http.yaml up --detach --build --wait` in the `sample-app` folder starts it at `http://localhost:8000/api/`. No `jq`? `docker compose -f compose.http.yaml run --rm tools` opens a shell with both.
+
+## See what was said
+
+| Command                          | What you get                                         |
+| -------------------------------- | ---------------------------------------------------- |
+| `curl URL`                       | The body only                                        |
+| `curl -i URL`                    | The status line and headers, then the body           |
+| `curl -I URL`                    | Only the headers, from a `HEAD` request              |
+| `curl -s -o /dev/null -D - URL`  | Only the headers of a real `GET`                     |
+| `curl -v URL`                    | `*` curl's notes, `>` what you sent, `<` what came back |
+| `curl --trace-ascii - URL`       | Every byte, bodies too                               |
+| `-s` / `-sS`                     | Hide the progress meter / but still show errors      |
+
+## Method, headers and redirects
+
+| Option                    | What it does                                        |
+| ------------------------- | --------------------------------------------------- |
+| `-X PATCH`                | Use this method (`PUT`, `PATCH`, `DELETE`, `OPTIONS`) |
+| `-H 'Accept: text/plain'` | Add a request header (`-H @file`: one per line)     |
+| `-L`                      | Follow `3xx` redirects to the `Location`            |
+| `--max-redirs 3`          | Stop after 3 redirects                              |
+
+A body makes `curl` send `POST`, so add `-X` for any other method. With `-L`, `curl` doesn't send `Authorization` or cookies on to a different host.
+
+## Send a body
+
+| Option                         | Sends                                        |
+| ------------------------------ | -------------------------------------------- |
+| `--json '{"item": "tea"}'`     | JSON, with `Content-Type` and `Accept` set   |
+| `--json @order.json` / `@-`    | JSON from a file / from a pipe               |
+| `-d 'rating=5'`                | A form field (`application/x-www-form-urlencoded`) |
+| `--data-urlencode 'message=…'` | A form field with `&` and `+` encoded        |
+| `-F 'photo=@latte.jpg'`        | A file upload (`multipart/form-data`)        |
+
+Plain `-d` sends `&` and `+` as they are, so `-d 'message=Flat white & carrot cake'` saves only "Flat white". Don't mix `-d` and `-F`. To change order 1: `curl -X PATCH --json '{"status": "preparing"}' http://localhost:8000/api/orders/1`.
+
+## Cookies, sign-ins and caching
+
+| Option                               | What it does                                         |
+| ------------------------------------ | ---------------------------------------------------- |
+| `-c cookies.txt`                     | Save the cookies the server sets into a jar          |
+| `-b cookies.txt`                     | Send the jar's matching cookies (`-b 'name=value'`: just that one) |
+| `-u barista:espresso`                | Basic auth (`-u barista` asks for the password)      |
+| `--oauth2-bearer TOKEN`              | Send `Authorization: Bearer TOKEN`                   |
+| `--etag-save f` / `--etag-compare f` | Save the `ETag` / send it back as `If-None-Match`    |
+
+```text caption="Sign Sam in, then use the session (-b and -c together keep the jar up to date)"
+you@laptop:~/learn/sample-app$ curl -s -c cookies.txt --json '{"member": "sam", "pin": "1234"}' http://localhost:8000/api/loyalty/sign-in >/dev/null
+you@laptop:~/learn/sample-app$ curl -s -b cookies.txt -c cookies.txt --json '{"item": "croissant"}' http://localhost:8000/api/basket | jq -c .
+{"member":"Sam","items":[{"item":"croissant","quantity":1}],"total_pence":280}
+```
+
+## Save, time and limit
+
+| Option                | What it does                                              |
+| --------------------- | --------------------------------------------------------- |
+| `-o menu.json`        | Save the body (`-o /dev/null` throws it away)             |
+| `-O`                  | Save the body, named after the end of the URL             |
+| `-D headers.txt`      | Save the status line and headers                          |
+| `-w '…'` / `-w @file` | Print facts once the request finishes                     |
+| `--max-time 5`        | Give up after 5 seconds (`--connect-timeout` for connecting) |
+| `-K cafe.curlrc`      | Read options from a file                                  |
+
+`-w` variables: `%{http_code}`, `%{content_type}`, `%{size_download}`, `%{redirect_url}`, `%{url_effective}`, `%header{etag}`, and the times since the start: `%{time_namelookup}`, `%{time_connect}`, `%{time_starttransfer}` (first byte) and `%{time_total}`.
+
+```text caption="Status, type, size and time in one line"
+you@laptop:~/learn/sample-app$ curl -s -o /dev/null -w '%{http_code} %{content_type} %{size_download} bytes in %{time_total}s\n' http://localhost:8000/api/menu
+200 application/json 897 bytes in 0.000646s
+```
+
+## Scripts: fail loudly, retry wisely
+
+Without `--fail`, a `404` is a success to `curl`: it exits `0`. In scripts use `curl -sS --fail` with `set -euo pipefail`.
+
+| Option                | What it does                                                   |
+| --------------------- | -------------------------------------------------------------- |
+| `--fail`              | Exit `22`, with no body, for any status of `400` or more       |
+| `--fail-with-body`    | Exit `22`, but still print the body                            |
+| `--retry 3`           | Retry `408`, `429`, `500`, `502`, `503`, `504` and timeouts, waiting 1, 2, 4 s or `Retry-After` |
+| `--retry-connrefused` | Also retry when nothing is listening yet                       |
+
+Other exit codes: `7` couldn't connect, `26` couldn't read an `@` file, `28` timed out, `47` too many redirects.
+
+```text caption="--fail turns a 404 into exit code 22; --retry waits out the coffee machine's two 503s"
+you@laptop:~/learn/sample-app$ curl -sS --fail http://localhost:8000/api/orders/99; echo "exit $?"
+curl: (22) The requested URL returned error: 404
+exit 22
+you@laptop:~/learn/sample-app$ curl -s --fail --retry 3 -o /dev/null -w '%{http_code} after %{num_retries} retries\n' 'http://localhost:8000/api/coffee-machine?client=you'
+200 after 2 retries
+```
+
+Retry only what's safe to repeat: a `GET` or `PUT`, not a `POST` that may already have placed the order.
+
+## jq: filter JSON
+
+| Filter or option                | What it does                                     |
+| ------------------------------- | ------------------------------------------------ |
+| `.currency`, `.items[0].name`   | One value, by its path (lists count from 0)      |
+| `.items[].name`                 | Every item's `name`                              |
+| `select(.category == "food")`   | Keep only the items where the test is true       |
+| `{id, price_pence}`             | A smaller object with just those keys            |
+| `[ … ]`, `length`, `add`        | Collect into a list; count it; add it up         |
+| `-r` / `-c`                     | Text without quotes / one result per line        |
+| `-n --arg name "$v"`            | Build JSON from nothing, with text as `$name`    |
+
+```text caption="Ask the menu a question, then build JSON safely from awkward text"
+you@laptop:~/learn/sample-app$ curl -s http://localhost:8000/api/menu | jq -r '.items[] | select(.category == "food") | .name'
+Croissant
+Carrot cake
+Crème brûlée
+you@laptop:~/learn/sample-app$ jq -n --arg customer 'Sam "Flat White" Jones' '{item: "tea", customer: $customer}' | curl -s --json @- http://localhost:8000/api/orders | jq -r .customer
+Sam "Flat White" Jones
+```
+
+`id=$(curl -s … | jq -r .id)` keeps a value for the next call. A missing key gives `null`, not an error.

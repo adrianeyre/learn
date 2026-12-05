@@ -1,0 +1,227 @@
+---
+import type { GetStaticPaths } from 'astro';
+import { render } from 'astro:content';
+import BaseLayout from '../../../layouts/BaseLayout.astro';
+import Breadcrumbs from '../../../components/layout/Breadcrumbs.astro';
+import Step from '../../../components/mdx/Step.astro';
+import CleanUpStep from '../../../components/mdx/CleanUpStep.astro';
+import CostCallout from '../../../components/mdx/CostCallout.astro';
+import HrCallout from '../../../components/mdx/HrCallout.astro';
+import Challenges from '../../../components/challenge/Challenges';
+import Quiz from '../../../components/quiz/Quiz';
+import KeyPoints from '../../../components/mdx/KeyPoints.astro';
+import PreferenceBlock from '../../../components/mdx/PreferenceBlock.astro';
+import TryIt from '../../../components/mdx/TryIt.astro';
+import Overview from '../../../components/mdx/Overview.astro';
+import TerminalLab from '../../../components/mdx/TerminalLab.astro';
+import CodeBlock from '../../../components/mdx/CodeBlock.astro';
+import { ARRANGE_LESSON_SCRIPT } from '../../../lib/preferences/scripts';
+import {
+  challengesFor,
+  cheatsheetHref,
+  cheatsheetPdfHref,
+  cheatsheetsOf,
+  courseBreadcrumbs,
+  courseHref,
+  lessonsOf,
+  questionPoolFor,
+  releasedCourses,
+  resolveLessons,
+} from '../../../lib/content/catalogue';
+import { structuredCrumbs } from '../../../lib/content/subjects';
+import { LESSON_QUIZ_SIZE } from '../../../lib/quiz/scoring';
+import { highlightRichText } from '../../../lib/code/highlight';
+import { OVERVIEW_STEP, PRACTISE_STEP } from '../../../lib/lesson/step-store';
+import LessonSteps from '../../../components/lesson/LessonSteps';
+import NotesDialog from '../../../components/lesson/NotesDialog';
+import LessonReadAloud from '../../../components/read-aloud/LessonReadAloud';
+import LessonMenu from '../../../components/lesson/LessonMenu.astro';
+import type { Course, Lesson } from '../../../lib/content/catalogue';
+
+export const getStaticPaths = (async () => {
+  const paths = [];
+  for (const course of await releasedCourses()) {
+    for (const lesson of await lessonsOf(course)) {
+      paths.push({
+        params: { course: course.id, lesson: lesson.id.split('/')[1] ?? '' },
+        props: { course, lesson },
+      });
+    }
+  }
+  return paths;
+}) satisfies GetStaticPaths;
+
+const { course, lesson } = Astro.props as { course: Course; lesson: Lesson };
+const { Content, remarkPluginFrontmatter } = await render(lesson);
+const crumbs = await courseBreadcrumbs(course, lesson.data.title);
+const steps = (remarkPluginFrontmatter['steps'] ?? []) as { id: string; title: string }[];
+const recommended = await resolveLessons(lesson.data.recommendedLessons);
+const lastVerified = lesson.data.lastVerified;
+const tools = Object.entries(lastVerified.tools ?? {});
+const verifiedDate = lastVerified.date.toLocaleDateString('en-GB', {
+  day: 'numeric',
+  month: 'long',
+  year: 'numeric',
+  timeZone: 'UTC',
+});
+const pool = await questionPoolFor(lesson.id);
+const highlights = await highlightRichText(pool);
+const challenges = await challengesFor(lesson.id);
+const courseLessons = (await lessonsOf(course)).map((l) => l.id);
+// Every Cheatsheet in the Course, for the Lesson menu; this Lesson's related ones first.
+const related = new Set(lesson.data.relatedCheatsheets);
+const cheatsheets = (await cheatsheetsOf(course))
+  .map((sheet) => {
+    const slug = sheet.id.split('/')[1] ?? '';
+    return {
+      title: sheet.data.title,
+      href: cheatsheetHref(course.id, slug),
+      pdf: cheatsheetPdfHref(course.id, slug),
+      related: related.has(slug),
+    };
+  })
+  .sort((a, b) => Number(b.related) - Number(a.related));
+---
+
+<BaseLayout
+  title={`${lesson.data.title} · ${course.data.title}`}
+  description={lesson.data.description}
+  ogImage={`/og/lessons/${lesson.id}.png`}
+  ogImageAlt={`${lesson.data.title}: a Lesson in the ${course.data.title} Course on Learn`}
+  ogType="article"
+  modified={lastVerified.date}
+  breadcrumbs={structuredCrumbs(crumbs, Astro.url.pathname)}
+  structuredData={{
+    '@type': 'LearningResource',
+    name: lesson.data.title,
+    description: lesson.data.description,
+    learningResourceType: 'Lesson',
+    educationalLevel: 'Beginner',
+    inLanguage: 'en-GB',
+    isAccessibleForFree: true,
+    timeRequired: `PT${lesson.data.estimatedMinutes}M`,
+    dateModified: lastVerified.date.toISOString().slice(0, 10),
+    keywords: course.data.topicTags.join(', '),
+    isPartOf: { '@type': 'Course', name: course.data.title, url: new URL(courseHref(course.id), Astro.site).href },
+  }}
+>
+  {/* The Lesson menu down the left edge of the window, beside the Lesson (ADR 0017). */}
+  <div class="lesson-layout">
+    <LessonMenu
+      overview={OVERVIEW_STEP}
+      steps={steps}
+      practise={PRACTISE_STEP}
+      recommended={recommended.map(({ lesson: l, course: c }) => ({
+        id: l.id,
+        title: l.data.title,
+        course: c.id !== course.id ? c.data.title : undefined,
+      }))}
+      cheatsheets={cheatsheets}
+      courseTitle={course.data.title}
+      courseHref={courseHref(course.id)}
+    />
+    <div class="lesson-layout__main">
+      <header class="page-header">
+        <Breadcrumbs items={crumbs} />
+        <h1>{lesson.data.title}</h1>
+        <p class="page-header__lead">{lesson.data.description}</p>
+        <p class="card__meta">
+          <span>
+            <span aria-hidden="true">⏱ </span>About {lesson.data.estimatedMinutes} minutes
+          </span>
+          <span>
+            Last verified: <time datetime={lastVerified.date.toISOString().slice(0, 10)}>{verifiedDate}</time>
+            {tools.length > 0 ? ` against ${tools.map(([tool, version]) => `${tool} ${version}`).join(', ')}` : ''}
+          </span>
+        </p>
+      </header>
+      <div class="lesson">
+        <div class="lesson__text">
+          <div class="lesson__steps">
+            <Content
+              components={{
+                Overview,
+                Step,
+                CleanUpStep,
+                CostCallout,
+                HrCallout,
+                KeyPoints,
+                CodeBlock,
+                PreferenceBlock,
+                TryIt,
+                TerminalLab,
+              }}
+            />
+
+            {/*
+            The last page of the Steps (ADR 0017): Next after the last Step brings the Learner here to practise,
+            so Challenges and the Quiz never crowd the teaching. Without JavaScript it simply follows the Steps.
+            It isn't read by "Read whole Lesson" and isn't counted as a Step.
+          */}
+            <section
+              class="step step--practise"
+              id={`step-${PRACTISE_STEP.id}`}
+              data-step={PRACTISE_STEP.id}
+              data-practise
+              aria-labelledby={`step-${PRACTISE_STEP.id}-title`}
+            >
+              <div class="step__header">
+                <h2 class="step__title" id={`step-${PRACTISE_STEP.id}-title`} tabindex="-1">
+                  {PRACTISE_STEP.title}
+                </h2>
+              </div>
+              <p class="lesson-section__lead">
+                Now you’ve learnt it, try it yourself and earn points, then test yourself with the Lesson Quiz.
+                Challenges don’t affect your Quiz score.
+              </p>
+              <section class="lesson-section" aria-labelledby="challenge-title" data-lesson-challenges>
+                <h2 id="challenge-title">
+                  <span aria-hidden="true">🧩 </span>
+                  {challenges.length > 1 ? 'Challenges' : 'Challenge'}
+                </h2>
+                <Challenges client:visible challenges={challenges} lessonId={lesson.id} />
+              </section>
+
+              <section class="lesson-section" aria-labelledby="lesson-quiz-title">
+                <h2 id="lesson-quiz-title">
+                  <span aria-hidden="true">📝 </span>Lesson Quiz
+                </h2>
+                <Quiz
+                  client:visible
+                  title="Lesson Quiz"
+                  pools={[pool]}
+                  highlights={highlights}
+                  size={LESSON_QUIZ_SIZE}
+                  course={course.id}
+                  courseTitle={course.data.title}
+                  courseSubject={course.data.subject}
+                  courseLessons={courseLessons}
+                  quiz={{ kind: 'lesson', lessonId: lesson.id }}
+                />
+              </section>
+            </section>
+          </div>
+        </div>
+      </div>
+    </div>
+    <script is:inline set:html={ARRANGE_LESSON_SCRIPT} />
+  </div>
+
+  {/*
+    Back and Next: a full-width bar kept at the bottom of the window, just above the footer, with "Take notes" at its far
+    left and "Read aloud" at its far right, which becomes "Stop reading" while anything reads aloud. It comes after the Lesson, so it reads in order.
+  */}
+  <div class="lesson-controls">
+    <NotesDialog client:idle lessonId={lesson.id} />
+    <div class="container">
+      <LessonSteps
+        client:load
+        intro={OVERVIEW_STEP}
+        steps={steps}
+        practise={PRACTISE_STEP}
+        container=".lesson__steps"
+      />
+    </div>
+    <LessonReadAloud client:load />
+  </div>
+</BaseLayout>

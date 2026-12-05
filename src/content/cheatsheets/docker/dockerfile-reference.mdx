@@ -1,0 +1,120 @@
+---
+title: Dockerfile Reference
+description: Every common Dockerfile instruction, multi-stage builds, .dockerignore and tips for small images and fast, cached builds.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+---
+
+## How a Dockerfile works
+
+A **Dockerfile** is a list of **instructions** that Docker follows from top to bottom to build an image. Instructions that change files add a **layer**; the rest save settings.
+
+
+```bash caption="Build the Sample App from the folder you are in, then list its layers"
+docker build --tag learn-cafe:1.0 .
+docker image history learn-cafe:1.0
+```
+
+## Instructions that add files
+
+| Instruction                  | What it does                                                                         |
+| ---------------------------- | ------------------------------------------------------------------------------------ |
+| `FROM python:3.15.2-slim`    | Start from a base image. Pin an exact tag                                            |
+| `WORKDIR /app`               | Set (and make) the working folder for later instructions                             |
+| `COPY requirements.txt .`    | Copy files from the build context into the image                                     |
+| `ADD archive.tar.gz /opt/`   | Like `COPY`, but also unpacks local archives and fetches URLs. Prefer `COPY`         |
+| `RUN pip install -r req.txt` | Run a command at build time and save the result as a layer. Join steps with `&&` |
+
+## Instructions that save settings
+
+| Instruction                        | What it does                                                                     |
+| ---------------------------------- | -------------------------------------------------------------------------------- |
+| `ENV DATA_DIR=/data`               | Set an environment variable for later steps and the running container           |
+| `ARG VERSION=3.15.2`               | A build-time setting, changed with `--build-arg`. Not for secrets                |
+| `EXPOSE 8000`                      | Note the port the app listens on. It doesn't publish it                          |
+| `USER 10001`                       | Run later steps and the container as this user, not root                         |
+| `LABEL version="1.0"`              | Add a note to the image, such as its version or source                           |
+| `HEALTHCHECK CMD …`                | A command Docker runs to check the container is healthy                          |
+| `CMD ["gunicorn", "app.main:app"]` | The default command; replaced by anything after the image name                   |
+| `ENTRYPOINT ["gunicorn"]`          | The command that always runs; `docker run` arguments are added to it             |
+
+An `ARG` written before `FROM` can be used in it: `FROM python:${VERSION}-slim`.
+
+## CMD and ENTRYPOINT
+
+| Dockerfile has                         | `docker run IMAGE`  | `docker run IMAGE python --version` |
+| -------------------------------------- | ------------------- | ----------------------------------- |
+| `CMD ["gunicorn", "app.main:app"]`     | Runs gunicorn       | Runs `python --version` instead     |
+| `ENTRYPOINT ["python"]` + `CMD ["--version"]` | Runs `python --version` | Runs `python python --version` (fails) |
+
+Override an `ENTRYPOINT` with `docker run --entrypoint`. Write both in **exec form**, a JSON list, so the app gets stop signals; **shell form** (`CMD gunicorn …`) runs it inside `/bin/sh -c`.
+
+```bash caption="Replace the café's CMD, then check its health check"
+docker run --rm learn-cafe:1.0 python --version
+docker run --detach --name cafe learn-cafe:1.0
+docker inspect --format '{{.State.Health.Status}}' cafe
+docker rm --force cafe
+```
+
+The first prints `Python 3.15.2`. The health status is `starting`, then `healthy` once the check passes.
+
+## Multi-stage builds
+
+Each `FROM` starts a new **stage**. Only the last stage becomes the image, so build tools and caches in earlier stages are left behind.
+
+
+| Syntax                                  | What it does                                       |
+| --------------------------------------- | -------------------------------------------------- |
+| `FROM python:3.15.2 AS build`           | Name a stage                                       |
+| `COPY --from=build /venv /venv`         | Copy files out of an earlier stage                 |
+| `docker build --target build --tag learn-cafe:build .` | Build only up to the named stage   |
+
+## The Sample App's Dockerfile, annotated
+
+```dockerfile caption="sample-app/Dockerfile, shortened: the LABEL, HEALTHCHECK and some settings are left out"
+# Stage 1: install the libraries into one folder, /venv, that's easy to copy.
+FROM python:3.15.2-slim AS build
+WORKDIR /app
+RUN python -m venv /venv
+ENV PATH="/venv/bin:$PATH"
+# The list of libraries first, so this layer is cached until it changes.
+COPY requirements.txt .
+RUN pip install --no-cache-dir --disable-pip-version-check -r requirements.txt
+
+# Stage 2: what runs. A non-root user and its data folder, in one RUN.
+FROM python:3.15.2-slim
+RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin cafe \
+ && mkdir /data && chown cafe /data
+# Only the libraries from stage 1, then the code, which changes most.
+COPY --from=build /venv /venv
+WORKDIR /app
+COPY app/ app/
+ENV PATH="/venv/bin:$PATH" DATA_DIR=/data
+USER 10001
+EXPOSE 8000
+CMD ["gunicorn", "--bind", "0.0.0.0:8000", "--no-control-socket", "app.main:app"]
+```
+
+## .dockerignore
+
+A `.dockerignore` file next to the Dockerfile keeps files out of the **build context**: the folder sent to Docker. Leave out `.git`, secrets and caches. The Sample App's lets in only what it needs:
+
+```text caption="sample-app/.dockerignore: ignore everything, then let back in what the images need"
+*
+!requirements.txt
+!app/
+!events/requirements.txt
+!events/*.py
+**/__pycache__/
+```
+
+## Fast, small builds
+
+- Put what changes least at the top. Once a layer changes, every layer after it is rebuilt.
+- Copy the dependency list and install it before copying your code.
+- Pick the smallest base that works, such as `-slim`, and pin its exact tag.
+- Clean up in the same `RUN` that made the mess: a file deleted in a later layer still takes space.
+- Use a build stage for compilers and caches, and `COPY --from` only the results.
+- Check sizes with `docker image ls` and find big layers with `docker image history`.

@@ -1,0 +1,109 @@
+---
+title: Production LLM Call Checklist
+description: What to check before you ship a model call, using the Learn Café's "Ask the Café" assistant. Validate the output, stream where it helps, set timeouts, retry with backoff and fall back, track tokens and cost, cache, and run evals on every prompt change.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+## The checklist
+
+| ☐ Check                          | In Ask the Café                                                   |
+| -------------------------------- | ----------------------------------------------------------------- |
+| Validate every reply             | `validate_order()` before the till uses an order                  |
+| Repair once, then fall back      | Show the model its problems once; then "Please order at the counter" |
+| Stream long answers              | `ask --stream`: first words after 0.3s, not 2.0s                  |
+| Set a timeout                    | 10 seconds an attempt (`TIMEOUT_SECONDS`)                         |
+| Retry only what's worth retrying | 429, 500, 503 and timeouts; never 400 or 401                     |
+| Back off, with jitter            | 3 attempts at most, waits growing, honouring `Retry-After`        |
+| Fall back when it fails          | "Sorry, Ask the Café can't answer right now. Please ask at the counter." |
+| Track tokens and cost            | `--usage`, `python -m cafe cost`                                  |
+| Cache                            | System prompt first and unchanged; response cache for an hour     |
+| Run evals on every prompt change | `python -m cafe evals --min-score 1` in CI                        |
+
+## Validate what comes back
+
+A model's reply is **untrusted input**, like a web form. A schema checks the **shape**; your own code checks the **rules**: only items on the menu, 1 to 10 of each, milk only on milk drinks.
+
+```text caption='python -m cafe order --verbose "A large unicorn frappe and two scones": one problem, one repair'
+attempt 1: {"items": [{"name": "unicorn frappe", "quantity": 1, "milk": "whole"}, {"name": "scone", "quantity": 2, "milk": null}], "unavailable": []}
+  problem: items[0].name: 'unicorn frappe' is not on the menu
+attempt 2: {"items": [{"name": "scone", "quantity": 2, "milk": null}], "unavailable": ["large unicorn frappe"]}
+2 x Scone                          £5.00
+Total                              £5.00
+Sorry, we don't sell: large unicorn frappe
+```
+
+- Return **every** problem, each saying where and what (`items[0].quantity: 50 is not between 1 and 10`); an empty list means safe to use.
+- Send the reply and its problems back **once or twice**, never in a loop: each attempt costs time and money.
+- Then **fall back** to something safe, honest and useful. Never use an order you couldn't validate.
+- Let your code, not the model, work out prices.
+
+## Stream where it helps
+
+`stream=True` sends the answer in pieces as it's written. Stream long, free-text answers a person is waiting for; don't stream a JSON order your code needs whole.
+
+- Join the pieces as they arrive, and read `finish_reason` and `usage` from the last chunk.
+- A stream can stop part-way: say so (`[The answer was cut off. Please ask again.]`), don't show it as a whole answer.
+- When the customer presses Stop, **close the stream**, so the provider stops generating (and charging).
+
+## Timeouts, retries and a fallback
+
+| Failure                              | Retry?                                 |
+| ------------------------------------ | -------------------------------------- |
+| 400 bad request, 401 bad key         | No: fix the request or the key         |
+| 429 rate limit                       | Yes, after `Retry-After` if it's given |
+| 500 server error, 503 overloaded     | Yes, with backoff                      |
+| Timeout                              | Yes, if the call is safe to repeat     |
+| Refusal (`content_filter`)           | No: it's an answer, not an error       |
+
+```text caption='PRACTICE_MODEL_FAULTS=429,500,503 python -m cafe ask --no-cache "What time do you open?"'
+attempt 1 failed: 429 rate limit reached; waiting 1.0s
+attempt 2 failed: 500 the server had an error; waiting 0.6s
+attempt 3 failed: 503 the model is overloaded; giving up
+Sorry, Ask the Café can't answer right now. Please ask at the counter.
+```
+
+`backoff` in `cafe/retry.py` waits a random time up to a cap that doubles each attempt (**full jitter**). Jitter spreads retries out, so thousands of clients don't all retry at the same moment. A timed-out request may still be running, so anything with side effects needs an **idempotency key** before you retry it. Set `PRACTICE_MODEL_FAULTS` to practise each failure.
+
+## Track tokens and cost
+
+Every response has `usage`: **prompt** (input) tokens, **completion** (output) tokens and **cached** tokens. The system prompt, menu and tools go with every call, so the prompt is usually most of the bill.
+
+```text caption='python -m cafe cost: one question, then a day and 30 days of them'
+One question: "Is the flapjack vegan?" (1 model call)
+  input         466 tokens x £2.00 per million = £0.000932
+  cached          0 tokens x £0.20 per million = £0.000000
+  output         18 tokens x £8.00 per million = £0.000144
+  total                                        £0.001076
+2,000 questions a day: £2.15 a day, £64.56 for 30 days
+(Example prices, not any provider's.)
+```
+
+Cost = each kind of token × its price per million. Output usually costs more per token, cached input much less. Check your provider's price page: prices change often. Cut tokens by trimming the prompt and the history (Ask the Café sends the last 4 messages), and **check quality with evals** when you do.
+
+## Use caching
+
+| Cache            | Who does it  | How                                                                          |
+| ---------------- | ------------ | ---------------------------------------------------------------------------- |
+| Prompt caching   | The provider | Reuses an identical start of the prompt: keep the system prompt first and unchanged, put what changes last |
+| Response caching | You          | Skips the model call: only for answers that don't depend on who's asking; expire them (an hour) |
+
+In `python -m cafe chat --usage`, turn 2 shows `1030 prompt tokens (896 cached)`: the system prompt is reused from turn 1. Include the system prompt in a response cache's key, so changing the prompt starts afresh (`cafe/cache.py` does).
+
+## Run evals on every prompt change
+
+An **eval** is a set of realistic cases, each with the behaviour you expect, scored with simple checks: exact match on fields, "contains", rules in code. Unit tests check code and must all pass; evals measure behaviour that can vary, as a score.
+
+```text caption='The last line of python -m cafe evals --prompt v1, then --prompt v2'
+Score: 10/10 (100%)   prompt tokens: 4,814 (481 a case)
+Score: 7/10 (70%)   prompt tokens: 3,901 (390 a case)
+```
+
+- Run the **same** cases, model and settings before and after a change; read every ✗, not just the score.
+- Make it a gate: `--min-score` exits with 1 below the bar, which stops a CI build.
+- With a real model, run each case several times and set the bar a little below your usual score.
+- Grow the set from real conversations and failures. **LLM-as-judge** can grade free text, but it's a model too: spot-check it.

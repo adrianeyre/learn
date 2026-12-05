@@ -1,0 +1,259 @@
+---
+title: Backup & Restore
+description: Back up the café's database with pg_dump in plain and custom formats, restore it into an empty second server with pg_restore and psql, prove the copy matches with counts, totals and a fingerprint, and learn where point-in-time recovery and managed backups fit.
+estimatedMinutes: 30
+recommendedLessons:
+  - sql-and-postgresql/why-databases
+  - sql-and-postgresql/tables-rows-types
+  - sql-and-postgresql/changing-data
+  - sql-and-postgresql/users-roles-permissions
+  - docker/volumes-and-bind-mounts
+  - docker/docker-compose
+  - command-line/pipes-redirection
+relatedCheatsheets:
+  - psql-commands
+lastVerified:
+  date: 2026-12-05
+  tools:
+    PostgreSQL: '19.0'
+    pg_dump: '19.0'
+    pg_restore: '19.0'
+    psql: '19.0'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+Everything the Learn Café knows lives in one database: six months of orders, 5,000 loyalty customers, the menu and the stock room. A **backup** is a copy of that data, kept somewhere else, that you can use to build the database again. Disks fail, laptops get stolen, and people type `DELETE` without a `WHERE`. When that happens, the backup is the difference between a bad afternoon and losing the business's history.
+
+This Lesson teaches PostgreSQL's own backup tools. **`pg_dump`** copies a database while it keeps running, either as a **plain** file of SQL you can read, or in the **custom** format, which is compressed and can be restored in pieces. **`pg_restore`** builds a database again from a custom dump, and `psql` does the same for a plain one. You'll restore the café into a **fresh** server that has never seen it, so you can be sure the copy came from your backup and nowhere else.
+
+Then comes the most important part, and the one most often skipped: **checking that the backup works**. A backup you've never restored is only a hope. You'll compare the copy with the original using counts, totals and a fingerprint, and see how a backup can fail without anyone noticing. Last, you'll meet the bigger tools that real systems use as well: **point-in-time recovery** and the **managed backups** that cloud databases do for you.
+
+In three Terminal Labs you'll back up the café in both formats and look inside them, restore both into the fresh server, and prove that the copy matches, and see what an empty backup looks like. You'll need the practice repository from Why Databases?, with its database running.
+</Overview>
+
+<Step id="why-back-up" title="Why back up a database?">
+A database lives on a disk, and lots of things can happen to that disk, or to the data on it:
+
+| What goes wrong                                          | What you need                               |
+| -------------------------------------------------------- | ------------------------------------------- |
+| The disk breaks, or the server is lost or stolen         | A copy on a different computer              |
+| Someone runs `DELETE FROM orders;` and forgets the `WHERE` | The data as it was before the mistake       |
+| A bug in the app quietly writes wrong prices for a week  | An older copy to compare with and repair from |
+| You want a copy of the café on your laptop to test with  | A copy you can load anywhere                |
+
+A **backup** is a copy of the data that you can turn back into a working database. Turning it back is called **restoring**. The two always go together: a backup is only as good as the restore it makes possible.
+
+There are two kinds of backup for PostgreSQL:
+
+- A **logical backup** writes down what's **in** the database: the tables, their rows, the keys and rules. You can restore it into any PostgreSQL server, even a newer version. `pg_dump` makes logical backups, and this Lesson is about them.
+- A **physical backup** copies the database server's files on disk, exactly as they are. It's faster for very big databases, and it's the base for point-in-time recovery, which you'll meet in the last Step.
+
+`pg_dump` has one more property that matters for a café that never closes its app: it takes a **consistent snapshot**. It sees the whole database as it was the moment it started, even if new orders arrive while it's running. You never get half an order in a backup, and nobody has to stop work while it runs.
+
+<PreferenceBlock for="visual" title="Picture the photocopier">
+
+Picture the café's order book. A backup is a photocopy of every page, taken in one go, so nothing can change halfway through. You file the photocopy in another building. Restoring is typing a new order book back up from the photocopy, and testing the backup is reading the new book next to the old one to check they match.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="plain-dump" title="pg_dump writes the database as SQL">
+`pg_dump` connects to one database and writes out everything in it. With nothing else, it prints a **plain** dump: a text file of SQL commands that would build the same database again from nothing.
+
+`pg_dump` comes with PostgreSQL, so it's already in the café's `db` container. Running it there is the same pattern you've used for `psql`, with two extras. First make a `backups` folder to keep the files in: a fresh copy of the practice repository doesn't have one, and its `.gitignore` already ignores it, so Git never tries to commit a backup.
+
+```bash caption="Make a backups folder, then back up the cafe database as plain SQL into a file on your laptop"
+mkdir -p backups
+docker compose exec -T db pg_dump cafe > backups/cafe.sql
+```
+
+| Part                      | What it does                                                                 |
+| ------------------------- | ---------------------------------------------------------------------------- |
+| `mkdir -p backups`        | Makes the folder, and does nothing if it's already there                     |
+| `docker compose exec db`  | Runs a command inside the `db` container                                     |
+| `-T`                      | Don't pretend to be a terminal. Needed whenever a file goes in with `<` or out with `>` |
+| `pg_dump cafe`            | Dump the database called `cafe`                                              |
+| `> backups/cafe.sql`      | Your shell saves what it prints into a file on **your laptop**, not in the container |
+
+The `-T` matters. Without it, Docker sets up a pretend terminal, which can turn the ends of lines into something else and spoil the file. With it, the bytes pass through untouched.
+
+Open the file and you'll find, in order: a few `SET` commands, a `CREATE TABLE` for each table, then each table's rows after a `COPY … FROM stdin;` line, one row per line with tabs between the values, and last the primary keys, `UNIQUE` rules and foreign keys:
+
+```text caption="The first rows of order_lines in the plain dump"
+you@laptop:~/learn-sql-practice$ sed -n '5309,5312p' backups/cafe.sql
+COPY public.order_lines (order_line_id, order_id, menu_item_id, quantity, unit_price, options) FROM stdin;
+1	1	26	1	6.00	{}
+2	1	3	1	3.20	{"extra_shot": true}
+3	1	12	1	3.50	{}
+```
+
+The keys come **after** the data on purpose: loading 163,769 rows and then checking them once is much faster than checking each row as it arrives.
+
+A plain dump is easy to read, search with `grep` and even edit. But it's big, it's restored all or nothing, and it can only be restored by running it through `psql`.
+</Step>
+
+<Step id="custom-format" title="The custom format: smaller, and restored in pieces">
+Add **`--format=custom`** (or `-Fc` for short) and `pg_dump` writes a **custom-format** dump instead. It holds the same things, but:
+
+- it's **compressed**, so it's much smaller;
+- it starts with a **table of contents**, so `pg_restore` can list what's inside and restore just the parts you choose;
+- it's restored with **`pg_restore`**, which can also tidy up first (`--clean`) or run several jobs at once (`--jobs`).
+
+| | Plain (`cafe.sql`) | Custom (`cafe.dump`) |
+| --- | --- | --- |
+| Made with | `pg_dump cafe` | `pg_dump --format=custom cafe` |
+| What's inside | SQL text you can read | Compressed data and a table of contents |
+| The café's size | 12 MB | 2.4 MB |
+| Restored with | `psql` | `pg_restore` |
+| Restore just one table | Only by editing the file | `pg_restore --table=menu_items` |
+| Check it without restoring | Read it with `head` or `grep` | `pg_restore --list` |
+| Good for | Reading, comparing, small databases | Everyday backups |
+
+Most teams make custom dumps for their real backups and plain ones when they want to read or share the SQL. There's also a **directory** format (`--format=directory`), which writes one file per table and can be dumped with several jobs at once, for very big databases.
+
+In this Terminal Lab you'll make both kinds of backup of the café, compare their sizes, and look inside each one.
+
+<TerminalLab id="make-a-backup" />
+
+<PreferenceBlock for="hands-on" title="Dump just part of the database">
+
+`pg_dump` can dump less than the whole database. Try `docker compose exec -T db pg_dump --table=menu_items cafe | grep '^COPY'`: you'll get one `COPY` line, for `menu_items` only. Then try `docker compose exec -T db pg_dump --schema-only cafe | grep '^CREATE TABLE'`, which lists all six tables but, with `--schema-only`, has no rows at all (`grep -c '^COPY'` counts 0). A schema-only dump is a handy way to see how a database is built.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="fresh-server" title="Restore somewhere fresh">
+Where should you restore a backup? **Never over the real database just to see if it works.** If the backup is broken, you'll have broken the café too. Restore into a **different** server instead: one that starts empty, so anything you find there came from your backup.
+
+The practice repository has one ready, a second PostgreSQL called **`fresh`**. It isn't started with the café. Start it by name:
+
+```text caption="Start the empty fresh server and try to reach the café on it"
+you@laptop:~/learn-sql-practice$ docker compose up --detach --wait fresh
+ Container learn-sql-fresh-1 Creating
+ Container learn-sql-fresh-1 Created
+ Container learn-sql-fresh-1 Starting
+ Container learn-sql-fresh-1 Started
+ Container learn-sql-fresh-1 Waiting
+ Container learn-sql-fresh-1 Healthy
+you@laptop:~/learn-sql-practice$ docker compose exec fresh psql -c 'SELECT 1'
+psql: error: connection to server on socket "/var/run/postgresql/.s.PGSQL.5432" failed: FATAL:  database "cafe" does not exist
+```
+
+Good: there's no café there. `pg_restore` restores **into** a database that already exists, so create an empty one first with **`createdb cafe`**. (`pg_restore --create` can make it for you instead, but making it yourself keeps each step clear.)
+
+In real life, "fresh" might be a spare server, a new container on your laptop, or a brand-new cloud database. What matters is that it isn't the one you're protecting.
+</Step>
+
+<Step id="restore" title="pg_restore and psql bring it back">
+Each format has its own way back:
+
+```bash caption="Restore the custom dump with pg_restore"
+docker compose exec -T fresh pg_restore --dbname=cafe < backups/cafe.dump
+```
+
+```bash caption="Restore the plain dump by running it through psql"
+docker compose exec -T fresh psql --dbname=cafe_plain < backups/cafe.sql
+```
+
+Both run inside the `fresh` container, and both read the file from your laptop with `<`, so both need `-T`. `pg_restore` works through the table of contents in a sensible order: tables first, then rows, then keys and foreign keys. `psql` simply runs the SQL from top to bottom.
+
+`pg_restore` prints nothing when it works. When it doesn't, it keeps going and tells you at the end. Run the same restore a second time, into the `cafe` database that now already has the tables, and every `CREATE TABLE` fails:
+
+```text caption="The first and last lines of a restore into a database that isn't empty"
+you@laptop:~/learn-sql-practice$ docker compose exec -T fresh pg_restore --dbname=cafe < backups/cafe.dump 2>&1 | head -n 1
+pg_restore: error: could not execute query: ERROR:  relation "customers" already exists
+you@laptop:~/learn-sql-practice$ docker compose exec -T fresh pg_restore --dbname=cafe < backups/cafe.dump 2>&1 | tail -n 1
+pg_restore: warning: errors ignored on restore: 32
+```
+
+`2>&1` sends the error messages into the pipe as well, so `head` and `tail` can pick out the first and last. Some options change how a restore behaves:
+
+| Option                  | What it does                                                         |
+| ----------------------- | -------------------------------------------------------------------- |
+| `--clean`               | Drops each thing before making it again, so you can restore over a copy |
+| `--create`              | Creates the database itself, then restores into it                   |
+| `--exit-on-error`       | Stops at the first error instead of carrying on                     |
+| `--single-transaction`  | All or nothing: one error and the whole restore is undone            |
+| `--table=NAME`          | Restores just one table                                             |
+| `--jobs=4`              | Restores with 4 connections at once, for big databases               |
+
+With `--clean`, the same restore over the same database runs silently and cleanly. Restoring over the **real** café with `--clean` would replace everyone's latest orders with the backup's, so save it for copies.
+
+In this Terminal Lab you'll start the fresh server, check it's empty, and restore both of your backups into it.
+
+<TerminalLab id="restore-into-fresh" />
+</Step>
+
+<Step id="check-the-backup" title="A backup you haven't restored isn't a backup">
+Plenty of teams have found, on the worst day, that their backups were empty, half-written, missing a table, or made by a script that stopped working months ago. The file was there every night, so nobody looked. The only way to know a backup works is to **restore it and check what comes back**.
+
+Restoring without an error is the first check. Then compare the copy with the original:
+
+| Check                      | How                                                                 | Catches                         |
+| -------------------------- | ------------------------------------------------------------------- | ------------------------------- |
+| The file is real           | `pg_restore --list` reads its table of contents                     | Empty or broken files           |
+| Every table is there       | `\dt` on the copy                                                   | A missing table                 |
+| Every row is there         | `count(*)` on both                                                  | Missing rows                    |
+| The values are right       | A total, such as `sum(quantity * unit_price)`, on both             | Changed values                  |
+| Every value is identical   | A **fingerprint**: `md5(string_agg(…))` of a whole table, on both  | Any change at all               |
+| The rules came back        | `\d orders` shows keys, `CHECK` rules and foreign keys              | A copy that lets bad data in    |
+
+```sql caption="A fingerprint of every order: one md5 for 99,977 rows"
+SELECT md5(string_agg(orders::text, ',' ORDER BY order_id)) FROM orders;
+```
+
+`orders::text` turns each whole row into text, `string_agg` joins them all in `order_id` order, and `md5` boils that down to 32 characters. If one status in one order is different, the fingerprint is completely different.
+
+Because the real café keeps taking orders, its numbers move on after the backup is made. Compare the copy with the database **at the time of the backup**, or with numbers you saved when you made it. Here the café is quiet, so the numbers match exactly.
+
+Make testing a habit, not an event. Restore a backup on a schedule, every week or every day, and time how long it takes: that's how long the café would be closed if the server died. Write down the steps, so anyone on the team can do it under pressure. That practice is called a **restore drill**.
+
+In this Terminal Lab you'll prove your restore matches the café, then watch a backup fail in a way that's easy to miss.
+
+<TerminalLab id="test-the-backup" />
+
+<PreferenceBlock for="reading-writing" title="Write the café's restore checklist">
+
+Write a checklist the café's manager could follow at 7 a.m. on the day the server dies. Include where the backups are kept, the commands to start a fresh server, create the database and restore the newest dump, and the checks that prove it worked (with the numbers to expect). Then ask: how old could the newest backup be, and how many orders could be lost? Keep it in **Take notes**.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="beyond-pg-dump" title="Point-in-time recovery and managed backups">
+A nightly `pg_dump` has a gap. If the server dies at 4 p.m., everything since last night's backup is gone: a whole day of orders. For many databases that's too much, so PostgreSQL has another way, built on physical backups.
+
+Every change PostgreSQL makes is first written to the **write-ahead log (WAL)**, a running record of every insert, update and delete. **Point-in-time recovery (PITR)** keeps two things:
+
+1. A **base backup**: a physical copy of the server's files, made with `pg_basebackup`, say once a day.
+2. Every WAL file since then, copied somewhere safe as it fills up (**WAL archiving**).
+
+To recover, you restore the base backup and **replay** the WAL on top of it, up to any moment you choose. If someone runs `DELETE FROM orders;` at 10:14, you can recover the café as it was at 10:13 and lose almost nothing.
+
+Setting that up by hand takes care, so most teams running PostgreSQL in the cloud use **managed backups** instead. Cloud database services (such as Amazon RDS, Google Cloud SQL and Azure Database for PostgreSQL) take a base backup every day and archive the WAL for you, keep them for a number of days you choose, and let you restore to any minute in that window with a click or a command. A restore makes a **new** database server, so the broken one is still there to compare with.
+
+| | `pg_dump` | Point-in-time recovery | Managed backups |
+| --- | --- | --- | --- |
+| What's copied | What's in one database | The server's files and its WAL | The same, done for you |
+| Can restore to | When the dump was made | Any moment you have WAL for | Any minute in the kept window |
+| Good for | Copies, moving data, extra safety | Busy servers you run yourself | Cloud databases |
+| Still needs testing? | Yes | Yes | Yes |
+
+Whichever you use, some rules always apply:
+
+- **Keep backups somewhere else.** A backup on the same disk dies with the disk. A common rule is **3-2-1**: three copies, on two kinds of storage, one of them in another place.
+- **Protect them.** A dump of the café holds every customer's name and email. Store it encrypted and limit who can read it, just like the database.
+- **Keep more than one.** If a bug wrote wrong prices for a week, last night's backup has wrong prices too.
+- **Test them.** That last row of the table says "Yes" three times for a reason.
+
+When you've finished, stop the spare server with `docker compose stop fresh`. `./reset.sh` also removes it, along with everything you restored into it.
+</Step>
+
+<KeyPoints>
+- A backup is a copy you can turn back into a working database somewhere else. `pg_dump` makes a consistent logical backup while the database keeps running.
+- `pg_dump cafe` writes plain SQL that `psql` restores. `pg_dump --format=custom` is compressed, has a table of contents (`pg_restore --list`) and is restored with `pg_restore`, all of it or just parts.
+- Restore into a fresh, empty server, never over the real database: create the database, then `pg_restore --dbname=cafe < backups/cafe.dump` (with `-T` whenever a file goes in or out of `docker compose exec`).
+- A backup you've never restored isn't a backup. Prove it with `pg_restore --list`, then compare row counts, totals and an `md5` fingerprint with the original, and check the keys came back.
+- Point-in-time recovery replays the WAL on top of a base backup, to any moment, and managed cloud backups do it for you. Keep backups somewhere else, protect them, and test them on a schedule.
+</KeyPoints>

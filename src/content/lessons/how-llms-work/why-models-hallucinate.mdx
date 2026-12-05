@@ -1,0 +1,183 @@
+---
+title: Why Models Hallucinate
+description: Learn why a language model sometimes says confident things that aren't true, and why that comes from how it works rather than a bug. Catch the café's assistant inventing an allergen claim, then reduce the harm with grounding, permission to say "I don't know" and a check written in code.
+estimatedMinutes: 30
+recommendedLessons:
+  - how-llms-work/predicting-the-next-token
+  - how-llms-work/how-models-are-trained
+  - how-llms-work/temperature-and-sampling
+  - secure-coding/never-trust-input
+relatedCheatsheets:
+  - llm-terms-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+Rosa at the till has a question from a customer with a nut allergy: is the carrot cake nut-free? Martin tries it on the "Ask the Café" assistant. "Yes! Our carrot cake is completely nut-free," it says, "so it's a safe choice if you have a nut allergy." The carrot cake has walnuts in it. The answer is fluent, friendly, confident and dangerous.
+
+That's a **hallucination**: a model saying something that sounds right but isn't true. Every language model does it, from the biggest to the smallest. It isn't a bug that the next version will fix. It comes straight from what a model is: a next-token predictor that writes what is **likely**, not what is **true**. For the café, a wrong answer about a latte's price is embarrassing. A wrong answer about allergens could put someone in hospital.
+
+So the question isn't "how do we stop it?" but "how do we make it rarer, and catch it before it reaches a customer?" This Lesson builds on Predicting the Next Token and How Models Are Trained, and the answers you'll meet here (grounding, permission to say "I don't know", and checking in code) come back in the Building with LLMs and Retrieval-Augmented Generation (RAG) Courses.
+
+In five Terminal Labs you'll catch the assistant inventing two allergen claims and check them against the menu, watch the base model make up an item's ingredients, give the assistant the menu's facts, let it say "I don't know", and add a check in code that stops a wrong answer, with a test to prove it.
+</Overview>
+
+<Step id="confident-and-wrong" title="Confident and wrong">
+A **hallucination** is an answer that sounds right but isn't: a made-up fact, a wrong number, a product that doesn't exist, a quote nobody said. The name is a little misleading, because the model isn't seeing things. It is doing exactly what it always does, writing likely text, and this time the likely text happens to be false.
+
+The hard part is that a hallucination looks just like a correct answer. Same tone, same confidence, same polish. There is no warning light. A model doesn't sound less sure when it's wrong, because it isn't "sure" of anything: it just writes the next likely token.
+
+So you spot a hallucination by **checking**, not by how it sounds. Look hardest at answers that contain:
+
+- **specific claims** that matter: allergens, prices, dates, names, numbers, links, quotes;
+- **things you can't find** in your own data, such as an item that isn't on the menu;
+- **a yes or no** to a safety question, said without a source.
+
+Then check them against a **source of truth**: data you trust, kept by people, such as the café's menu in `data/menu.json`.
+
+**Ask the Café example:** the assistant says the carrot cake is nut-free. `python -m cafe menu carrot cake` says it contains walnuts. Worse, ask about a pistachio slice, which the café doesn't even sell, and the assistant happily says it's nut-free too. Pistachios are nuts.
+
+In this Terminal Lab you'll start Lesson 8, catch both hallucinations, and check them against the menu.
+
+<TerminalLab id="catch-a-hallucination" />
+</Step>
+
+<Step id="why-it-happens" title="Why next-token prediction makes things up">
+Remember how a model writes: it looks at the text so far, works out a probability for every possible next token, picks one, and repeats. Nowhere in that loop is there a step that asks "is this true?". There is no list of facts to look in, only patterns learned from training text.
+
+Most of the time, likely text and true text are the same, because the training text was mostly true. Hallucinations live in the gaps:
+
+- **It never saw the answer.** The café's pistachio slice isn't in any training text. But "The ... slice contains" is a very familiar pattern, so the model fills it in with an ingredient that often follows "contains".
+- **The answer was rare.** If a fact appeared once and a different one appeared a hundred times, the common one wins.
+- **The fact is newer than the training cutoff**, so the model gives the old world (the How Models Are Trained Lesson showed this).
+- **Training rewarded answering.** Instruction and preference tuning taught it that helpful, confident replies are good. "I don't know" was rarely the example answer, so it's rarely the likeliest one.
+
+The Practice Model's base model shows the first gap clearly. It has never seen "pistachio slice", so it falls back on the last token it does know, "contains", and picks what most often came next:
+
+```text caption="python -m cafe generate with temperature 0: the base model invents an ingredient for an item it has never seen"
+The pistachio slice contains walnuts.
+```
+
+Fluent, grammatical, plausible and invented. Turning the temperature down doesn't help: temperature 0 just picks the likeliest guess every time. This is why hallucination isn't a bug to be patched. The same mechanism that lets a model write a fresh sentence it has never seen is the one that lets it write a false one. You can make it rarer, and you can catch it, but you can't switch it off.
+
+**Ask the Café example:** the assistant called the carrot cake nut-free not because it "decided" to lie, but because "Is X nut-free? Yes!" is a common, friendly shape of reply.
+
+In this Terminal Lab you'll watch the base model fill in an item it has never seen.
+
+<TerminalLab id="where-guesses-come-from" />
+</Step>
+
+<Step id="grounding" title="Grounding: give it the facts">
+If a model makes things up when it doesn't have the facts, the first fix is obvious: give it the facts. **Grounding** means putting trusted information into the prompt and telling the model to answer only from it. The model still predicts the next token, but now the likeliest tokens are the ones in front of it.
+
+At `lesson-8-start`, `python -m cafe ask --grounded` adds every menu item's name, price and allergens to the system prompt:
+
+```python caption="cafe/ask.py: --grounded adds the menu's facts to the system prompt, and --allow-unknown adds one more instruction"
+def system_prompt(args: argparse.Namespace) -> str:
+    system = args.system or SYSTEM_PROMPT
+    if args.grounded:
+        system += "\n\nAnswer only from these menu facts:\n" + menu_facts()
+    if args.allow_unknown:
+        system += "\nIf the facts don't answer the question, say you don't know and suggest asking a member of staff."
+    return system
+```
+
+Grounded, the assistant gets the carrot cake right: it contains walnuts. But ask about the pistachio slice and it still guesses: "no nuts listed in the menu facts, so it should be fine". The facts don't mention a pistachio slice at all, and the model treats "not listed" as "safe". Grounding helps a lot, but on its own it isn't enough.
+
+Grounding has a cost, too. The menu facts take up space in the context window: the carrot cake question grows from 50 prompt tokens to 329. For a whole menu that's fine. For a café's every document, it isn't, so a real app picks out only the facts that matter for each question. That's **retrieval**, and it's what the Retrieval-Augmented Generation (RAG) Course is about.
+
+**Ask the Café example:** with the menu's facts in front of it, the assistant tells the customer the carrot cake has walnuts and suggests the lemon drizzle cake instead.
+
+In this Terminal Lab you'll read the code, then ask both allergen questions with `--grounded`.
+
+<TerminalLab id="ground-the-answer" />
+</Step>
+
+<Step id="permission-to-say-i-dont-know" title="Let it say it doesn't know">
+The grounded assistant still guessed about the pistachio slice, because it was trained to be helpful, and an answer feels more helpful than no answer. So tell it, plainly, that not knowing is allowed, and what to do instead.
+
+That's what `--allow-unknown` adds to the system prompt: "If the facts don't answer the question, say you don't know and suggest asking a member of staff." With both options, the assistant notices that the pistachio slice isn't in the facts and says so, then sends the customer to a person.
+
+The two work together. Permission to say "I don't know" without any facts doesn't help much: the model has nothing to compare against, so it can't tell what it doesn't know. Facts without permission leave the model guessing at the edges. Together, it answers what the facts cover and admits what they don't.
+
+| Options                          | Carrot cake                    | Pistachio slice (not on the menu)     |
+| -------------------------------- | ------------------------------ | ------------------------------------- |
+| None                             | "Yes, nut-free": wrong         | "Yes, made without nuts": invented    |
+| `--grounded`                     | "No, contains walnuts": right  | "should be fine": still a guess       |
+| `--grounded --allow-unknown`     | "No, contains walnuts": right  | "I don't know", ask staff: safe       |
+
+A good "I don't know" is still helpful: it says what's missing and where to go next.
+
+**Ask the Café example:** for anything about allergens that the menu facts don't cover, the assistant should say it doesn't know and point the customer to Rosa at the till.
+
+In this Terminal Lab you'll give the assistant permission to say it doesn't know.
+
+<TerminalLab id="allow-i-dont-know" />
+</Step>
+
+<Step id="check-in-code" title="Check answers in code">
+Grounding and permission make hallucinations rarer. They don't make them impossible: the model can still misread the facts or slip. For anything that really matters, don't trust the model's answer at all: **check it in code** before anyone sees it, the same way you'd never trust what a customer types into a web form.
+
+At `lesson-8-done`, `cafe/checks.py` does one narrow, important check. If the answer calls an item nut-free, it looks the item up in `data/menu.json`, and fails if the menu lists nuts:
+
+```python caption="cafe/checks.py: an answer that calls an item nut-free is checked against the menu"
+def check_answer(question: str, answer: str) -> list[str]:
+    """Problems with the answer's allergen claims, or an empty list if there are none."""
+    problems = []
+    if not NUT_FREE.search(answer) or re.search(r"\b(no|isn't|not)\b[^.]*nut-free", answer, re.IGNORECASE):
+        return problems
+    for item in menu():
+        nuts = [a for a in item["allergens"] if a.startswith("nuts")]
+        mentioned = item["name"] in question.lower() or item["name"] in answer.lower()
+        if nuts and mentioned:
+            problems.append(f"the answer says the {item['name']} is nut-free, but data/menu.json lists {nuts[0]}.")
+    return problems
+```
+
+`python -m cafe ask --check` runs the check after the model answers. If it finds a problem, it prints it, says "Don't show this answer to the customer", and finishes with **exit status** 1 instead of 0. An exit status is the number a program hands back when it ends: 0 means it went well, anything else means something failed. The ordering app, or a script, can use it to block the answer automatically. `tests/test_checks.py` proves the check catches the carrot cake claim and passes correct answers.
+
+The check is deliberately simple, and that's a lesson too. It knows the menu, so it catches the carrot cake. It doesn't know a pistachio slice from a pistachio, so the invented item slips straight through. A code check only catches what you thought to check for, so it's one layer, not the whole answer.
+
+**Ask the Café example:** an answer that calls the carrot cake nut-free never reaches the customer. The app shows "Please ask at the till about allergens" instead.
+
+In this Terminal Lab you'll bring in the check, catch the carrot cake claim, see the exit status, find the check's blind spot and run the tests.
+
+<TerminalLab id="check-in-code" />
+</Step>
+
+<Step id="layers-not-one-fix" title="Layers, not one fix">
+No single fix stops hallucinations, so you stack several, like layers of a sieve. Each catches some of what the others miss:
+
+| Layer                                  | What it does                                              | What it misses                                     |
+| -------------------------------------- | --------------------------------------------------------- | -------------------------------------------------- |
+| **Grounding**                          | Puts trusted facts in the prompt                          | Questions the facts don't cover                    |
+| **Retrieval**                          | Picks the right facts for each question from many documents | Facts that are missing, or retrieved wrongly     |
+| **Permission to say "I don't know"**   | Lets it admit gaps instead of guessing                    | Gaps it doesn't notice                             |
+| **Checks in code**                     | Blocks answers that contradict your data                  | Anything you didn't write a check for              |
+| **A person**                           | Has the final say where harm is possible                  | Nothing, but people are slow and costly            |
+
+How many layers you need depends on the harm a wrong answer could do. A wrong description of a cake's flavour is a shrug. A wrong allergen answer is a safety problem, so the café uses every layer and keeps a person (Rosa, and the allergen sheet by the till) in the loop.
+
+Lower temperature doesn't belong in the table. It makes answers more repeatable, not more true: a model at temperature 0 repeats its likeliest guess every time.
+
+The Building with LLMs Course turns these into habits, with validated, structured answers and evals that measure how often the assistant is wrong. The Retrieval-Augmented Generation (RAG) Course builds the retrieval layer from the café's own allergen sheets and menus.
+
+<PreferenceBlock for="reading-writing" title="Rate the harm">
+
+Write down five questions customers might ask the Ask the Café assistant. For each, write the worst thing a hallucinated answer could do, rate the harm as low, medium or high, and list which layers from the table you'd use. Keep your notes for the Building with LLMs Course.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A hallucination is a confident answer that isn't true. It comes from next-token prediction itself: a model writes what is likely, not what is true, so it can't be patched out, only made rarer and caught.
+- A hallucination sounds exactly like a correct answer, so spot it by checking specific claims (allergens, prices, items) against a source of truth, as `python -m cafe menu carrot cake` showed.
+- Grounding puts trusted facts in the prompt (`--grounded`), and retrieval picks the right ones; on its own, the model still guesses where the facts are silent.
+- Permission to say "I don't know" (`--allow-unknown`), together with grounding, lets the model admit a gap instead of inventing an answer.
+- Check what matters in code before anyone sees it (`--check`, exit status 1 when it fails), and stack the layers, with a person in the loop where an answer could do harm.
+</KeyPoints>

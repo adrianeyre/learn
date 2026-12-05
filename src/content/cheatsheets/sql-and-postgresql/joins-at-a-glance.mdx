@@ -1,0 +1,145 @@
+---
+title: Joins at a Glance
+description: Every kind of SQL join drawn as a diagram, with a real example from the Learn Café's stock and suppliers tables and the rows it returns, plus how to find what's missing and the mistakes that change a join's answer.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    PostgreSQL: '19.0'
+    psql: '19.0'
+---
+
+## The two tables
+
+The examples join the café's **`stock`** (16 ingredients) to its **`suppliers`** (7 companies) on `supplier_id`. **Cocoa powder** and **vanilla syrup** have no supplier (`NULL`), and **Sweet Things Syrups** supplies nothing. Those three rows make the joins differ:
+
+| `stock … suppliers` | Rows | Why                                          |
+| ------------------- | ---- | -------------------------------------------- |
+| `JOIN`              | 14   | Only stock with a supplier                   |
+| `LEFT JOIN`         | 16   | All the stock, 2 of them with no supplier    |
+| `RIGHT JOIN`        | 15   | The 14, plus Sweet Things Syrups             |
+| `FULL JOIN`         | 17   | The 14, the 2 lonely stock rows, 1 supplier  |
+| `CROSS JOIN`        | 112  | Every pair: 16 × 7                           |
+
+`JOIN` means `INNER JOIN`, and `LEFT JOIN` means `LEFT OUTER JOIN`. `AS st` gives a table a short **alias**. `USING (supplier_id)` is short for `ON su.supplier_id = st.supplier_id`.
+
+## INNER JOIN
+
+![INNER JOIN: two overlapping circles labelled stock and suppliers; only the overlap is shaded, the stock rows that have a matching supplier.](/cheatsheets/sql-and-postgresql/inner-join.svg)
+
+Only rows that match on **both** sides. Cocoa powder has no supplier, so it disappears.
+
+```text caption="Ingredients sold by the kilo, with their suppliers"
+cafe=# SELECT st.ingredient, su.name AS supplier
+cafe-# FROM stock AS st JOIN suppliers AS su
+cafe-#   ON su.supplier_id = st.supplier_id
+cafe-# WHERE st.unit = 'kg';
+   ingredient   |      supplier
+----------------+---------------------
+ coffee beans   | Bean There Roasters
+ chai spice mix | Leaf & Kettle
+(2 rows)
+```
+
+## LEFT JOIN
+
+![LEFT JOIN: two overlapping circles labelled stock and suppliers; the whole stock circle is shaded, every stock row, with or without a supplier.](/cheatsheets/sql-and-postgresql/left-join.svg)
+
+**Every** row from the left table, plus whatever matches. Where nothing matches, the right's columns are `NULL` (a blank in psql).
+
+```text caption="The same with LEFT JOIN: cocoa powder stays"
+cafe=# SELECT st.ingredient, su.name AS supplier
+cafe-# FROM stock AS st LEFT JOIN suppliers AS su
+cafe-#   ON su.supplier_id = st.supplier_id
+cafe-# WHERE st.unit = 'kg';
+   ingredient   |      supplier
+----------------+---------------------
+ coffee beans   | Bean There Roasters
+ chai spice mix | Leaf & Kettle
+ cocoa powder   |
+(3 rows)
+```
+
+## RIGHT JOIN
+
+![RIGHT JOIN: two overlapping circles labelled stock and suppliers; the whole suppliers circle is shaded, every supplier, with or without stock.](/cheatsheets/sql-and-postgresql/right-join.svg)
+
+**Every** row from the right table. `a RIGHT JOIN b` gives the same rows as `b LEFT JOIN a`, which is easier to read.
+
+```text caption="Suppliers in Bristol or Cardiff, and what they supply"
+cafe=# SELECT st.ingredient, su.name AS supplier
+cafe-# FROM stock AS st RIGHT JOIN suppliers AS su
+cafe-#   ON su.supplier_id = st.supplier_id
+cafe-# WHERE su.city IN ('Bristol', 'Cardiff');
+  ingredient  |      supplier
+--------------+---------------------
+ coffee beans | Bean There Roasters
+              | Sweet Things Syrups
+(2 rows)
+```
+
+## FULL JOIN
+
+![FULL JOIN: two overlapping circles labelled stock and suppliers; both circles are shaded completely, every row from either side.](/cheatsheets/sql-and-postgresql/full-join.svg)
+
+**Every** row from **both** tables, matched where possible. Keep the rows with a `NULL` key to see what's on one side only.
+
+```text caption="Only the rows with no partner"
+cafe=# SELECT st.ingredient, su.name AS supplier
+cafe-# FROM stock AS st FULL JOIN suppliers AS su
+cafe-#   ON su.supplier_id = st.supplier_id
+cafe-# WHERE st.stock_id IS NULL
+cafe-#    OR su.supplier_id IS NULL;
+  ingredient   |      supplier
+---------------+---------------------
+ cocoa powder  |
+ vanilla syrup |
+               | Sweet Things Syrups
+(3 rows)
+```
+
+## Find what's missing
+
+![An anti-join: two overlapping circles labelled stock and suppliers; only the part of the suppliers circle outside the overlap is shaded, suppliers with no stock.](/cheatsheets/sql-and-postgresql/anti-join.svg)
+
+An **anti-join**: `LEFT JOIN`, then keep rows where the right side's primary key `IS NULL`. It also finds the menu item nobody has ordered and the 11 customers who never have.
+
+```text caption="Suppliers the café buys nothing from"
+cafe=# SELECT su.name FROM suppliers AS su
+cafe-# LEFT JOIN stock AS st
+cafe-#   ON st.supplier_id = su.supplier_id
+cafe-# WHERE st.stock_id IS NULL;
+        name
+---------------------
+ Sweet Things Syrups
+(1 row)
+```
+
+## CROSS JOIN
+
+![CROSS JOIN: a grid with the 3 units (each, kg, l) down the side and 2 cities (Leeds, Wells) across the top; every one of the 6 cells is filled, every row on the left paired with every row on the right.](/cheatsheets/sql-and-postgresql/cross-join.svg)
+
+**Every** row on the left with **every** row on the right, and no `ON`: handy for every combination, a mistake if you forgot the `ON`.
+
+```text caption="Every unit with every city, for two cities"
+cafe=# SELECT DISTINCT unit, city
+cafe-# FROM stock CROSS JOIN suppliers
+cafe-# WHERE city IN ('Leeds', 'Wells')
+cafe-# ORDER BY 1, 2;
+ unit | city
+------+-------
+ each | Leeds
+ each | Wells
+ kg   | Leeds
+ kg   | Wells
+ l    | Leeds
+ l    | Wells
+(6 rows)
+```
+
+## Watch out for
+
+- **Rows multiply.** Join a "many" table and each row repeats: customer 42's 44 orders become 83 rows, one per order line. Count with `count(DISTINCT o.order_id)`.
+- **`WHERE` can undo a `LEFT JOIN`.** `WHERE su.city = 'Leeds'` throws away the `NULL` rows, so 5 litre items become 3. Put the condition in the `ON`: `ON … AND su.city = 'Leeds'`.
+- **`NULL` never matches.** The 21,120 walk-in orders have no `customer_id`, so `orders JOIN customers` gives 78,857 rows, not 99,977. `LEFT JOIN` keeps them.
+- **A comma is a cross join.** `FROM stock, suppliers` pairs every row (112). A `JOIN` with no `ON` is a syntax error.
+- **Same name, two tables:** `column reference "supplier_id" is ambiguous`. Prefix it: `st.supplier_id`.

@@ -1,0 +1,84 @@
+# Unit tests for rules/cafe-alerts.yml: made-up series in, the alerts we expect out.
+#   docker compose -f compose.monitoring.yaml run --rm promtool test rules prometheus/tests/cafe-alerts.test.yml
+rule_files:
+  - ../rules/cafe-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # 10 of every 110 requests fail (9%): over the 5% line, so after 2 minutes the alert fires.
+  - interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="cafe", route="/orders", status="201"}'
+        values: '0+100x10'
+      - series: 'http_requests_total{job="cafe", route="/orders", status="500"}'
+        values: '0+10x10'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: CafeHighErrorRate
+        exp_alerts: [] # pending, not firing yet: "for: 2m"
+      - eval_time: 5m
+        alertname: CafeHighErrorRate
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              team: cafe
+              service: cafe
+            exp_annotations:
+              summary: More than 5% of the café's requests are failing
+              description: '9.091% of requests to the café failed over the last 2 minutes.'
+
+  # 1 in 100 fails: under the line, so nothing fires.
+  - interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="cafe", route="/orders", status="201"}'
+        values: '0+99x10'
+      - series: 'http_requests_total{job="cafe", route="/orders", status="500"}'
+        values: '0+1x10'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: CafeHighErrorRate
+        exp_alerts: []
+
+  # Every ticket takes between 0.5 and 1 second, so the 95th percentile is about 0.975s.
+  - interval: 1m
+    input_series:
+      - series: 'http_request_duration_seconds_bucket{job="kitchen", method="POST", route="/tickets", le="0.5"}'
+        values: '0+0x10'
+      - series: 'http_request_duration_seconds_bucket{job="kitchen", method="POST", route="/tickets", le="1.0"}'
+        values: '0+10x10'
+      - series: 'http_request_duration_seconds_bucket{job="kitchen", method="POST", route="/tickets", le="+Inf"}'
+        values: '0+10x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: KitchenSlow
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              team: kitchen
+              service: kitchen
+            exp_annotations:
+              summary: The kitchen is slow
+              description: '95% of tickets took up to 975ms over the last 2 minutes (goal: 0.5s).'
+
+  # The kitchen stops answering scrapes.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="kitchen", instance="kitchen:8000"}'
+        values: '1 1 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: TargetDown
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: TargetDown
+        exp_alerts:
+          - exp_labels:
+              job: kitchen
+              instance: kitchen:8000
+              severity: page
+              team: cafe
+              service: kitchen
+            exp_annotations:
+              summary: kitchen is down
+              description: 'Prometheus has not been able to scrape kitchen:8000 for 1 minute.'

@@ -1,0 +1,437 @@
+---
+title: EXPLAIN & Indexes in PostgreSQL
+description: Read PostgreSQL's query plans with EXPLAIN and EXPLAIN ANALYZE, tell a sequential scan from an index scan, add B-tree, composite and GIN indexes to the café's tables and watch slow queries get fast, find the slowest queries with pg_stat_statements, and weigh what every index costs.
+estimatedMinutes: 30
+recommendedLessons:
+  - sql-and-postgresql/tables-rows-types
+  - sql-and-postgresql/joins
+  - sql-and-postgresql/jsonb-full-text-search
+  - databases-and-data-modelling/indexes
+  - data-structures-and-algorithms/trees
+  - data-structures-and-algorithms/big-o-in-plain-english
+relatedCheatsheets:
+  - sql-essentials
+  - psql-commands
+lastVerified:
+  date: 2026-12-05
+  tools:
+    PostgreSQL: '19.0'
+    psql: '19.0'
+    pg_stat_statements: '1.13'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+When you send PostgreSQL a query, you say **what** you want, not **how** to find it. A part of PostgreSQL called the **planner** decides how: which tables to read first, whether to read every row or jump straight to the right ones, and how to join them. Most of the time it chooses well. When a query is slow, the first question is always "what did the planner decide, and why?", and **`EXPLAIN`** is how you ask.
+
+This Lesson teaches you to read those answers. You'll see a **sequential scan**, which reads a whole table, side by side with an **index scan**, which jumps to the rows it needs. Then you'll make the café's slow queries fast by adding **indexes**: a **B-tree** index on a foreign key, a **composite** index on two columns, and a **GIN** index on the JSONB options that say who wanted oat milk. With **`EXPLAIN ANALYZE`** you'll see the real time each one saves.
+
+On a real server you don't know in advance which queries are slow. **`pg_stat_statements`** keeps a running total of every query the database runs, so you can ask it which ones take the most time and fix those first. And because nothing is free, you'll finish by weighing what each index costs: disk space, and a little extra work on every insert, update and delete.
+
+In three Terminal Labs you'll read the plans for one customer's orders, index two foreign keys and watch a join go from about 12 ms to 0.3 ms, and use `pg_stat_statements` to find the café's slowest query and fix it. The café has about 100,000 orders and 160,000 order lines: enough for a missing index to really show.
+</Overview>
+
+<Step id="how-postgresql-plans" title="EXPLAIN shows the planner's plan">
+Every query goes through the **planner** before it runs. The planner looks at the tables, the indexes it could use, and **statistics** it keeps about each column (how many rows, how many different values, which values are common). Then it works out several ways to get the answer, guesses what each would cost, and picks the cheapest. That choice is the **query plan**.
+
+Put **`EXPLAIN`** in front of any query and PostgreSQL shows you the plan **without running the query**:
+
+```text caption="The plan for finding customer 42's orders"
+cafe=# EXPLAIN SELECT * FROM orders WHERE customer_id = 42;
+                        QUERY PLAN
+-----------------------------------------------------------
+ Seq Scan on orders  (cost=0.00..2142.71 rows=44 width=39)
+   Filter: (customer_id = 42)
+(2 rows)
+```
+
+Each line of a plan is a **node**: one step of the work. This plan has just one. Here's how to read it:
+
+| Part | What it means |
+| --- | --- |
+| `Seq Scan on orders` | The kind of step: read every row of `orders`, from start to end |
+| `cost=0.00..2142.71` | The planner's guess at the work: before the first row, and for all of them. Its units are made up, so only compare costs with each other |
+| `rows=44` | How many rows it expects this step to produce |
+| `width=39` | How many bytes it expects each row to be |
+| `Filter: (customer_id = 42)` | The test each row must pass to be kept |
+
+The planner expects 44 rows from a table of 99,977, and plans to read them all to find them. That's the sign of a missing index. Your plans will show exactly these costs and row counts, because the café's server collects its statistics from every row.
+
+`EXPLAIN` is safe on anything: it only plans. That makes it the right first step for a query you're worried about, even one that changes data.
+</Step>
+
+<Step id="explain-analyze" title="EXPLAIN ANALYZE runs it and shows what really happened">
+**`EXPLAIN ANALYZE`** plans the query **and runs it**, then shows each guess next to what really happened:
+
+```text caption="Customer 42's orders, run for real"
+cafe=# EXPLAIN ANALYZE SELECT * FROM orders WHERE customer_id = 42;
+                                               QUERY PLAN
+---------------------------------------------------------------------------------------------------------
+ Seq Scan on orders  (cost=0.00..2142.71 rows=44 width=39) (actual time=0.027..3.037 rows=44.00 loops=1)
+   Filter: (customer_id = 42)
+   Rows Removed by Filter: 99933
+   Buffers: shared hit=893
+ Planning Time: 0.068 ms
+ Execution Time: 3.051 ms
+(6 rows)
+```
+
+| Part | What it means |
+| --- | --- |
+| `actual time=0.027..3.037` | Milliseconds until the first row, and until the last |
+| `rows=44.00` | How many rows really came out (an average, if the step ran more than once) |
+| `loops=1` | How many times this step ran |
+| `Rows Removed by Filter: 99933` | Rows it read and threw away |
+| `Buffers: shared hit=893` | Pages of 8 kB it read: `hit` from memory, `read` from disk |
+| `Execution Time` | How long the whole query took |
+
+**The times are different every run and on every computer.** Run it twice and you'll get two answers. So don't compare your times with the ones in this Lesson; compare the plan before a change with the plan after it, on your own computer. The rows, loops and buffers tell you as much as the times do: reading 99,977 rows to keep 44 is slow on any computer.
+
+Look out for a big gap between the **estimated** `rows` and the **actual** `rows`. When the planner's guess is far off, it can choose a bad plan. Running `ANALYZE` on the table refreshes its statistics.
+
+Because `EXPLAIN ANALYZE` really runs the query, it really changes data too. To look at an `UPDATE` or `DELETE` safely, wrap it in a transaction and undo it:
+
+```text caption="See the plan of an UPDATE without keeping its changes"
+cafe=# BEGIN;
+BEGIN
+cafe=*# EXPLAIN ANALYZE UPDATE menu_items SET price = price + 0.10 WHERE category = 'coffee';
+                                                  QUERY PLAN
+--------------------------------------------------------------------------------------------------------------
+ Update on menu_items  (cost=0.00..1.42 rows=0 width=0) (actual time=0.147..0.147 rows=0.00 loops=1)
+   Buffers: shared hit=66 dirtied=1 written=1
+   ->  Seq Scan on menu_items  (cost=0.00..1.42 rows=8 width=18) (actual time=0.007..0.010 rows=8.00 loops=1)
+         Filter: (category = 'coffee'::text)
+         Rows Removed by Filter: 22
+         Buffers: shared hit=1
+ Planning:
+   Buffers: shared hit=50
+ Planning Time: 0.145 ms
+ Execution Time: 0.197 ms
+(10 rows)
+
+cafe=*# ROLLBACK;
+ROLLBACK
+```
+
+The `*` in `cafe=*#` means a transaction is open. After `ROLLBACK`, the Flat white still costs 3.20.
+
+Bigger plans are **trees**. Each `->` is a step, and its rows feed the step above it. Read from the **most indented** line outwards: that's where the work starts. In this Terminal Lab you'll read a few plans, including a join.
+
+<TerminalLab id="read-a-plan" />
+</Step>
+
+<Step id="seq-vs-index-scans" title="Sequential scans and index scans">
+There are a handful of ways to read a table, and you'll see their names in almost every plan:
+
+| Node | What it does | Good when |
+| --- | --- | --- |
+| **Seq Scan** | Reads every row in the table, in the order they're stored | Most of the rows are wanted, or the table is small |
+| **Index Scan** | Looks the value up in an index, then fetches each matching row | A few rows are wanted |
+| **Index Only Scan** | Answers from the index alone, never touching the table | Every column the query needs is in the index |
+| **Bitmap Index Scan** + **Bitmap Heap Scan** | Finds every match in the index first, marks which pages they're on, then reads those pages in order | More than a few rows, fewer than most |
+
+An **index** is a separate, sorted copy of one or more columns, where each entry points at its row in the table. Every primary key gets one automatically. That's why looking an order up by its `order_id` is an Index Scan, at a cost of 8.31 instead of 2142.71:
+
+```text caption="Looking up one order by its primary key"
+cafe=# EXPLAIN SELECT * FROM orders WHERE order_id = 42;
+                                QUERY PLAN
+---------------------------------------------------------------------------
+ Index Scan using orders_pkey on orders  (cost=0.29..8.31 rows=1 width=39)
+   Index Cond: (order_id = 42)
+(2 rows)
+```
+
+`Index Cond` is the test the index answers. Compare it with `Filter`, which is a test applied to rows after they've been read. A `Filter` that removes almost every row is the clue that an index could help.
+
+When the query only needs columns that are in the index, PostgreSQL may not need the table at all:
+
+```text caption="An Index Only Scan: order ids come straight from the primary key's index"
+cafe=# EXPLAIN SELECT order_id FROM orders WHERE order_id <= 1000;
+                                    QUERY PLAN
+-----------------------------------------------------------------------------------
+ Index Only Scan using orders_pkey on orders  (cost=0.29..29.79 rows=1000 width=4)
+   Index Cond: (order_id <= 1000)
+(2 rows)
+```
+
+A Seq Scan isn't always bad. To read most of a table, going through it from start to end is faster than jumping about through an index. The planner knows that, which is why it sometimes ignores an index you've just made.
+
+<PreferenceBlock for="visual" title="Picture the index at the back of a book">
+
+The café's orders are a 900-page book, in the order they were written. Finding customer 42's orders with a Seq Scan means reading every page. An index is the alphabetical list at the back: look up "42", read off the page numbers, and turn straight to those pages. A Bitmap Heap Scan writes the page numbers down first and turns to them in order, so it never visits a page twice.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="index-a-foreign-key" title="Add a B-tree index to a foreign key">
+PostgreSQL makes an index for every primary key and every `UNIQUE` column, because it needs them to enforce those rules. It **doesn't** make one for a **foreign key**. So `orders.customer_id` and `order_lines.order_id`, the columns the café joins on all day, have none, and every "show me this customer's orders" reads the whole table.
+
+**`CREATE INDEX`** adds one:
+
+```sql caption="A B-tree index on the orders table's foreign key to customers"
+CREATE INDEX orders_customer_id_idx ON orders (customer_id);
+```
+
+Name each index after its table and columns, ending `_idx`, so `\di` and every plan tell you what it's for.
+
+With no `USING`, you get a **B-tree** index, PostgreSQL's default and by far the most common kind. A B-tree keeps the column's values **sorted** in a shallow tree of pages. To find 42, PostgreSQL starts at the top page, which says which page to go to next, and in three or four steps it reaches the entries for 42, even among millions of rows. Because the values are sorted, a B-tree helps with `=`, `<`, `>`, `BETWEEN`, `ORDER BY` and `IS NULL`.
+
+Making an index reads the whole table once, and locks out writes to it while it builds. On a busy server, `CREATE INDEX CONCURRENTLY` builds it more slowly without stopping the café's orders.
+
+In this Terminal Lab you'll index the two foreign keys that customer 42's order history needs, and watch the plans change.
+
+<TerminalLab id="index-a-foreign-key" />
+
+The planner still decides for itself whether to use an index. With the new one in place, it uses it to find the 21,120 walk-in orders that have no customer, but not to find the 73,041 orders from customers above 100, because reading the whole table is cheaper for that many:
+
+```text caption="Same index, two different decisions"
+cafe=# EXPLAIN SELECT * FROM orders WHERE customer_id > 100;
+                          QUERY PLAN
+--------------------------------------------------------------
+ Seq Scan on orders  (cost=0.00..2142.71 rows=73041 width=39)
+   Filter: (customer_id > 100)
+(2 rows)
+
+cafe=# EXPLAIN SELECT * FROM orders WHERE customer_id IS NULL;
+                                        QUERY PLAN
+-------------------------------------------------------------------------------------------
+ Bitmap Heap Scan on orders  (cost=247.97..1352.17 rows=21120 width=39)
+   Recheck Cond: (customer_id IS NULL)
+   ->  Bitmap Index Scan on orders_customer_id_idx  (cost=0.00..242.69 rows=21120 width=0)
+         Index Cond: (customer_id IS NULL)
+(4 rows)
+```
+</Step>
+
+<Step id="composite-indexes" title="Composite indexes: more than one column">
+The café's app shows each customer their **five most recent** orders. With only the `customer_id` index, PostgreSQL finds all 44 of customer 42's orders, sorts them by time, then keeps five:
+
+```text caption="Find, then sort, then keep five"
+cafe=# EXPLAIN SELECT * FROM orders WHERE customer_id = 42 ORDER BY ordered_at DESC LIMIT 5;
+                                            QUERY PLAN
+--------------------------------------------------------------------------------------------------
+ Limit  (cost=149.61..149.62 rows=5 width=39)
+   ->  Sort  (cost=149.61..149.72 rows=44 width=39)
+         Sort Key: ordered_at DESC
+         ->  Bitmap Heap Scan on orders  (cost=4.63..148.88 rows=44 width=39)
+               Recheck Cond: (customer_id = 42)
+               ->  Bitmap Index Scan on orders_customer_id_idx  (cost=0.00..4.62 rows=44 width=0)
+                     Index Cond: (customer_id = 42)
+(7 rows)
+```
+
+A **composite index** (also called a multicolumn index) sorts by more than one column: by the first, then by the second within each value of the first. Sorted by customer and then time, customer 42's orders sit together, already in time order:
+
+```text caption="With a composite index, the newest five are read straight off the end"
+cafe=# CREATE INDEX orders_customer_id_ordered_at_idx ON orders (customer_id, ordered_at);
+CREATE INDEX
+cafe=# EXPLAIN SELECT * FROM orders WHERE customer_id = 42 ORDER BY ordered_at DESC LIMIT 5;
+                                                    QUERY PLAN
+-------------------------------------------------------------------------------------------------------------------
+ Limit  (cost=0.42..20.50 rows=5 width=39)
+   ->  Index Scan Backward using orders_customer_id_ordered_at_idx on orders  (cost=0.42..177.19 rows=44 width=39)
+         Index Cond: (customer_id = 42)
+(3 rows)
+```
+
+No `Sort` at all. **Index Scan Backward** walks the index from customer 42's newest order and stops after five. A B-tree can be read in either direction, so one index serves both `ASC` and `DESC`.
+
+**The order of the columns matters.** The index is sorted by `customer_id` first, so it can't help a search on `ordered_at` alone, just as a phone book sorted by surname, then first name, can't find everyone called Sam:
+
+```text caption="ordered_at is second in the index, so a search on it alone can't use it"
+cafe=# EXPLAIN SELECT * FROM orders WHERE ordered_at >= '2026-06-30';
+                                  QUERY PLAN
+------------------------------------------------------------------------------
+ Seq Scan on orders  (cost=0.00..2142.71 rows=456 width=39)
+   Filter: (ordered_at >= '2026-06-30 00:00:00+00'::timestamp with time zone)
+(2 rows)
+```
+
+Put the column you test with `=` first, and the one you sort or range over second. A composite index also does the job of an index on its **first** column alone, so with this one in place `orders_customer_id_idx` could go.
+
+<PreferenceBlock for="hands-on" title="Prove the composite index covers the first column">
+
+Drop the single-column index with `DROP INDEX orders_customer_id_idx;`, then run `EXPLAIN SELECT * FROM orders WHERE customer_id = 42;` again. The plan is still a Bitmap Index Scan, now `on orders_customer_id_ordered_at_idx`, at a cost of 149.00 instead of 148.88. Put the single-column index back afterwards with `CREATE INDEX orders_customer_id_idx ON orders (customer_id);` so the rest of the Lesson matches.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="gin-indexes" title="GIN indexes for what's inside JSONB">
+Each order line has `options`, a JSONB document such as `{"milk": "oat", "extra_shot": true}`. To find the lavender syrups, ask which `options` **contain** `{"syrup": "lavender"}` with the `@>` operator. A B-tree can't help: it sorts whole values, and lavender is buried inside them.
+
+```text caption="148 lavender syrups, found by reading all 163,769 lines"
+cafe=# EXPLAIN ANALYZE SELECT count(*) FROM order_lines WHERE options @> '{"syrup": "lavender"}';
+                                                     QUERY PLAN
+---------------------------------------------------------------------------------------------------------------------
+ Aggregate  (cost=3376.48..3376.49 rows=1 width=8) (actual time=7.894..7.895 rows=1.00 loops=1)
+   Buffers: shared hit=1329
+   ->  Seq Scan on order_lines  (cost=0.00..3376.11 rows=145 width=0) (actual time=0.076..7.875 rows=148.00 loops=1)
+         Filter: (options @> '{"syrup": "lavender"}'::jsonb)
+         Rows Removed by Filter: 163621
+         Buffers: shared hit=1329
+ Planning:
+   Buffers: shared hit=11
+ Planning Time: 0.070 ms
+ Execution Time: 7.911 ms
+(10 rows)
+```
+
+A **GIN** index (Generalized Inverted Index) works the other way round from a B-tree. It takes each document apart and keeps a list for every key and value inside: "`syrup` is `lavender` in these rows", "`milk` is `oat` in those rows". Finding the lavender syrups is then one lookup. Ask for one with `USING gin`:
+
+```text caption="The same question with a GIN index on options"
+cafe=# CREATE INDEX order_lines_options_idx ON order_lines USING gin (options);
+CREATE INDEX
+cafe=# EXPLAIN ANALYZE SELECT count(*) FROM order_lines WHERE options @> '{"syrup": "lavender"}';
+                                                                  QUERY PLAN
+----------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate  (cost=455.07..455.08 rows=1 width=8) (actual time=0.204..0.204 rows=1.00 loops=1)
+   Buffers: shared hit=145
+   ->  Bitmap Heap Scan on order_lines  (cost=34.31..454.71 rows=145 width=0) (actual time=0.048..0.198 rows=148.00 loops=1)
+         Recheck Cond: (options @> '{"syrup": "lavender"}'::jsonb)
+         Heap Blocks: exact=141
+         Buffers: shared hit=145
+         ->  Bitmap Index Scan on order_lines_options_idx  (cost=0.00..34.27 rows=145 width=0) (actual time=0.034..0.034 rows=148.00 loops=1)
+               Index Cond: (options @> '{"syrup": "lavender"}'::jsonb)
+               Index Searches: 1
+               Buffers: shared hit=4
+ Planning:
+   Buffers: shared hit=24
+ Planning Time: 0.126 ms
+ Execution Time: 0.220 ms
+(14 rows)
+```
+
+145 pages instead of 1,329, and about 0.2 ms instead of 8. (Times vary; the pages don't.)
+
+| | B-tree | GIN |
+| --- | --- | --- |
+| Made with | `CREATE INDEX … (column)` | `CREATE INDEX … USING gin (column)` |
+| Keeps | Whole values, sorted | Every key, value or word **inside** each value |
+| Helps with | `=`, `<`, `>`, `BETWEEN`, `ORDER BY`, `IS NULL` | `@>` (contains), `?` (has key), and full-text search |
+| Café example | `orders (customer_id)` | `order_lines USING gin (options)` |
+
+GIN is also the index for arrays and for full-text search, which the JSONB & Full-Text Search Lesson uses.
+</Step>
+
+<Step id="pg-stat-statements" title="Find the slow queries with pg_stat_statements">
+So far you've known which query to look at. On a real server, thousands of different queries run every hour, from the till, the app and the reports. Which ones are worth fixing?
+
+**`pg_stat_statements`** is an extension that comes with PostgreSQL. It watches every query the server runs and keeps a total for each **different** query: how many times it ran, how long it took altogether and on average, and how many rows it returned. It treats queries that differ only in their values as the same, so `customer_id = 42` and `customer_id = 7` are both counted as `customer_id = $1`.
+
+It has to be loaded when the server starts (the café's server already does this, with `shared_preload_libraries`), then switched on in the database with `CREATE EXTENSION pg_stat_statements`. Then it's a view you query like any table:
+
+| Column | What it holds |
+| --- | --- |
+| `query` | The query, with its values replaced by `$1`, `$2` and so on |
+| `calls` | How many times it ran |
+| `total_exec_time` | Milliseconds spent running it, altogether |
+| `mean_exec_time` | Milliseconds per run, on average |
+| `rows` | Rows returned or changed, altogether |
+
+Sort by `total_exec_time` to find what keeps the server busiest, and by `mean_exec_time` to find what keeps someone waiting. Then take the worst one to `EXPLAIN ANALYZE`.
+
+Sometimes the fix is in the query, not just the index. `ordered_at::date = '2026-03-14'` changes every order's time before comparing, and an index on `ordered_at` is sorted by the time itself, not by what it turns into, so it can't be used. Asking for the same day as a **range**, `ordered_at >= '2026-03-14' AND ordered_at < '2026-03-15'`, leaves the column alone and lets the index work. Keep the column on its own on one side of the comparison.
+
+In this Terminal Lab you'll switch `pg_stat_statements` on, run a few of the café's everyday queries, find the slowest, and fix it.
+
+<TerminalLab id="find-slow-queries" />
+</Step>
+
+<Step id="cost-of-indexes" title="What indexes cost">
+If indexes make reads so much faster, why not index every column? Because every index has a price.
+
+**Space.** Each index is a copy of its columns, stored on disk and competing for memory. With this Lesson's indexes, the café's `orders` table has four, and between them they take about 8 MB, more than the 7 MB table itself:
+
+```text caption="Every index and its size, with \di+"
+cafe=# \di+
+                                                          List of indexes
+ Schema |               Name                | Type  |  Owner   |    Table    | Persistence | Access method |  Size   | Description
+--------+-----------------------------------+-------+----------+-------------+-------------+---------------+---------+-------------
+ public | customers_email_key               | index | postgres | customers   | permanent   | btree         | 336 kB  |
+ public | customers_pkey                    | index | postgres | customers   | permanent   | btree         | 128 kB  |
+ public | menu_items_name_key               | index | postgres | menu_items  | permanent   | btree         | 16 kB   |
+ public | menu_items_pkey                   | index | postgres | menu_items  | permanent   | btree         | 16 kB   |
+ public | order_lines_options_idx           | index | postgres | order_lines | permanent   | gin           | 376 kB  |
+ public | order_lines_order_id_idx          | index | postgres | order_lines | permanent   | btree         | 3136 kB |
+ public | order_lines_pkey                  | index | postgres | order_lines | permanent   | btree         | 3616 kB |
+ public | orders_customer_id_idx            | index | postgres | orders      | permanent   | btree         | 800 kB  |
+ public | orders_customer_id_ordered_at_idx | index | postgres | orders      | permanent   | btree         | 3096 kB |
+ public | orders_ordered_at_idx             | index | postgres | orders      | permanent   | btree         | 2200 kB |
+ public | orders_pkey                       | index | postgres | orders      | permanent   | btree         | 2208 kB |
+ public | stock_ingredient_key              | index | postgres | stock       | permanent   | btree         | 16 kB   |
+ public | stock_pkey                        | index | postgres | stock       | permanent   | btree         | 16 kB   |
+ public | suppliers_name_key                | index | postgres | suppliers   | permanent   | btree         | 16 kB   |
+ public | suppliers_pkey                    | index | postgres | suppliers   | permanent   | btree         | 16 kB   |
+(15 rows)
+```
+
+**Slower writes.** Every `INSERT` must add an entry to every index on the table, every `DELETE` must remove one, and an `UPDATE` usually touches them too. Here the same 163,769 order lines are copied into `order_lines` twice, inside transactions that are rolled back: first with only the primary key's index, then with the `order_id` and GIN indexes as well:
+
+```text caption="The same insert, before and after adding two indexes (times vary)"
+cafe=# \timing on
+Timing is on.
+cafe=# BEGIN;
+BEGIN
+Time: 0.162 ms
+cafe=*# INSERT INTO order_lines (order_id, menu_item_id, quantity, unit_price, options) SELECT order_id, menu_item_id, quantity, unit_price, options FROM order_lines;
+INSERT 0 163769
+Time: 337.606 ms
+cafe=*# ROLLBACK;
+ROLLBACK
+Time: 0.440 ms
+cafe=# CREATE INDEX order_lines_order_id_idx ON order_lines (order_id);
+CREATE INDEX
+Time: 24.683 ms
+cafe=# CREATE INDEX order_lines_options_idx ON order_lines USING gin (options);
+CREATE INDEX
+Time: 17.209 ms
+cafe=# BEGIN;
+BEGIN
+Time: 0.193 ms
+cafe=*# INSERT INTO order_lines (order_id, menu_item_id, quantity, unit_price, options) SELECT order_id, menu_item_id, quantity, unit_price, options FROM order_lines;
+INSERT 0 163769
+Time: 526.647 ms
+cafe=*# ROLLBACK;
+ROLLBACK
+Time: 0.141 ms
+```
+
+`\timing on` makes psql print how long each command took. The insert took about half as long again with the two extra indexes. A café adding a few hundred order lines a day won't notice, but a system writing thousands of rows a second will.
+
+**Indexes nobody uses.** `pg_stat_user_indexes` counts how many times each index has been used to run a query:
+
+```text caption="How often each index on orders has been used"
+cafe=# SELECT indexrelname, idx_scan FROM pg_stat_user_indexes WHERE relname = 'orders';
+           indexrelname            | idx_scan
+-----------------------------------+----------
+ orders_pkey                       |   163776
+ orders_customer_id_idx            |        5
+ orders_customer_id_ordered_at_idx |        0
+ orders_ordered_at_idx             |        1
+(4 rows)
+```
+
+`orders_pkey` is used constantly: every new order line checks its order exists through it. The composite index shows 0 because, in this Lesson, it has only ever been in a plain `EXPLAIN`, which never runs anything. On a real server, an index still at 0 after weeks of normal use is costing you on every write and helping nobody, so drop it.
+
+Good habits, then:
+
+- Index the foreign keys you join and filter on. They're the most common missing index.
+- Add an index for a slow query you've found, not for every column just in case.
+- Check with `EXPLAIN ANALYZE` that the index is really used and really helps.
+- Prefer one composite index to two that overlap, and drop indexes nobody uses.
+
+<PreferenceBlock for="reading-writing" title="Write an index plan for the café">
+
+Write down three queries the café runs often: one for the till, one for the app and one for the manager's weekly report. For each, write the index you'd add (its table, its columns in order, and B-tree or GIN), what you'd expect `EXPLAIN` to show before and after, and how you'd check it was worth it a month later. Keep it in **Take notes**.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- `EXPLAIN` shows the planner's chosen plan with its estimated cost and rows, without running the query. `EXPLAIN ANALYZE` runs it and adds the actual time, rows, loops and buffers; its times change on every run, so compare plans, not stopwatches.
+- A Seq Scan reads the whole table, and a `Filter` that removes almost every row is the sign an index would help. An Index Scan, Index Only Scan or Bitmap Index Scan jumps to the rows it needs.
+- PostgreSQL indexes primary keys and `UNIQUE` columns but never foreign keys. `CREATE INDEX … (column)` adds a B-tree for `=`, ranges and sorting; a composite index works for its leading columns; `USING gin` indexes what's inside JSONB.
+- `pg_stat_statements` totals the time spent on every different query, so you can sort by `total_exec_time` or `mean_exec_time`, find the slowest, and take it to `EXPLAIN ANALYZE`.
+- Every index takes space and slows every write a little, so add the ones a slow query needs, check they're used, and drop the ones that aren't.
+</KeyPoints>

@@ -1,0 +1,152 @@
+---
+title: Nginx Config at a Glance
+description: The shape of nginx.conf, how Nginx picks a location, proxying with the right headers, static files, load balancing, gzip, caching, rate limits, security headers and logs, with the commands to test and reload, from the Learn Café's Nginx.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    nginx: '1.30.8'
+    curl: '8.23.0'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+## The shape of the config
+
+Config is **directives** (`name value;`, always ending in `;`) inside **blocks** (`name { … }`). The café's
+`nginx.conf` includes every `conf.d/*.conf` inside `http`, so your file holds `server`, `upstream` and other
+`http`-level lines.
+
+| Block            | Where it goes   | What it holds                                                        |
+| ---------------- | --------------- | -------------------------------------------------------------------- |
+| main (no braces) | top of the file | `user`, `worker_processes`, `error_log`, `pid`                       |
+| `events { }`     | main            | `worker_connections`: how each worker handles connections            |
+| `http { }`       | main            | Everything HTTP: `include`, `log_format`, `upstream`, `server`, caches, rate-limit zones |
+| `server { }`     | `http`          | One website: `listen`, `server_name`, `root`, `location`s            |
+| `location { }`   | `server`        | What to do for paths that match                                      |
+| `upstream { }`   | `http`          | A named group of app copies to share requests between                |
+
+
+## Test and reload
+
+| Command (in the `sample-app` folder)                              | What it does                                              |
+| ----------------------------------------------------------------- | --------------------------------------------------------- |
+| `docker compose -f compose.nginx.yaml up --detach --build --wait` | Start Nginx and the café                                  |
+| `docker compose -f compose.nginx.yaml exec nginx nginx -t`        | Test the config: `syntax is ok`, or the file, line and problem |
+| `docker compose -f compose.nginx.yaml exec nginx nginx -s reload` | Load the new config; new workers start, old ones finish their requests |
+| `docker compose -f compose.nginx.yaml logs nginx`                 | The access log (stdout) and error log (stderr)            |
+
+Always `nginx -t` before `nginx -s reload`. A reload with a broken config is refused and the old config keeps running,
+but a broken config stops a fresh start.
+
+## How Nginx picks a location
+
+1. An **exact** match, `location = /menu`, wins straight away.
+2. Otherwise Nginx remembers the **longest prefix** match. If it has **`^~`**, it wins.
+3. Otherwise the **first regular expression** that matches, in the order written, wins: `~` (case matters) or `~*`
+   (it doesn't).
+4. Otherwise the longest prefix match wins.
+
+| Request            | Matched by                         | Why                                               |
+| ------------------ | ---------------------------------- | ------------------------------------------------- |
+| `/menu`            | `location = /menu`                 | Exact match                                       |
+| `/api/logo.svg`    | `location ^~ /api/`                | `^~` stops the picture regex being checked         |
+| `/images/logo.svg` | `location ~* \.(jpg\|jpeg\|png\|svg)$` | A regex beats the prefix `/`                  |
+| `/menu.html`       | `location /`                       | Only the prefix `/` matches                       |
+
+`return 301 /menu.html;` redirects for good (`302`: for now). `rewrite ^/menu/(.+)$ /api/menu/$1 last;` changes the
+path inside Nginx with no redirect: use `return` whenever a redirect will do.
+
+## Static files
+
+| Directive                     | What it does                                                              |
+| ----------------------------- | ------------------------------------------------------------------------- |
+| `root /usr/share/nginx/html;` | Files are found at root + path: `/menu.html` → `…/html/menu.html`         |
+| `index index.html;`           | The file to send for a folder such as `/`                                 |
+| `try_files $uri $uri/ =404;`  | Try the file, then the folder, then answer `404`                          |
+| `error_page 404 /404.html;`   | Send your own page, keeping the status; mark that location `internal`     |
+| `autoindex off;`              | Never list a folder's files (the default): a folder with no index is `403` |
+
+`Content-Type` comes from the file's extension in `/etc/nginx/mime.types` (`.css` → `text/css`); anything not
+listed is `default_type`, `application/octet-stream`.
+
+## Proxying to the app
+
+```nginx caption="Tell the app who really asked, and how long to wait"
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_connect_timeout 2s;
+proxy_read_timeout 3s;
+```
+
+Set them in `server` and every `location` inherits them (unless it sets its own `proxy_set_header`).
+
+In `location /x/`, a `proxy_pass` with no path (`http://cafe-1:8000`) passes `/x/menu` on as it is; one
+ending in `/` (`http://cafe-1:8000/`) swaps `/x/` for `/`, so the app gets `/menu`.
+
+## Load balancing
+
+```nginx caption="Two copies of the café; a failing one is left out for a while"
+upstream cafe {
+    server cafe-1:8000 max_fails=2 fail_timeout=10s;
+    server cafe-2:8000 max_fails=2 fail_timeout=10s;
+}
+```
+
+Then `proxy_pass http://cafe;`. Round robin (taking turns) is the default; add `least_conn;` for the copy with the
+fewest requests in progress, or `ip_hash;` to keep each client on one copy (sticky, but uneven). After `max_fails`
+failures within `fail_timeout`, a copy is left out for `fail_timeout`: a **passive** health check.
+
+## Caching and gzip
+
+| Directive                                               | What it does                                           |
+| ------------------------------------------------------- | ------------------------------------------------------ |
+| `expires 7d;`                                           | `Expires` and `Cache-Control: max-age=604800` for browsers |
+| `proxy_cache_path /var/cache/nginx/cafe keys_zone=cafe_cache:10m max_size=100m inactive=10m;` | In `http`: where Nginx keeps app answers |
+| `proxy_cache cafe_cache;`                               | Keep this location's answers, as the app's `Cache-Control` allows |
+| `add_header X-Cache-Status $upstream_cache_status always;` | `MISS`, `HIT`, `EXPIRED`…; not sent where there's no cache |
+| `gzip on;` `gzip_types text/css application/json image/svg+xml;` | Compress text when the client sends `Accept-Encoding: gzip` |
+
+Never cache anything personal or always changing: orders (`no-cache`), baskets and sign-ins (`no-store`), answers
+with `Set-Cookie`. Nginx skips those by default; only turn `proxy_cache` on where answers are the same for everyone.
+
+## Rate limits and security headers
+
+```nginx caption="1 request a second to /api/orders, with a burst of 5, then 429"
+limit_req_zone $binary_remote_addr zone=orders:10m rate=1r/s;   # in http
+
+location = /api/orders {
+    limit_req zone=orders burst=5 nodelay;
+    limit_req_status 429;
+    proxy_pass http://cafe;
+}
+```
+
+| Directive                                                               | What it does                               |
+| ----------------------------------------------------------------------- | ------------------------------------------ |
+| `add_header Content-Security-Policy "default-src 'self'" always;`        | Only load scripts, styles and pictures from this site |
+| `add_header X-Content-Type-Options "nosniff" always;`                    | Browsers trust `Content-Type`, never guess |
+| `add_header Referrer-Policy "strict-origin-when-cross-origin" always;`   | Send less of the address to other sites    |
+| `server_tokens off;`                                                    | `Server: nginx`, with no version           |
+| `client_max_body_size 1m;`                                              | Bigger request bodies get `413`            |
+
+`always` adds a header to error answers too. A `location` with its own `add_header` **loses** every `add_header`
+from `server`, so repeat them there.
+
+## Logs and troubleshooting
+
+```nginx caption="A log line with how long each request took, and which copy answered"
+log_format timed '$remote_addr [$time_local] "$request" $status $body_bytes_sent '
+                 'rt=$request_time ua="$upstream_addr" us="$upstream_status" urt="$upstream_response_time"';
+access_log /var/log/nginx/access.log timed;
+```
+
+| Status | Usually means                                                    | Look at                                   |
+| ------ | ---------------------------------------------------------------- | ----------------------------------------- |
+| `502`  | Nginx couldn't talk to the app: it's down, or the wrong port     | Error log: `connect() failed (111: Connection refused)` |
+| `504`  | The app took longer than `proxy_read_timeout`, or never connected | Error log: `upstream timed out`           |
+| `413`  | The request body is bigger than `client_max_body_size`           | Nginx refused it; the app never saw it    |
+
+When the site is down, work from the outside in: does Nginx answer at all? Does `nginx -t` pass? What does the
+error log say? Can Nginx reach the app (`curl` from inside its container)? What do the app's own logs say?

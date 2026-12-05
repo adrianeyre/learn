@@ -1,0 +1,292 @@
+# Terminal Labs for Networking for Developers › Load Balancers.
+# Every output was captured from a real run of the learn-networking-practice café at lesson-8-start (nginx 1.30.8,
+# curl 8.23.0 in the toolbox, GNU sed 4.9, Docker 29.10.1, Docker Compose 5.8.0) on 3 December 2026. Times, dates,
+# process numbers and job numbers will differ on a Learner's computer, and so may which menu copy answers first.
+labs:
+  - id: watch-round-robin
+    title: Watch round robin take turns
+    intro: You're on your laptop, in a fresh copy of the café at Lesson 8's starting point, with the café running. You'll look at the menu pool, watch nginx take turns, then see what taking turns does while one server is busy with a slow request.
+    prompt: 'sam@laptop:~/learn-networking-practice$'
+    points: 30
+    steps:
+      - guide: "`grep -A 4` prints each line that matches, and the 4 lines after it. Use it to see the `upstream menu` block in the proxy's settings."
+        task: Type `grep -A 4 "upstream menu" proxy/conf.d/cafe.conf` and press Enter.
+        hint: Put `upstream menu` in double quotes, because it has a space in it.
+        accept:
+          - grep -A 4 "upstream menu" proxy/conf.d/cafe.conf
+          - grep -A4 "upstream menu" proxy/conf.d/cafe.conf
+        output: |
+          upstream menu {
+              zone menu 64k;  # every nginx worker shares the same view of the servers
+              server menu-1:8001;
+              server menu-2:8001;
+          }
+        explain: Two servers in the pool and no rule named, so nginx uses its default, round robin.
+
+      - guide: 'A `for` loop runs the same command once for each word after `in`, here four times. `curl -s` hides progress messages, and `| head -n 1` keeps only the first line of each menu, which says which copy made it.'
+        task: Type `for i in 1 2 3 4; do curl -s http://localhost:8080/menu/ | head -n 1; done` and press Enter.
+        hint: 'Semicolons after `4` and after `head -n 1`, then `done` at the end.'
+        accept:
+          - for i in 1 2 3 4; do curl -s http://localhost:8080/menu/ | head -n 1; done
+          - for i in 1 2 3 4; do curl -s localhost:8080/menu/ | head -n 1; done
+          - for i in 1 2 3 4; do curl -s http://localhost:8080/menu/ | head -1; done
+          - for i in {1..4}; do curl -s http://localhost:8080/menu/ | head -n 1; done
+        output: |
+          Learn Café menu (from menu-1)
+          Learn Café menu (from menu-2)
+          Learn Café menu (from menu-1)
+          Learn Café menu (from menu-2)
+        explain: 'Round robin: `menu-1`, `menu-2`, `menu-1`, `menu-2`. Each request went to the next server in turn.'
+
+      - guide: To send requests while another is still running, work in the toolbox, a computer on the café's network. `docker compose exec toolbox bash` opens a shell there.
+        task: Type `docker compose exec toolbox bash` and press Enter.
+        hint: '`exec`, the service `toolbox`, then `bash`.'
+        accept:
+          - docker compose exec toolbox bash
+          - docker compose exec -it toolbox bash
+        output: ''
+        explain: The prompt is now `toolbox:~#`. Here `learn-cafe.test` is the café's name for the proxy.
+        prompt: 'toolbox:~#'
+
+      - guide: "`/menu/slow` takes 3 seconds to answer. `&` starts it in the background, so you get your prompt back at once. `sleep 1` waits a second so it has reached a server, then the loop sends four quick requests while it's still running, and `wait` waits for the slow one to finish."
+        task: 'Type `curl -s http://learn-cafe.test/menu/slow | head -n 1 & sleep 1; for i in 1 2 3 4; do curl -s http://learn-cafe.test/menu/ | head -n 1; done; wait` and press Enter.'
+        hint: 'It''s long: use "Show me" if you like. One `&` after the slow request, then semicolons between the other parts.'
+        accept:
+          - curl -s http://learn-cafe.test/menu/slow | head -n 1 & sleep 1; for i in 1 2 3 4; do curl -s http://learn-cafe.test/menu/ | head -n 1; done; wait
+          - curl -s learn-cafe.test/menu/slow | head -n 1 & sleep 1; for i in 1 2 3 4; do curl -s learn-cafe.test/menu/ | head -n 1; done; wait
+        output: |
+          [1] 15
+          Learn Café menu (from menu-2)
+          Learn Café menu (from menu-1)
+          Learn Café menu (from menu-2)
+          Learn Café menu (from menu-1)
+          Learn Café menu (from menu-1)
+          [1]+  Done                       curl -s http://learn-cafe.test/menu/slow | head -n 1
+        explain: '`[1] 15` is the shell starting the slow request as background job 1. The four quick requests took turns as usual. The slow one finished last, and its line shows it was on `menu-1`, so round robin sent two quick requests to `menu-1` while it was still busy. It never looks at how busy a server is.'
+
+      - guide: '`exit` closes the toolbox shell and takes you back to your laptop.'
+        task: Type `exit` and press Enter.
+        hint: Just the one word.
+        accept:
+          - exit
+        output: ''
+        explain: You're back on your laptop, in the café's folder, ready to change the rule.
+        prompt: 'sam@laptop:~/learn-networking-practice$'
+
+    extras:
+      - accept: [ls]
+        output: |
+          README.md  certs  compose.yaml  dns  proxy  services
+
+  - id: switch-to-least-conn
+    title: Switch to least connections
+    intro: You're carrying on from the last Lab. You'll add `least_conn` to the menu pool with a one-line `sed` command (this terminal has no editor), test and reload nginx, then run the same slow-request experiment again.
+    prompt: 'sam@laptop:~/learn-networking-practice$'
+    points: 40
+    steps:
+      - guide: "`sed -i` edits the file in place. `/zone menu/` finds the line containing `zone menu`, and `a\\` adds a new line after it. The four spaces indent `least_conn;` like the lines around it."
+        task: "Type `sed -i '/zone menu/a\\    least_conn;' proxy/conf.d/cafe.conf` and press Enter."
+        hint: 'Keep the single quotes around `/zone menu/a\    least_conn;`.'
+        accept:
+          - "sed -i '/zone menu/a\\    least_conn;' proxy/conf.d/cafe.conf"
+        output: ''
+        explain: No news is good news. The file has changed, but nginx still has the old settings loaded.
+
+      - guide: Check the pool again, with one more line of context this time.
+        task: Type `grep -A 5 "upstream menu" proxy/conf.d/cafe.conf` and press Enter.
+        hint: Press the up arrow to find your earlier `grep`, and change the 4 to a 5.
+        accept:
+          - grep -A 5 "upstream menu" proxy/conf.d/cafe.conf
+          - grep -A5 "upstream menu" proxy/conf.d/cafe.conf
+        output: |
+          upstream menu {
+              zone menu 64k;  # every nginx worker shares the same view of the servers
+              least_conn;
+              server menu-1:8001;
+              server menu-2:8001;
+          }
+        explain: "`least_conn;` is inside the `upstream menu` block, so it applies to this pool only. (The comment above the block in the file still says round robin; comments don't change anything.)"
+
+      - guide: Always test before you reload. `nginx -t` checks the settings without changing anything.
+        task: Type `docker compose exec proxy nginx -t` and press Enter.
+        hint: '`docker compose exec proxy`, then `nginx -t`.'
+        accept:
+          - docker compose exec proxy nginx -t
+        output: |
+          nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+          nginx: configuration file /etc/nginx/nginx.conf test is successful
+        explain: The settings are valid.
+
+      - guide: '`nginx -s reload` loads the new settings without dropping any requests.'
+        task: Type `docker compose exec proxy nginx -s reload` and press Enter.
+        hint: '`-s reload` after `nginx`.'
+        accept:
+          - docker compose exec proxy nginx -s reload
+        output: |
+          2026/12/03 17:44:56 [notice] 44#44: signal process started
+        explain: nginx has reloaded. From now on it picks the menu server with the fewest open connections.
+
+      - guide: Go back into the toolbox to run the experiment again.
+        task: Type `docker compose exec toolbox bash` and press Enter.
+        hint: The same command as in the last Lab.
+        accept:
+          - docker compose exec toolbox bash
+          - docker compose exec -it toolbox bash
+        output: ''
+        explain: The prompt is `toolbox:~#` again.
+        prompt: 'toolbox:~#'
+
+      - guide: "Run exactly the same command as before: one slow request in the background, then four quick ones while it's running."
+        task: 'Type `curl -s http://learn-cafe.test/menu/slow | head -n 1 & sleep 1; for i in 1 2 3 4; do curl -s http://learn-cafe.test/menu/ | head -n 1; done; wait` and press Enter.'
+        hint: Use "Show me" to fill it in.
+        accept:
+          - curl -s http://learn-cafe.test/menu/slow | head -n 1 & sleep 1; for i in 1 2 3 4; do curl -s http://learn-cafe.test/menu/ | head -n 1; done; wait
+          - curl -s learn-cafe.test/menu/slow | head -n 1 & sleep 1; for i in 1 2 3 4; do curl -s learn-cafe.test/menu/ | head -n 1; done; wait
+        output: |
+          [1] 31
+          Learn Café menu (from menu-2)
+          Learn Café menu (from menu-2)
+          Learn Café menu (from menu-2)
+          Learn Café menu (from menu-2)
+          Learn Café menu (from menu-1)
+          [1]+  Done                       curl -s http://learn-cafe.test/menu/slow | head -n 1
+        explain: 'The slow request went to `menu-1`, which then had one open connection. Every quick request went to `menu-2`, which had none. Least connections kept the busy server free to finish its slow job.'
+
+      - guide: Now send four quick requests with nothing slow running.
+        task: Type `for i in 1 2 3 4; do curl -s http://learn-cafe.test/menu/ | head -n 1; done` and press Enter.
+        hint: The same loop as before, without the slow request and without `wait`.
+        accept:
+          - for i in 1 2 3 4; do curl -s http://learn-cafe.test/menu/ | head -n 1; done
+          - for i in 1 2 3 4; do curl -s learn-cafe.test/menu/ | head -n 1; done
+          - for i in {1..4}; do curl -s http://learn-cafe.test/menu/ | head -n 1; done
+        output: |
+          Learn Café menu (from menu-2)
+          Learn Café menu (from menu-1)
+          Learn Café menu (from menu-2)
+          Learn Café menu (from menu-1)
+        explain: When both servers are equally free, least connections takes turns, just like round robin. It only behaves differently when one server is busier.
+
+      - guide: Leave the toolbox.
+        task: Type `exit` and press Enter.
+        hint: Just the one word.
+        accept:
+          - exit
+        output: ''
+        explain: You're back on your laptop.
+        prompt: 'sam@laptop:~/learn-networking-practice$'
+
+  - id: when-a-server-goes-down
+    title: Take a menu server down
+    intro: You're carrying on from the last Lab, with `least_conn` in place. You'll check Docker's own health checks, write nginx's passive health check into the pool, then stop `menu-2` and watch the proxy carry on without it.
+    prompt: 'sam@laptop:~/learn-networking-practice$'
+    points: 40
+    steps:
+      - guide: 'Docker runs an active health check on each café service every 5 seconds. `docker compose ps` shows the result; `--format` picks the columns, and naming `menu-1 menu-2` shows just those two.'
+        task: 'Type `docker compose ps --format "table {{.Service}}\t{{.Status}}" menu-1 menu-2` and press Enter.'
+        hint: 'Put the whole format in double quotes: `"table {{.Service}}\t{{.Status}}"`.'
+        accept:
+          - 'docker compose ps --format "table {{.Service}}\t{{.Status}}" menu-1 menu-2'
+        output: |
+          SERVICE   STATUS
+          menu-1    Up 37 seconds (healthy)
+          menu-2    Up 37 seconds (healthy)
+        explain: "`(healthy)` means Docker's check (asking each service's `/health` page) passed. The café uses it so the proxy only starts once the services are ready. How long they've been up will differ for you."
+
+      - guide: "nginx's passive health check goes on each `server` line. `s/:8001;/…/` swaps `:8001;` for `:8001 max_fails=1 fail_timeout=10s;`, and it happens on both server lines because each has one."
+        task: "Type `sed -i 's/:8001;/:8001 max_fails=1 fail_timeout=10s;/' proxy/conf.d/cafe.conf` and press Enter."
+        hint: 'Three slashes: `s/`, then what to find, `/`, what to put instead, and a final `/`.'
+        accept:
+          - "sed -i 's/:8001;/:8001 max_fails=1 fail_timeout=10s;/' proxy/conf.d/cafe.conf"
+        output: ''
+        explain: The file has changed. Check it next.
+
+      - guide: '`grep` prints only the lines that match, here the two server lines.'
+        task: Type `grep "server menu" proxy/conf.d/cafe.conf` and press Enter.
+        hint: '`server menu` in double quotes.'
+        accept:
+          - grep "server menu" proxy/conf.d/cafe.conf
+        output: |2
+              server menu-1:8001 max_fails=1 fail_timeout=10s;
+              server menu-2:8001 max_fails=1 fail_timeout=10s;
+        explain: "After 1 failed attempt within 10 seconds, nginx leaves that server out for 10 seconds, then tries it again. These are nginx's defaults, now written where you can see them."
+
+      - guide: Test the settings.
+        task: Type `docker compose exec proxy nginx -t` and press Enter.
+        hint: '`docker compose exec proxy nginx -t`.'
+        accept:
+          - docker compose exec proxy nginx -t
+        output: |
+          nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+          nginx: configuration file /etc/nginx/nginx.conf test is successful
+        explain: Valid.
+
+      - guide: Reload them.
+        task: Type `docker compose exec proxy nginx -s reload` and press Enter.
+        hint: '`docker compose exec proxy nginx -s reload`.'
+        accept:
+          - docker compose exec proxy nginx -s reload
+        output: |
+          2026/12/03 17:45:18 [notice] 74#74: signal process started
+        explain: The passive health check is live.
+
+      - guide: "`docker compose stop` stops a service's container without removing it, as if the server had crashed."
+        task: Type `docker compose stop menu-2` and press Enter.
+        hint: '`stop`, then the service name.'
+        accept:
+          - docker compose stop menu-2
+        output: |
+          [+] stop 1/1
+           ✔ Container learn-cafe-menu-2-1 Stopped                                   10.1s
+        explain: 'It took about 10 seconds: the menu service ignores Docker''s polite "please stop" signal, so Docker waited 10 seconds and then stopped it by force. `menu-2` is now gone, but nginx doesn''t know that yet.'
+
+      - guide: 'Send four requests. `-o /dev/null` throws each menu away, and `-w` prints your own line instead: `%header{x-served-by}` is the service that answered and `%{time_total}` how many seconds the request took.'
+        task: "Type `for i in 1 2 3 4; do curl -s -o /dev/null -w '%header{x-served-by} %{time_total}s\\n' http://localhost:8080/menu/; done` and press Enter."
+        hint: 'Put the `-w` format in single quotes, ending with `\n` for a new line.'
+        accept:
+          - "for i in 1 2 3 4; do curl -s -o /dev/null -w '%header{x-served-by} %{time_total}s\\n' http://localhost:8080/menu/; done"
+          - "for i in 1 2 3 4; do curl -s -o /dev/null -w '%header{x-served-by} %{time_total}s\\n' localhost:8080/menu/; done"
+        output: |
+          menu-1 0.000845s
+          menu-1 2.000894s
+          menu-1 0.000623s
+          menu-1 0.000907s
+        explain: 'Every request was answered, all by `menu-1`. The second one took 2 seconds: nginx tried `menu-2`, gave up after the 2-second connect timeout, counted a failure and **retried** on `menu-1`. With `max_fails=1` that one failure was enough, so the requests after it skipped `menu-2` and were quick again. Your times will differ a little.'
+
+      - guide: "`docker compose logs proxy` prints the proxy's log. `| grep upstream` keeps only the lines about its servers."
+        task: Type `docker compose logs proxy | grep upstream` and press Enter.
+        hint: '`docker compose logs proxy`, a pipe `|`, then `grep upstream`.'
+        accept:
+          - docker compose logs proxy | grep upstream
+        output: |
+          proxy-1  | 2026/12/03 17:45:33 [warn] 81#81: *39 upstream server temporarily disabled while connecting to upstream, client: 172.30.80.1, server: learn-cafe.test, request: "GET /menu/ HTTP/1.1", upstream: "http://172.30.80.12:8001/", host: "localhost:8080"
+          proxy-1  | 2026/12/03 17:45:33 [error] 81#81: *39 upstream timed out (110: Operation timed out) while connecting to upstream, client: 172.30.80.1, server: learn-cafe.test, request: "GET /menu/ HTTP/1.1", upstream: "http://172.30.80.12:8001/", host: "localhost:8080"
+        explain: 'The passive health check at work. `upstream timed out ... while connecting` is the failed attempt to reach `172.30.80.12`, which is `menu-2`, and `upstream server temporarily disabled` means nginx has left it out for `fail_timeout`, 10 seconds. (The client address and times may differ on your computer.)'
+
+      - guide: Start `menu-2` again.
+        task: Type `docker compose start menu-2` and press Enter.
+        hint: '`start`, then the service name.'
+        accept:
+          - docker compose start menu-2
+        output: |
+          [+] start 1/1
+           ✔ Container learn-cafe-menu-2-1 Started                                    0.1s
+        explain: '`menu-2` is running again, at the same address.'
+
+      - guide: Wait at least 10 seconds, so the `fail_timeout` is over, then send four more requests. nginx will try `menu-2` again with a real request.
+        task: "Wait 10 seconds, then type `for i in 1 2 3 4; do curl -s -o /dev/null -w '%header{x-served-by} %{time_total}s\\n' http://localhost:8080/menu/; done` and press Enter."
+        hint: Press the up arrow until you find the same loop.
+        accept:
+          - "for i in 1 2 3 4; do curl -s -o /dev/null -w '%header{x-served-by} %{time_total}s\\n' http://localhost:8080/menu/; done"
+          - "for i in 1 2 3 4; do curl -s -o /dev/null -w '%header{x-served-by} %{time_total}s\\n' localhost:8080/menu/; done"
+        output: |
+          menu-1 0.001029s
+          menu-1 0.000873s
+          menu-2 0.000800s
+          menu-1 0.000721s
+        explain: '`menu-2` answered one of them, quickly, so nginx has put it back in the pool. Nobody had to tell it: the passive check notices a server is back the same way it noticed it had gone, from real requests. (Which requests `menu-2` gets will differ for you.)'
+
+    extras:
+      - accept: [git diff --stat]
+        output: |2
+           proxy/conf.d/cafe.conf | 5 +++--
+           1 file changed, 3 insertions(+), 2 deletions(-)

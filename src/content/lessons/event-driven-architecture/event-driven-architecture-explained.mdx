@@ -1,0 +1,164 @@
+---
+title: Event-Driven Architecture Explained
+description: See what goes wrong when one part of a program calls every other part and waits, build the café practice repository, and turn the café's till into one that announces each order as an event.
+estimatedMinutes: 20
+recommendedLessons:
+  - event-driven-architecture/events-commands-and-messages
+  - solid/dependency-inversion
+  - kafka/event-streaming-explained
+relatedCheatsheets:
+  - eda-patterns-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+Most programs start with parts that call each other directly. The till takes an order, then calls the kitchen, then the stock room, then the loyalty scheme, and waits for each one to finish. It's simple, and it works, until one of those parts is slow or broken. Then the till is stuck too, and so is every customer in the queue.
+
+**Event-driven architecture** (often shortened to **EDA**) is a different way to connect the parts of a system. Instead of calling the others and waiting, a part **announces what has happened**, such as "order 1 has been placed", and carries on. Any other part that cares about orders reacts in its own time. The part that announced it doesn't know, or need to know, who is listening. You'll find this style behind online shops, banking apps, food delivery, games and most large systems built from many small services.
+
+This Course teaches EDA with one small project: the Learn Café, written in Python. Its till, kitchen, stock room and loyalty scheme start out calling each other directly. In this Lesson you'll see why that hurts, then change the café so the till announces each order on an **event bus** instead. Every later Lesson adds one more idea to the same café, and the last one runs it on Kafka, a real message broker.
+
+In the three Terminal Labs you'll build the café's practice repository and set up Python, then break the loyalty scheme and watch it take a whole order down with it, before and after the till starts announcing events.
+</Overview>
+
+<Step id="calling-and-waiting" title="A till that calls everyone and waits">
+Picture the café's till at lunchtime. A customer orders a latte and a scone. The till does four things, one after the other:
+
+1. Phones the kitchen: "Please make a latte and a scone." Then it waits until the kitchen says "OK".
+2. Phones the stock room: "Take one milk and one scone off the shelf." Then it waits.
+3. Phones the loyalty scheme: "Give Ali some points." Then it waits.
+4. Only then does it say "Next, please!"
+
+Each of those phone calls is a **direct call**: one part of the program runs a method on another part and waits for it to return. Here's the till in the café's first version, `cafe/till.py`:
+
+```python caption="Till.place_order at lesson-1-start calls the kitchen, the stock room and loyalty, and waits for each"
+        print(f"till: order {order.order_id}{describe(order)}")
+        print("till: calling the kitchen and waiting")
+        self.kitchen.make(order)
+        print("till: calling the stock room and waiting")
+        self.stock.use(order)
+        print("till: calling loyalty and waiting")
+        self.loyalty.add_points(order)
+        print(f"till: order {order.order_id} done")
+        return order
+```
+
+The till has to know about every other part by name. That's called **tight coupling**: the parts are fastened together. Three things go wrong with it:
+
+- **Slow parts slow everyone.** If the kitchen takes a minute to answer, the till waits a minute, and the queue grows.
+- **Broken parts break everyone.** If the loyalty scheme is down, `add_points` fails and the whole order fails, even though the latte is already being made.
+- **Every new part means changing the till.** When the café wants a screen over the counter, someone has to open the till's code and add another call.
+</Step>
+
+<Step id="get-the-practice-repo" title="Build the café practice repository">
+This Course uses a **Practice Repository**: the Learn Café in Python, built on your own computer by one script. It has a till, a kitchen, a stock room and a loyalty scheme, plus a set of tests run by **pytest**, Python's most popular testing tool. It's small enough to read in a few minutes, and safe to experiment in. If you break it, build it again with `--force`.
+
+The repository's history has one commit for each Lesson, and two **tags** (fixed names for commits) for each one: `lesson-3-start` is where Lesson 3 starts and `lesson-3-done` is how it ends. So you can start any Lesson in any order: make a branch from its start tag and you have exactly the café that Lesson expects.
+
+You need Git, and Python 3.12 or newer. On Windows, use WSL (the Windows Subsystem for Linux) and run everything inside it. To set it up for real, run these commands:
+
+<TryIt>
+
+```bash caption="Download the Learn repository, build the café practice repository and set up Python"
+git clone https://github.com/adrianeyre/learn.git
+bash learn/src/practice/eda-practice/setup.sh
+cd learn-eda-practice
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+</TryIt>
+
+`python3 -m venv .venv` makes a **virtual environment**: a private folder of Python packages just for this project, so installing pytest here doesn't affect anything else on your computer. `source .venv/bin/activate` switches your terminal into it. Run that `source` line again whenever you open a new terminal.
+
+<TerminalLab id="build-practice-repo" />
+</Step>
+
+<Step id="one-part-down" title="One broken part stops the whole order">
+Every part of the café has a pretend "down" switch, so you can see what happens when it breaks. `--break loyalty` turns the loyalty scheme off for one order, as if its server had crashed.
+
+In this Terminal Lab you'll start from the café's first version, take a normal order, then take one with the loyalty scheme down. Watch where the order stops.
+
+<TerminalLab id="one-part-down" />
+
+The kitchen made the latte and the stock room took the milk, but the order still failed. A customer is standing at the counter with a drink being made for an order the till thinks went wrong. The till waited for loyalty, loyalty failed, so the till failed too. That's what tight coupling feels like at lunchtime.
+</Step>
+
+<Step id="announce-what-happened" title="Announce what happened, then carry on">
+Now imagine a different café. When the till takes an order, it rings a bell and calls out: "Order 1 placed!" Then it turns to the next customer. The kitchen hears it and starts the drink. The stock room hears it and counts the milk. The loyalty scheme hears it and adds points. If the loyalty scheme is asleep, the drink still gets made.
+
+"Order 1 placed" is an **event**: a short message saying that something has happened. Events are named in the past tense, because they're facts. The part that announces an event is a **producer** (or publisher). The parts that react to it are **consumers** (or subscribers). Something has to carry the events from one to the others. In the café that's a small **event bus**: a list of who wants to hear about each kind of event.
+
+```python caption="The café's event bus at lesson-1-done, in cafe/bus.py"
+class EventBus:
+    """Passes each event to every part that subscribed to it. The part that publishes never knows who's listening."""
+
+    def __init__(self):
+        self.subscribers = {}
+
+    def subscribe(self, event_type, name, handler):
+        self.subscribers.setdefault(event_type, []).append((name, handler))
+
+    def publish(self, event):
+        for name, handler in self.subscribers.get(type(event), []):
+            try:
+                handler(event)
+            except Exception as error:
+                # One part failing doesn't stop the others, or the part that published.
+                print(f"✗ {name} failed on {type(event).__name__}: {error}")
+```
+
+Each part **subscribes** to the events it cares about, and gives the bus a **handler**: the method to run when one arrives. The kitchen subscribes to `OrderPlaced`:
+
+```python caption="The kitchen subscribes to OrderPlaced, in cafe/kitchen.py at lesson-1-done"
+    def __init__(self, bus, find_order):
+        self.down = False
+        self.made = []
+        self.find_order = find_order
+        bus.subscribe(OrderPlaced, "kitchen", self.on_order_placed)
+```
+
+The till no longer knows the kitchen, stock room or loyalty scheme at all. It just publishes `OrderPlaced(order_id=1)` on the bus. For now, the event only carries the order's number, so each part looks the rest of the order up with `find_order`. Lesson 4 looks at whether that's a good idea.
+</Step>
+
+<Step id="try-the-event-bus" title="Try the café with an event bus">
+The commit tagged `lesson-1-done` is the café after this change. In this Terminal Lab you'll bring it onto your branch, then take the same two orders again, including the one with loyalty down.
+
+<TerminalLab id="announce-the-order" />
+
+<PreferenceBlock for="hands-on" title="Add a new subscriber without touching the till">
+
+On your `lesson-1` branch, write a tiny `Receipts` class in a new file, `cafe/receipts.py`, whose `__init__(self, bus)` calls `bus.subscribe(OrderPlaced, "receipts", self.on_order_placed)` and whose handler prints `receipts: printing order` and the order number. Create it in `build_cafe` in `cafe/app.py`, then run `python -m cafe order tea`. Check with `git diff --stat` that `cafe/till.py` didn't change.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="the-trade-offs" title="What you gain, and what it costs">
+The till now announces orders and walks away. That gives the café three things:
+
+- **Loose coupling.** The till doesn't know who's listening. A new part, such as a screen over the counter, can subscribe without anyone changing the till.
+- **Failures stay small.** One part being down doesn't stop the others, or the till.
+- **Parts can work at their own pace.** In the café so far, everything still happens inside one Python program, one after the other. With a real message broker between them, each part can run on its own computer and catch up in its own time. The last Lesson does exactly that.
+
+It isn't free, though:
+
+- **The flow is harder to follow.** With direct calls, you can read `place_order` from top to bottom and see everything. With events, you have to find every subscriber to know what happens.
+- **"Done" means something different.** The till says "next, please" before the loyalty points are added. For a moment, the parts disagree about the world. That's called **eventual consistency**: everyone agrees in the end, just not instantly.
+- **Failures can go unnoticed.** Loyalty failed quietly and the order went through. Who tells Ali about the missing points? Lesson 10 is about seeing and fixing failures like that.
+
+EDA is a tool, not a rule. Use direct calls when you need an answer straight away, such as "is this card valid?". Use events when other parts only need to know that something happened.
+</Step>
+
+<KeyPoints>
+- With direct calls, a part calls every other part and waits, so slow or broken parts slow or break everyone.
+- In event-driven architecture, a producer announces an event, such as `OrderPlaced`, and any number of consumers react to it.
+- An event is a fact about the past, so it's named in the past tense.
+- The producer doesn't know who's listening, so new consumers can be added without changing it.
+- Events bring loose coupling and smaller failures, but the flow is harder to follow and parts agree only eventually.
+</KeyPoints>

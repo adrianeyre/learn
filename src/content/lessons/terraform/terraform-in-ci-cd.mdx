@@ -1,0 +1,171 @@
+---
+title: Terraform in CI/CD
+description: Run terraform fmt, validate and plan on every pull request and apply on merge, with GitHub Actions, so every change to the café's infrastructure is checked and reviewed before it's made, and made the same way every time.
+estimatedMinutes: 20
+recommendedLessons:
+  - git/pull-requests-and-collaboration
+  - git/branches
+  - terraform/plan-apply
+  - terraform/remote-state-locking
+  - terraform/terraform-in-the-cloud
+relatedCheatsheets:
+  - terraform-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Terraform: '1.17.3'
+    Docker provider: '4.7.0'
+    Docker Engine: '29.10'
+    PostgreSQL: '19.0'
+    Git: '2.54'
+---
+
+<Overview>
+So far, every `terraform apply` has been typed by a person, on their own laptop. That works for one person, but it doesn't work for a team. Each laptop can have a different version of Terraform, different files that haven't been committed yet, and different passwords for the cloud. Someone can apply a change that nobody else has seen. **CI/CD** fixes this: a shared, automatic system runs the same Terraform commands, in the same way, every time someone proposes or accepts a change.
+
+In this Lesson the café moves its Terraform into a **pipeline**. On every **pull request**, a request to merge a branch into `main`, the pipeline checks the code's layout with `terraform fmt`, checks it makes sense with `terraform validate`, and runs `terraform plan`, so reviewers can read exactly what would change before they approve. When the pull request is merged, the pipeline applies the change. Nobody applies from their laptop any more, and every change to the café's infrastructure has been seen by at least two people.
+
+This Lesson recommends **GitHub Actions**, the CI/CD system built into GitHub, because it's where many teams keep their code and it's free for public repositories. The same ideas work in any CI/CD system. It builds on Plan & Apply, where you learnt to read a plan, and Remote State & Locking, because a pipeline needs shared state with a lock. Next, in Drift, Import & Refactoring, you'll see what to do when the real infrastructure no longer matches the code.
+
+In the Terminal Labs you'll run the same checks the pipeline runs, on your own computer: you'll find and fix a badly laid-out file, save a plan and apply exactly that plan, and read the café's GitHub Actions workflow line by line.
+</Overview>
+
+<Step id="why-run-terraform-in-ci" title="Why run Terraform in CI/CD?">
+**CI** stands for **continuous integration**: every change is checked automatically as soon as it's proposed. **CD** stands for **continuous delivery** (or deployment): once a change is accepted, it's released automatically. A **pipeline** is the list of steps the CI/CD system runs, and it runs them on a **runner**, a fresh computer that it starts for each run and throws away afterwards.
+
+Think about the café's weekend menu. Sam, your teammate from Plan & Apply and Remote State & Locking, adds an iced latte and runs `terraform apply` from her laptop. Here's what can go wrong:
+
+- **Nobody reviewed it.** Sam could have renamed the orders volume by mistake, which Plan & Apply showed would replace it and lose every order.
+- **Laptops differ.** Sam's laptop might have an older Terraform, or a file Sam forgot to commit, so what's applied isn't what's in Git.
+- **Cloud passwords live everywhere.** Every person who applies needs powerful cloud credentials on their own laptop.
+- **There's no record.** Later, nobody can say who changed what, or which plan they approved.
+
+A pipeline answers each of these. The change goes through a pull request, so someone reviews the code **and** the plan. The runner uses the Terraform version written in the workflow, and only the files in Git. Only the pipeline holds the right to change production. Every run is logged, next to the pull request that caused it.
+
+The usual pattern has two halves:
+
+| When                          | What the pipeline runs                     | Why                                            |
+| ----------------------------- | ------------------------------------------ | ---------------------------------------------- |
+| A pull request is opened or updated | `fmt -check`, `init`, `validate`, `plan` | Catch mistakes early, and show reviewers the plan |
+| The pull request is merged to `main` | `init`, `plan -out`, `apply` that plan    | Make the change, the same way every time       |
+
+There are many CI/CD systems, such as GitHub Actions, GitLab CI/CD, Azure Pipelines, Bitbucket Pipelines and Jenkins, and services made just for Terraform, such as HCP Terraform. **The café uses GitHub Actions**, and this Lesson recommends it: it's built into GitHub, where the café's code lives, it's free for public repositories (with free minutes for private ones), and HashiCorp, who make Terraform, publish an official action that installs it. Whatever you use, the commands are the same.
+</Step>
+
+<Step id="checks-on-every-pull-request" title="Check the format and the code on every pull request">
+The first checks are quick and need no cloud account at all.
+
+**`terraform fmt -check -recursive`** checks that every `.tf` and `.tfvars` file is laid out the way Terraform lays it out. `-check` means "don't change anything, just tell me", and `-recursive` means "look in every folder, not just this one". It prints the name of each file that isn't tidy and finishes with an **exit code**, a number every command returns when it stops. `0` means success and anything else means something went wrong. `fmt -check` returns `3` when a file needs tidying, and any exit code other than `0` makes a CI step fail, so the pull request shows a red cross.
+
+**`terraform validate`** checks that the code makes sense: every block is spelt correctly, every variable it uses exists, and every value has the right type. It doesn't talk to Docker or the cloud. It does need `terraform init` first, to download the providers and modules, but a check doesn't need the real state. `terraform init -backend=false` downloads them **without** connecting to the backend, so the check works with no database and no cloud passwords.
+
+At `lesson-10-start`, Sam has added an iced latte to `weekend.tfvars`, but didn't line up its `=` with the others:
+
+```hcl caption="Sam's new line in weekend.tfvars, at lesson-10-start"
+menu = {
+  "Espresso"         = 240
+  "Latte"            = 320
+  "Hot chocolate"    = 300
+  "Iced latte" = 340
+  "Cinnamon bun"     = 290
+  "Blueberry muffin" = 260
+}
+```
+
+It still works, but tidy, consistent files make every later change easier to review: a diff shows only real changes, not someone's spacing. That's why the pipeline checks the format first. In this Terminal Lab, you'll do what the pipeline would do: spot the untidy file, fix it with `terraform fmt -recursive` (without `-check`, it rewrites the files), and check again.
+
+<TerminalLab id="check-like-the-pipeline" />
+
+<TryIt>
+
+```bash caption="Run the same checks the pipeline runs, before you push"
+terraform fmt -check -recursive
+terraform validate
+```
+
+</TryIt>
+
+Running these yourself before you push saves a round trip: the pipeline would have failed on Sam's line, and Sam would have had to push again. Many teams also set up their editor to run `terraform fmt` every time they save a file.
+</Step>
+
+<Step id="plan-for-reviewers" title="Show reviewers the plan">
+Code alone doesn't tell a reviewer what will happen. Renaming one word can destroy a volume full of orders, as you saw in Plan & Apply. So the pipeline runs `terraform plan` on every pull request, and the reviewer reads the plan as well as the code. If the plan says something "must be replaced", or the `Plan:` line has anything "to destroy", the reviewer asks why before approving.
+
+A pipeline has nobody sitting at the keyboard, so it adds a few options:
+
+- **`-input=false`** tells Terraform never to stop and ask a question, such as the value of a variable with no default. Instead, it fails straight away with an error. Without it, the run would sit waiting for an answer that never comes.
+- **`-lock-timeout=5m`** tells Terraform to wait up to five minutes for the state's lock, if someone else is using it, instead of giving up at once. You met locking in Remote State & Locking.
+- **`-out=tfplan`** saves the plan to a file called `tfplan`. `terraform apply tfplan` then makes **exactly** those changes, without planning again and without asking "Do you want to perform these actions?". You saved a plan like this in Plan & Apply.
+- **`-detailed-exitcode`** makes `terraform plan` say, through its exit code, whether anything would change: `0` means no changes, `1` means an error, and `2` means the plan has changes. Without it, a plan with changes returns `0`, just like one without.
+
+`-detailed-exitcode` is how a pipeline can make a decision from a plan. For example, a job that runs every night can plan with `-detailed-exitcode` and alert the team when it returns `2`: something has changed that nobody put in the code. That's called drift, and the next Lesson is all about it.
+
+<TerminalLab id="plan-save-and-apply" />
+
+The plan was saved, then applied without a second plan. That's the property you want on merge: what's applied is exactly what was planned, not something worked out again a moment later.
+</Step>
+
+<Step id="read-the-workflow" title="Read the café's GitHub Actions workflow">
+A GitHub Actions **workflow** is a YAML file in the `.github/workflows/` folder of a repository. GitHub reads it and runs it on its own runners. At `lesson-10-done`, the café has one, `.github/workflows/terraform.yml`. It has three parts that matter.
+
+**When it runs** is set by `on:`. This workflow runs for every pull request, and for every push to `main`, which is what happens when a pull request is merged:
+
+```yaml caption="The workflow's triggers, in .github/workflows/terraform.yml"
+on:
+  pull_request:
+  push:
+    branches: [main]
+```
+
+**What it runs** is a list of **jobs**. Each job runs on a fresh runner (`runs-on: ubuntu-latest`), and is a list of **steps**: a step either `uses:` an **action**, a ready-made step someone has published, or `run:`s a command. The café has three jobs:
+
+1. **`check`** runs on every pull request **and** every push. It installs Terraform 1.17.3 with HashiCorp's `setup-terraform` action, then runs `fmt -check -recursive`, `init -backend=false -input=false` and `validate`. A **matrix** runs the same job once for each folder of Terraform code: the café itself (`.`), `envs/dev`, `envs/prod` and `aws`.
+2. **`plan`** runs only on pull requests (`if: github.event_name == 'pull_request'`), and only once `check` has passed (`needs: check`). It logs in to AWS, runs `init` with the real backend, and runs `plan` for the `aws/` folder. Reviewers open this job's log to read the plan.
+3. **`apply`** runs only on a push to `main`. It plans again, saving the plan with `-out=tfplan`, and applies exactly that plan with `terraform apply -input=false tfplan`.
+
+The pipeline applies the `aws/` folder, the café's small AWS stack from Terraform in the Cloud. It doesn't apply the café's Docker containers, because a runner is a throwaway computer: containers made there would vanish when the run ends. In real work, everything the pipeline applies lives somewhere it can reach, such as a cloud.
+
+`aws/backend.tf` gives the AWS stack an **S3 backend**, so every run, and every teammate, shares one state, locked with `use_lockfile = true`. The bucket's name isn't in the file; the pipeline passes it to `terraform init` with `-backend-config`. That keeps names that differ between teams or accounts out of the code.
+
+In this Terminal Lab, you'll commit Sam's fix, jump to the finished Lesson, read the workflow and the backend, and run the `check` job's commands yourself.
+
+<TerminalLab id="read-the-workflow" />
+
+In a real repository, you'd also turn on **branch protection** for `main` in GitHub's settings: require the `check` and `plan` jobs to pass, and require an approving review, before a pull request can be merged. Then nothing reaches `main`, and so nothing is applied, without passing every check and being reviewed.
+</Step>
+
+<Step id="safe-apply-on-merge" title="Apply on merge, safely">
+Giving a robot the power to change production needs care. The café's workflow has four safety features.
+
+**No stored cloud keys.** The old way to let a pipeline into AWS was to make a long-lived access key and paste it into the repository's secrets. If it leaks, anyone can use it until someone notices. The café uses **OpenID Connect** (**OIDC**) instead. `permissions: id-token: write` lets the job ask GitHub for a short-lived, signed **token** that says "I'm the Terraform workflow in this repository, on this branch". The `configure-aws-credentials` action hands that token to AWS, which checks it against a **role**, a set of permissions in AWS that trusts only this repository, and gives the job temporary credentials that expire within the hour. Nothing secret is stored in GitHub at all: the role's name (`AWS_ROLE_ARN`) and the state bucket's name (`STATE_BUCKET`) are ordinary repository **variables**.
+
+```yaml caption="The apply job logs in to AWS with OIDC, then plans and applies exactly that plan"
+- uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+  with:
+    role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+    aws-region: eu-west-2
+- run: terraform init -input=false -backend-config="bucket=${{ vars.STATE_BUCKET }}"
+- run: terraform plan -input=false -lock-timeout=5m -out=tfplan
+- run: terraform apply -input=false tfplan
+```
+
+**A person approves production.** The `apply` job says `environment: production`. In GitHub, an **environment** can have **required reviewers**: the job waits, with a button for one of them to approve, before it starts. So even after a merge, a named person decides when production changes. The job then plans and applies that saved plan straight away, so nothing can sneak in between the plan and the apply. Some teams go one step further, with a plan job that saves the plan, and a separate apply job that waits for approval and applies that file, so the approver reads the exact plan that will be applied.
+
+**One run at a time.** `concurrency: group: terraform` means only one run of this workflow happens at once; the next waits its turn. `cancel-in-progress: false` means a new push never cancels a run halfway through an apply, which could leave the infrastructure half-changed. The state's lock protects the state too, but queueing runs is kinder than having them fail on the lock.
+
+**Pinned actions.** Each `uses:` names an action by its full **commit id** (the long hexadecimal number), with its version in a comment. A tag such as `v6` can be moved to different code by whoever controls the action; a commit id can't. Pinning means the pipeline that holds the keys to production only runs code you've chosen.
+
+<PreferenceBlock for="reading-writing" title="Plan your own pipeline">
+
+Pick a project you know, or the café. Write down: which folders of Terraform code it has, which ones the pipeline should apply, who should approve a change to production, and what should happen if two people merge at nearly the same time. Compare your answers with the café's workflow, and jot them in **Take notes**.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- CI/CD runs Terraform the same way every time, on a fresh runner, from the code in Git, so changes are reviewed, repeatable and logged, and nobody applies from a laptop.
+- On every pull request, run `terraform fmt -check -recursive`, `terraform init -backend=false` with `terraform validate`, and `terraform plan`, so reviewers read the plan as well as the code.
+- On merge to `main`, plan with `-out=tfplan` and apply exactly that plan with `terraform apply tfplan`, using `-input=false` so the pipeline never waits for a question.
+- `fmt -check` returns exit code `3` for untidy files, and `plan -detailed-exitcode` returns `0` for no changes, `1` for an error and `2` for changes, so a pipeline can act on them.
+- Keep the pipeline safe: log in to the cloud with OIDC instead of stored keys, require approval with an environment, run one at a time with `concurrency`, and pin actions to commit ids. The café uses GitHub Actions, and the same ideas work in any CI/CD system.
+</KeyPoints>

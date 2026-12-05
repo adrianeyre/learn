@@ -1,0 +1,112 @@
+questions:
+  - prompt: What does Loki put in its index?
+    options:
+      - text: Only the labels of each stream, and where its chunks are
+        correct: true
+      - text: Every word of every log line
+      - text: Every field of every JSON line
+      - text: Nothing; it searches all the chunks for every query
+    explanation: Loki indexes only labels. Choosing streams by label uses that small index; the text of the lines is searched only when you query, and only in the streams you chose. That's what keeps Loki cheap to run.
+
+  - prompt: In Loki, what is a stream?
+    options:
+      - text: Every log line with exactly the same set of labels
+        correct: true
+      - text: Every log line from one container since it started
+      - text: One log line and its structured metadata
+      - text: The lines returned by one LogQL query
+    explanation: A stream is defined by its label set. `{service_name="kitchen", deployment_environment="compose"}` is one stream; change or add any label value and you have a different stream. Loki stores each stream's lines together in compressed chunks.
+
+  - prompt: A teammate wants to make `order_id` a label so they can find one order quickly. What happens?
+    options:
+      - text: Every order makes a new stream, so the index grows, chunks become tiny and Loki may start refusing lines
+        correct: true
+      - text: Queries for one order get faster and nothing else changes
+      - text: Loki ignores labels with more than 100 values
+      - text: Loki turns the label into structured metadata automatically
+    explanation: The order id has a new value for every order, so it's a high-cardinality label. Each value makes its own stream with one or two lines in it, which bloats the index and wastes Loki's compression. Keep the id in the line and filter for it with LogQL.
+
+  - prompt: Which of these makes a good Loki label for the café's logs?
+    options:
+      - text: The deployment environment, such as `compose` or `production`
+        correct: true
+      - text: The trace id
+      - text: The request's full path, such as `/api/menu/3`
+      - text: The customer's IP address
+    explanation: A good label has a handful of values and is something you filter by first in almost every query. The environment fits. Trace ids, paths with ids in them and IP addresses have a new value for nearly every request, so they belong in the line.
+
+  - prompt: |
+      How does the café's log line get from its file to Loki in this stack?
+    options:
+      - text: The Collector's `file_log` receiver tails the file and the Collector sends the lines to Loki over OTLP
+        correct: true
+      - text: Loki reads `/data/cafe.log` itself every 10 seconds
+      - text: The café sends each line to Loki over HTTP as it writes it
+      - text: Grafana reads the file when you open Explore
+    explanation: The app only writes lines. The Collector shares the volume, tails the file, parses each line's JSON, and sends it on to Loki's `/otlp` address. The app doesn't need to know Loki exists.
+
+  - prompt: Where does the `service_name` label on the café's lines come from?
+    options:
+      - text: The Collector copies the line's `service` field to the `service.name` resource attribute, and Loki turns that into a label
+        correct: true
+      - text: Loki reads the container's name from Docker
+      - text: The café sends a `service_name` header with each line
+      - text: Grafana adds it when you choose the Loki data source
+    explanation: A `copy` operator in the `file_log` receiver sets `service.name` from the line's `service` field. When Loki receives OTLP logs, it turns `service.name` into the `service_name` label (dots become underscores).
+
+  - prompt: Which query finds the café's failed requests most precisely?
+    options:
+      - text: '`{service_name="cafe"} | json | status >= 500`'
+        correct: true
+      - text: '`{service_name="cafe"} |= "500"`'
+      - text: '`{service_name=~".+"} |~ "5[0-9][0-9]"`'
+      - text: '`{status="500"}`'
+    explanation: '`| json` turns the `status` field into a label for the query, so `>= 500` compares it as a number. A text filter for "500" would also match order 500 or a duration of 500 ms, and `status` isn''t a stream label, so `{status="500"}` matches nothing.'
+
+  - prompt: Why should line filters such as `|= "kitchen"` come before `| json` in a query?
+    options:
+      - text: Each step only sees the lines the step before kept, and a text filter is cheaper than parsing JSON
+        correct: true
+      - text: LogQL refuses to run a parser before a line filter
+      - text: The `json` parser removes the line's text, so line filters can't run after it
+      - text: Line filters use Loki's index, but parsers don't
+    explanation: A LogQL query is a pipeline. Dropping lines with a quick text match first means the parser has fewer lines to read. Neither step uses the index; only the stream selector does.
+
+  - prompt: |
+      What does this query return?
+
+      `count_over_time({service_name="kitchen"} |= "fault switch" [5m])`
+    options:
+      - text: For each moment, how many kitchen lines mentioning "fault switch" were written in the 5 minutes before it
+        correct: true
+      - text: The kitchen lines that mention "fault switch", from the last 5 minutes
+      - text: How many kitchen lines a second mention "fault switch"
+      - text: The 5 newest kitchen lines that mention "fault switch"
+    explanation: Wrapping a log query in `count_over_time(… [5m])` makes it a metric query, so you get numbers, not lines. `rate` would give lines per second instead.
+
+  - prompt: The kitchen's lines carry `trace_id` as structured metadata. What does that mean?
+    options:
+      - text: It's stored beside each line and you can filter on it without a parser, but it isn't in the index and doesn't make new streams
+        correct: true
+      - text: It's a label, so every trace id makes its own stream
+      - text: It's only in the line's text, so you must use `| json` to filter on it
+      - text: Loki throws it away after one day
+    explanation: Structured metadata sits between labels and content. `{service_name="kitchen"} | trace_id="…"` works with no parser, yet the id adds nothing to the index. That makes it a safe home for high-cardinality ids sent by the Collector.
+
+  - prompt: You want a graph of the café's error rate on a dashboard everyone opens all day. What's the better source?
+    options:
+      - text: A Prometheus metric such as `http_requests_total`, because it's cheaper and faster to query again and again
+        correct: true
+      - text: A LogQL metric query, because logs are always more accurate
+      - text: Grafana's own copy of the café's log lines
+      - text: '`logcli query` in a loop'
+    explanation: A counter the app already keeps is the cheap answer for a question you ask all the time. Counting log lines is great for a question you didn't plan for, such as "how many 502s mentioned the kitchen?".
+
+  - prompt: In Grafana's Explore view you open a failed kitchen line and click **View trace**. What makes that button work?
+    options:
+      - text: A derived field on the Loki data source that turns each line's `trace_id` into a link to Tempo
+        correct: true
+      - text: Loki stores a copy of each trace with the line
+      - text: The kitchen writes a Grafana link into every log line
+      - text: Tempo searches Loki for lines with the same time
+    explanation: The Loki data source is provisioned with a derived field matching `trace_id`, pointing at the Tempo data source. Because the app put the trace id in every line, one click goes from the log line to the whole trace.

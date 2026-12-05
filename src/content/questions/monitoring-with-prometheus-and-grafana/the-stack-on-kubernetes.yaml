@@ -1,0 +1,108 @@
+questions:
+  - prompt: On Compose, Prometheus listed `cafe:8000` as a target by hand. Why doesn't that work for the café's Pods on Kubernetes?
+    options:
+      - text: Pods are replaced and rescheduled all the time, each with a new name and IP address, so a fixed list goes out of date
+        correct: true
+      - text: Kubernetes doesn't let Prometheus make HTTP requests to Pods
+      - text: The café's `/metrics` page only works on Compose
+      - text: Prometheus can only scrape one target per job on Kubernetes
+    explanation: Pods come and go, and every new one has a new name and address. Prometheus uses `kubernetes_sd_configs` to ask the API which Pods exist and keeps watching for changes. Pods can be scraped over HTTP just as containers can, and a job can have any number of targets.
+
+  - prompt: "Which two annotations on the café's Pod template make Prometheus scrape it in the Sample App's cluster?"
+    options:
+      - text: '`prometheus.io/scrape: "true"` and `prometheus.io/port: "8000"`'
+        correct: true
+      - text: '`app: cafe` and `job: cafe`'
+      - text: '`metrics: enabled` and `metrics-port: "8000"`'
+      - text: 'None: Prometheus scrapes every Pod in the cluster on port 80'
+    explanation: 'The `kubernetes-pods` job keeps only Pods whose `prometheus.io/scrape` annotation is `true`, and its relabelling puts the port from `prometheus.io/port` into the address. `app: cafe` is a label, not an annotation; relabelling copies it to `job`. Without opting in, a Pod such as `traffic` is dropped.'
+
+  - prompt: Every alert and dashboard from the Compose Lessons asks for `job="cafe"`. Why do they still work on Kubernetes, unchanged?
+    options:
+      - text: A relabelling rule copies each Pod's `app` label into the `job` label
+        correct: true
+      - text: Prometheus names every job after its Kubernetes namespace
+      - text: kube-state-metrics adds `job="cafe"` to the café's metrics
+      - text: Grafana rewrites `job="cafe"` into a Pod name before it queries
+    explanation: 'The rule `source_labels: [__meta_kubernetes_pod_label_app]` with `target_label: job` makes the café''s Pods `job="cafe"`, the same as the Compose job name. The namespace becomes a `namespace` label instead. kube-state-metrics reports its own series, and Grafana sends queries as written.'
+
+  - prompt: "What happens to Prometheus's meta labels, such as `__meta_kubernetes_pod_name`, after relabelling?"
+    options:
+      - text: Labels starting with `__` are dropped before the data is stored, unless a rule copied them to a normal label
+        correct: true
+      - text: They're stored on every series, so you can query them later
+      - text: They're sent to Loki as structured metadata
+      - text: They're only kept for Pods in the `monitoring` namespace
+    explanation: Meta labels exist only while Prometheus decides what and how to scrape. That's why the job copies `__meta_kubernetes_pod_name` into `pod` and `__meta_kubernetes_namespace` into `namespace`. Anything left starting with `__` is thrown away.
+
+  - prompt: You scale the café from 2 to 3 replicas. What do you need to change for Prometheus to scrape the new Pod?
+    options:
+      - text: Nothing; Prometheus watches the Kubernetes API and starts scraping the new Pod within a scrape or two
+        correct: true
+      - text: Add the new Pod's IP address to `prometheus.yml` and reload Prometheus
+      - text: Restart Prometheus so it reads the list of Pods again
+      - text: Add a third Service for the new Pod
+    explanation: Service discovery keeps the target list up to date. In the Lab, `up{job="cafe"}` showed the new Pod about 20 seconds after scaling up, with no config change or restart. One Service already sends traffic to every Pod with the `app=cafe` label.
+
+  - prompt: Which question can kube-state-metrics answer that the café's own `/metrics` page cannot?
+    options:
+      - text: How many times has the kitchen's container restarted, and why did it last stop?
+        correct: true
+      - text: How many orders for toast has the café taken?
+      - text: How long did the café's last 100 requests take?
+      - text: How many CPU seconds has each container used?
+    explanation: kube-state-metrics turns what the Kubernetes API knows into metrics, such as `kube_pod_container_status_restarts_total` and `kube_pod_container_status_last_terminated_reason`. A Pod that's been killed can't report that itself. Orders and request durations come from the café's own metrics; CPU use comes from cAdvisor in the kubelet.
+
+  - prompt: 'Which metric shows how much memory each café container is using right now?'
+    options:
+      - text: '`container_memory_working_set_bytes`, from cAdvisor in the kubelet'
+        correct: true
+      - text: '`kube_pod_container_resource_limits`, from kube-state-metrics'
+      - text: '`kube_deployment_status_replicas_available`, from kube-state-metrics'
+      - text: '`http_requests_in_progress`, from the café'
+    explanation: cAdvisor measures what each container really uses, such as `container_memory_working_set_bytes`. `kube_pod_container_resource_limits` is the limit that was set, not the use; dividing one by the other shows how close a container is to being OOMKilled. Available replicas and requests in progress say nothing about memory.
+
+  - prompt: Why does the Sample App run the OpenTelemetry Collector as a DaemonSet on Kubernetes?
+    options:
+      - text: Each Node keeps its own containers' output in `/var/log/pods`, so one Collector per Node can read all of them
+        correct: true
+      - text: A DaemonSet is the only kind of object that can receive OTLP
+      - text: So there are always exactly three Collectors, for logs, metrics and traces
+      - text: Because a Deployment can't mount a ConfigMap
+    explanation: A DaemonSet runs one Pod on every Node. On Kubernetes the apps log to their normal output, and each Node writes that to its own disk, so the Collector has to run on every Node to read it. Any Pod can receive OTLP or mount a ConfigMap, and one Collector handles all three signals.
+
+  - prompt: The kitchen was OOMKilled several times an hour ago, and those Pods have since been replaced. Where can you still read what happened to them?
+    options:
+      - text: In Loki, where the Collector sent the cluster's events as `service_name="kubernetes-events"`
+        correct: true
+      - text: In `kubectl logs` for the new kitchen Pod
+      - text: In Tempo, which keeps a trace of every Pod restart
+      - text: Nowhere; Kubernetes deletes everything about a Pod when it's replaced
+    explanation: Kubernetes keeps events for only about an hour, but the Collector's `k8s_objects` receiver sends each one to Loki, which keeps them as long as any other logs. The new Pod's logs only cover the new Pod, and Tempo stores request traces, not Pod lifecycles. Kube-state-metrics' history in Prometheus helps too.
+
+  - prompt: The kitchen's new Pod keeps being OOMKilled during a rollout, but the café's error rate is 0% and no café alert fires. Why?
+    options:
+      - text: The Deployment keeps the old kitchen Pod running until a new one is ready, so customers are still served
+        correct: true
+      - text: OOMKilled containers still answer requests until they restart
+      - text: The café's alerts are turned off on Kubernetes
+      - text: Prometheus stops scraping the café while a rollout is in progress
+    explanation: "A rolling update only removes old Pods once new ones are ready. The new Pod never gets ready, so the old one does all the work and customers notice nothing. That's why Kubernetes metrics such as `kube_deployment_status_replicas_unavailable` matter: they show a problem your app's metrics can't see yet."
+
+  - prompt: "You find the kitchen's memory limit was cut by hand with `kubectl set resources`. What's the best way to put it right?"
+    options:
+      - text: Run `kubectl apply -k monitoring`, so the cluster matches the files in Git again
+        correct: true
+      - text: Delete the crashing Pod and hope the next one has more memory
+      - text: Run `kubectl set resources` again with a bigger number you guess at
+      - text: Delete the kind cluster and create a new one
+    explanation: The files in Git say what the cluster should look like. `kubectl apply -k monitoring` changes only what's different, here just the kitchen Deployment. Deleting the Pod brings back the same bad template, a guessed number leaves the cluster different from Git, and recreating the cluster throws everything away.
+
+  - prompt: Which command copies the café's image, built on your computer, into a kind cluster's Node?
+    options:
+      - text: '`kind load docker-image learn-cafe:monitoring --name learn-monitoring`'
+        correct: true
+      - text: '`docker push learn-cafe:monitoring`'
+      - text: '`kubectl apply -k monitoring`'
+      - text: '`kubectl cp learn-cafe:monitoring learn-monitoring-control-plane:/`'
+    explanation: A kind Node is a container with its own image store, and `kind load docker-image` copies an image into it. `docker push` sends it to a registry, which this cluster doesn't use for the café. `kubectl apply` creates objects that need the image but doesn't copy it, and `kubectl cp` copies files into Pods, not images into Nodes.

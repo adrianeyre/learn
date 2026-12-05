@@ -1,0 +1,308 @@
+---
+title: curl in Depth
+description: Send JSON from a file, forms and photos with curl, add headers from a file, control redirects, save the body and headers to files, time each part of a request with -w, and debug a call that quietly goes wrong with --trace-ascii.
+estimatedMinutes: 30
+recommendedLessons:
+  - http-and-curl/headers-content-types
+  - http-and-curl/methods-status-codes
+  - networking-for-developers/debugging-connections
+  - networking-for-developers/tls-https
+  - command-line/pipes-redirection
+  - http-and-curl/authentication-on-the-wire
+  - http-and-curl/cookies-sessions
+relatedCheatsheets:
+  - curl-essentials
+  - http-headers-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    curl: '8.23.0'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+So far you've used `curl` for one job at a time: read a menu, place an order, look at the headers. Real work asks more of it. You'll want to send an order that's already saved in a file, upload a photo with a form, keep an answer to look at later, find out why a call is slow, and, when something goes wrong, see exactly which bytes went over the wire. `curl` can do all of that, and this Lesson shows you how.
+
+You'll start with **sending data**: JSON typed on the command line, read from a file or piped in from another command, then forms and file uploads with `-d` and `-F`, the two ways a web page sends a form. Then you'll take control of **headers and redirects**, keeping a set of headers in a file and choosing how far `curl` follows a redirect. Next comes **saving output**, the body with `-o` or `-O` and the headers with `-D`, and **timing**, where `-w` tells you how long each part of a request took. Last, you'll **debug** a call that "works" but sends the wrong thing, using `--trace-ascii` to read every byte, and keep your favourite options in a **config file**.
+
+These are the options you'll reach for when an API misbehaves at work, or when you need to prove whether a problem is on your side or the server's. Knowing them means you can answer "what exactly did we send?" and "where did the time go?" in seconds, without adding print statements to any code.
+
+In four Terminal Labs you'll send an order and a photo to the café, save its answers to files, time its slow coffee machine, and track down a piece of feedback that arrives cut in half. Start the café first: in the `sample-app` folder, run `docker compose -f compose.http.yaml up --detach --build --wait`. The folder already holds `latte.jpg`, a small photo to upload. You'll make the other files as you go.
+</Overview>
+
+<Step id="send-json" title="Send JSON from the command line, a file or a pipe">
+In Headers & Content Types you sent orders with **`--json`**. It sends a body, labels it `Content-Type: application/json`, adds `Accept: application/json` and makes the method `POST`. Typing JSON straight after it works for short bodies, but real bodies are longer, and the quotes get fiddly. So `curl` can read the body from somewhere else.
+
+Put **`@`** in front of a file name and `curl` sends what's in the file. Save Sam's order in the `sample-app` folder as `order.json`:
+
+```json caption="order.json: Sam's order, saved in the sample-app folder"
+{
+  "item": "flat-white",
+  "customer": "Sam",
+  "quantity": 2
+}
+```
+
+Now `curl --json @order.json http://localhost:8000/api/orders` sends it. A file is easy to read, easy to change, and can be kept in Git next to your code, so it's how most people keep example requests.
+
+`@-` means "read the body from the keyboard, or from a pipe". The `-` stands for **standard input**, whatever is fed into the command. That lets another command write the body for you: `echo '{"item": "croissant", "customer": "Ali"}' | curl --json @- http://localhost:8000/api/orders`. In Calling APIs from the Shell you'll use `jq` to build the JSON this way.
+
+The older way is `-d` with the label added by hand. It does the same job:
+
+```text caption="-d @order.json with a JSON Content-Type works too"
+you@laptop:~/learn/sample-app$ curl -d @order.json -H 'Content-Type: application/json' http://localhost:8000/api/orders
+{
+  "id": 1,
+  "item": "flat-white",
+  "quantity": 2,
+  "customer": "Sam",
+  "status": "placed",
+  "total_pence": 640
+}
+```
+
+There's one small difference. `-d @file` removes the line breaks from the file before sending it: the 65-byte `order.json` goes out as 60 bytes, which is harmless for JSON. `--json @file` and **`--data-binary @file`** send the file byte for byte, which matters for anything where line breaks count.
+
+| Option                    | Body comes from             | Content-Type it sets                 |
+| ------------------------- | --------------------------- | ------------------------------------ |
+| `--json '{…}'`            | The text you type           | `application/json` (and `Accept`)    |
+| `--json @order.json`      | A file, exactly as it is    | `application/json` (and `Accept`)    |
+| `--json @-`               | Standard input, e.g. a pipe | `application/json` (and `Accept`)    |
+| `-d @order.json`          | A file, line breaks removed | `application/x-www-form-urlencoded`  |
+| `--data-binary @file`     | A file, exactly as it is    | `application/x-www-form-urlencoded`  |
+
+Every one of these makes the method `POST`. To send the same body with another method, add `-X`, as in `curl -X PUT --json @order.json http://localhost:8000/api/orders/1`.
+</Step>
+
+<Step id="send-forms-and-files" title="Send forms and files with -d and -F">
+Not every API takes JSON. The café's feedback page is a **form**, like the ones on any website, and a web page can send a form in two ways. `curl` has an option for each.
+
+**`-d 'name=value'`** sends a simple form, the way a page does when there's no file in it. Each `-d` adds one field, and `curl` joins them with `&`: `-d 'message=Lovely flat white' -d 'rating=5'` sends the body `message=Lovely flat white&rating=5`, labelled `application/x-www-form-urlencoded`.
+
+**`-F 'name=value'`** sends a **multipart** form, the kind a page sends when it has a file in it. Each `-F` is one part, and an `@` in front of a file name attaches that file:
+
+```text caption="-F 'photo=@latte.jpg' uploads the photo, and curl guesses its type from .jpg"
+you@laptop:~/learn/sample-app$ curl -F 'message=Look at the heart' -F 'rating=5' -F 'photo=@latte.jpg' http://localhost:8000/api/feedback
+```
+
+A multipart body is split into parts by a **boundary**, a long random line that `curl` makes up and names in the `Content-Type` header, so the server knows where each part ends. Here are the request headers `curl` sent for that upload:
+
+```text caption="The request headers of a multipart upload: the boundary is different every time"
+you@laptop:~/learn/sample-app$ curl -s -o /dev/null -v -F 'message=Look at the heart' -F 'rating=5' -F 'photo=@latte.jpg' http://localhost:8000/api/feedback 2>&1 | grep '^>'
+> POST /api/feedback HTTP/1.1
+> Host: localhost:8000
+> User-Agent: curl/8.23.0
+> Accept: */*
+> Content-Length: 11508
+> Content-Type: multipart/form-data; boundary=------------------------ICb8Vo4wWv5sy82xrDdRLq
+>
+```
+
+The photo is 11,087 bytes. The body is 11,508, because each part also carries a few lines saying its name, its file name and its type.
+
+| You want to send            | Use                                   | Content-Type                          |
+| --------------------------- | ------------------------------------- | ------------------------------------- |
+| A form with no files        | `-d 'name=value'`                     | `application/x-www-form-urlencoded`   |
+| A form field with `&` or `+` in it | `--data-urlencode 'name=value'` | `application/x-www-form-urlencoded`   |
+| A form with a file          | `-F 'name=@file'`                     | `multipart/form-data`                 |
+| A file with a type you choose | `-F 'name=@file;type=image/png'`    | `multipart/form-data`                 |
+| JSON                        | `--json`                              | `application/json`                    |
+
+Don't mix `-d` and `-F` in one command: `curl` refuses, because a body can only be one kind of form. The `--data-urlencode` row matters more than it looks. You'll find out why in the last Lab.
+
+The café keeps uploads small: a body over 1 MB gets **`413 Content Too Large`**. And if the file isn't there at all, the request never leaves your laptop: `curl` stops with its own error, as you'll see in this Terminal Lab.
+
+<TerminalLab id="send-json-and-files" />
+</Step>
+
+<Step id="headers-and-redirects" title="Headers from a file, and redirects under control">
+You already know `-H 'Name: value'` adds a header. When a call needs the same few headers every time, such as an API key and a name for your program, typing them gets old, and keys typed on the command line end up in your shell's history. **`-H @file`** reads headers from a file instead, one per line. Save the delivery partner's headers as `partner-headers.txt`:
+
+```text caption="partner-headers.txt: the delivery partner's key and name, one header per line"
+X-API-Key: partner-key-123
+User-Agent: cafe-courier/2.1
+```
+
+```text caption="-H @partner-headers.txt sends both headers"
+you@laptop:~/learn/sample-app$ curl -v -H @partner-headers.txt http://localhost:8000/api/partner/orders
+...
+> GET /api/partner/orders HTTP/1.1
+> Host: localhost:8000
+> Accept: */*
+> X-API-Key: partner-key-123
+> User-Agent: cafe-courier/2.1
+>
+* Request completely sent off
+< HTTP/1.1 200 OK
+< Server: gunicorn
+< Date: Thu, 03 Dec 2026 18:38:37 GMT
+< Connection: close
+< X-RateLimit-Limit: 5
+< X-RateLimit-Remaining: 4
+< Content-Type: application/json
+< Content-Length: 19
+< Cache-Control: no-store
+< Vary: Origin
+<
+{
+  "orders": []
+}
+* shutting down connection #0
+```
+
+Both headers went out, and the café let the partner in. (The key is a public practice value: the Authentication on the Wire Lesson explains API keys. A real key belongs in a file only you can read, never in Git.)
+
+**Redirects** you met in Methods & Status Codes: `curl` shows a `3xx` and stops, and `-L` follows it. Two more options give you control. **`--max-redirs N`** stops after `N` redirects, so a chain that goes on and on fails fast. And `-w` (you'll meet it properly soon) can print where a redirect points without following it, or where you ended up after following it:
+
+```text caption="Where /api/special points, without following it"
+you@laptop:~/learn/sample-app$ curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' http://localhost:8000/api/special
+302 http://localhost:8000/api/menu/carrot-cake
+```
+
+```text caption="--max-redirs 0 refuses to follow even one redirect"
+you@laptop:~/learn/sample-app$ curl -L --max-redirs 0 http://localhost:8000/api/special
+curl: (47) Maximum (0) redirects followed
+```
+
+`curl: (47)` is curl's own error number 47, "too many redirects". The café didn't do anything wrong. Calling APIs from the Shell shows how a script uses these numbers.
+
+One safety rule is built in: when `-L` follows a redirect to a **different host**, `curl` doesn't send your `Authorization` header or cookies there, so a redirect can't trick it into handing your password to another site. `--location-trusted` turns that off, so only use it when you trust every host on the way.
+</Step>
+
+<Step id="save-the-answer" title="Save the body and the headers to files">
+By default `curl` prints the body on the screen. Often you want to keep it: to compare two answers, to feed it to another tool, or to attach it to a bug report. Three options save what comes back:
+
+| Option            | Saves                       | To                                              |
+| ----------------- | --------------------------- | ----------------------------------------------- |
+| `-o menu.json`    | The body                    | The file you name                               |
+| `-O`              | The body                    | A file named after the last part of the URL     |
+| `-D headers.txt`  | The status line and headers | The file you name (`-D -` means the screen)     |
+
+`-o /dev/null` is a special case you've already used: `/dev/null` is a file that throws away whatever is written to it, so it means "I don't want the body".
+
+When the body goes into a file, `curl` has room on the screen, so it draws a **progress meter**: how many bytes, how fast and how long. That's useful for a big download, but just noise for a small answer. **`-s`** (silent) hides it. `-s` also hides error messages, so scripts often use **`-sS`**: silent, but still **s**how errors.
+
+`-O` names the file after the URL, so `curl -O http://localhost:8000/api/menu/carrot-cake` saves a file called `carrot-cake`. That suits downloading a file like `logo.png` or `report.pdf`; for an API, `-o` with a name you choose is usually clearer.
+
+Following a redirect and saving go together well: `-L -o special.json` follows the café's `302` and saves only the final answer's body, the carrot cake, not the redirect's.
+
+In this Terminal Lab you'll save the menu, a menu item and some headers, then save a redirect's destination.
+
+<TerminalLab id="save-the-answer" />
+
+<PreferenceBlock for="hands-on" title="Compare two answers with diff">
+
+Save the menu twice, once as JSON and once as plain text: `curl -s -o menu.json http://localhost:8000/api/menu` and `curl -s -H 'Accept: text/plain' -o menu.txt http://localhost:8000/api/menu`. Then save just the headers of each with `-D` and run `diff` on the two header files. Which lines differ, and why? (You should see a different `Content-Type`, `Content-Length` and `ETag`, and a different `Date` if a second passed.)
+
+</PreferenceBlock>
+</Step>
+
+<Step id="time-a-request" title="Time a request with -w">
+**`-w`** (for "write out") prints a line of your choosing **after** the request finishes. Inside it, `%{name}` is swapped for a **variable**, a fact about the request that just happened, and `\n` starts a new line. `curl -s -o /dev/null -w '%{http_code}\n' URL` prints only the status code, which is often all a check needs.
+
+The `time_` variables say how long each part took, in seconds, counted from the very start:
+
+| Variable                  | The time until…                                           |
+| ------------------------- | --------------------------------------------------------- |
+| `%{time_namelookup}`      | The name, `localhost`, was turned into an address (DNS)   |
+| `%{time_connect}`         | The connection to the server was made (TCP)               |
+| `%{time_appconnect}`      | The secure connection was set up (TLS, for `https://` only) |
+| `%{time_starttransfer}`   | The **first byte** of the answer arrived                  |
+| `%{time_total}`           | The whole answer had arrived                              |
+
+Because each time includes the ones before it, the gaps between them tell the story. A big gap before `time_connect` means the network or the server's address is slow. A big gap between `time_connect` and `time_starttransfer` means the **server** is slow to think: the request arrived, and the café took its time answering. A big gap after the first byte means the answer itself is big or the line is slow.
+
+Other useful variables are `%{size_download}` (bytes of body), `%{url_effective}` (the last URL, after redirects), `%{num_redirects}`, `%{redirect_url}` and `%{content_type}`. `%header{name}` prints one header from the answer.
+
+A long `-w` is easier to keep in a file: `-w @timing.txt` reads it from there. Save this as `timing.txt`:
+
+```text caption="timing.txt: a -w format that prints one time per line"
+    status: %{http_code}\n
+  resolved: %{time_namelookup}s\n
+ connected: %{time_connect}s\n
+first byte: %{time_starttransfer}s\n
+     total: %{time_total}s\n
+```
+
+Timing goes hand in hand with **timeouts**. `--max-time 5` gives up on the whole request after 5 seconds, and `--connect-timeout 2` gives up if the connection alone takes more than 2. Without them, `curl` can wait a very long time for a server that has stopped answering, and so can a script that calls it.
+
+The café's coffee machine has a slow address for practice: `/api/coffee-machine/brew?seconds=2` waits 2 seconds before it answers. In this Terminal Lab you'll time it, break the time down, and cut it short.
+
+<TerminalLab id="time-a-request" />
+
+Your times will be a little different from the ones shown. They depend on your computer and what else it's doing.
+</Step>
+
+<Step id="trace-a-failing-call" title="Debug a call with --trace-ascii">
+Some calls fail loudly, with a `4xx` or `5xx` that tells you what's wrong. The hard ones "work": the server says `201 Created`, but what it saved isn't what you meant. To find out why, you need to see the request **exactly** as it went over the wire, body and all.
+
+`-v` shows the headers, but not the body. **`--trace-ascii FILE`** shows everything: what `curl` did, every header, and every byte of the body in both directions, as text. `--trace-ascii -` prints it on the screen. **`--trace FILE`** does the same but also shows each byte as a **hex** number, which helps when you need to see bytes that aren't printable letters:
+
+```text caption="--trace shows the body as hex numbers on the left and as text on the right"
+you@laptop:~/learn/sample-app$ curl -s -o /dev/null --trace trace.bin --json '{"item": "tea", "customer": "Sam"}' http://localhost:8000/api/orders
+you@laptop:~/learn/sample-app$ grep -A 3 'Send data' trace.bin
+=> Send data, 34 bytes (0x22)
+0000: 7b 22 69 74 65 6d 22 3a 20 22 74 65 61 22 2c 20 {"item": "tea",
+0010: 22 63 75 73 74 6f 6d 65 72 22 3a 20 22 53 61 6d "customer": "Sam
+0020: 22 7d                                           "}
+```
+
+Here's how to read a trace:
+
+| Line starts with   | Means                                              |
+| ------------------ | -------------------------------------------------- |
+| `*`                | `curl` telling you what it's doing                 |
+| `=> Send header`   | The request line and headers you sent              |
+| `=> Send data`     | The request body you sent                          |
+| `<= Recv header`   | One line of the answer's status and headers        |
+| `<= Recv data`     | The answer's body                                  |
+| `0000:`, `0040:`   | How far into that block this line starts, in hex   |
+
+Add `--trace-time` and every line starts with the time to the microsecond, which helps line a trace up with a server's logs.
+
+Now the mystery. Sam fills in the feedback form: "Flat white & carrot cake, 10/10 + more please". The café answers `201 Created`, but it saved only "Flat white". In a form body, `&` separates one field from the next and `+` stands for a space, so Sam's `&` ended the message early. `-d` sends what you type as it is, so it's up to you to **URL-encode** any of those characters: `&` becomes `%26` and `+` becomes `%2B`. **`--data-urlencode 'name=value'`** does that for you.
+
+In this Terminal Lab you'll send the feedback, see it come back cut short, find the cause in a trace, and fix it.
+
+<TerminalLab id="trace-a-failing-call" />
+
+<PreferenceBlock for="reading-writing" title="Write your own debugging checklist">
+
+Write a short checklist for "an API call isn't doing what I expected", in the order you'd try things. Start with `-i` (what status and headers came back?), then `-v` (what did I send?), then `--trace-ascii` (what exactly was in the body?), then `-w` (where did the time go?). Add a line for the mistakes you've met in this Course: a missing `Content-Type`, a redirect not followed, a `&` that wasn't encoded. Keep it in **Take notes**.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="config-files" title="Keep your favourite options in a config file">
+Once you've found the options you like, typing them every time is tiring. **`-K FILE`** (or `--config FILE`) reads options from a file: one per line, written without the leading dashes, with `=` before any value. Here's one for the café's till:
+
+```text caption="cafe.curlrc: options for every call the till makes"
+# Settings for every call to the café's API. One option per line, without the leading dashes.
+silent
+show-error
+user-agent = "cafe-till/1.0"
+max-time = 5
+write-out = "%{http_code} in %{time_total}s\n"
+```
+
+```text caption="-K cafe.curlrc applies every option in the file"
+you@laptop:~/learn/sample-app$ curl -K cafe.curlrc -o /dev/null http://localhost:8000/api/menu
+200 in 0.000580s
+you@laptop:~/learn/sample-app$ curl -K cafe.curlrc -o /dev/null 'http://localhost:8000/api/coffee-machine/brew?seconds=7'
+curl: (28) Operation timed out after 5006 milliseconds with 0 bytes received
+000 in 5.006513s
+```
+
+The 7-second brew hit the file's `max-time = 5`, so `curl` gave up after 5 seconds. `-w` still ran, and printed `000`: there was no status code, because no answer came back.
+
+`curl` also reads a file called **`.curlrc`** in your home folder every time it runs, without being asked. That's handy for personal settings, but be careful: a `.curlrc` that changes the method or adds a header will surprise you, and anyone else running your scripts on a different computer won't have it. `curl -q` (as the very first option) skips it, which makes a script behave the same everywhere. For anything shared, prefer `-K` with a file kept next to the script.
+</Step>
+
+<KeyPoints>
+- `--json @file` and `--json @-` send JSON from a file or a pipe. `-d 'name=value'` sends a simple form, `--data-urlencode` encodes `&` and `+` safely, and `-F 'photo=@latte.jpg'` uploads a file as `multipart/form-data`.
+- `-H @file` reads headers from a file, `-L` follows redirects, `--max-redirs` limits them, and `-w '%{redirect_url}'` shows where a redirect points.
+- `-o` saves the body to a file you name, `-O` names it after the URL, `-D` saves the headers, and `-s` hides the progress meter (`-sS` still shows errors).
+- `-w` prints facts about the request after it finishes: `%{http_code}`, and `time_namelookup`, `time_connect`, `time_starttransfer` and `time_total` to see where the time went. `--max-time` stops a request that takes too long.
+- `--trace-ascii` shows every byte sent and received, including the body, so you can debug a call that "works" but sends the wrong thing.
+</KeyPoints>

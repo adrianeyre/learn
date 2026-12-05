@@ -1,0 +1,274 @@
+---
+title: Lazy Evaluation with itertools
+description: Learn what lazy evaluation is, why an iterator can be endless, and how itertools' islice, groupby, chain and accumulate work on a stream of receipts one line at a time. Measure how much memory the café's report needs for a big sales file, then make it read every line only when it's needed, so any size of file fits in about 1 MB.
+estimatedMinutes: 30
+recommendedLessons:
+  - functional-programming-concepts/pure-functions
+  - functional-programming-concepts/functional-core-imperative-shell
+  - data-structures-and-algorithms/big-o-in-plain-english
+  - data-structures-and-algorithms/lists-and-arrays
+  - functional-programming-concepts/comprehensions-and-generators
+  - functional-programming-concepts/composition-and-pipelines
+relatedCheatsheets:
+  - functional-python-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    hypothesis: '6.170.27'
+    Git: '2.54'
+---
+
+<Overview>
+**Lazy evaluation** means working something out only when it's needed, and not a moment before. A list or a tuple is **eager**: it holds every value at once, in memory. An **iterator** is lazy: it hands out one value each time you ask for the next, and doesn't make the one after until you ask again. Because it never needs them all at once, an iterator can even be **endless**.
+
+That matters as soon as the data gets big. The café's report reads a day's receipts into a tuple, then walks the whole tuple several times to add things up. With the café's 19 lines of sales, nobody notices. Give it a year of sales from every branch and it needs memory for every line at once, and one day it won't fit. A lazy report holds only one line and the running totals, so a file ten times bigger needs no more memory at all.
+
+Python's standard library has a whole module of lazy building blocks, **`itertools`**. In this Lesson you'll meet four of them: `islice` takes just the first few values from any stream, even an endless one; `groupby` gathers the lines of each receipt together as they go past; `chain` joins several streams into one; and `accumulate` keeps a running total. You'll also learn the one big catch: an iterator can only be read once.
+
+In three Terminal Labs you'll make a sales file of 200,000 lines and measure how much memory the report needs for it, try each `itertools` tool on the café's receipts, then switch to a report that reads its files lazily and adds everything up in one pass, and watch the memory it needs fall from about 79 MB to about 1 MB.
+</Overview>
+
+<Step id="eager-and-lazy" title="Eager and lazy">
+There are two ways to hand someone a day's receipts. You can give them the whole pile at once, or you can pass them over one at a time, each one only when they hold out their hand for the next. Python has both.
+
+An **eager** value works everything out straight away and keeps it all. A list, a tuple, a set and a dictionary are eager: `load_sales` reads every line of the file, makes a `Sale` for each one, and keeps them all in a tuple.
+
+A **lazy** value works things out only when they're asked for. A generator, which you met in Lesson 6, is lazy: `read_sales` yields one `Sale` each time you ask for the next one, and hasn't even opened the file until you ask for the first.
+
+```python caption="cafe/sales.py at lesson-9-start: a lazy generator, and an eager tuple made from it"
+def read_sales(path):
+    """Yield every line of every receipt in a sales file, one at a time, as it's needed."""
+    with open(path, newline="") as file:
+        for row in csv.DictReader(file):
+            yield tidy(Sale(row["receipt"], row["time"], row["item"], int(row["quantity"]), row["discount"]))
+
+
+def load_sales(path):
+    """Every line of every receipt in a sales file, all at once."""
+    return tuple(read_sales(path))
+```
+
+Anything you can loop over is an **iterable**: lists, tuples, strings, files and generators. An **iterator** is the thing that does the handing out: `next(it)` asks it for the next value, and it remembers where it got to. `map`, `filter`, `zip`, generators and everything in `itertools` give you iterators.
+
+| Eager                                       | Lazy                                                   |
+| ------------------------------------------- | ------------------------------------------------------ |
+| `[f(x) for x in xs]`, `tuple(...)`, `sorted(...)` | `(f(x) for x in xs)`, `map(f, xs)`, `filter(p, xs)` |
+| Holds every value in memory at once         | Holds one value at a time                              |
+| Can be read as many times as you like       | Can be read only **once**                              |
+| Has a length: `len(sales)`                  | Has no length until you've read it all                 |
+| Must finish working before you see anything | Hands out the first value straight away                |
+
+Lazy code is still pure code. A generator that reads a file is not, of course, but `map(f, sales)` with a pure `f` only changes **when** the work happens, not what the answers are.
+</Step>
+
+<Step id="measure-the-memory" title="How much memory does the report need?">
+At `lesson-9-start`, the report is the pipeline you built in Lesson 8. Look at how `summarise` uses its input:
+
+```python caption="summarise in cafe/report.py at lesson-9-start: every line in a tuple, walked again and again"
+def summarise(priced):
+    """Summarise a day's priced sales."""
+    sales = tuple(sale for sale, _ in priced)
+    return Summary(
+        first_sale=sales[0].time,
+        receipts=len({sale.receipt for sale in sales}),
+        sold=total_by_item((sale.item, sale.quantity) for sale in sales),
+        takings=total_by_item((sale.item, cost) for sale, cost in priced),
+        total=reduce(add, (cost for _, cost in priced), 0),
+        discounted=len(tuple(filter(lambda sale: sale.discount, sales))),
+        biggest=biggest_order(sales),
+    )
+```
+
+It's clear, and each line is pure. But it needs every sale in memory at once, because it walks `sales` and `priced` again and again: once for the receipts, once for the items sold, once for the takings and so on. `load_sales` has already made a tuple of every line, and `price_all` makes another tuple, pairing each line with its cost. The memory it needs grows with the size of the file.
+
+The practice repository has two tools to show this. `tools/make_sales.py LINES` makes up a big sales file, the same one on every computer. `tools/peak_memory.py FILE` runs the report on a file and prints the most memory Python held at any one moment while it ran, measured with the standard library's `tracemalloc`.
+
+In this Terminal Lab you'll start Lesson 9, make a sales file of 200,000 lines, run the report on it, and measure how much memory it needed.
+
+<TerminalLab id="measure-the-memory" />
+</Step>
+
+<Step id="infinite-iterators" title="Endless iterators and islice">
+Because an iterator only works out the next value when it's asked, it never has to stop. `itertools` has three that go on for ever, or as long as you like:
+
+| Function           | What it hands out                                  | Example                                               |
+| ------------------ | -------------------------------------------------- | ----------------------------------------------------- |
+| `count(start)`     | `start`, `start + 1`, `start + 2`, … for ever      | Receipt numbers: `count(1)` gives 1, 2, 3, …          |
+| `cycle(iterable)`  | The values of `iterable`, again and again, for ever | Taking turns: `cycle(["latte", "tea"])`               |
+| `repeat(value, n)` | `value`, `n` times (for ever if you leave out `n`) | `repeat("scone", 3)`                                  |
+
+You can't turn an endless iterator into a list: `list(count(1))` would run until the computer ran out of memory. You take just the part you need with **`islice`**, which slices any iterator the way `[start:stop]` slices a list:
+
+```python caption="islice takes the first few values from a stream, even an endless one"
+from itertools import count, cycle, islice
+
+list(islice(count(1), 5))  # [1, 2, 3, 4, 5]
+list(islice(cycle(["latte", "tea"]), 5))  # ['latte', 'tea', 'latte', 'tea', 'latte']
+```
+
+`islice(it, stop)` takes the first `stop` values, and `islice(it, start, stop)` skips some first. It's lazy too: it asks for one value at a time, and stops asking once it has enough. So `islice(read_sales("big-sales.csv"), 3)` makes three sales and stops reading, however big the file is. That's how `head` works on the command line, and it's how you'd peek at the start of a stream without reading the rest.
+
+<PreferenceBlock for="visual" title="Picture a conveyor belt">
+
+Picture the receipts on a conveyor belt that only moves when you pull the next one off. A tuple is the whole belt loaded at once. `islice` pulls off three and walks away; the rest are never even printed. An endless iterator is a belt with no end, and that's fine, as long as you never try to pull every receipt off it.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="read-only-once" title="An iterator can only be read once">
+Here's the catch with laziness. An iterator remembers where it got to, and it only goes forward. Once you've read to the end, it's **used up**: ask again and it has nothing left.
+
+```python caption="The second list() gets nothing: the first one used up the iterator"
+sales = read_sales("data/sales.csv")
+len(list(sales))  # 19
+len(list(sales))  # 0
+```
+
+There's no error, just an empty answer, which makes this an easy bug to miss. The café's `price_all` at `lesson-9-start` has exactly this bug hiding in it, though nobody has hit it yet because it's always been given a tuple:
+
+```python caption="price_all at lesson-9-start: zip and map both read from sales"
+def price_all(prices, sales):
+    """Pair every line of every receipt with what it cost."""
+    return tuple(zip(sales, map(partial(sale_price, prices), sales)))
+```
+
+Given a tuple, `zip` and `map` each walk the tuple from the start, and you get 19 pairs. Given an iterator, they **share** it: `zip` takes a sale for the left of each pair, then `map` takes the **next** sale to price for the right. Every pair matches the wrong price to the wrong sale, and you get 9 pairs instead of 19. Code that reads its input more than once only works if its input is eager.
+
+Two ways round it:
+
+- **Read it once.** Rewrite the code so it makes a single pass, such as a generator expression, `((sale, sale_price(prices, sale)) for sale in sales)`, that reads each sale once and pairs it with its own price.
+- **Start again.** If you really need to read the data twice, make a new iterator each time: call `read_sales(path)` again, which opens the file afresh. (`itertools.tee` can split one iterator into two, but it keeps in memory everything one copy has read and the other hasn't.)
+</Step>
+
+<Step id="groupby-and-accumulate" title="Group with groupby, keep a running total with accumulate">
+Two more `itertools` tools do the jobs the report needs.
+
+**`groupby(iterable, key)`** gathers values that sit **next to each other** and have the same key. It hands out pairs: the key, and an iterator of the values in that group. The café's sales file lists each receipt's lines together, so grouping by receipt number gives one group per receipt:
+
+```python caption="groupby gives one group for each run of lines with the same receipt number"
+from itertools import groupby
+
+for receipt, lines in groupby(read_sales("data/sales.csv"), key=lambda sale: sale.receipt):
+    print(receipt, len(list(lines)))  # R001 2, then R002 1, then R003 2, ...
+```
+
+The words "next to each other" matter. `groupby` only ever looks at the value in front of it, which is what lets it work on a stream it can't see the end of. So if the same key turns up again later, it starts a **new** group: `groupby("AABAA")` gives the keys `A`, `B`, `A`. If your data isn't already in order, sort it first, and remember that `sorted` is eager: it has to read everything before it can hand anything back.
+
+**`accumulate(iterable)`** keeps a running total. It hands out the first value, then the first two added up, then the first three, and so on. Give it the cost of each line, and you get the day's takings as they grow:
+
+```python caption="accumulate hands out each running total; the last one is the day's total"
+from itertools import accumulate
+
+list(accumulate([640, 500, 198]))  # [640, 1140, 1338]
+```
+
+`accumulate` adds by default, but takes any function of two values, `accumulate(costs, max)` for the biggest so far, and an `initial=` value to start from. It's `functools.reduce` from Lesson 5, except that `reduce` gives you only the final answer, and `accumulate` gives you every answer along the way.
+
+In this Terminal Lab you'll try each of these on the café's receipts: an endless `count`, `islice` on the big file, an iterator used up, `groupby` on receipts, and `accumulate` for the running takings. Then you'll catch `price_all` pairing the wrong prices.
+
+<TerminalLab id="try-the-lazy-tools" />
+</Step>
+
+<Step id="chain-many-files" title="Join streams with chain">
+The café has one sales file a day. To report on a week, you want to read seven files as if they were one. **`chain`** joins iterators end to end: it hands out everything from the first, then everything from the second, and so on, without copying any of them.
+
+```python caption="chain joins streams end to end, lazily"
+from itertools import chain
+
+list(chain(["latte", "tea"], ["scone"]))  # ['latte', 'tea', 'scone']
+```
+
+`chain(a, b, c)` takes the streams as separate arguments. When you have the streams themselves in an iterable, `chain.from_iterable` takes that iterable instead. At `lesson-9-done`, reading one file becomes `read_file`, and `read_sales` chains as many as you give it:
+
+```python caption="cafe/sales.py at lesson-9-done: read_sales chains any number of files"
+def read_file(path):
+    """Yield every line of every receipt in a sales file, one at a time, as it's needed."""
+    with open(path, newline="") as file:
+        for row in csv.DictReader(file):
+            yield tidy(Sale(row["receipt"], row["time"], row["item"], int(row["quantity"]), row["discount"]))
+
+
+def read_sales(*paths):
+    """Yield every line of every receipt in one or more sales files, one file after another."""
+    return chain.from_iterable(map(read_file, paths))
+```
+
+Everything here is lazy. `map(read_file, paths)` doesn't open any file until `chain` asks it for the next one, and `chain` doesn't ask until it has handed out every line of the file before. Only one file is open at a time. `python -m cafe` now takes as many files as you like: `python -m cafe monday.csv tuesday.csv`.
+</Step>
+
+<Step id="one-pass-report" title="Add up the day in one pass">
+To make the whole report lazy, every step has to read its input once, in order, and keep only what it really needs. Three changes do it.
+
+1. **`price_all` becomes a generator expression**, so it prices each sale as it's asked for, and pairs each sale with its own price.
+2. **`summarise` makes one pass.** It starts from a summary of nothing sold, `NOTHING_SOLD`, and folds each receipt into it with `reduce`. `groupby` hands it one receipt at a time.
+3. **`daily_report` reads the files twice**, once for the audit log and once for the report, by calling `read_sales` twice. Each call opens the files afresh, so neither one finds an iterator already used up.
+
+```python caption="cafe/report.py at lesson-9-done: one pass, holding only the running totals"
+def price_all(prices, sales):
+    """Pair every line of every receipt with what it cost, one at a time, as they're needed."""
+    return ((sale, sale_price(prices, sale)) for sale in sales)
+
+
+def add_receipt(summary, receipt_and_lines):
+    """A new summary like summary, with one more receipt's lines added in."""
+    _, lines = receipt_and_lines
+    return reduce(add_line, lines, replace(summary, receipts=summary.receipts + 1))
+
+
+def summarise(priced):
+    """Summarise a stream of priced sales in one pass, holding only the running totals.
+
+    groupby puts the lines that sit next to each other with the same receipt number into one receipt.
+    """
+    return reduce(add_receipt, groupby(priced, key=lambda pair: pair[0].receipt), NOTHING_SOLD)
+```
+
+`add_line` makes a new `Summary` with one line added in: its item added to `sold` and `takings`, its cost to `total`, and so on, using `dataclasses.replace` from Lesson 3. Counting receipts no longer needs a set of every receipt number: each group from `groupby` **is** a receipt, so `add_receipt` just adds one. The biggest order is kept as it goes, instead of sorting every line to find it.
+
+At any moment the report now holds one line, the receipt it's adding up, and the running totals. The totals have one entry per item on the menu, seven, however many lines there are. So the memory it needs stays the same whether the file has 19 lines or 19 million.
+
+In this Terminal Lab you'll copy the lazy version into your branch, read the new `summarise`, measure the memory again, run the report on two files at once, and commit.
+
+<TerminalLab id="make-the-report-lazy" />
+
+<PreferenceBlock for="hands-on" title="Write add_line yourself first">
+
+Before you run the Lab's `git restore`, try writing `add_line(summary, priced_sale)` yourself: it takes a `Summary` and one `(sale, cost)` pair, and returns a new `Summary`. Start from `NOTHING_SOLD` and check `reduce(add_line, priced_pairs, NOTHING_SOLD)` gives the same total as today's report, £92.86.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="when-to-be-lazy" title="When lazy helps, and when it doesn't">
+Laziness isn't free. Use it where it pays, and stay eager where it doesn't.
+
+| Be lazy when…                                                    | Stay eager when…                                                          |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| The data is big, or you don't know how big it will be           | The data is small and you'll read it more than once                       |
+| The data never ends: a log being written, messages arriving     | You need its length, or to look at it in any order                        |
+| You only need the first few values (`islice`, `next`)            | You need it sorted: `sorted` reads everything anyway                      |
+| Each value is read once, in order, by one pipeline               | You're debugging and want to print it and see it all                      |
+
+Three things to watch for:
+
+- **Used up.** An iterator read once is empty the second time, with no error. If a function needs to read its input twice, give it a tuple, or call the function that makes the iterator twice.
+- **Errors come late.** A lazy step does nothing until someone reads from it, so a bad price is only found when the report reaches that line, not when you call `price_all`. The tests at `lesson-9-done` check exactly this.
+- **Files must stay open.** A generator that reads a file keeps it open until it's finished or thrown away. Read it within the code that asked for it, and don't keep half-read generators lying around.
+
+Laziness fits functional programming well. A lazy pipeline is still a chain of small pure functions, `price_all`, `add_line`, `add_receipt`, `summarise`, and you can still test each one with a handful of values in a tuple. Laziness only changes when the work happens, not what the answer is: the report prints £92.86 either way. In Lesson 10 you'll move the one part that isn't pure, reading the files, out into a thin shell of its own.
+
+<PreferenceBlock for="reading-writing" title="Find the eager steps">
+
+Write down every step the report runs, from reading the file to printing, and mark each one eager or lazy. At `lesson-9-start`, which steps hold the whole day in memory? At `lesson-9-done`, is there still an eager step, and why doesn't it matter? (Hint: look at `sorted` in `item_lines`, and count what it sorts.)
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Lazy evaluation works out each value only when it's asked for; an iterator holds one value at a time, so it can be endless, and a big file needs no more memory than a small one.
+- `islice` takes just the first few values from any iterator, `chain` joins streams end to end, `groupby` gathers runs of values with the same key, and `accumulate` hands out each running total.
+- An iterator can only be read once: the second read finds nothing, with no error, so code that reads its input twice needs a tuple or a fresh iterator.
+- `groupby` only groups values that sit next to each other, so the data must already be in order, and sorting it first is eager.
+- Making the café's report read its files lazily and add them up in one pass took its memory for 200,000 lines from about 79 MB to about 1 MB, with exactly the same report.
+</KeyPoints>

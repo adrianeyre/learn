@@ -1,0 +1,135 @@
+---
+title: Concurrency Bugs & Their Fixes
+description: Every concurrency bug in the Course, with its symptom, its cause and its fix. Race conditions and lost updates, deadlocks, lost work at shutdown, lost exceptions, no speed-up from the GIL, the missing __main__ guard, a blocked event loop, a forgotten await, a hung await and a swallowed cancellation, plus how to make these bugs show up in tests.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+---
+
+## Threads and processes
+
+| Bug: what you see | Cause | Fix |
+| --- | --- | --- |
+| **Race condition**: counts come out wrong | Threads interleave a read, change and write of shared data | `with lock:` around all three steps; or a `Queue`; or share nothing |
+| **Deadlock**: hangs for ever, no CPU used | Two workers each hold a lock the other needs | Take locks in one fixed order; or `acquire(timeout=...)` and back off |
+| **Lost work**: some jobs never done | A "closed" flag is read before all the work is taken | `Queue`, one sentinel per worker, `task_done()` and `join()` |
+| **Lost exception**: a thread dies quietly | A `Thread` target's error never reaches `join()` | `pool.submit(...)`; `future.result()` re-raises it |
+| **No speed-up** on CPU-bound work | The GIL: one thread runs Python at a time | Processes: `ProcessPoolExecutor` |
+| **`BrokenProcessPool`** after a `RuntimeError` about bootstrapping | Each new process re-imports your script and starts more | Start processes inside `if __name__ == "__main__":` |
+
+## asyncio
+
+| Bug: what you see | Cause | Fix |
+| --- | --- | --- |
+| **Blocked loop**: every task freezes | `time.sleep` or a blocking library in a coroutine | `await asyncio.sleep(...)`; `await asyncio.to_thread(f)` |
+| **Forgotten `await`**: `RuntimeWarning: coroutine 'brew' was never awaited` | `f()` only makes a coroutine object | `await f()`, or start it as a task |
+| **Hung `await`**: one slow reply holds everything up | No time limit on a network wait | `async with asyncio.timeout(1):` |
+| **Swallowed cancellation**: a timeout waits for ever | `except CancelledError:` with no `raise` | Tidy up in `finally`; re-raise it |
+| **Orphaned tasks**: errors lost, work left running | Tasks started and never awaited | Start them in an `asyncio.TaskGroup` |
+
+## Make the bugs show up in tests
+
+| Do | Why |
+| --- | --- |
+| Force the interleaving with a short `sleep` | A race that shows only sometimes can't be fixed with confidence |
+| `@pytest.mark.xfail(strict=True)` on the known bug | The test goes red the day it's fixed |
+| Run the fix many times: `parametrize("run", range(50))` | One pass proves little: a race can hide |
+| A timeout on every `join` and `await` in tests | A deadlock fails instead of hanging |
+
+```text caption="python -m pytest -q tests/test_race.py at main"
+....................................................                     [100%]
+52 passed in 3.52s
+```
+
+## Race condition: read, change, write
+
+`count += 1` is three steps, and another thread can run between them. A short `sleep` between read and write makes it happen every run.
+
+```python caption="race.py: six threads each take one portion of milk"
+def take() -> None:
+    global milk
+    left = milk  # 1. read
+    time.sleep(0.01)  # 2. pour: others read now
+    milk = left - 1  # 3. write
+
+
+def take_safely() -> None:
+    global milk
+    with lock:  # one thread at a time
+        left = milk
+        time.sleep(0.01)
+        milk = left - 1
+```
+
+```text caption="Starting from 20, without and with the lock"
+take: 19 left
+take_safely: 14 left
+```
+
+The kitchen's `python -m kitchen.rush` prints `Lost updates: 15` at `lesson-3-start` and `Lost updates: 0` at `main`. Databases have the same bug: see Databases & Data Modelling's Isolation & Lost Updates Lesson.
+
+## Deadlock: two locks, opposite orders
+
+```text caption="python -m kitchen.mocha at lesson-4-start (it reports the deadlock instead of hanging)"
+Ana picks up the milk jug
+Ben picks up the chocolate tin
+Ana reaches for the chocolate tin
+Ben reaches for the milk jug
+Deadlock! After 1s Ana holds the milk jug and Ben holds the chocolate tin, and each is waiting for the other's
+```
+
+Fix 1: take the locks in one fixed order. Fix 2: wait a while, then back off.
+
+```python caption="bugs.py: wait 0.3s for the second lock"
+if tin.acquire(timeout=0.3):
+    tin.release()
+else:
+    print("gave up on the tin: put the jug down")
+```
+
+## Lost work and lost exceptions
+
+```python caption="bugs.py: a queue with a sentinel, and a future"
+def barista() -> None:
+    while (order := orders.get()) is not None:
+        print("made", order)
+        orders.task_done()
+    orders.task_done()  # for the sentinel too
+
+
+orders.put(None)  # "go home", after every order
+orders.join()  # until every item is task_done
+
+future = pool.submit(int, "two")
+future.result()  # raises the worker's ValueError
+```
+
+## asyncio fixes
+
+```python caption="bugs.py and kitchen/client.py: a deadline, tidy cancellation, blocking code off the loop"
+try:
+    async with asyncio.timeout(1):
+        await asyncio.sleep(2)  # a reply that's too slow
+except TimeoutError:  # outside the block
+    print("gave up after 1s")
+
+try:
+    return (await reader.readline()).decode()
+finally:  # runs even when the task is cancelled
+    writer.close()
+
+await asyncio.to_thread(time.sleep, 0.3)
+```
+
+```text caption="What bugs.py printed"
+caught: invalid literal for int() with base 10: 'two'
+made latte
+made tea
+gave up on the tin: put the jug down
+gave up after 1s
+to_thread: 0.3s, loop never blocked
+```
+
+`python -m kitchen.async_kitchen` prints `Longest the clock stopped ticking: 1.8s` with `time.sleep` (`lesson-8-start`) and `0.0s` with `await asyncio.sleep` (`lesson-8-done`).

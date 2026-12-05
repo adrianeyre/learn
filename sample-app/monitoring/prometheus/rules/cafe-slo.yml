@@ -1,0 +1,57 @@
+# The café's SLO as recording rules and multi-window burn-rate alerts
+# (Monitoring with Prometheus & Grafana › SLOs & Burn-Rate Alerts in Practice).
+#
+# SLO: 99.5% of requests to the café succeed (are not 5xx), measured over 30 days.
+# Error budget: 0.5% of requests may fail. A burn rate of 1 spends exactly the budget in 30 days; 14.4 spends 2% of
+# it in 1 hour. Each alert needs a long window (it has really burned that much) and a short one (it's still burning).
+groups:
+  - name: cafe-slo-recording
+    rules:
+      # The SLI: the share of café requests that failed, over each window the alerts use.
+      - record: cafe:http_errors:ratio_rate5m
+        expr: (sum(rate(http_requests_total{job="cafe", status=~"5.."}[5m])) or vector(0)) / sum(rate(http_requests_total{job="cafe"}[5m]))
+      - record: cafe:http_errors:ratio_rate30m
+        expr: (sum(rate(http_requests_total{job="cafe", status=~"5.."}[30m])) or vector(0)) / sum(rate(http_requests_total{job="cafe"}[30m]))
+      - record: cafe:http_errors:ratio_rate1h
+        expr: (sum(rate(http_requests_total{job="cafe", status=~"5.."}[1h])) or vector(0)) / sum(rate(http_requests_total{job="cafe"}[1h]))
+      - record: cafe:http_errors:ratio_rate2h
+        expr: (sum(rate(http_requests_total{job="cafe", status=~"5.."}[2h])) or vector(0)) / sum(rate(http_requests_total{job="cafe"}[2h]))
+      - record: cafe:http_errors:ratio_rate6h
+        expr: (sum(rate(http_requests_total{job="cafe", status=~"5.."}[6h])) or vector(0)) / sum(rate(http_requests_total{job="cafe"}[6h]))
+      - record: cafe:http_errors:ratio_rate1d
+        expr: (sum(rate(http_requests_total{job="cafe", status=~"5.."}[1d])) or vector(0)) / sum(rate(http_requests_total{job="cafe"}[1d]))
+      - record: cafe:http_errors:ratio_rate3d
+        expr: (sum(rate(http_requests_total{job="cafe", status=~"5.."}[3d])) or vector(0)) / sum(rate(http_requests_total{job="cafe"}[3d]))
+      # The objective itself, for dashboards to draw next to the SLI.
+      - record: cafe:slo_availability:objective
+        expr: vector(0.995)
+
+  - name: cafe-slo-alerts
+    rules:
+      # Fast burn: 2% of the month's budget in 1 hour, or 5% in 6 hours. Wake someone up.
+      - alert: CafeErrorBudgetBurnFast
+        expr: |
+          (cafe:http_errors:ratio_rate1h > (14.4 * 0.005) and cafe:http_errors:ratio_rate5m > (14.4 * 0.005))
+          or
+          (cafe:http_errors:ratio_rate6h > (6 * 0.005) and cafe:http_errors:ratio_rate30m > (6 * 0.005))
+        labels:
+          severity: page
+          team: cafe
+          service: cafe
+        annotations:
+          summary: The café is burning its error budget fast
+          description: 'At this rate the 30-day error budget will be gone in days, not weeks.'
+
+      # Slow burn: 10% of the budget in 3 days, or 10% in 1 day at 3 times the safe rate. A ticket, not a page.
+      - alert: CafeErrorBudgetBurnSlow
+        expr: |
+          (cafe:http_errors:ratio_rate1d > (3 * 0.005) and cafe:http_errors:ratio_rate2h > (3 * 0.005))
+          or
+          (cafe:http_errors:ratio_rate3d > (1 * 0.005) and cafe:http_errors:ratio_rate6h > (1 * 0.005))
+        labels:
+          severity: ticket
+          team: cafe
+          service: cafe
+        annotations:
+          summary: The café is slowly burning its error budget
+          description: 'Errors are above the rate the 30-day SLO allows. Look at it this week.'

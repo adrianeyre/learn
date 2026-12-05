@@ -1,0 +1,192 @@
+---
+title: Log Context & Correlation IDs
+description: Give every request one correlation ID, keep it in a context variable so a logging filter stamps it on every line, pass it from Orders to the Kitchen in an X-Correlation-ID header, and follow one order through both services' logs with grep.
+estimatedMinutes: 25
+recommendedLessons:
+  - observability/logs-that-help
+  - observability/following-a-request-across-services
+  - http-and-curl/headers-content-types
+  - event-driven-architecture/observing-and-debugging-event-driven-systems
+relatedCheatsheets:
+  - logs-metrics-and-traces-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    OpenTelemetry SDK: '1.45.3'
+    pytest: '9.2.0'
+    Git: '2.54'
+    curl: '8.7'
+---
+
+<Overview>
+At a busy moment the café's two services handle several orders at once, and each one writes its log lines as it goes. Put those lines side by side and they're shuffled together like two packs of cards. A customer says "my order failed at about ten past seven". Which lines were theirs? Which Kitchen line goes with which Orders line? In the last Lesson the logs became structured JSON, so each line is easy to search. But to search for one order, you need something to search **for**.
+
+That something is a **correlation ID**: one short id, made when a request arrives, written on every log line the request causes, and passed on to every other service it calls. Find every line with that id, in any log, and you have the whole story of one request, in order, with nothing else mixed in. It's the simplest tool there is for following a request through a system, and almost every team that runs more than one service uses one.
+
+This Lesson shows how to add one without touching every log call. Python's **`contextvars`** keeps the id for the request being handled right now, even when four requests are handled at the same time. A **logging filter** stamps it on every line. And an **`X-Correlation-ID`** header carries it from Orders to the Kitchen, and back to whoever asked.
+
+In the Terminal Labs you'll start Lesson 3, run the usual 20 orders and see that a turned-away order leaves a log line you can't tie to anything. Then you'll bring in the tests and the code from `lesson-3-done`, send an order with `curl` and your own id, `lab-order-1`, find its line in both services with `grep lab-order-1 telemetry/*.log`, and follow a failed muffin order to the Kitchen's error from nothing but the id the café sent back.
+</Overview>
+
+<Step id="which-line-is-which" title="Which line belongs to which order?">
+The café's load script sends 4 orders at once. Orders and the Kitchen each write a log line when they finish their part, so the lines from different orders end up **interleaved**: mixed together in the order they happened to finish, not the order the customers asked.
+
+At `lesson-3-start` each line does say something about its order. Here are the two lines a dairy latte left behind, one in each service's log:
+
+```json caption="One latte's line in telemetry/orders.log and its line in telemetry/kitchen.log, at lesson-3-start"
+{"time": "2026-12-03T19:20:05.971Z", "level": "INFO", "service": "orders", "message": "order placed", "order_id": 6, "item": "latte", "milk": "dairy", "total_pence": 320, "duration_ms": 99.1}
+{"time": "2026-12-03T19:20:05.971Z", "level": "INFO", "service": "kitchen", "message": "ticket made", "order_id": 6, "item": "latte", "milk": "dairy", "duration_ms": 87.7}
+```
+
+You can pair them up by `order_id`, but only because both lines happen to include it. That breaks down quickly:
+
+- An order that's **turned away** (something not on the menu) never gets an `order_id`, so its line can't be tied to anything.
+- Every log call has to **remember** to add the id. Forget once, and that line is lost in the crowd.
+- In a bigger system, each service has its **own** ids: a payment id, a ticket number, a delivery id. Nobody has a list of which goes with which.
+
+In this Terminal Lab you'll run the 20 orders, look for the lattes in both logs, then send a pizza order and see what the café writes about it.
+
+<TerminalLab id="see-the-tangle" />
+</Step>
+
+<Step id="one-id-per-request" title="One ID for the whole journey">
+A **correlation ID** is one id that every log line about one request shares, in every service. It works like the number on a café order slip: the till writes it on the slip, the kitchen writes it on the ticket, and when a customer asks "where's my order?", that number finds every note about it.
+
+The rules are simple:
+
+1. **Make it at the front door.** When a request arrives, the first service makes a new id, unless the caller sent one already, in which case it uses theirs.
+2. **Put it on every line.** Every log line written while handling that request includes the id.
+3. **Pass it on.** Every call to another service sends the id along, so that service uses the same one.
+4. **Give it back.** The reply includes the id too, so the caller (or the customer's support ticket) can quote it.
+
+The café's ids look like `4ea0c4a1d4264e81`: 16 random hex digits (0–9 and a–f), made by Python's `uuid` module. They don't mean anything, and that's the point: they're just unique enough that no two requests share one.
+
+Once every line has the id, one search finds one request, whichever service wrote the lines. That's what you'll do with `grep` at the end of this Lesson.
+</Step>
+
+<Step id="contextvars" title="Keep the ID in a context variable">
+Where should the code keep the current request's id? Passing it as an argument to every function would work, but every function between the request handler and the log call would need an extra argument it doesn't use. A **global variable** is worse: the café handles 4 orders at once, each on its own **thread** (a separate line of work running at the same time), and they'd keep overwriting each other's id.
+
+Python's answer is a **context variable**, from the standard library's `contextvars` module. It looks like one variable, but each thread sees its own value. Set it at the start of a request, and any code running for that request can read it back, without passing it around and without seeing any other request's id.
+
+```python caption="cafe/context.py at lesson-3-done (docstrings shortened)"
+import contextvars
+import logging
+import uuid
+
+HEADER = "X-Correlation-ID"
+
+correlation_id = contextvars.ContextVar("correlation_id", default=None)
+
+
+def new_id():
+    """A random id, such as 3f9c2a71d04b4e8a: 16 hex digits is plenty to tell requests apart."""
+    return uuid.uuid4().hex[:16]
+```
+
+`correlation_id.set(value)` stores an id for the request being handled, and `correlation_id.get()` reads it back. With nothing set it gives the `default`, `None`. The header's name, `X-Correlation-ID`, is kept in one place, `HEADER`, so both services spell it the same way.
+
+The id is set in one place too: in the café's shared request handler, `cafe/web.py`, before any request is handled.
+
+```python caption="The shared Handler in cafe/web.py at lesson-3-done sets the id for each request"
+    def parse_request(self):
+        """Before each request is handled: use the caller's correlation ID, or make a new one."""
+        if not super().parse_request():
+            return False
+        context.correlation_id.set(self.headers.get(context.HEADER) or context.new_id())
+        return True
+```
+
+`parse_request` is the part of Python's `http.server` that reads the request line and headers. Once it has, the café takes the caller's `X-Correlation-ID` if there is one, or makes a new one. Both Orders and the Kitchen use this handler, so both get it.
+</Step>
+
+<Step id="a-filter-on-every-line" title="Stamp it on every line with a logging filter">
+Now every request has an id. The next job is to get it onto every log line, without changing any of the `logger.info(...)` calls.
+
+Python's `logging` lets you add a **filter** to a handler. A filter sees every log record on its way out. It can drop the record (by returning `False`), or add something to it and let it through. The café's filter adds the current correlation ID:
+
+```python caption="CorrelationFilter in cafe/context.py at lesson-3-done"
+class CorrelationFilter(logging.Filter):
+    """Adds the current request's correlation ID to every log record, if there is one."""
+
+    def filter(self, record):
+        current = correlation_id.get()
+        if current:
+            record.correlation_id = current
+        return True
+```
+
+The filter is added once, where Lesson 2 set up the JSON logs, and the JSON formatter puts `correlation_id` near the front of each line, straight after `service`:
+
+```python caption="setup in cafe/logs.py at lesson-3-done: one filter on the one handler"
+def setup(service, stream=None):
+    """Sends every log record at INFO and above to stdout (or `stream`), one JSON object per line."""
+    handler = logging.StreamHandler(stream or sys.stdout)
+    handler.setFormatter(JsonFormatter(service))
+    handler.addFilter(CorrelationFilter())
+    logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
+```
+
+That's the whole trick. Code anywhere in the café can call `logger.warning("order turned away", ...)` exactly as before, and the line comes out with the right id, because the filter asks the context variable, and the context variable knows which request is running. Lines written outside any request, such as the `listening` line when a service starts, have no id, so the formatter leaves the field out.
+
+In this Terminal Lab you'll bring in the tests for correlation IDs and watch them fail, then bring in the code and watch them pass.
+
+<TerminalLab id="bring-in-correlation-ids" />
+
+<PreferenceBlock for="hands-on" title="Write the filter yourself first">
+
+Before you bring in the café's code, try writing `cafe/context.py` yourself: a `ContextVar`, a `new_id()` function and a `CorrelationFilter`. Then add the filter in `cafe/logs.py` and set the id in `parse_request` in `cafe/web.py`. Run `python -m pytest -q tests/test_correlation.py` against your own code. The test for passing the id to the Kitchen will still fail until you've read the next Step.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="pass-it-on" title="Pass it on to the Kitchen in a header">
+An id that stays inside Orders only solves half the problem. The Kitchen makes its own log lines, and they need the **same** id. So when Orders asks the Kitchen to make a ticket, it sends the id in an HTTP **header**: a named piece of information that travels with the request, alongside the body.
+
+```python caption="Orders calls the Kitchen in cafe/orders.py at lesson-3-done"
+        status, _ = web.post_json(
+            f"{self.kitchen_url}/tickets",
+            {"order": order_id, "item": item, "milk": milk},
+            headers={context.HEADER: context.correlation_id.get()},  # so the Kitchen logs the same id
+        )
+```
+
+The Kitchen's handler reads `X-Correlation-ID` in `parse_request`, as every request does, finds Orders' id there and uses it instead of making a new one. Every Kitchen line for that ticket now carries the same id as the Orders lines.
+
+Both services also send the id back in every reply, from `send_json` in `cafe/web.py`:
+
+```python caption="Every reply carries the id back, in send_json in cafe/web.py at lesson-3-done"
+        self.send_header(context.HEADER, context.correlation_id.get())
+```
+
+That last part matters more than it looks. If a customer's order fails, the app can show them the id, and when they quote it to support, it finds every line about their order in seconds.
+
+In this Terminal Lab you'll start the café, send an order with your own id, `lab-order-1`, and find it in both logs. Then you'll send a blueberry muffin order without an id, read the one the café made from the reply, and use it to find out why the Kitchen failed.
+
+<TerminalLab id="follow-one-order" />
+
+<PreferenceBlock for="visual" title="Draw the id's journey">
+
+Draw three boxes in a row: **you** (curl), **Orders** and **Kitchen**. Draw an arrow from you to Orders labelled `X-Correlation-ID: lab-order-1`, and another from Orders to the Kitchen with the same label. Under Orders and under the Kitchen, draw a log line with `lab-order-1` in it. Finally draw the reply arrow back to you, carrying the id too. Every arrow and every line has the same id: that's the whole idea.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="good-correlation-ids" title="Good habits for correlation IDs">
+A correlation ID is small, but a few habits keep it useful and safe:
+
+- **Use one name everywhere.** If Orders sends `X-Correlation-ID` and the Kitchen looks for `X-Request-ID`, the chain breaks. The café keeps the name in one constant, `context.HEADER`.
+- **Keep it meaningless.** Never use a customer id, an email address or a card number as a correlation ID. It ends up in every log line, and Lesson 2 kept personal data out of the logs for good reasons.
+- **Don't trust it blindly.** The id comes from outside, so anyone can send anything in it. The café accepts whatever it's given, which is fine on your own computer. A real service should only accept a short id made of safe characters, and make its own otherwise, so nobody can stuff a huge or misleading value into its logs.
+- **Use it beyond logs.** The same id can go on messages a service puts on a queue, on error pages and on support tickets. Anywhere a request leaves a mark, the id can tie the mark back to the request.
+
+A correlation ID tells you **which** lines belong together. It doesn't tell you how long each part took or which call was inside which. That's what **traces** add, later in this Course: in Following a Request Across Services, a standard `traceparent` header does this job and more, and each log line gains a `trace_id` that works just like the correlation ID you added today.
+</Step>
+
+<KeyPoints>
+- A correlation ID is one id shared by every log line a request causes, in every service, so one search finds the whole story of one request.
+- Make it when the request arrives (or use the caller's), keep it in a `contextvars.ContextVar` so each thread sees only its own request's id, and let a logging filter stamp it on every line.
+- Pass it to every service you call in a header such as `X-Correlation-ID`, and send it back in the reply so callers and customers can quote it.
+- Keep it meaningless and short: never a customer id or anything personal, and never trust an incoming id without checking it.
+</KeyPoints>

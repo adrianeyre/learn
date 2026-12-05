@@ -1,0 +1,348 @@
+# Terminal Labs for Redis & Caching › Redis in Production
+# Output captured from learn-redis-practice (src/practice/redis-practice/setup.sh --force --lesson 10) with Docker 29.10.1, Docker
+# Compose 5.8.1 and curl 8.7.1, against redis:8.12.0-trixie and valkey/valkey:9.2.1-trixie, with redis-cli run in the
+# containers. The Labs run one after another. The replica's IP address and the replication offsets may differ, and
+# the menu service is on a port of your choosing (8090 by default).
+labs:
+  - id: start-a-replica
+    title: Start a replica
+    intro: You're in your home folder, with the Learn repository in a folder called `learn` and Docker running. Start the café at Lesson 10, add a replica of its Redis, and watch it copy a change.
+    prompt: 'you@laptop:~$'
+    points: 30
+    steps:
+      - guide: "`setup.sh --force --lesson 10` makes a fresh copy of the Practice Repository at Lesson 10's starting point and starts the café, with cache-aside and AOF already on."
+        task: Type `bash learn/src/practice/redis-practice/setup.sh --force --lesson 10` and press Enter.
+        hint: '`--force`, then `--lesson 10`, after the path to `setup.sh`.'
+        accept:
+          - bash learn/src/practice/redis-practice/setup.sh --force --lesson 10
+          - bash learn/src/practice/redis-practice/setup.sh --lesson 10 --force
+          - bash learn/src/practice/redis-practice/setup.sh -f -l 10
+        output: |
+          Starting the café for Lesson 10 (the first time, Docker downloads Redis and Python, which takes a minute or two)…
+          ✓ Created the practice repository in learn-redis-practice at lesson-10-start, and started the café
+
+            Next: cd learn-redis-practice
+                  curl http://localhost:8090/menu
+                  docker compose exec redis redis-cli   (type quit to leave)
+        explain: The café is running with one Redis server, the primary.
+
+      - guide: Move into the repository.
+        task: Type `cd learn-redis-practice` and press Enter.
+        hint: Press Tab after `learn-redis` to finish the name.
+        accept:
+          - cd learn-redis-practice
+          - cd learn-redis-practice/
+        output: ''
+        explain: "You're in the café's folder."
+        prompt: 'you@laptop:~/learn-redis-practice$'
+
+      - guide: 'The `replica` service only starts with its profile. `--profile replica` adds it to the café; the services already running stay as they are.'
+        task: Type `docker compose --profile replica up --detach --wait` and press Enter.
+        hint: '`--profile replica` goes before `up`.'
+        accept:
+          - docker compose --profile replica up --detach --wait
+          - docker compose --profile replica up -d --wait
+          - docker compose --profile replica up --wait --detach
+        output: |2
+           Container learn-redis-redis-1 Running
+           Container learn-redis-menu-1 Running
+           Container learn-redis-replica-1 Creating
+           Container learn-redis-replica-1 Created
+           Container learn-redis-redis-1 Waiting
+           Container learn-redis-redis-1 Healthy
+           Container learn-redis-replica-1 Starting
+           Container learn-redis-replica-1 Started
+           Container learn-redis-redis-1 Waiting
+           Container learn-redis-menu-1 Waiting
+           Container learn-redis-replica-1 Waiting
+           Container learn-redis-menu-1 Healthy
+           Container learn-redis-redis-1 Healthy
+           Container learn-redis-replica-1 Healthy
+        explain: 'A new container, `learn-redis-replica-1`, started with `--replicaof redis 6379`. Over the next few seconds it takes a full copy of the primary.'
+
+      - guide: Write something to the **primary**, the `redis` service. Today's special is a mocha.
+        task: Type `docker compose exec redis redis-cli SET menu:special Mocha` and press Enter.
+        hint: '`exec redis`, then `redis-cli SET menu:special Mocha`.'
+        accept:
+          - docker compose exec redis redis-cli SET menu:special Mocha
+          - docker compose exec redis redis-cli set menu:special Mocha
+        output: |
+          OK
+        explain: The primary stored it, answered `OK`, and is sending the change on to its replica.
+
+      - guide: 'Read it from the **replica**. (If you get `(nil)`, the first full copy is still going: wait five seconds and try again.)'
+        task: Type `docker compose exec replica redis-cli GET menu:special` and press Enter.
+        hint: '`exec replica` this time, then `redis-cli GET menu:special`.'
+        accept:
+          - docker compose exec replica redis-cli GET menu:special
+          - docker compose exec replica redis-cli get menu:special
+        output: |
+          "Mocha"
+        explain: The replica has a copy of a key you never wrote to it.
+
+      - guide: Try to change the special on the replica.
+        task: Type `docker compose exec replica redis-cli SET menu:special Latte` and press Enter.
+        hint: '`exec replica`, then `redis-cli SET menu:special Latte`.'
+        accept:
+          - docker compose exec replica redis-cli SET menu:special Latte
+          - docker compose exec replica redis-cli set menu:special Latte
+        output: |
+          (error) READONLY You can't write against a read only replica.
+        explain: Replicas only take changes from their primary, so every copy stays the same. Writes must go to the primary.
+
+      - guide: '`ROLE` asks a server what part it plays. Ask the primary.'
+        task: Type `docker compose exec redis redis-cli ROLE` and press Enter.
+        hint: '`exec redis`, then `redis-cli ROLE`.'
+        accept:
+          - docker compose exec redis redis-cli ROLE
+          - docker compose exec redis redis-cli role
+        output: |
+          1) "master"
+          2) (integer) 66
+          3) 1) 1) "172.20.0.4"
+                2) "6379"
+                3) "66"
+        explain: "`master` is Redis's word for the primary. 66 is its **replication offset**, how many bytes of changes it has sent. Then its one replica: its address, its port, and how far it has got, also 66, so it's fully up to date."
+
+      - guide: Ask the replica.
+        task: Type `docker compose exec replica redis-cli ROLE` and press Enter.
+        hint: '`exec replica`, then `redis-cli ROLE`.'
+        accept:
+          - docker compose exec replica redis-cli ROLE
+          - docker compose exec replica redis-cli role
+        output: |
+          1) "slave"
+          2) "redis"
+          3) (integer) 6379
+          4) "connected"
+          5) (integer) 66
+        explain: '`slave` is the old word for a replica. It copies `redis` on port 6379, its link is `connected`, and it has reached offset 66.'
+
+      - guide: '`INFO replication` gives the same facts as named lines, which is what monitoring tools read.'
+        task: Type `docker compose exec redis redis-cli INFO replication` and press Enter.
+        hint: '`INFO`, then the section name, `replication`.'
+        accept:
+          - docker compose exec redis redis-cli INFO replication
+          - docker compose exec redis redis-cli info replication
+        output: |
+          # Replication
+          role:master
+          connected_slaves:1
+          slave0:ip=172.20.0.4,port=6379,state=online,offset=66,lag=0,io-thread=0
+          master_failover_state:no-failover
+          master_replid:409687e9934c725bca2d345c3625d5a7bb50cdc2
+          master_replid2:0000000000000000000000000000000000000000
+          master_repl_offset:66
+          second_repl_offset:-1
+          repl_backlog_active:1
+          repl_backlog_size:1048576
+          repl_backlog_first_byte_offset:1
+          repl_backlog_histlen:66
+        explain: "`connected_slaves:1`, and that replica is `online` with `lag=0`: it answered less than a second ago. A growing lag, or a replica that isn't online, is worth an alert."
+
+  - id: promote-a-replica
+    title: Fail over by hand
+    intro: "You're in `learn-redis-practice`, with the primary and its replica running and `menu:special` set to Mocha. Stop the primary, then do Sentinel's job yourself: promote the replica."
+    prompt: 'you@laptop:~/learn-redis-practice$'
+    points: 30
+    steps:
+      - guide: '`docker compose stop redis` stops the primary, as if its server had failed.'
+        task: Type `docker compose stop redis` and press Enter.
+        hint: '`stop`, then the service name.'
+        accept:
+          - docker compose stop redis
+        output: |2
+           Container learn-redis-redis-1 Stopping
+           Container learn-redis-redis-1 Stopped
+        explain: The primary is down. The menu service can't reach Redis now.
+
+      - guide: Ask the replica what it thinks is going on.
+        task: Type `docker compose exec replica redis-cli ROLE` and press Enter.
+        hint: '`exec replica`, then `redis-cli ROLE`.'
+        accept:
+          - docker compose exec replica redis-cli ROLE
+          - docker compose exec replica redis-cli role
+        output: |
+          1) "slave"
+          2) "redis"
+          3) (integer) 6379
+          4) "connect"
+          5) (integer) -1
+        explain: "Still a replica of `redis`, but its link says `connect`: it's trying to reconnect to a primary that isn't there."
+
+      - guide: Can it still answer reads?
+        task: Type `docker compose exec replica redis-cli GET menu:special` and press Enter.
+        hint: '`GET menu:special`, on the replica.'
+        accept:
+          - docker compose exec replica redis-cli GET menu:special
+          - docker compose exec replica redis-cli get menu:special
+        output: |
+          "Mocha"
+        explain: Yes. The data is safe on the replica, but it would still refuse every write.
+
+      - guide: '`REPLICAOF NO ONE` tells a replica to stop copying anyone and become a primary. This is the heart of a failover.'
+        task: Type `docker compose exec replica redis-cli REPLICAOF NO ONE` and press Enter.
+        hint: '`REPLICAOF NO ONE`, on the replica.'
+        accept:
+          - docker compose exec replica redis-cli REPLICAOF NO ONE
+          - docker compose exec replica redis-cli replicaof no one
+          - docker compose exec replica redis-cli SLAVEOF NO ONE
+        output: |
+          OK
+        explain: Promoted. It keeps all the data it had.
+
+      - guide: Try the write that failed before.
+        task: Type `docker compose exec replica redis-cli SET menu:special Latte` and press Enter.
+        hint: '`SET menu:special Latte`, on the replica.'
+        accept:
+          - docker compose exec replica redis-cli SET menu:special Latte
+          - docker compose exec replica redis-cli set menu:special Latte
+        output: |
+          OK
+        explain: It accepts writes now.
+
+      - guide: Check its role.
+        task: Type `docker compose exec replica redis-cli ROLE` and press Enter.
+        hint: '`ROLE`, on the replica.'
+        accept:
+          - docker compose exec replica redis-cli ROLE
+          - docker compose exec replica redis-cli role
+        output: |
+          1) "master"
+          2) (integer) 132
+          3) (empty array)
+        explain: 'A primary, with no replicas of its own yet. The last step of a failover is telling the clients: the menu service still looks for `redis`, so it would need the new address. Sentinel does that part, and the noticing, for you.'
+
+      - guide: Put the café back as it was, with one Redis and an empty cache.
+        task: Type `./reset.sh` and press Enter.
+        hint: A dot and a slash, then `reset.sh`.
+        accept:
+          - ./reset.sh
+          - bash reset.sh
+        output: |
+          ✓ The café is ready. Try: curl http://localhost:8090/menu
+        explain: The replica is stopped, and the primary is back, empty.
+
+  - id: swap-in-valkey
+    title: Swap in Valkey
+    intro: "You're in `learn-redis-practice`, with the café running on Redis. Swap Redis for Valkey, check the menu service caches in it without a single change, then swap back."
+    prompt: 'you@laptop:~/learn-redis-practice$'
+    points: 30
+    steps:
+      - guide: "`valkey.yaml` changes the `redis` service's image to Valkey 9.2.1. Adding `-f compose.yaml -f valkey.yaml` lays it over the café's Compose file."
+        task: Type `docker compose -f compose.yaml -f valkey.yaml up --detach --wait` and press Enter.
+        hint: '`-f compose.yaml -f valkey.yaml`, then `up --detach --wait`.'
+        accept:
+          - docker compose -f compose.yaml -f valkey.yaml up --detach --wait
+          - docker compose -f compose.yaml -f valkey.yaml up -d --wait
+        output: |2
+           Container learn-redis-menu-1 Running
+           Volume learn-redis_valkey-data Creating
+           Volume learn-redis_valkey-data Created
+           Container learn-redis-redis-1 Recreate
+           Container learn-redis-redis-1 Recreated
+           Container learn-redis-redis-1 Starting
+           Container learn-redis-redis-1 Started
+           Container learn-redis-redis-1 Waiting
+           Container learn-redis-redis-1 Healthy
+           Container learn-redis-redis-1 Waiting
+           Container learn-redis-menu-1 Waiting
+           Container learn-redis-redis-1 Healthy
+           Container learn-redis-menu-1 Healthy
+        explain: "The `redis` service was recreated from the Valkey image, with the same `redis.conf` and its own `valkey-data` volume. The menu service didn't change at all."
+
+      - guide: Check which server is running. `INFO server` lists its versions; `grep _version` keeps just those lines.
+        task: Type `docker compose exec redis redis-cli INFO server | grep _version` and press Enter.
+        hint: '`INFO server`, then `| grep _version`.'
+        accept:
+          - docker compose exec redis redis-cli INFO server | grep _version
+          - docker compose exec redis redis-cli info server | grep _version
+        output: |
+          redis_version:7.2.4
+          valkey_version:9.2.1
+          gcc_version:14.2.0
+        explain: 'Valkey 9.2.1. It still reports `redis_version:7.2.4`, the Redis it forked from, so clients that check the version keep working. And `redis-cli` worked: the Valkey image has it, as another name for `valkey-cli`.'
+
+      - guide: The same commands work. Try the simplest.
+        task: Type `docker compose exec redis redis-cli PING` and press Enter.
+        hint: '`PING`.'
+        accept:
+          - docker compose exec redis redis-cli PING
+          - docker compose exec redis redis-cli ping
+        output: |
+          PONG
+        explain: Same command, same answer.
+
+      - guide: 'Ask the menu service for the menu, and show only its `X-Served-From` header. `-i` includes the headers in the output.'
+        task: Type `curl -si http://localhost:8090/menu | grep X-Served-From` and press Enter.
+        hint: '`curl -si`, the URL, then `| grep X-Served-From`.'
+        accept:
+          - curl -si http://localhost:8090/menu | grep X-Served-From
+          - curl -si localhost:8090/menu | grep X-Served-From
+          - curl -is http://localhost:8090/menu | grep X-Served-From
+        output: |
+          X-Served-From: kitchen
+        explain: A miss, because Valkey starts empty. The menu service asked the kitchen and stored a copy in Valkey, with the same redis-py code as before.
+
+      - guide: Ask again.
+        task: Type `curl -si http://localhost:8090/menu | grep X-Served-From` and press Enter.
+        hint: The same command as before.
+        accept:
+          - curl -si http://localhost:8090/menu | grep X-Served-From
+          - curl -si localhost:8090/menu | grep X-Served-From
+          - curl -is http://localhost:8090/menu | grep X-Served-From
+        output: |
+          X-Served-From: cache
+        explain: A hit, from Valkey. Cache-aside works without a single change.
+
+      - guide: Check the cached menu's expiry.
+        task: Type `docker compose exec redis redis-cli TTL menu:all` and press Enter.
+        hint: '`TTL menu:all`.'
+        accept:
+          - docker compose exec redis redis-cli TTL menu:all
+          - docker compose exec redis redis-cli ttl menu:all
+        output: |
+          (integer) 60
+        explain: The same 60-second TTL the menu service sets on Redis.
+
+      - guide: Swap back to Redis. Plain `docker compose up` uses `compose.yaml` on its own again.
+        task: Type `docker compose up --detach --wait` and press Enter.
+        hint: '`docker compose up --detach --wait`, without any `-f`.'
+        accept:
+          - docker compose up --detach --wait
+          - docker compose up -d --wait
+          - docker compose up --wait --detach
+        output: |2
+           Container learn-redis-menu-1 Running
+           Container learn-redis-redis-1 Recreate
+           Container learn-redis-redis-1 Recreated
+           Container learn-redis-redis-1 Starting
+           Container learn-redis-redis-1 Started
+           Container learn-redis-redis-1 Waiting
+           Container learn-redis-redis-1 Healthy
+           Container learn-redis-menu-1 Waiting
+           Container learn-redis-redis-1 Waiting
+           Container learn-redis-redis-1 Healthy
+           Container learn-redis-menu-1 Healthy
+        explain: The `redis` service runs the Redis image again, with its own `redis-data` volume.
+
+      - guide: Check the version.
+        task: Type `docker compose exec redis redis-cli INFO server | grep _version` and press Enter.
+        hint: The same `INFO server | grep _version` as before.
+        accept:
+          - docker compose exec redis redis-cli INFO server | grep _version
+          - docker compose exec redis redis-cli info server | grep _version
+        output: |
+          redis_version:8.12.0
+          gcc_version:14.2.0
+        explain: Redis 8.12.0, and no `valkey_version` line.
+
+      - guide: Is the menu that Valkey cached here?
+        task: Type `docker compose exec redis redis-cli EXISTS menu:all` and press Enter.
+        hint: '`EXISTS menu:all`.'
+        accept:
+          - docker compose exec redis redis-cli EXISTS menu:all
+          - docker compose exec redis redis-cli exists menu:all
+        output: |
+          (integer) 0
+        explain: No. Each keeps its data in its own volume, so swapping doesn't move data. Moving a real system between them means moving its data across too; the commands and your code stay the same.

@@ -1,0 +1,276 @@
+---
+title: The Stack on Kubernetes
+description: Run the café and its whole monitoring stack on a local kind cluster, let Prometheus discover and scrape Pods by itself, and use Kubernetes metrics from kube-state-metrics and cAdvisor, plus the cluster's events in Loki, to find out why the kitchen keeps restarting.
+estimatedMinutes: 30
+recommendedLessons:
+  - kubernetes-fundamentals/deployments-and-replicasets
+  - kubernetes-fundamentals/configmaps-and-secrets
+  - kubernetes-fundamentals/scaling-and-self-healing
+  - monitoring-with-prometheus-and-grafana/from-principles-to-a-stack
+  - monitoring-with-prometheus-and-grafana/collecting-logs-with-loki
+  - monitoring-with-prometheus-and-grafana/metrics-prometheus
+  - monitoring-with-prometheus-and-grafana/promql-basics
+  - monitoring-with-prometheus-and-grafana/the-opentelemetry-collector
+relatedCheatsheets:
+  - grafana-stack-at-a-glance
+  - promql-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    kind: '0.33'
+    Kubernetes: '1.37'
+    kubectl: '1.36'
+    Prometheus: '3.16.0'
+    kube-state-metrics: '2.20.0'
+    Loki: '3.7.11'
+    logcli: '3.7.11'
+    OpenTelemetry Collector Contrib: '0.166.0'
+    Grafana: '13.3.2'
+cloud: false
+hrCallout: false
+---
+
+<Overview>
+So far the café and its monitoring stack have run on Docker Compose: ten containers with fixed names, on one computer. In production, many teams run their services on **Kubernetes** instead. There, nothing stays put. Pods are created, moved and replaced all the time, each with a new name and a new address, and a Deployment can grow from two Pods to twenty in a minute. A list of targets written by hand would be out of date before you saved it.
+
+This Lesson moves the whole stack onto a small local Kubernetes cluster made with **kind** (Kubernetes in Docker). The tools are the same: Prometheus, Loki, Tempo, Alertmanager, Grafana and the OpenTelemetry Collector, with the very same rules, dashboards and config files. What changes is how they find things. Prometheus asks the Kubernetes API which Pods exist and scrapes each one it's told to. The Collector runs on every Node and reads every container's output. Two new sources tell you about Kubernetes itself: **kube-state-metrics** turns the state of Deployments and Pods into metrics, and the cluster's **events** become log lines in Loki.
+
+It matters because, on Kubernetes, many problems aren't in your code at all. A Pod is killed for using too much memory, an image can't be downloaded, or a probe keeps failing. Your app's own metrics can't see any of that. Kubernetes metrics and events can, and they keep a record after the Pod has gone.
+
+In the Terminal Labs you'll create the cluster and start everything with `kubectl apply -k`. You'll watch Prometheus find a new café Pod by itself when you scale up. Then you'll squeeze the kitchen's memory until it keeps crashing, and track down why with kube-state-metrics in PromQL and the cluster's events in Loki, before putting it right.
+</Overview>
+
+<Step id="same-stack-new-home" title="The same stack, in a new home">
+Moving from Compose to Kubernetes changes how each part runs, but not what it does. Each Compose service becomes a few Kubernetes objects:
+
+| On Compose                          | On Kubernetes                                                          |
+| ----------------------------------- | ---------------------------------------------------------------------- |
+| A service, such as `prometheus`     | A **Deployment** (runs the Pod) and a **Service** (gives it a name)    |
+| A config file mounted from a folder | A **ConfigMap** made from the same file, mounted into the Pod          |
+| One `otel-collector` container      | A **DaemonSet**: one Collector Pod on every Node                       |
+| One project, `learn-cafe-monitoring` | Two **namespaces**: `cafe` for the app, `monitoring` for the stack    |
+| One café container                  | A café Deployment with **2 replicas**                                  |
+
+The Sample App's `monitoring/kustomization.yaml` puts it all together. It lists the manifests in `monitoring/k8s/`, and it turns the Compose config files, such as `loki/loki.yaml` and the Grafana dashboards, into ConfigMaps. So Loki, Tempo, Alertmanager and Grafana read **exactly the same files** as on Compose. Only Prometheus and the Collector get their own Kubernetes version, because they're the two that have to find things.
+
+```yaml caption="Part of monitoring/kustomization.yaml: the same rule files become a ConfigMap for Prometheus"
+configMapGenerator:
+  - name: prometheus-rules
+    namespace: monitoring
+    files:
+      - prometheus/rules/cafe-alerts.yml
+      - prometheus/rules/cafe-slo.yml
+```
+
+Services find each other by name, just as on Compose. Inside the `monitoring` namespace, Prometheus is still `http://prometheus:9090`. From the `cafe` namespace, the café reaches the Collector as `otel-collector.monitoring`: the Service's name, then its namespace.
+
+<PreferenceBlock for="visual" title="Picture it as moving the café into a shopping centre">
+
+On Compose the café was a shop on its own street: everything had a fixed address. Kubernetes is a shopping centre. The management (the API server) decides which unit each shop gets, and moves them around. The monitoring team no longer walks a fixed route; it asks the centre's directory every few seconds which shops are open, and visits each one.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="start-the-cluster" title="Start the stack on a kind cluster">
+**kind** runs a whole Kubernetes cluster inside Docker containers, one container per Node. The Sample App's cluster has a single Node, which keeps it small enough for a laptop. Starting the Lesson takes four commands, all run from the `sample-app` folder:
+
+1. `kind create cluster` makes the cluster and points `kubectl` at it.
+2. `docker build` builds the café's image on your computer.
+3. `kind load docker-image` copies that image into the cluster's Node, because the Node can't see images on your computer. The Node downloads every other image, such as Prometheus, from Docker Hub itself.
+4. `kubectl apply -k monitoring` creates everything listed in `monitoring/kustomization.yaml`. `-k` means "build this kustomization first".
+
+<TryIt>
+
+```bash caption="Or do all four, and wait until every Pod is ready, with the Lesson script"
+scripts/monitoring-lesson.sh 9
+```
+
+</TryIt>
+
+The script creates a cluster called `learn-monitoring` and waits until everything has started. In the Lab you'll run the four steps by hand, so you can see what each one does.
+
+<TerminalLab id="start-the-cluster" />
+
+A few minutes ago there was nothing here but Docker. Now there's a cluster with the café in one namespace and the whole stack in another, all from files you can read and change.
+</Step>
+
+<Step id="discover-pods" title="Prometheus discovers Pods by itself">
+On Compose, Prometheus's config listed each target: `cafe:8000`, `kitchen:8000`. That can't work on Kubernetes, where the café's two Pods have names such as `cafe-55d5c687d-2rg4w` that change every time they're replaced. Instead, Prometheus uses **service discovery**: it asks the Kubernetes API for a list of things, and keeps watching it for changes.
+
+```yaml caption="The kubernetes-pods job in monitoring/k8s/prometheus.yml (first part)"
+scrape_configs:
+  - job_name: kubernetes-pods
+    kubernetes_sd_configs:
+      - role: pod # list every Pod in the cluster
+```
+
+`role: pod` gives Prometheus every Pod in the cluster as a possible target, each with a set of **meta labels** that describe it, such as `__meta_kubernetes_namespace`, `__meta_kubernetes_pod_name` and one for each of its labels and annotations. Prometheus needs permission to read Pods, so its Pod runs with a **ServiceAccount** that has a read-only ClusterRole: `get`, `list` and `watch` on Pods and Nodes.
+
+But not every Pod has metrics to scrape. The `traffic` Pod doesn't, and nor do Kubernetes's own Pods. So each Pod **opts in** with two annotations:
+
+```yaml caption="The café's Pod template in monitoring/k8s/cafe.yaml: please scrape me, on port 8000"
+template:
+  metadata:
+    labels:
+      app: cafe
+    annotations:
+      prometheus.io/scrape: 'true'
+      prometheus.io/port: '8000'
+```
+
+The café's team decides whether its Pods are scraped, in its own manifest. Nobody has to change Prometheus's config when a new service arrives.
+</Step>
+
+<Step id="relabelling" title="Relabelling turns a Pod into a target">
+The meta labels are only there while Prometheus decides what to scrape; anything starting with `__` is dropped before the data is stored. **Relabelling** rules run in between. Each one reads some labels and either keeps or drops the target, or writes a new label:
+
+```yaml caption="The kubernetes-pods job's relabel_configs, shortened"
+relabel_configs:
+  # Keep only Pods that asked to be scraped.
+  - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+    regex: 'true'
+    action: keep
+  # The Pod's app label becomes job, so job="cafe" means the same as on Compose.
+  - source_labels: [__meta_kubernetes_pod_label_app]
+    target_label: job
+  # Keep where it came from, too.
+  - source_labels: [__meta_kubernetes_namespace]
+    target_label: namespace
+  - source_labels: [__meta_kubernetes_pod_name]
+    target_label: pod
+```
+
+The real file has two more rules: one keeps only `Running` Pods, and one puts the port from `prometheus.io/port` into the target's address. The rule that copies `app` to `job` is the clever one. Every alert, recording rule and dashboard from the Compose Lessons asks for `job="cafe"`, so they all work on Kubernetes without a single change.
+
+The `pod` label is new. It lets you see each Pod on its own, which is handy for spotting one bad Pod among many. But it has a cost: every replacement Pod has a new name, so it starts new time series. That's fine for a few Pods that live for days. It's not fine for a label that changes on every request, as you learned for Loki in Lesson 2.
+
+In the Lab you'll ask Prometheus which café targets it found, scale the café up, and watch the new Pod appear without touching any config.
+
+<TerminalLab id="discover-and-scrape" />
+
+A third café Pod started, and within a scrape or two Prometheus was scraping it, because it watches the API for new Pods. `sum by (pod)` showed traffic shared between all three, and the café's total stayed at about 2 requests a second.
+</Step>
+
+<Step id="kubernetes-metrics" title="Metrics about Kubernetes itself">
+The café's own metrics tell you how it's serving customers. They can't tell you that Kubernetes restarted it, or that a Deployment is short of Pods: when a Pod is down, it can't report anything. Two more scrape jobs fill that gap:
+
+- **kube-state-metrics** watches the Kubernetes API and turns what it says into metrics: how many replicas each Deployment wants and has, each Pod's phase, how often each container has restarted, and **why** it last stopped.
+- **cAdvisor** is built into the kubelet on every Node. It measures what each container really uses: CPU seconds and memory. Prometheus reaches it through the API server.
+
+| Metric                                           | Comes from         | Tells you                                                     |
+| ------------------------------------------------ | ------------------ | ------------------------------------------------------------- |
+| `kube_deployment_status_replicas_available`      | kube-state-metrics | Ready Pods in each Deployment                                 |
+| `kube_deployment_status_replicas_unavailable`    | kube-state-metrics | Pods a Deployment wants but hasn't got ready                  |
+| `kube_pod_container_status_restarts_total`       | kube-state-metrics | A counter of container restarts                               |
+| `kube_pod_container_status_last_terminated_reason` | kube-state-metrics | Why a container last stopped, such as `OOMKilled`, as a label |
+| `kube_pod_container_resource_limits`             | kube-state-metrics | Each container's CPU and memory limit                         |
+| `container_memory_working_set_bytes`             | cAdvisor           | Memory each container is using now                            |
+| `container_cpu_usage_seconds_total`              | cAdvisor           | A counter of CPU seconds used                                 |
+
+These are just metrics, so everything from PromQL works on them. Some useful questions:
+
+```promql caption="Which café Pods have restarted, why they last stopped, and how much memory each is using"
+max by (pod) (kube_pod_container_status_restarts_total{namespace="cafe"}) > 0
+max by (pod, reason) (kube_pod_container_status_last_terminated_reason{namespace="cafe"})
+sum by (pod) (container_memory_working_set_bytes{namespace="cafe"})
+```
+
+`max by (pod)` keeps just the label you care about. kube-state-metrics adds `uid`, `container` and `instance` labels to every series, which makes raw results very wide to read.
+</Step>
+
+<Step id="logs-and-events" title="Logs and events from the cluster">
+On Compose, the café wrote its JSON lines to a file the Collector could read. On Kubernetes there's no shared file. Instead, the café writes to its normal output, and the Node saves every container's output in `/var/log/pods/<namespace>_<pod>_<uid>/<container>/`. The Collector runs as a **DaemonSet**, one Pod on every Node, so it can read that folder on each Node:
+
+```yaml caption="The Collector's file_log receiver on Kubernetes, from monitoring/k8s/otel-collector-config.yaml (shortened)"
+file_log:
+  include: [/var/log/pods/cafe_*/*/*.log]
+  operators:
+    # Unwrap the container runtime's format and add k8s.namespace.name, k8s.pod.name and k8s.container.name.
+    - type: container
+    - type: json_parser
+      if: 'body matches "^\\{"'
+      parse_to: attributes.line
+```
+
+The `container` operator reads the namespace, Pod and container names from the file's path. Loki then has labels such as `k8s_pod_name`, as well as `service_name`. Like Prometheus's `pod`, that label changes when a Pod is replaced, so keep an eye on how many streams it makes.
+
+Kubernetes also writes **events**: short notes about what happened to an object, such as "Pulled: container image already present", "Unhealthy: readiness probe failed" or "BackOff: back-off restarting failed container". `kubectl get events` shows them, but the cluster only keeps them for about an hour. The Collector's `k8s_objects` receiver watches them and sends each one to Loki as a log line, with `service_name="kubernetes-events"`:
+
+```yaml caption="The k8s_objects receiver: every event in the cluster, as a log line"
+k8s_objects:
+  objects:
+    - name: events
+      group: events.k8s.io
+      mode: watch
+```
+
+Each event arrives as JSON, so `| json` turns its fields into labels. The ones you'll want are `object_reason` (a one-word reason), `object_note` (the message) and `object_regarding_name` (the Pod or Deployment it's about).
+</Step>
+
+<Step id="debug-a-restart" title="Debug a kitchen that keeps restarting">
+Time to put it together. A teammate wants to save memory, so they cut the kitchen's memory limit to 32 MiB. The kitchen needs about 60 MiB. When a container goes over its limit, the Linux kernel kills it: it's **OOMKilled** (out of memory). Kubernetes restarts it, it's killed again, and after a few goes Kubernetes waits longer and longer between tries: **CrashLoopBackOff**.
+
+What do customers notice? Nothing, at first. A Deployment changes its Pods one at a time and only removes the old Pod when the new one is ready. The new kitchen Pod never gets ready, so the old one keeps serving. The café's error rate stays at zero, and none of the café's own alerts fire. That's exactly why Kubernetes metrics matter: the problem is real, but only Kubernetes can see it.
+
+Follow the clues in the Lab, the way you would in an incident:
+
+1. **Something's wrong:** `kubectl get pods` shows the restarts, and kube-state-metrics shows a Deployment short of a ready Pod.
+2. **What happened:** `kube_pod_container_status_last_terminated_reason` says why the container stopped.
+3. **What led to it:** the cluster's events in Loki tell the story, and stay there after the Pod has gone.
+4. **Fix it from the files:** `kubectl apply -k monitoring` puts back what's in Git.
+
+<TerminalLab id="debug-a-restarting-kitchen" />
+
+Kubernetes metrics showed the restarts and the reason, the events in Loki showed the story, and the fix came from the files in Git, not a quick command typed in a hurry. On a real cluster you'd now add an alert on `increase(kube_pod_container_status_restarts_total[15m]) > 3`, so you hear about it next time.
+</Step>
+
+<Step id="grafana-and-tidy-up" title="Open Grafana, then tidy up">
+Grafana's Service isn't published outside the cluster. To open it from your browser, **port-forward** to it: kubectl listens on a port on your computer and passes everything to the Service inside the cluster, for as long as the command runs.
+
+<TryIt>
+
+```bash caption="Open Grafana on http://localhost:3000; press Ctrl+C to stop"
+kubectl -n monitoring port-forward svc/grafana 3000:3000
+```
+
+</TryIt>
+
+```text caption="kubectl says it's listening, and keeps running until you stop it"
+Forwarding from 127.0.0.1:3000 -> 3000
+Forwarding from [::1]:3000 -> 3000
+```
+
+The same data sources and the same **Café overview** and **Café SLO** dashboards are there, because they came from the same files. In **Explore**, pick Prometheus and try the queries from this Lesson, or pick Loki and run `{service_name="kubernetes-events"} | json | object_regarding_name=~"kitchen.*"`.
+
+<PreferenceBlock for="hands-on" title="Find the restarting Pod in Grafana">
+
+Squeeze the kitchen again with the `kubectl set resources` command from the Lab. In Explore, graph `max by (pod) (kube_pod_container_status_restarts_total{namespace="cafe"})` and watch the new Pod's line step up. Then add a second query, `sum by (pod) (container_memory_working_set_bytes{namespace="cafe"})`, and see the kitchen's memory climb and fall each time it's killed. Run `kubectl apply -k monitoring` when you're done.
+
+</PreferenceBlock>
+
+When you've finished, delete the cluster. Everything in it goes too, so nothing is left running:
+
+<TryIt>
+
+```bash caption="Delete the kind cluster and everything in it"
+kind delete cluster --name learn-monitoring
+```
+
+</TryIt>
+
+```text caption="kind deletes the cluster's one Node"
+Deleting cluster "learn-monitoring" ...
+Deleted nodes: ["learn-monitoring-control-plane"]
+```
+
+`scripts/monitoring-lesson.sh stop 9` does the same.
+</Step>
+
+<KeyPoints>
+- On Kubernetes the stack is the same tools and the same config files, as **Deployments**, **Services** and **ConfigMaps**; `kind create cluster`, `kind load docker-image` and `kubectl apply -k monitoring` start it all.
+- Prometheus **discovers** targets with `kubernetes_sd_configs`; Pods opt in with the `prometheus.io/scrape` and `prometheus.io/port` annotations, and **relabelling** turns meta labels into `job`, `namespace` and `pod`.
+- **kube-state-metrics** reports what Kubernetes knows (replicas, restarts, why a container stopped); **cAdvisor** reports what each container uses (CPU, memory).
+- The Collector runs as a **DaemonSet** reading every container's output from the Node, and sends the cluster's **events** to Loki, where they outlive the Pods they describe.
+- Kubernetes problems such as an **OOMKilled** container may not touch your app's metrics at all: look for them in Kubernetes metrics and events.
+</KeyPoints>

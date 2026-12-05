@@ -1,0 +1,203 @@
+---
+title: Domain Events
+description: Let Ordering announce that an Order was placed, as an OrderPlaced domain event, so Loyalty and Supplies can react without Ordering knowing they exist.
+estimatedMinutes: 18
+recommendedLessons:
+  - ddd/aggregates-and-invariants
+  - ddd/bounded-contexts-and-context-maps
+  - event-driven-architecture/events-commands-and-messages
+  - event-driven-architecture/publish-subscribe-vs-queues
+relatedCheatsheets:
+  - ddd-building-blocks
+  - context-map-patterns
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+When a Customer places an Order at the Learn Café, more than one thing has to happen. Loyalty gives them a Stamp for every drink. Supplies takes the Ingredients out of the stockroom and raises a Purchase Order if anything runs low. Right now one piece of code, `Cafe.place_order`, does all three jobs itself, one after another. Every new job, such as a screen in the kitchen, means changing that code again.
+
+A **domain event** is a record that something the business cares about has happened, such as "an Order was placed". Instead of telling Loyalty and Supplies what to do, Ordering simply announces what happened. Anyone interested listens and reacts in their own way. Ordering doesn't know who's listening, or whether anyone is. You'll meet this idea wherever one part of a system needs to set off work in another: sending a receipt by email, updating a report, or starting a delivery.
+
+This Lesson builds on the bounded contexts from Lesson 3 and the Order aggregate from Lesson 5: the Order is the one that records the event. It also leads into the Event-Driven Architecture Course, which takes the same idea across separate services and message brokers.
+
+In the first Terminal Lab you'll run the café and look at the code that calls Loyalty and Supplies by hand. In the second you'll switch to the finished Lesson, read the new `OrderPlaced` event, watch the café print it, and run the tests that prove a new reaction needs no change to Ordering.
+</Overview>
+
+<Step id="one-order-three-jobs" title="One Order, three jobs">
+At the start of this Lesson, the café is already split into three **bounded contexts**: Ordering (the counter), Loyalty (Stamps and Free Drinks) and Supplies (the stockroom). Ordering knows nothing about the other two. That's good. But something has to connect them, and that something is `cafe/app.py`:
+
+```python caption="Cafe.place_order at lesson-7-start, in cafe/app.py"
+    def place_order(self, customer, menu_items):
+        order = self.till.place_order(customer, menu_items)
+        self.loyalty.add_stamps(customer, order.drinks)
+        self.stockroom.use({line.code: line.quantity for line in order.lines})
+        for purchase_order in plan_restock(self.stockroom, CATALOGUE):
+            self.stockroom.record(purchase_order)
+        return order
+```
+
+It works, but look at what it has to know. It knows Loyalty wants the number of drinks. It knows Supplies wants each Menu Item and how many, and that restocking comes straight after. It reaches inside the Order's lines to build what Supplies needs. Every time a new part of the café wants to know about Orders, this method grows another line, and someone has to remember to add it.
+
+That's a design where the caller **commands** each part in turn: "Loyalty, add these Stamps. Supplies, use these Ingredients." The more parts there are, the more the caller has to know about each one.
+
+In this Terminal Lab you'll start the Lesson, place an Order and read the code that does the three jobs.
+
+<TerminalLab id="three-jobs-by-hand" />
+</Step>
+
+<Step id="what-a-domain-event-is" title="A domain event says what happened">
+A **domain event** is a small object that records one thing that happened in the business. The café's first one is `OrderPlaced`:
+
+```python caption="The OrderPlaced domain event at lesson-7-done, in cafe/ordering/events.py"
+@dataclass(frozen=True)
+class OrderPlaced:
+    """A domain event: an Order was placed at the counter."""
+
+    order_number: int
+    customer: str
+    menu_items: tuple  # (Menu Item, how many) pairs, such as (("latte", 2),)
+    drinks: int
+    total_pence: int
+```
+
+Four things make it a good domain event:
+
+- **It's named in the past tense.** `OrderPlaced`, not `PlaceOrder` or `AddStamps`. It has already happened, so nobody can refuse it. A request that *can* be refused, such as "place this Order", is a **command**, not an event.
+- **It uses the café's own words.** Baristas say "an Order was placed". The event uses the Ubiquitous Language from Lesson 2, so a barista could read it.
+- **It can't change.** `frozen=True` makes it a value object: you can't alter what happened after the fact.
+- **It carries plain values.** Numbers, text and tuples, not Ordering's own `Order` or `Money` objects. So Loyalty and Supplies never depend on how Ordering works inside. An event shape that other contexts can rely on like this is called a **Published Language**, one of the Context Map patterns from Lesson 3.
+
+<PreferenceBlock for="reading-writing" title="Write an event of your own">
+
+Think of two more things that happen at the café that someone else might care about, such as a Free Drink being given or a delivery arriving. Write each one as a past-tense name with the plain values it should carry, for example `FreeDrinkGiven(customer, drink)`. Then write which context would publish it and which would listen.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="record-then-publish" title="The Order records it, the Till publishes it">
+Who creates `OrderPlaced`? The **Order aggregate** itself, in the same method that places it. That way the event can't be forgotten: if an Order is placed, the event exists.
+
+```python caption="Order.place and Order.pull_events at lesson-7-done, in cafe/ordering/order.py"
+    def place(self):
+        """Send the Order to the counter, and record that it was placed. After this, it can't change."""
+        self._check_not_placed()
+        if not self._lines:
+            raise OrderError(f"Order {self.number} is empty, so it can't be placed")
+        self.placed = True
+        self._events.append(
+            OrderPlaced(
+                order_number=self.number,
+                customer=self.customer,
+                menu_items=tuple((line.code, line.quantity) for line in self._lines.values()),
+                drinks=self.drinks,
+                total_pence=self.total.pence,
+            )
+        )
+
+    def pull_events(self):
+        """The domain events this Order has recorded since it was last asked, such as OrderPlaced."""
+        events, self._events = self._events, []
+        return events
+```
+
+The Order only **records** the event in a list. It doesn't send it anywhere, because an aggregate shouldn't know about the rest of the café. `pull_events()` hands over what it has recorded and empties the list, so each event is handed over only once.
+
+The Till does the sending. After it has kept the Order in the repository, it pulls the events and **publishes** each one on an **event bus**: a small object that passes every event to whoever has asked for it.
+
+```python caption="The end of Till.place_order at lesson-7-done, in cafe/ordering/till.py"
+        order.place()
+        self.orders.add(order)
+        for event in order.pull_events():
+            self.events.publish(event)
+        return order
+```
+
+The bus lives in `cafe/shared/events.py`. Every context uses it, so it belongs to none of them. A small piece of code that several contexts share, and agree to change only together, is called a **Shared Kernel**. Keep it small: here it's twenty lines.
+
+```python caption="The EventBus at lesson-7-done, in cafe/shared/events.py"
+class EventBus:
+    def __init__(self):
+        self._handlers = {}
+        self.published = []
+
+    def subscribe(self, event_type, handler):
+        self._handlers.setdefault(event_type, []).append(handler)
+
+    def publish(self, event):
+        self.published.append(event)
+        for handler in self._handlers.get(type(event), []):
+            handler(event)
+```
+</Step>
+
+<Step id="loyalty-and-supplies-react" title="Loyalty and Supplies react">
+Each context that cares about `OrderPlaced` now has a **handler**: a method that says what it does when the event arrives. Each one is named `when_order_placed`, and each lives inside its own context:
+
+```python caption="Loyalty's handler at lesson-7-done, in cafe/loyalty/cards.py"
+    def when_order_placed(self, event):
+        """Loyalty's reaction to an OrderPlaced event: a Stamp for every drink in it."""
+        self.add_stamps(event.customer, event.drinks)
+```
+
+Supplies' handler, in `cafe/supplies/reactions.py`, uses the Ingredients and plans any restocking. The knowledge that used to sit in `place_order` has moved to the context it belongs to.
+
+All that's left in `cafe/app.py` is the wiring: who listens to what. It **subscribes** each handler to `OrderPlaced` once, when the café starts:
+
+```python caption="Wiring the handlers at lesson-7-done, in cafe/app.py"
+        self.events.subscribe(OrderPlaced, self.loyalty.when_order_placed)
+        self.events.subscribe(OrderPlaced, SuppliesReactions(self.stockroom, CATALOGUE).when_order_placed)
+```
+
+These handlers run straight away, in the same program, one after the other, before `place_order` returns. That's the simplest way to use domain events, and it's all most single programs need.
+
+In this Terminal Lab you'll switch to the finished Lesson, read the event and the new wiring, and watch the café print the event it published.
+
+<TerminalLab id="order-placed" />
+</Step>
+
+<Step id="a-new-reaction" title="A new reaction needs no change to Ordering">
+Now the café wants a screen in the kitchen that shows every Order. Before this Lesson, that meant editing `place_order`. Now it means subscribing one more handler. One of the new tests does exactly that, with a plain list standing in for the screen:
+
+```python caption="test_a_new_reaction_needs_no_change_to_ordering, in tests/test_events.py"
+def test_a_new_reaction_needs_no_change_to_ordering():
+    cafe = Cafe()
+    kitchen_screen = []
+    cafe.events.subscribe(OrderPlaced, kitchen_screen.append)
+
+    cafe.place_order("C42", ["latte", "croissant"])
+
+    assert [event.order_number for event in kitchen_screen] == [1]
+```
+
+Not a line of Ordering changed. That's the main gain from domain events: the context where something happens stays the same however many others react to it. It's the Open-Closed Principle from the SOLID Course, at the scale of whole contexts.
+
+Domain events have costs too, so use them where they help:
+
+- **The flow is harder to follow.** You can't read one method to see everything that happens after an Order. Search for `when_order_placed` (or `OrderPlaced`) to find every reaction.
+- **Order matters.** Handlers run in the order they subscribed. If one depends on another, that's hidden in the wiring.
+- **A failing handler still fails the Order.** Here, everything runs in one program, so if Supplies raises an error, `place_order` does too. Sending events between separate services, through a message broker, removes that, but brings retries, duplicates and delays. The Event-Driven Architecture Course covers those.
+
+A domain event that leaves the program, to be read by other services, is often called an **integration event**. Start with in-process domain events like these, and reach for integration events when the contexts really are separate programs.
+
+<PreferenceBlock for="hands-on" title="Add your own kitchen screen">
+
+On the `lesson-7-done` tag, open `python` in the practice repository and type:
+`from cafe.app import Cafe`, `from cafe.ordering import OrderPlaced`, `cafe = Cafe()`,
+`cafe.events.subscribe(OrderPlaced, lambda event: print("Kitchen:", event.menu_items))`, then
+`cafe.place_order("C42", ["tea", "croissant"])`. Your handler runs as soon as the Order is placed, and you didn't touch Ordering.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A domain event records something the business cares about that has already happened, such as `OrderPlaced`, so it's named in the past tense and can't change.
+- The aggregate records the event when it changes, and the Till publishes it after the Order is kept, so it can't be forgotten.
+- Other contexts subscribe handlers such as `when_order_placed` and react in their own way; Ordering doesn't know who's listening.
+- Events carry plain values, a Published Language, and the event bus is a small Shared Kernel every context agrees on.
+- A new reaction, such as a kitchen screen, needs no change to Ordering, but the flow is harder to follow, so use events where they help.
+</KeyPoints>

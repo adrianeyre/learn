@@ -1,0 +1,235 @@
+---
+title: Redis Basics
+description: Start Redis in Docker Compose, connect to it with redis-cli, store and read keys with SET and GET, remove and check them with DEL and EXISTS, and name keys the way most Redis users do.
+estimatedMinutes: 25
+recommendedLessons:
+  - redis-and-caching/why-cache
+  - docker/docker-compose
+  - docker/running-containers
+  - redis-and-caching/data-types
+  - redis-and-caching/expiry-eviction
+relatedCheatsheets:
+  - redis-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Redis: '8.12.0'
+    redis-cli: '8.12.0'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+In the last Lesson you met Redis and used it once, by hand, as a cache. Now you'll learn to drive it properly. Redis is a server: it runs in the background, holds its data in memory, and waits for clients to connect and send it commands. The client you'll use all through this Course is **`redis-cli`**, Redis's own command-line tool.
+
+This Lesson covers the handful of commands that everything else builds on. **`SET`** stores a value under a key, **`GET`** reads it back, **`DEL`** removes keys and **`EXISTS`** checks whether they're there. You'll learn what each one answers, including the replies that surprise people, such as `(nil)` for a key that isn't there, and `(integer) 0` for a `DEL` that found nothing to delete.
+
+Redis keeps every key in one big collection, so the names you choose matter. You'll learn the naming convention most Redis users follow, such as `menu:item:2:name`, and why it makes keys easy to find, group and clear.
+
+In three Terminal Labs you'll start the café's Redis and connect to it, store and read some of the café's menu, and name a set of keys and find them again with `KEYS` and `SCAN`.
+</Overview>
+
+<Step id="start-redis" title="Start Redis">
+Redis is a **server**: a program that keeps running, holds data and answers requests. In the café's Practice Repository it runs in a Docker container, described in `compose.yaml`:
+
+```yaml caption="The redis service in the café's compose.yaml"
+redis:
+  image: redis:8.12.0-trixie
+  command: [redis-server, /usr/local/etc/redis/redis.conf]
+  volumes:
+    - redis-data:/data
+    - ./redis:/usr/local/etc/redis:ro
+```
+
+- `image` is the official Redis image, pinned to Redis 8.12.0.
+- `command` starts `redis-server`, the Redis server program, with the café's settings file, `redis/redis.conf`.
+- The `redis-data` volume is where Redis saves its data to disk, so it isn't lost when the container stops. (Persistence & Durability explains how.)
+
+Redis listens on **port 6379**, its standard port. In the café that port is only open inside Docker's network: the menu service can reach it, but nothing outside Docker can. That's why you'll reach Redis through `docker compose exec`, which runs a command inside the container.
+
+`docker compose up --detach --wait` starts it, and `setup.sh --force --lesson 2` does everything at once: a fresh copy of the repository, and Redis and the menu service started and empty.
+
+<TerminalLab id="start-and-connect" />
+</Step>
+
+<Step id="connect-with-redis-cli" title="Connect with redis-cli">
+**`redis-cli`** is the Redis **client** for your terminal. It connects to a Redis server, sends the commands you type and prints the answers. Inside the container it connects to `127.0.0.1:6379`, the Redis server right next to it, without any options.
+
+You can use it in two ways:
+
+| Way                | You type                                                 | Good for                                   |
+| ------------------ | -------------------------------------------------------- | ------------------------------------------ |
+| Interactive        | `docker compose exec redis redis-cli`, then commands     | Exploring: type command after command      |
+| One command        | `docker compose exec redis redis-cli GET menu:all`       | A quick question, or a command in a script |
+
+Interactive mode gives you the prompt `127.0.0.1:6379>`: the address and port of the server you're connected to. Type `quit`, or press Ctrl+D, to leave. Redis keeps running when you leave.
+
+A few things make redis-cli easier:
+
+- **Commands aren't case-sensitive.** `GET`, `get` and `Get` all work. This Course writes them in capitals so they stand out.
+- **Keys and values are case-sensitive.** `menu:all` and `Menu:All` are different keys.
+- **Quote values with spaces.** `SET menu:special "pumpkin spice latte"` stores one value; without the quotes, Redis sees four words and answers `(error) ERR syntax error`.
+- **`HELP SET`** shows how to use any command, and pressing Tab finishes command names for you.
+- **`PING`** answers `PONG`: a quick way to check the server is there.
+
+<PreferenceBlock for="hands-on" title="Make redis-cli shorter">
+
+Typing `docker compose exec redis redis-cli` every time gets old. In the `learn-redis-practice` folder, run `alias redis-cli='docker compose exec redis redis-cli'`, and then `redis-cli PING` works on its own, until you close the terminal.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="keys-and-values" title="Keys and values">
+Redis is a **key-value store**. Think of one enormous dictionary, or a wall of labelled pigeonholes behind the café's counter:
+
+- A **key** is the label: a name you choose, such as `menu:item:2:name`. Every key is unique, so there's only ever one pigeonhole with that label.
+- A **value** is what's in the pigeonhole. The simplest kind is a **string**: any text or number, such as `Flat white` or `3.20`, up to 512 MB.
+
+You don't make tables or decide on columns first. You just say "store this value under this key", and later "give me the value under this key". Redis finds it by its key, which is why it's so quick.
+
+There's a catch that comes from the same simplicity: **you can only look things up by key**. Redis can't answer "which items cost more than £3?" the way a SQL database can, unless you store the data in a way that answers it. That's why choosing good key names, and later the right data type, matters so much in Redis.
+
+| Redis           | A SQL database such as PostgreSQL            |
+| --------------- | -------------------------------------------- |
+| Keys and values | Tables, rows and columns                     |
+| Find by key     | Find by anything, with `WHERE`               |
+| All in memory   | Mostly on disk, with recent data in memory   |
+| Microseconds    | Milliseconds or more                         |
+
+Strings aren't the only kind of value. Hashes, lists, sets and sorted sets come in the Data Types Lesson; everything in this Lesson uses strings.
+</Step>
+
+<Step id="set-and-get" title="SET and GET">
+Two commands do most of the work.
+
+**`SET key value`** stores a value under a key, and answers `OK`. If the key already exists, `SET` **overwrites** it, without asking.
+
+```text caption="Store the flat white's name and price"
+127.0.0.1:6379> SET menu:item:2:name "Flat white"
+OK
+127.0.0.1:6379> SET menu:item:2:price 3.20
+OK
+```
+
+**`GET key`** reads the value back. redis-cli shows strings in double quotes. If there's no such key, the answer is **`(nil)`**: Redis's way of saying "nothing here". It isn't an error.
+
+```text caption="Read them back, and ask for a key that isn't there"
+127.0.0.1:6379> GET menu:item:2:price
+"3.20"
+127.0.0.1:6379> GET menu:item:9:name
+(nil)
+```
+
+Notice that the price comes back as `"3.20"`, in quotes. Redis stores everything in a string as text, even numbers. It's the menu service's job to know that `3.20` is a price.
+
+`SET` has options too. Two are useful straight away:
+
+| Option   | Meaning                                    | When it's useful                                   |
+| -------- | ------------------------------------------ | -------------------------------------------------- |
+| `NX`     | Only set it if the key does **not** exist  | Don't overwrite something that's already there     |
+| `XX`     | Only set it if the key **already** exists  | Only update, never create a new key by mistake     |
+
+If the condition isn't met, `SET` does nothing and answers `(nil)`. There's also `EX seconds`, which makes a key disappear by itself after that long: that's how caches expire, and it's the subject of Expiry & Eviction.
+</Step>
+
+<Step id="del-and-exists" title="DEL and EXISTS">
+**`DEL key [key …]`** deletes one or more keys. It answers with an **integer**: how many keys it actually deleted. Deleting a key that isn't there isn't an error; it just counts as 0.
+
+**`EXISTS key [key …]`** checks whether keys are there, without reading their values. It also answers with a count: how many of the keys you named exist.
+
+```text caption="Delete the price, then check what's left"
+127.0.0.1:6379> DEL menu:item:2:price
+(integer) 1
+127.0.0.1:6379> EXISTS menu:item:2:price
+(integer) 0
+127.0.0.1:6379> EXISTS menu:item:2:name menu:item:9:name
+(integer) 1
+```
+
+Every reply from Redis has a **type**, and redis-cli shows it:
+
+| Reply looks like  | Type                         | From commands such as                 |
+| ----------------- | ---------------------------- | ------------------------------------- |
+| `OK`              | A simple "it worked"         | `SET`                                 |
+| `"Flat white"`    | A string                     | `GET`                                 |
+| `(nil)`           | Nothing there                | `GET` of a missing key, `SET … NX`    |
+| `(integer) 1`     | A number                     | `DEL`, `EXISTS`, `DBSIZE`             |
+| `(error) ERR …`   | An error: nothing was done   | A typo, or the wrong number of words  |
+
+In a cache, `DEL` is how you throw away a copy you know is out of date, so the next request fetches a fresh one from the kitchen. Cache Invalidation is all about when to do that.
+
+In this Terminal Lab you'll store some of the café's menu, overwrite a price, and delete and check keys.
+
+<TerminalLab id="set-get-del-exists" />
+</Step>
+
+<Step id="naming-keys" title="Name your keys">
+Every key in a Redis database lives in one flat collection: there are no folders or tables. So the name has to say what the key is. Most Redis users follow the same convention:
+
+```text caption="The key-naming convention, with café examples"
+object-type:id:field
+
+menu:item:2:name        the name of menu item 2
+menu:item:2:price       the price of menu item 2
+menu:all                the whole menu, as one value
+orders:next-id          the next order number
+```
+
+- **Colons separate the parts**, from the most general to the most specific. Redis doesn't treat colons specially, but tools and people do: many Redis tools show `menu:item:2:name` as if it were in folders.
+- **Lower case, with hyphens inside a part**: `orders:next-id`, not `Orders:NextID`.
+- **No spaces.** They work, but every command then needs quotes.
+- **Readable, not cryptic.** `menu:item:2:name` costs a few bytes more than `m:i:2:n`, but you'll know what it is in six months.
+- **A shared prefix for each kind of thing**, so you can find or clear them together.
+
+That last one is why the convention pays off. **`KEYS pattern`** lists every key that matches a pattern, where `*` means "anything":
+
+```text caption="Every key that starts with menu:"
+127.0.0.1:6379> KEYS menu:*
+1) "menu:item:7:name"
+2) "menu:item:2:name"
+3) "menu:item:1:name"
+```
+
+Keys come back in no particular order. `KEYS` is fine on the café's small Redis, but it looks at every key in one go, and on a real Redis with millions of keys it can block every other client for seconds. In production, use **`SCAN`**, which looks a few keys at a time. `SCAN 0 MATCH menu:* COUNT 100` starts at position `0` and answers with the next position to continue from, and the keys it found; a next position of `"0"` means it's finished.
+
+In this Terminal Lab you'll name a few of the café's keys, use `NX` so you don't overwrite one, and find keys with `KEYS` and `SCAN`.
+
+<TerminalLab id="name-your-keys" />
+</Step>
+
+<Step id="one-command-and-reset" title="One-off commands and starting again">
+You don't have to open the interactive prompt for every question. Put the command after `redis-cli`, and it runs, prints the answer and finishes:
+
+```bash caption="One Redis command from your own terminal"
+docker compose exec redis redis-cli GET menu:item:7:name
+```
+
+That's handy in scripts, and for quick checks while you're working on the menu service.
+
+Two commands clear Redis, and both are worth knowing so you don't type them by accident on a real server:
+
+| Command                 | What it does                                                               |
+| ----------------------- | -------------------------------------------------------------------------- |
+| `DBSIZE`                | Counts the keys. Harmless.                                                 |
+| `FLUSHDB`               | Deletes every key in the current database. No undo.                        |
+| `FLUSHALL`              | Deletes every key in every database on the server. No undo.                |
+
+In the Practice Repository there's a safer way to start again: `./reset.sh`. It stops everything, throws Redis's data away and starts the café again, with the settings in `redis/redis.conf`. `./reset.sh --lesson N` does the same for any Lesson, and `bash learn/src/practice/redis-practice/setup.sh --force --lesson N` also gives you a fresh copy of that Lesson's files.
+
+<TryIt>
+
+```bash caption="A one-off GET, then start the café again with an empty Redis"
+docker compose exec redis redis-cli GET menu:item:7:name
+./reset.sh
+docker compose exec redis redis-cli DBSIZE
+```
+
+</TryIt>
+</Step>
+
+<KeyPoints>
+- Redis is a server that listens on port 6379. In the café it runs in Docker Compose: start it with `docker compose up --detach --wait`, or reach any Lesson's starting point with `setup.sh --force --lesson N`.
+- `redis-cli` is Redis's command-line client. `docker compose exec redis redis-cli` opens its `127.0.0.1:6379>` prompt, and adding a command after it runs just that one.
+- `SET key value` stores (and overwrites) a string, `GET key` reads it or answers `(nil)`, `DEL` deletes keys and `EXISTS` checks them, both answering with a count. `NX` and `XX` make `SET` conditional.
+- Name keys `object-type:id:field`, such as `menu:item:2:name`: colon-separated, lower case, readable, with a shared prefix so `KEYS` or, in production, `SCAN` can find them together.
+</KeyPoints>

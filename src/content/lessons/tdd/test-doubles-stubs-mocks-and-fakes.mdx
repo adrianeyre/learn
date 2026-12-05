@@ -1,0 +1,221 @@
+---
+title: 'Test Doubles: Stubs, Mocks & Fakes'
+description: "Test the till's loyalty service without its real card reader or text messages, using stand-ins called test doubles: a stub, a mock and a fake."
+estimatedMinutes: 25
+recommendedLessons:
+  - tdd/testing-at-the-edges-time-randomness-and-files
+  - solid/dependency-inversion
+relatedCheatsheets:
+  - test-doubles-compared
+  - the-tdd-cycle-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+So far the loyalty card has lived on its own: no hardware, no network, nothing outside Python. Real code isn't like that. The café's till has a **card reader** that customers tap their loyalty card on, and a **text message** service that tells customers when they've earned a free drink. You can't plug a card reader into a test, and every text costs the café 4p. So how do you test-drive code that uses them?
+
+The answer is a **test double**: a stand-in that takes the place of the real thing while a test runs, just as a stunt double stands in for an actor. This Lesson teaches the three you'll use most. A **stub** gives canned answers. A **mock** records how it was called, so the test can check. A **fake** is a small, working version of the real thing. You'll meet them in almost every real codebase, anywhere code talks to a payment provider, an email service, a database or a clock.
+
+The last Lesson, Naming Tests & Arrange-Act-Assert, showed how to lay tests out. These tests keep the same layout; their Arrange part just builds some doubles too. The next Lesson, Testing at the Edges, uses the same idea for the trickiest stand-ins of all: time, randomness and files.
+
+In the Terminal Labs you'll try to test the till's new loyalty service with the real devices and watch it fail. Then you'll run the tests that use a stub, a mock and a fake, and finally build a stub and a mock yourself in the Python shell.
+</Overview>
+
+<Step id="devices-you-cannot-test" title="Some things can't come into a test">
+The till has two new devices. In the practice repository they live in `loyalty/devices.py`. On your laptop they do what they would do anywhere but the till: refuse to work.
+
+```python caption="The till's devices, in loyalty/devices.py at lesson-6-start"
+class CardReader:
+    """The contactless reader a customer taps their loyalty card on."""
+
+    def read_card_id(self):
+        raise RuntimeError("no card reader connected")
+
+
+class TextMessages:
+    """Sends a text message to the phone linked to a loyalty card. Every text costs the café 4p."""
+
+    def send(self, card_id, message):
+        raise RuntimeError("no text message account set up")
+```
+
+Now the café wants a **loyalty service** for the till. When a customer buys drinks, it reads their card, adds a stamp for each drink, saves the card, and sends a text if they've just earned a free drink:
+
+```python caption="LoyaltyService, in loyalty/service.py on the real-devices branch and at lesson-6-done"
+class LoyaltyService:
+    def __init__(self, reader, store, messages):
+        self.reader = reader
+        self.store = store
+        self.messages = messages
+
+    def record_purchase(self, drinks):
+        """Stamp the tapped card once for each drink, and text the customer if they earn a free drink."""
+        card_id = self.reader.read_card_id()
+        card = self.store.load(card_id)
+        rewards_before = card.rewards
+        for _ in range(drinks):
+            card.buy_drink()
+        self.store.save(card_id, card)
+        if card.rewards > rewards_before:
+            self.messages.send(card_id, FREE_DRINK_MESSAGE)
+        return card
+```
+
+The service needs three **collaborators**: other objects it works with to do its job. A reader, a **store** that loads and saves cards, and the text messages. Some collaborators can't come into a test, for good reasons:
+
+- **Hardware** you don't have, such as the card reader.
+- **Cost**: every text message costs money, and a test suite runs hundreds of times a day.
+- **Speed**: a real database or network call is slow, and slow tests stop being run.
+- **Accounts and side effects**: you don't have the text message account, and you don't want a test texting a real customer.
+- **Things that don't exist yet**: the café has no card store at all.
+
+The `real-devices` branch tries anyway. In this Terminal Lab you'll see what happens.
+
+<TerminalLab id="try-the-real-devices" />
+</Step>
+
+<Step id="stand-ins" title="Test doubles: stand-ins for the real thing">
+A **test double** is any object that takes the place of a real collaborator in a test. The name comes from Gerard Meszaros's book *xUnit Test Patterns* (2007), and it works like a **stunt double** in a film: someone who looks enough like the actor, from where the camera is, to stand in for the dangerous bits.
+
+A double only has to look like the real thing **from where the code is standing**. `LoyaltyService` never asks "are you a real `CardReader`?" It just calls `read_card_id()`. Anything that has that method and returns a card id will do.
+
+That only works because of how `LoyaltyService` gets its collaborators. It doesn't create a `CardReader` itself; it's **given** one, through `__init__`:
+
+```python caption="The collaborators are passed in, in loyalty/service.py"
+    def __init__(self, reader, store, messages):
+        self.reader = reader
+        self.store = store
+        self.messages = messages
+```
+
+Passing collaborators in from outside, instead of creating them inside, is called **dependency injection**. On the till, the café passes in the real devices. In a test, you pass in doubles. If the service had written `self.reader = CardReader()` inside `__init__`, there would be no way to swap it, and no way to test it off the till. The SOLID Course's Dependency Inversion Lesson goes deeper into this idea.
+
+Meszaros named five kinds of double. You'll use the first three all the time:
+
+- **Stub**: gives canned answers to the code's questions.
+- **Mock**: records how the code called it, so the test can check.
+- **Fake**: a small, working version of the real thing.
+- **Dummy**: passed in only to fill a gap, and never actually used. A dummy only works if the code really never touches it, so the `None` passed for the store on the `real-devices` branch wouldn't get far: the service does use its store.
+- **Spy**: a stub that also records calls for checking afterwards.
+
+In Python, stubs, mocks, spies and dummies usually all come from one tool: `Mock`, in `unittest.mock`. It's part of Python's standard library, so there's nothing extra to install.
+</Step>
+
+<Step id="stubs" title="A stub gives canned answers">
+The service asks the card reader one question: "which card was tapped?" A **stub** answers it with whatever the test chooses, every time, with no hardware at all.
+
+```python caption="A stub card reader, in make_service in tests/test_service.py at lesson-6-done"
+    reader = Mock(spec=CardReader)  # a stub: it only returns what we tell it to
+    reader.read_card_id.return_value = card_id
+```
+
+`Mock(spec=CardReader)` makes an object shaped like a `CardReader`. Setting `read_card_id.return_value` tells it what to return when `read_card_id()` is called: here, `"card-42"`. The service can't tell the difference.
+
+Use a stub when the code needs to **get** something from a collaborator: an id from a reader, a price from a supplier, today's date from a clock. The test never checks the stub afterwards. It's there to feed the code an answer, so the test can check what the code did with it:
+
+```python caption="A test using the stub reader, in tests/test_service.py at lesson-6-done"
+def test_a_purchase_stamps_the_tapped_card():
+    service, store, _ = make_service("card-42")
+
+    service.record_purchase(drinks=2)
+
+    assert store.load("card-42").stamps == 2
+```
+
+Notice the Arrange part. Building three doubles every time would bury the test, so a small helper, `make_service`, builds them and hands back the service, the store and the text messages. It's the same trick as `card_with_free_drinks` in the last Lesson.
+</Step>
+
+<Step id="mocks" title="A mock checks how it was called">
+Sending a text gives nothing back to the service. So how can a test tell whether a text was sent? It asks the text messages double afterwards. A **mock** remembers every call made to it, so the test can check the right call happened.
+
+```python caption="A mock for text messages, in make_service in tests/test_service.py at lesson-6-done"
+    messages = Mock(spec=TextMessages)  # a mock: we check how it was called
+```
+
+```python caption="Checking the mock, in tests/test_service.py at lesson-6-done"
+def test_earning_a_free_drink_sends_one_text():
+    service, store, messages = make_service("card-42")
+    store.save("card-42", card_with_stamps(7))
+
+    service.record_purchase(drinks=1)
+
+    messages.send.assert_called_once_with("card-42", FREE_DRINK_MESSAGE)
+
+
+def test_no_text_is_sent_without_a_free_drink():
+    service, _, messages = make_service()
+
+    service.record_purchase(drinks=1)
+
+    messages.send.assert_not_called()
+```
+
+`assert_called_once_with` checks `send` was called **exactly once**, with exactly these arguments. If the service sent no text, or two, or texted the wrong card, the test fails. `assert_not_called` checks it was never called at all: nobody should be charged 4p for a text that says nothing.
+
+Use a mock when the thing you want to test is a **side effect**: something the code does to the outside world, such as sending a text, charging a card or writing a log, that it doesn't get an answer back from.
+
+Strictly, Meszaros calls a double that records calls for checking afterwards a **spy**, and keeps "mock" for one that is told what to expect before the code runs. Python's `Mock` works like a spy, but almost everyone calls it a mock, and so does this Course.
+</Step>
+
+<Step id="fakes" title="A fake is a small, working version">
+The store is different again. The service loads a card, changes it and saves it, and a test wants to check what was saved. You could stub `load` and mock `save`, but that would tie the test to the exact calls the service makes. A **fake** is simpler: a real, working store, just a much smaller one.
+
+```python caption="A fake card store, in tests/fakes.py at lesson-6-done"
+class InMemoryCardStore:
+    """A fake: a working card store that keeps cards in a dictionary, not in a file or a database."""
+
+    def __init__(self):
+        self.cards = {}
+
+    def load(self, card_id):
+        return self.cards.get(card_id, LoyaltyCard())
+
+    def save(self, card_id, card):
+        self.cards[card_id] = card
+```
+
+It really stores cards, in a dictionary in memory instead of a database. A brand-new card id gets a fresh `LoyaltyCard`. The tests use it just as the till would use a real store: `store.save("card-42", card_with_stamps(7))` sets up a card that's one stamp from a free drink, and `store.load("card-42").stamps` checks the result.
+
+Fakes work best for collaborators that hold **state**, such as stores, caches and queues, where the test cares about what ends up inside, not how it got there. If the service changed how it loads and saves, the tests would keep passing as long as the right card ended up in the store. The fake lives in `tests/fakes.py` so every test file can share it, and it's small enough to trust without tests of its own.
+
+In this Terminal Lab you'll read the fake and run the three tests that use a stub, a mock and a fake together.
+
+<TerminalLab id="stub-mock-and-fake" />
+</Step>
+
+<Step id="use-doubles-well" title="Use spec, and don't overdo it">
+Doubles are powerful, which makes them easy to misuse. A few habits keep them honest.
+
+**Always give a `spec`.** A plain `Mock()` says yes to anything. Ask it for a method it doesn't have, even a misspelt one, and it happily invents one. A test can pass while checking a method that doesn't exist. `Mock(spec=TextMessages)` only has the methods the real `TextMessages` has, so a typo fails straight away with an `AttributeError`. (`spec` checks names, not arguments. `create_autospec`, also in `unittest.mock`, checks the arguments too.)
+
+**Test behaviour, not every call.** Check what matters to the café (the right card got a stamp, one text was sent) and not every step taken on the way. A test that checks every call breaks each time you refactor, even when nothing a customer would notice has changed.
+
+**Mock what you own.** `TextMessages` is the café's own small class around the text message service. The tests mock that, not the text company's own code. If the company changes its code, only `TextMessages` changes, and the tests don't.
+
+**Prefer a fake for stores.** Stubbing `load` and mocking `save` in every test gets fiddly fast. One small fake is easier to read and survives refactoring.
+
+**Don't double everything.** `LoyaltyCard` is plain Python: fast, free and with no hardware. The tests use the real one. Use a double only when the real thing can't or shouldn't come into the test.
+
+In this Terminal Lab you'll open the Python shell and build a stub and a mock by hand, then see `spec` catch a typo.
+
+<TerminalLab id="doubles-by-hand" />
+
+<PreferenceBlock for="hands-on" title="Catch a bug with the mock">
+
+On `lesson-6-done`, open `loyalty/service.py` and change `if card.rewards > rewards_before:` to `if True:`, so the service texts on every purchase. Run `python -m pytest -q --tb=line tests/test_service.py` and see which test the mock fails, and the message it gives. Then put the line back. (The failure output includes the path of Python's own `mock.py` on your computer; that's expected.)
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A test double stands in for a collaborator that can't or shouldn't come into a test, such as hardware, a paid service or a database.
+- A stub gives canned answers (`return_value`), a mock records calls so the test can check them (`assert_called_once_with`), and a fake is a small, working version (`InMemoryCardStore`).
+- Passing collaborators in through `__init__` (dependency injection) is what lets a test swap in doubles.
+- Use `Mock(spec=…)` from `unittest.mock` so a misspelt method fails instead of silently passing.
+- Test behaviour, not every call: mock what you own, prefer fakes for stores, and use real objects when you can.
+</KeyPoints>

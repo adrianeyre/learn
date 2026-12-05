@@ -1,0 +1,191 @@
+---
+title: Refactoring & Importing
+description: Learn how the CDK names every resource with a logical ID, why renaming or moving a construct can replace a table full of orders, and how to move it safely with overrideLogicalId or cdk refactor. Then bring things made by hand under the CDK with cdk import and cdk migrate.
+estimatedMinutes: 25
+recommendedLessons:
+  - terraform/drift-import-refactoring
+  - git/branches
+relatedCheatsheets:
+  - cdk-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    aws-cdk-lib: '2.278.0'
+    AWS CDK CLI: '2.1149.0'
+    Node.js: '26.14.0'
+    TypeScript: '7.0.2'
+    Git: '2.54'
+---
+
+<Overview>
+Code always gets tidied as it grows. The café's `CafeStack` has become long, so it's time to move everything to do with orders (the orders table, both functions and the `/orders` routes) into a construct of its own. In ordinary code, moving things into a new class changes nothing a user can see. In a CDK app, it can quietly **replace** the orders table: CloudFormation makes a new, empty table and deletes the old one, with every order in it.
+
+This Lesson explains why. Every resource in a template has a **logical ID**, a name the CDK works out from the construct's path in the construct tree. CloudFormation uses that name to tell resources apart, so if the name changes, it thinks the old resource has gone and a new one has arrived. You'll see exactly how the CDK makes a logical ID, then move the orders safely in two ways: by keeping the old logical ID with `overrideLogicalId`, and with `cdk refactor`, which renames resources in a deployed stack without replacing them.
+
+Real projects also have things that were made before anyone used the CDK. The café's till has a receipts bucket and a daily totals table, made by hand with a CloudFormation template years ago. You'll learn how `cdk import` adopts something that already exists into a stack, and how `cdk migrate` turns a whole template into a CDK app.
+
+This Lesson builds on Testing Your Infrastructure, whose "keeps its logical ID" test guards against exactly this mistake, and on CDK in CI/CD, where `cdk diff` shows reviewers what would change. It's the last Lesson in the Course. In the Terminal Labs you'll find the orders table's logical ID, compare the move with what's deployed using `cdk diff --template`, see what happens without `overrideLogicalId`, try `cdk refactor`, and run `cdk migrate` on the till's template. Everything runs on your own computer, with no AWS account.
+</Overview>
+
+<Step id="how-logical-ids-are-made" title="How the CDK makes a logical ID">
+Every resource in a CloudFormation template has a **logical ID**: its name inside the template, such as `OrdersTable315BB997`. It isn't the table's real name in AWS: that's its **physical ID**, which CloudFormation makes up when it creates the table, starting with the stack's name. It's how CloudFormation tells one resource in a stack from another, deploy after deploy.
+
+You never write logical IDs in the CDK. It works them out from each resource's **path**: the ids of the constructs from the stack down to the resource, joined with `/`. The orders table is made like this, inside `CafeStack`:
+
+```typescript caption="The orders table in CafeStack, at lesson-13-start"
+const ordersTable = new dynamodb.TableV2(this, 'OrdersTable', {
+```
+
+`TableV2` is an L2 construct. Inside it, the real CloudFormation resource is an L1 construct with the id `Resource`. So, inside the `Dev/Cafe` stack, the resource's path is `OrdersTable/Resource`. The CDK turns a path into a logical ID in three steps:
+
+1. **Drop `Resource` (and `Default`)** from the readable part, and remove anything that isn't a letter or a number: `OrdersTable`.
+2. **Hash the whole path.** It makes an MD5 hash of `OrdersTable/Resource` and keeps its first 8 characters, in capitals: `315BB997`.
+3. **Join them**: `OrdersTable315BB997`.
+
+The hash is there so two constructs with the same readable name in different places, such as two `Table`s in two different constructs, never clash. It also means the logical ID depends on **every** id along the path. One special case: a construct straight inside the stack, with nothing below it, keeps its id exactly, with no hash. You'll meet that with `cdk migrate` at the end of this Lesson.
+
+<TryIt>
+
+```bash caption="Work out the hash part of the orders table's logical ID with Node.js"
+node -e "console.log(require('crypto').createHash('md5').update('OrdersTable/Resource').digest('hex').slice(0, 8).toUpperCase())"
+```
+
+It prints `315BB997`.
+
+</TryIt>
+
+At `lesson-13-start`, the café has a copy of the `Dev-Cafe` template as it was deployed in The Café in the Cloud, in `deployed/Dev-Cafe.template.json`. `cdk diff --template` compares your app with a saved template instead of the real stack, so you can check a change against what's deployed with no AWS account. In this Terminal Lab, you'll find the orders table's path and logical ID, and check that nothing has changed yet.
+
+<TerminalLab id="find-the-logical-id" />
+</Step>
+
+<Step id="why-a-new-id-replaces" title="Why a new logical ID replaces a resource">
+CloudFormation doesn't know about your TypeScript classes. When you deploy, it compares two lists of logical IDs: the ones in the deployed stack, and the ones in the new template.
+
+- A logical ID in both: **update** that resource, keeping it.
+- A logical ID only in the new template: **create** a new resource.
+- A logical ID only in the deployed stack: **delete** that resource.
+
+So if a logical ID changes, CloudFormation sees one resource arrive and another leave. It creates a new, empty orders table and deletes the old one. With `removalPolicy: DESTROY`, as in the café's Dev Stage, every order is gone. With `RETAIN`, as in Prod, the old table survives, but it's no longer in the stack, and the café's functions now write to the new, empty one. Either way, it's not what you meant.
+
+Anything that changes a path changes the logical ID:
+
+| Change | Old path | New path |
+| --- | --- | --- |
+| Rename the construct | `OrdersTable/Resource` | `Orders/Resource` |
+| Move it into a new construct | `OrdersTable/Resource` | `Orders/Table/Resource` |
+| Move it to another stack | `Dev/Cafe/…` | `Dev/Messaging/…` (a different stack) |
+
+For a function, a role or an API route, that's usually fine: they hold no data, and the new one works just like the old. For anything that holds **state**, such as a table, a bucket, a queue with messages in it, or a database, it's a disaster. The `lesson-7-risky` tag in Testing Your Infrastructure renamed the table construct to `Orders`: everything synthesised, and only the "keeps its logical ID" test caught it.
+
+**Always read the diff.** A `[-]` line ending in `destroy` next to a `[+]` line of the same type is the sign of a replacement. You'll see exactly that in the next Step.
+</Step>
+
+<Step id="move-without-replacing" title="Move a construct without replacing it">
+At `lesson-13-done`, the café has a new construct, `CafeOrders`, in `lib/cafe-orders.ts`. It holds the orders table, both functions and the `/orders` routes, and `CafeStack` makes it with the id `Orders`. That moves the table's path from `OrdersTable/Resource` to `Orders/Table/Resource`, and its logical ID would become `OrdersTable1F8332C7`. The readable part is still `OrdersTable` (because `Orders` and `Table` are joined), but the hash has changed.
+
+To keep the table, `CafeOrders` sets the logical ID back to the one that's deployed. A construct's **default child** is the L1 resource inside an L2, here the table's `CfnGlobalTable`, and `overrideLogicalId` gives it a fixed logical ID:
+
+```typescript caption="lib/cafe-orders.ts keeps the orders table's deployed logical ID"
+this.table = new dynamodb.TableV2(this, 'Table', {
+  partitionKey: { name: 'orderId', type: dynamodb.AttributeType.STRING },
+  removalPolicy: props.removalPolicy,
+  pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
+});
+(this.table.node.defaultChild as cdk.CfnResource).overrideLogicalId('OrdersTable315BB997');
+```
+
+The functions move too, and their logical IDs change, but that's fine: they hold no data, so CloudFormation can make new ones and delete the old. Their **log groups** say `orphan` in the diff: the CDK gives them a `Retain` deletion policy, so CloudFormation leaves the old ones (and their logs) in your account instead of deleting them. You can delete them by hand later.
+
+In this Terminal Lab, you'll bring in the move, compare it with the deployed template, then delete the `overrideLogicalId` line to see what would have happened without it.
+
+<TerminalLab id="move-the-orders" />
+
+`overrideLogicalId` is simple and works with no AWS account, but it has a cost: the old logical ID stays in your code for ever, and anyone who moves the table again must remember it. Keep the "keeps its logical ID" test: it fails if the ID ever changes.
+</Step>
+
+<Step id="cdk-refactor" title="Let cdk refactor move it for you">
+There's another way, which leaves no fixed IDs in your code. **`cdk refactor`** compares the stacks that are deployed with your app as it is now. When it finds a resource whose logical ID (or stack) has changed but which is otherwise the same, it uses CloudFormation's **stack refactoring** to rename it in place, inside the deployed stack. Nothing is replaced: the same table, with the same orders, simply has a new logical ID. Afterwards, `cdk deploy` sees nothing to replace.
+
+With an AWS account, moving the orders without `overrideLogicalId` would go like this:
+
+```bash caption="Move the orders with cdk refactor, then deploy (needs a deployed stack)"
+npx cdk refactor --unstable=refactor --dry-run 'Dev/*' -c cafe:account=123456789012
+npx cdk refactor --unstable=refactor 'Dev/*' -c cafe:account=123456789012
+npx cdk deploy 'Dev/*' -c cafe:account=123456789012
+```
+
+1. `--dry-run` only shows the moves it has found, such as `OrdersTable315BB997` becoming `OrdersTable1F8332C7`, and changes nothing.
+2. Without `--dry-run`, it asks you to confirm, then renames the resources in AWS.
+3. `cdk deploy` then makes any other changes.
+
+A few rules keep it safe:
+
+- **Refactor on its own.** Make the move in a commit with no other changes, refactor, then make other changes afterwards.
+- **It needs a deployed stack.** It reads the real stacks from AWS, so it can't run against a saved template like `cdk diff --template` can.
+- **It's marked unstable.** You must opt in with `--unstable=refactor`, a sign its details may still change between CLI versions.
+- **If a move is ambiguous**, for example two identical resources moved at once, `--override-file` lets you say which is which.
+
+You can't refactor without an AWS account, but in this short Terminal Lab you can see the CLI tell you so.
+
+<TerminalLab id="try-cdk-refactor" />
+
+**Which should you use?** Use `cdk refactor` when you can, especially for big reorganisations or moving resources between stacks: your code stays clean. Use `overrideLogicalId` when you can't refactor, for example in a pipeline with no refactor step, or when you only need to keep one resource.
+</Step>
+
+<Step id="import-things-made-by-hand" title="Adopt something made by hand with cdk import">
+Sometimes a resource already exists, made in the AWS console or by a script, and you want the CDK to look after it from now on. If you just add it to your code and deploy, CloudFormation tries to **create** it, and fails, because a bucket or table with that name already exists. **`cdk import`** adopts the existing resource into a stack instead, without creating or replacing it.
+
+Say someone made a bucket for the till's receipts by hand, named `learn-cafe-till-receipts`. To bring it into `Dev/Cafe`:
+
+1. **Describe it in your code**, as it really is, and with a removal policy of `RETAIN`. CloudFormation only imports resources that have a deletion policy.
+
+```typescript caption="Add the hand-made bucket to CafeStack, ready to import"
+const receipts = new s3.Bucket(this, 'ReceiptsBucket', {
+  bucketName: 'learn-cafe-till-receipts',
+  versioned: true,
+  removalPolicy: cdk.RemovalPolicy.RETAIN,
+});
+```
+
+2. **Run `npx cdk import Dev/Cafe`.** It synthesises the app, finds the resources that are new in the template, and asks you for each one's real name or id, such as the bucket's name, unless it can read it from your code. Then it makes a CloudFormation **change set** that imports them, rather than creating them.
+3. **Run `npx cdk diff Dev/Cafe`** and check it shows nothing for the bucket. From now on, it's an ordinary part of the stack.
+
+In a pipeline, nobody can answer questions. `--record-resource-mapping mapping.json` writes the answers to a file once, and `--resource-mapping mapping.json` (or `-m`) reads them back, so the import can run in a script. Run in a Terminal Lab, which isn't a real terminal, `npx cdk import Dev/Cafe` stops straight away with `--resource-mapping or --resource-mapping-inline is required when input is not a terminal`.
+
+Keep the import its own change, with no other edits. Watch out for L2 constructs that add extra resources: `enforceSSL: true`, for example, adds a bucket policy. That policy doesn't exist yet, so there's nothing to import; add it in a second, ordinary deploy after the import.
+</Step>
+
+<Step id="migrate-a-template" title="Turn a template into a CDK app with cdk migrate">
+`cdk import` adopts one resource at a time into a stack you already have. When a whole stack was made from a hand-written CloudFormation template, **`cdk migrate`** goes further: it reads the template and writes a new CDK app that makes exactly the same thing.
+
+The café's till was made from `legacy/till.yaml`, a template with a receipts bucket and a daily totals table. `cdk migrate` can read it from three places:
+
+| Option | Where it reads the template from |
+| --- | --- |
+| `--from-path legacy/till.yaml` | A template file on your computer (no AWS account needed) |
+| `--from-stack` | A stack already deployed in AWS, named with `--stack-name` |
+| `--from-scan` | Resources in your account found by an AWS resource scan, including ones in no stack |
+
+The CLI calls `cdk migrate` an experimental feature, so check what it writes carefully. The app it writes uses **L1 constructs**, such as `s3.CfnBucket` and `dynamodb.CfnTable`, with every property copied across. Each one sits straight inside the stack and keeps its id from the template, such as `ReceiptsBucket`, so its logical ID stays exactly `ReceiptsBucket`, with no hash. That's what makes migrating safe: give `--stack-name` the name of the till's existing stack, deploy the new app to it, and CloudFormation sees the same logical IDs and keeps every resource.
+
+In this Terminal Lab, you'll migrate the till's template into a new app next to the café, read the code it wrote, and synthesise it.
+
+<TerminalLab id="migrate-the-till" />
+
+The migrated app is a starting point, not the finish. Next, you'd commit it to Git, deploy it to the till's existing stack, and then tidy it up a little at a time: swap L1 constructs for L2s where they help, add tests and cdk-nag, and set `UpdateReplacePolicy` as well as `DeletionPolicy`, as the warning said. Each change goes through `cdk diff` first, watching for `replace` and `destroy`, exactly as in this Lesson.
+
+<PreferenceBlock for="reading-writing" title="Plan a safe tidy-up">
+
+Think of a project you know, or the café. Write down one thing you'd like to rename or move, whether it holds data, and which you'd use to keep it: `overrideLogicalId` or `cdk refactor`. Then write down one thing made by hand that you'd bring under the CDK, and whether `cdk import` or `cdk migrate` suits it better. Jot your answers in **Take notes**.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A logical ID is the readable part of a construct's path plus an 8-character hash of the whole path, so renaming or moving a construct changes it.
+- CloudFormation matches resources by logical ID: a new one is created and the old one deleted, so a changed ID replaces a table and loses its data.
+- Read every `cdk diff` for `destroy` and `replace`; `cdk diff --template` compares with a saved template, with no AWS account.
+- Keep a resource when you move it with `overrideLogicalId('OrdersTable315BB997')`, or let `cdk refactor --unstable=refactor` rename it in the deployed stack.
+- `cdk import` adopts an existing resource into a stack, and `cdk migrate` turns a whole CloudFormation template into a CDK app of L1 constructs with the same logical IDs.
+</KeyPoints>

@@ -1,0 +1,248 @@
+---
+title: Command
+description: "Give the café's till an undo button by turning every button press into an object that can do its job, undo it again and describe itself: the Command pattern."
+estimatedMinutes: 25
+recommendedLessons:
+  - design-patterns/factory
+  - design-patterns/state
+  - solid/open-closed
+relatedCheatsheets:
+  - patterns-at-a-glance
+  - which-pattern-when
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+The café's staff have asked for one thing above all: an **undo button** on the till. Press "tea" by mistake, press undo, and the tea comes off the order. It sounds easy, but the till can't do it. When a member of staff presses a button, the till does the job and forgets it straight away. Nothing remembers what the last press was, so nothing knows how to reverse it.
+
+The **Command** pattern fixes this by turning each request into an object. A command knows how to do its job (`execute()`), how to reverse it (`undo()`) and how to say what it is (`describe()`). The till keeps every command it runs in a list, so undo just takes the last one off and asks it to reverse itself. You meet this shape all over real software: the undo button in every text editor, database migrations that can go up and down, task queues that run jobs later, and the actions behind menu items in an app.
+
+In the last Lesson, Factory, you gave the café one place that makes drinks, and the till now calls `make_drink`. This Lesson builds on that till: every button press becomes a command. The next Lesson, State, looks at the other half of the till's job: the order's journey from placed to collected, and the buttons that light up at each stage.
+
+In the Terminal Labs you'll read the till as it is, then go to the end of the Lesson to read the commands and watch the café's shift undo a tea. Finally, you'll open the Python shell, press some buttons on a till yourself, read its history and undo your way back.
+</Overview>
+
+<Step id="the-till-forgets" title="The till forgets every press">
+Here is the till at the start of the Lesson. Two of its methods are buttons that change the order: `add_drink` and `set_discount`.
+
+```python caption="The till, in cafe/till.py at lesson-7-start"
+"""The till: where staff start orders, add drinks and take payment."""
+
+from cafe.factory import make_drink
+from cafe.orders import Order
+
+
+class Till:
+    def __init__(self, reader):
+        self.reader = reader
+        self.next_number = 1
+        self.order = None
+
+    def new_order(self):
+        self.order = Order(self.next_number)
+        self.next_number += 1
+        return self.order
+
+    def add_drink(self, name, *add_ons):
+        drink = make_drink(name, *add_ons)
+        self.order.add(drink)
+        return drink
+
+    def set_discount(self, discount):
+        self.order.discount = discount
+
+    def pay(self):
+        return self.reader.charge(self.order.total())
+```
+
+Each button does its job and then forgets it. Once `set_discount` has run, the discount that was there before is gone for good. Nothing in the till records *what* was pressed, or in what order, or how to reverse it.
+
+So how would you add undo? The first idea is usually a big `if` statement that checks what the last press was. That needs the till to remember each press somehow, and then one branch for every kind of button:
+
+```python caption="A naive undo button (not in the practice repository)"
+    def undo(self):
+        kind, detail = self.last_press
+        if kind == "add drink":
+            self.order.drinks.remove(detail)
+        elif kind == "set discount":
+            self.order.discount = detail  # the discount from before, saved somewhere
+        # ...one more branch for every new button
+```
+
+This works for two buttons, but every new button (cancel, refund, change milk) means another branch here *and* more code in the button itself to save what undo will need. The knowledge of how to reverse each action ends up far away from the action. And it can only undo one press, not a whole run of them.
+
+In this Terminal Lab you'll start the Lesson, read the till and run the tests.
+
+<TerminalLab id="read-the-till" />
+</Step>
+
+<Step id="requests-as-objects" title="Command: turn each request into an object">
+The **Command** pattern says: instead of calling a method and forgetting it, wrap the request in an object. The object holds everything needed to carry the request out *and* to reverse it. It's one of the 23 patterns in the 1994 "Gang of Four" book *Design Patterns* by Gamma, Helm, Johnson and Vlissides, which describes it as turning a request into an object so you can queue it, log it and undo it.
+
+Think of the order slips in an old café kitchen. A waiter writes each order on a slip and pushes it onto a **spike**. The slip *is* the request: the cook can do it later, anyone can read the spike to see what's been asked for, and a slip can be pulled back off if the customer changes their mind.
+
+The pattern has a few parts, each with a name:
+
+- A **command** is the object for one request. It has an `execute()` method that does the job and an `undo()` method that reverses it. It also keeps whatever it needs to remember, such as which drink it added, or which discount was there before.
+- The **receiver** is the object the command actually changes. For the café's commands, that's the order.
+- The **invoker** is the object that runs commands. It doesn't know what any command does; it just calls `execute()`, and keeps a **history**: a list of the commands it has run, newest last. For the café, the invoker is the till.
+- The **client** creates each command and hands it to the invoker. In the café, the till's own `add_drink` and `set_discount` methods do this.
+
+The history is a **stack**: a list you only add to and take from at the top, like a pile of plates. Each press goes on top. Undo takes the top command off and calls its `undo()`. Press undo again and the next one comes off, so you can undo a whole run of presses in reverse order.
+</Step>
+
+<Step id="the-till-keeps-a-history" title="The till runs commands and keeps a history">
+At `lesson-7-done` the café has a new file with one class per button:
+
+```python caption="The till's commands, in cafe/commands.py at lesson-7-done"
+"""Till commands. Each button press becomes an object that can do its job, and undo it again."""
+
+
+class AddDrink:
+    def __init__(self, order, drink):
+        self.order = order
+        self.drink = drink
+
+    def execute(self):
+        self.order.add(self.drink)
+
+    def undo(self):
+        self.order.remove(self.drink)
+
+    def describe(self):
+        return f"add {self.drink.description()}"
+
+
+class SetDiscount:
+    def __init__(self, order, discount):
+        self.order = order
+        self.discount = discount
+        self.previous = None
+
+    def execute(self):
+        self.previous = self.order.discount
+        self.order.discount = self.discount
+
+    def undo(self):
+        self.order.discount = self.previous
+
+    def describe(self):
+        return f"set discount to {self.discount.name}"
+```
+
+`AddDrink` remembers the drink it added, so `undo()` can take that exact drink off again. For that, the order gained one small method, `Order.remove`, which takes a drink off its list. `SetDiscount` is the more interesting one: just before it changes the discount, `execute()` saves the old one in `self.previous`. That's the whole trick of undo. **Each command remembers what it needs to put things back**, right next to the code that changed them.
+
+The till becomes the invoker. Its buttons now build a command and **press** it:
+
+```python caption="The till as an invoker, in cafe/till.py at lesson-7-done"
+    def press(self, command):
+        """Carry out a command, and keep it so the undo button can reverse it."""
+        command.execute()
+        self.history.append(command)
+
+    def add_drink(self, name, *add_ons):
+        drink = make_drink(name, *add_ons)
+        self.press(AddDrink(self.order, drink))
+        return drink
+
+    def set_discount(self, discount):
+        self.press(SetDiscount(self.order, discount))
+
+    def undo(self):
+        """The undo button: reverse the last command, if there is one, and return it."""
+        if not self.history:
+            return None
+        command = self.history.pop()
+        command.undo()
+        return command
+```
+
+`press` runs the command and adds it to `self.history`, which starts empty for each new order. `undo` pops the newest command off the history and asks it to reverse itself. There's no `if` about what kind of command it is: the till doesn't need to know. An empty history just returns `None`, so pressing undo too many times does nothing.
+
+Notice that `add_drink` and `set_discount` look the same from outside. Code that calls `till.add_drink("latte")` didn't change, and the three tests that were already in `tests/test_till.py` still pass. The café's shift in `cafe/__main__.py` gained two lines that add a tea and undo it:
+
+```python caption="Undoing a tea, in cafe/__main__.py at lesson-7-done"
+    till.add_drink("tea")
+    print(f"Undo: {till.undo().describe()}")
+```
+
+In this Terminal Lab you'll go to the end of the Lesson, read the commands, run the café's shift and run the till's tests.
+
+<TerminalLab id="undo-at-the-till" />
+</Step>
+
+<Step id="a-log-you-could-replay" title="A history you can read, and replay">
+Each command also has `describe()`, which says in words what it does: `"add Latte, oat milk"`, `"set discount to happy hour"`. Because the history is a list of commands, the till can list every press in turn:
+
+```python caption="Reading the history, in tests/test_till.py at lesson-7-done"
+def test_the_history_lists_each_press_in_turn():
+    till = till_with_order()
+    till.add_drink("latte", "oat-milk")
+    till.set_discount(HappyHour())
+    assert [command.describe() for command in till.history] == [
+        "add Latte, oat milk",
+        "set discount to happy hour",
+    ]
+```
+
+That history is a **log**: a record of what happened, in order. Once requests are objects, a log comes almost for free, and it opens doors. You could save it at the end of the day to see who pressed what. You could **replay** it: run the same commands again, in the same order, on a fresh order, to rebuild it exactly. You could **queue** commands, putting them in a list now and running them later, which is just what a kitchen's order spike does.
+
+A new button is now **one new command class**. Say the café wants "change milk". You'd write a `ChangeMilk` class with `execute`, `undo` and `describe`, and a till method that presses it. `Till.press`, `Till.undo` and every other command stay exactly as they are. That's the **Open/Closed Principle** from the SOLID Course: the till is open to new buttons without being changed to support each one.
+
+In this Terminal Lab you'll press buttons on a till in the Python shell, read its history and undo your way back.
+
+<TerminalLab id="press-and-undo" />
+
+<PreferenceBlock for="hands-on" title="Write a redo button">
+
+On `lesson-7-done`, give the `Till` a second list, `self.undone`. In `undo`, append the command you popped to it. Then add a `redo` method that pops from `self.undone`, calls `press` with it, and returns it. Try it in the Python shell: add a tea, undo, redo, and check `[c.describe() for c in till.history]`. Should pressing a brand-new button empty `self.undone`? Most editors say yes.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="when-not-to-use-command" title="When a plain call is enough">
+Command adds a class for every action, plus an invoker and a history. That's worth it when you need what it gives you:
+
+- **Undo or redo**: the command remembers how to reverse itself.
+- **Queueing**: run requests later, or in another process.
+- **Logging or replaying**: a record of what happened that can be run again.
+- **Choosing an action at run time**: a menu or a button that's given "something to do" without knowing what.
+
+If you need none of these, **just call the method**. Before the undo button, `till.set_discount(HappyHour())` setting `self.order.discount` was the right code: simple and clear. Wrapping it in a `SetDiscount` class with no undo would have been ceremony.
+
+In Python, the "something to do" part doesn't even need a class. Any **callable** (something you can call with brackets, such as a function) can stand in as a command with no undo. `functools.partial`, from Python's standard library, bundles a function with its arguments so it can be called later:
+
+```python caption="A plain function as a command with no undo (not in the practice repository)"
+from functools import partial
+
+add_tea = partial(till.add_drink, "tea")
+add_tea()  # adds a tea, just like till.add_drink("tea")
+```
+
+That's enough for a queue of jobs or a button that runs something. Once you need `undo()` or `describe()` too, a class is the clearer home. Lesson 9, Patterns the Pythonic Way, comes back to this: which patterns Python lets you write with plain functions, and which, like Command with undo, stay classes.
+</Step>
+
+<Step id="where-you-meet-command" title="Where you meet Command">
+Once you know its shape, you'll spot Command in lots of real software:
+
+- **Undo in editors.** Every text editor, drawing app and spreadsheet keeps a history of commands such as "type these letters" or "delete this shape", each able to undo itself. Undo pops the stack; redo pushes it back.
+- **Database migrations.** Tools such as Alembic (for SQLAlchemy) and Django's migrations store each change to a database as a migration with an "up" step that applies it and a "down" step that reverses it (Alembic calls them `upgrade` and `downgrade`). The list of migrations is a history you can replay on a new database, or roll back.
+- **Task queues.** Celery and Python's own `concurrent.futures` take a job (a function and its arguments) now and run it later, on another worker. The job is a command without undo.
+- **Menu actions in apps.** In desktop and web frameworks, a menu item, a toolbar button and a keyboard shortcut can all share one "action" object, such as Qt's `QAction`. Each just triggers it.
+- **Git itself** keeps every commit as a record you can replay onto another branch (`git cherry-pick`) or reverse (`git revert`).
+
+The pattern in all of these is the same as the café's till: a request becomes an object that can be stored, run, described and, where it matters, undone.
+</Step>
+
+<KeyPoints>
+- The Command pattern turns a request into an object with `execute()`, and `undo()` when it needs reversing, plus whatever it must remember, such as `SetDiscount`'s previous discount.
+- An invoker (the café's `Till`) runs commands with `press` and keeps them in a history; undo pops the last one and asks it to reverse itself, with no `if` about what kind it was.
+- A history of commands is also a log you can read with `describe()`, replay or queue, and a new button is just one new command class.
+- If you don't need undo, redo, queueing or logging, just call the method; in Python a function or `functools.partial` can be a command with no undo.
+- You meet Command in editor undo, database migrations with up and down steps, task queues and menu actions.
+</KeyPoints>

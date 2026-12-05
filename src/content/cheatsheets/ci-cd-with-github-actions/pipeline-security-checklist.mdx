@@ -1,0 +1,120 @@
+---
+title: Pipeline Security Checklist
+description: What to check before you merge a change to a GitHub Actions workflow. A ruleset protecting main, actions pinned to commit SHAs and kept fresh by Dependabot, least-privilege permissions for the GITHUB_TOKEN, secrets and environments, safe triggers and no pull_request_target, untrusted input kept out of scripts, and OIDC instead of long-lived cloud keys, with the commands to check each one.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    actionlint: '1.7.12'
+    Git: '2.47'
+    GitHub CLI: '2.103.3'
+    actions/checkout: 'v7.0.1'
+    actions/setup-python: 'v7.1.0'
+---
+
+## How to use it
+
+A workflow runs other people's code with your secrets and a token that can change your repository, so review a change to `.github/` as carefully as a change to production. Tick each line in the pull request, and run the checks at the end before you merge it. Each section names the Lesson that teaches it.
+
+## Protecting main (Running Tests on Every Push)
+
+- ☐ A ruleset on `main` requires a **pull request** and the required checks (the café's: Lint, and Test for each Python version).
+- ☐ Nobody can bypass it or force-push to `main`, so every workflow change is reviewed and tested.
+- ☐ The required check names match the jobs' names exactly.
+
+## Pinning actions (Securing Your Pipelines)
+
+- ☐ Every third-party action is pinned to a **full 40-character commit SHA**, never a tag or branch.
+- ☐ The version is in a comment beside it, such as `# v7.0.1`.
+- ☐ Only actions you trust: GitHub's (`actions/`), the tool's maker's, or your own (`./.github/actions/…`).
+- ☐ Dependabot updates the pins weekly, and you review its pull requests.
+
+```yaml caption="A pinned action: the SHA is the code, the comment is for people and Dependabot"
+- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+  with:
+    persist-credentials: false
+```
+
+```bash caption="Look up the commit behind a tag, with Git or with the GitHub API"
+git ls-remote https://github.com/actions/checkout refs/tags/v7.0.1
+# 3d3c42e5aac5ba805825da76410c181273ba90b1	refs/tags/v7.0.1
+gh api repos/actions/setup-python/git/ref/tags/v7.1.0 --jq .object.sha
+# 6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+```
+
+```yaml caption=".github/dependabot.yml: weekly pull requests for actions (SHA and comment) and pip"
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directories: ['/', '/.github/actions/*']
+    schedule:
+      interval: weekly
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+```
+
+## Permissions (Securing Your Pipelines)
+
+- ☐ `permissions: contents: read` at the top of every workflow.
+- ☐ Write permissions only on the job that needs them (`publish`: `packages: write`), which lists `contents: read` too. A job's `permissions` replace the top-level ones; anything not listed is `none`.
+- ☐ No `write-all`, and no workflow left on the repository's default.
+- ☐ `id-token: write` only on the deploy job that uses OIDC.
+- ☐ `persist-credentials: false` on `actions/checkout`, unless a later step must push.
+- ☐ `timeout-minutes` on every job.
+
+## Secrets and variables (Secrets & Variables)
+
+- ☐ Secrets live in GitHub, never in the repository or in a variable.
+- ☐ Set them without `--body`, so they aren't in your shell history.
+- ☐ Deploy secrets belong to an **environment**: `gh secret set DEPLOY_TOKEN --env production`.
+- ☐ Never `echo` a secret or anything made from one; mask derived values with `::add-mask::`.
+- ☐ A job fails clearly when a secret is missing.
+- ☐ Use the built-in `GITHUB_TOKEN` instead of a personal token where you can.
+
+## Environments and deploys (Environments, Approvals & Deployments)
+
+- ☐ Environments exist **before** a workflow names them (a new name gets no rules).
+- ☐ Production has a required reviewer and a deployment branch rule: `main` only.
+- ☐ Pull requests never reach a deploy job.
+- ☐ The same SHA-tagged image goes to staging, then production.
+- ☐ `concurrency` per environment, so deploys never overlap.
+
+## Triggers and untrusted input (Triggers & Events; Securing Your Pipelines)
+
+- ☐ Pull requests run on `pull_request`: a fork gets a read-only token and no secrets.
+- ☐ No `pull_request_target` that checks out or runs the pull request's code. Best: none at all.
+- ☐ Untrusted text reaches scripts through `env`, never `${{ }}` inside `run`. Untrusted means anything a stranger can set: a pull request's title or body, `github.head_ref`, issue and comment text.
+- ☐ First-time contributors' runs need approval (the default for public repositories).
+- ☐ Branch and path filters don't skip a check you've made required.
+
+```yaml caption="Unsafe, then safe: the title is pasted into the script, or passed in as text"
+- run: echo "Thanks for ${{ github.event.pull_request.title }}!"
+- env:
+    TITLE: ${{ github.event.pull_request.title }}
+  run: echo "Thanks for $TITLE!"
+```
+
+## OIDC instead of cloud keys (Securing Your Pipelines)
+
+- ☐ No long-lived cloud access keys stored as secrets.
+- ☐ Only the deploy job has `id-token: write` (with `contents: read`).
+- ☐ The cloud trusts only your repository **and** environment, through the `sub` claim: `repo:you/learn-cafe-ci:environment:production`.
+- ☐ The cloud's official login action exchanges the token, such as `aws-actions/configure-aws-credentials` or `azure/login`.
+
+## Checks before you merge
+
+```bash caption="actionlint: script injection, bad expressions and shell mistakes (prints nothing when all is well)"
+docker run --rm -v "$PWD:/repo" --workdir /repo rhysd/actionlint:1.7.12
+```
+
+```bash caption="Any action not pinned to a full SHA (prints nothing when every action is pinned)"
+grep -rn "uses: [^.]" .github | grep -v "@[0-9a-f]\{40\}"
+```
+
+```bash caption="Who can read what: the repository's and production's secrets (names only, never values)"
+gh secret list
+gh secret list --env production
+```
+
+actionlint catches script injection, but not a `pull_request_target` job that runs a pull request's code: read what you copy.

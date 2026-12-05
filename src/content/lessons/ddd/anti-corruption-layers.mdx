@@ -1,0 +1,203 @@
+---
+title: Anti-Corruption Layers
+description: Keep a clunky outside system's words out of your model. See SupplyCo's old TradeLink client leak its codes and one-letter replies into the café's Supplies context, then put an Anti-Corruption Layer between them that translates both ways.
+estimatedMinutes: 20
+recommendedLessons:
+  - ddd/hexagonal-architecture-ports-and-adapters
+  - ddd/bounded-contexts-and-context-maps
+  - tdd/test-doubles-stubs-mocks-and-fakes
+relatedCheatsheets:
+  - context-map-patterns
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+The Learn Café buys its milk, coffee, tea bags and croissants from a wholesaler called SupplyCo. To order from them, the café must use SupplyCo's own Python client, TradeLink. It was written in 2009, nobody at the café can change it, and it speaks a language of its own: product codes like `PST-CR-12`, quantities in "cases", dates written `DDMMYYYY`, and replies that are a single letter, `A`, `H` or `E`.
+
+When code like that is wired straight into your model, its words spread. Soon your own Supplies code talks about `qty_cs` and `PO_NO`, and the café's clean language from the earlier Lessons starts to rot. An **Anti-Corruption Layer** (ACL) stops that. It is a translator that sits between your model and the outside system. Your side speaks only café words; the ACL turns them into the other system's words, sends them, and turns the reply back into café words. You'll meet this in almost every real job: payment providers, old in-house systems, partner companies and government services all have models that don't match yours.
+
+This Lesson builds on Bounded Contexts and Context Maps, where you met the relationships between contexts, and on Hexagonal Architecture, where the café's outside world plugs into ports through adapters. An ACL is a special kind of adapter: one that translates a whole model, not just a file format.
+
+In the first Terminal Lab you'll see SupplyCo's words leak into the café: in its output, its code and its commit history. In the second you'll look at the café after the ACL is in place, check that SupplyCo's words now live in just one file, and run the tests that pin the translation down.
+</Overview>
+
+<Step id="a-supplier-with-its-own-words" title="A supplier with its own words">
+In Domain-Driven Design, every **bounded context** has its own model and its own words. That's true outside your code too. SupplyCo is a separate company with its own model of the world, and its TradeLink client is how that model reaches you. Code you depend on but can't change, often old and awkward, is called a **legacy system**.
+
+Here is the one function TradeLink gives you. Read it as if you'd just been handed it:
+
+```python caption="TL_SUBMIT in supplyco/tradelink.py, SupplyCo's own client"
+def TL_SUBMIT(ACCT, PRD_CDE, QTY_CS, DLV_DT):
+    """SUBMIT A PURCHASE ORDER TO SUPPLYCO.
+
+    ACCT     TRADE ACCOUNT NUMBER
+    PRD_CDE  SUPPLYCO PRODUCT CODE
+    QTY_CS   QUANTITY IN CASES (SEE UNITS PER CASE)
+    DLV_DT   DELIVERY DATE, DDMMYYYY
+    RETURNS A DICT. RC: A = ACCEPTED, H = HELD FOR APPROVAL (OVER 10 CASES), E = ERROR (SEE MSG)
+    """
+```
+
+Compare SupplyCo's words with the café's, from the Glossary in Ubiquitous Language:
+
+- The café orders an **Ingredient**, such as `croissant`. SupplyCo wants a **product code**, `PST-CR-12`.
+- The café counts in **Packs**, such as a box of 12 croissants. SupplyCo counts in **cases**, and a case of milk holds 6 of the café's Packs.
+- The café sends a **Purchase Order** and wants to know it was accepted. SupplyCo sends back a dictionary with a **return code** (`RC`) of one letter.
+
+None of this is wrong. It's just SupplyCo's model, not yours. The question is where the translation between the two happens.
+
+In this Terminal Lab you'll start the Lesson at the commit where the café first plugged TradeLink in, and see what happened.
+
+<TerminalLab id="supplyco-leaks-in" />
+</Step>
+
+<Step id="what-corruption-looks-like" title="What corruption looks like">
+At `lesson-9-start`, Supplies calls `TL_SUBMIT` itself. Here is its reaction to an `OrderPlaced` event:
+
+```python caption="SuppliesReactions at lesson-9-start, in cafe/supplies/reactions.py"
+ACCT = "LEARN01"
+PRD_CDES = {"milk": "MLK-WH-2L", "coffee": "COF-BN-1K", "tea": "TEA-BG-80", "croissant": "PST-CR-12"}
+UNITS_PER_CS = {"milk": 6, "coffee": 4, "tea": 10, "croissant": 1}
+
+    def when_order_placed(self, event):
+        self.stockroom.use(dict(event.menu_items))
+        for purchase_order in plan_restock(self.stockroom, self.catalogue):
+            qty_cs = -(-purchase_order.packs // UNITS_PER_CS[purchase_order.ingredient])
+            dlv_dt = (date.today() + timedelta(days=2)).strftime("%d%m%Y")
+            result = TL_SUBMIT(ACCT, PRD_CDES[purchase_order.ingredient], qty_cs, dlv_dt)
+            if result["RC"] == "E":
+                raise RuntimeError("TL_SUBMIT failed: " + result["MSG"])
+            self.stockroom.record(purchase_order)
+            self.po_nos[purchase_order.ingredient] = result["PO_NO"]
+            self.rcs[purchase_order.ingredient] = result["RC"]
+```
+
+It works, and every test passes. But look at what has happened to the Supplies context, the heart of the café's stockroom model:
+
+- **SupplyCo's words are now café words.** `qty_cs`, `PRD_CDES`, `po_nos` and `rcs` live inside the model, and even the command line prints `RC A`. Anyone reading Supplies now has to learn SupplyCo's language too.
+- **Their odd rules hide in our code.** `-(-packs // units)` rounds up to whole cases, and `%d%m%Y` makes SupplyCo's date. Neither has anything to do with running a stockroom.
+- **Their meaning is lost.** `RC` `H` means "held for approval", but Supplies just stores the letter. Nothing in the café says what it means.
+- **A change at SupplyCo changes us.** When TradeLink 2.4 arrives, the code that has to change is the café's own model.
+- **Supplies can't be tested without TradeLink.** Every test of restocking now calls SupplyCo's client.
+
+This slow spread of another model's words and rules into yours is what DDD calls **corruption**. It rarely happens in one go. It's a variable name here and a dictionary there, until your model no longer speaks your language.
+</Step>
+
+<Step id="the-translator-booth" title="An Anti-Corruption Layer is a translator">
+Eric Evans named the fix in _Domain-Driven Design_: an **Anti-Corruption Layer**. It's a layer of code that stands between your model and another system, and **translates** in both directions. Think of a translator's booth at a conference: each side speaks its own language, and only the person in the booth needs to know both.
+
+On a context map, the ACL is one of the ways a downstream context can relate to an upstream one it can't influence:
+
+- **Conformist**: you just adopt the upstream model as it is. Cheap, and fine if their model is good. Here it would mean Supplies thinking in cases and product codes for ever.
+- **Anti-Corruption Layer**: you keep your own model and translate at the edge. It costs a little code, and protects everything behind it.
+
+The first job is to say, in the café's words, what Supplies needs from a supplier. That's a **port**, from the Hexagonal Architecture Lesson:
+
+```python caption="The Supplier port and its values at lesson-9-done, in cafe/supplies/ports.py"
+class Status(Enum):
+    CONFIRMED = "confirmed"
+    AWAITING_APPROVAL = "awaiting approval"
+
+
+@dataclass(frozen=True)
+class Confirmation:
+    """A value object: the supplier's reply to a Purchase Order, in the café's words."""
+
+    reference: str
+    status: Status
+
+
+class SupplierRefused(Exception):
+    """The supplier wouldn't take a Purchase Order."""
+
+
+class Supplier(Protocol):
+    """A driven port: somewhere to send Purchase Orders. It speaks only Supplies' language."""
+
+    def send(self, purchase_order: PurchaseOrder) -> Confirmation: ...
+```
+
+Every word here is the café's: a **Purchase Order** goes out, a **Confirmation** comes back, and it is either **confirmed** or **awaiting approval**. `Confirmation` is a value object, like `Money` in Entities and Value Objects. SupplyCo isn't mentioned anywhere. Supplies itself shrinks to two lines: send each Purchase Order to whatever `supplier` was plugged in, and keep the Confirmation.
+</Step>
+
+<Step id="inside-the-acl" title="Inside the Anti-Corruption Layer">
+The ACL is an adapter that plugs into the `Supplier` port. It lives outside the domain, in `cafe/adapters/supplyco.py`, and it's the only café file that knows SupplyCo exists:
+
+```python caption="SupplyCoSupplier.send at lesson-9-done, in cafe/adapters/supplyco.py"
+SUPPLYCO_CODES = {
+    "milk": ("MLK-WH-2L", 6),
+    "coffee": ("COF-BN-1K", 4),
+    "tea": ("TEA-BG-80", 10),
+    "croissant": ("PST-CR-12", 1),
+}
+STATUSES = {"A": Status.CONFIRMED, "H": Status.AWAITING_APPROVAL}
+DAYS_TO_DELIVER = 2
+
+    def send(self, purchase_order):
+        code, packs_per_case = SUPPLYCO_CODES[purchase_order.ingredient]
+        cases = ceil(purchase_order.packs / packs_per_case)
+        deliver_on = (self.today() + timedelta(days=DAYS_TO_DELIVER)).strftime("%d%m%Y")
+        reply = self.submit(self.account, code, cases, deliver_on)
+        if reply["RC"] not in STATUSES:
+            raise SupplierRefused(f"SupplyCo refused {purchase_order} of {purchase_order.ingredient}: {reply['MSG']}")
+        return Confirmation(reply["PO_NO"], STATUSES[reply["RC"]])
+```
+
+Read it as two translations:
+
+- **Going out**, café words become SupplyCo words: the Ingredient becomes a product code, Packs become whole cases (`ceil` rounds up), and "in two days" becomes a `DDMMYYYY` date.
+- **Coming back**, SupplyCo words become café words: `A` and `H` become a `Status`, the `PO_NO` becomes the Confirmation's `reference`, and `E` becomes a `SupplierRefused` error that says what went wrong in plain words.
+
+`today` and `submit` are passed in, with the real `date.today` and `TL_SUBMIT` as defaults. That's the "pass in the edges" idea from the TDD Course, and it means tests can fix the date and stand in for TradeLink. Finally, `cafe/app.py` takes the supplier as an argument, and the command line plugs in `SupplyCoSupplier()`.
+
+In this Terminal Lab you'll look at the café after the ACL went in, and check that SupplyCo's words now stop at the edge.
+
+<TerminalLab id="behind-the-acl" />
+</Step>
+
+<Step id="testing-the-translation" title="Test the translation, and guard the edge">
+An ACL is only as good as its translation, so it gets tests of its own. `tests/test_supplyco.py` swaps `TL_SUBMIT` for a small stand-in that records what it was called with:
+
+```python caption="One of the ACL's tests at lesson-9-done, in tests/test_supplyco.py"
+def test_packs_become_supplyco_cases_codes_and_dates():
+    tradelink = FakeTradeLink({"RC": "A", "PO_NO": "SC0041001"})
+    supplier = SupplyCoSupplier(today=on_2_march, submit=tradelink)
+
+    supplier.send(PurchaseOrder("milk", 5, CATALOGUE["milk"]))
+
+    assert tradelink.calls == [("LEARN01", "MLK-WH-2L", 1, "04032026")]
+```
+
+Five Packs of milk become one case of `MLK-WH-2L`, due on 4 March. Other tests check that `H` becomes "awaiting approval", that `E` becomes `SupplierRefused`, and that the real TradeLink still accepts a small order.
+
+The rest of the café's tests no longer need SupplyCo at all. `tests/fakes.py` has a `FakeSupplier` that plugs into the same port and confirms everything, so tests of Supplies check restocking and nothing else.
+
+One more line guards the edge for good. The hexagon test from the last Lesson already fails if the domain imports files or the terminal. It now treats SupplyCo as outside too:
+
+```python caption="The change to tests/test_hexagon.py at lesson-9-done"
+OUTSIDE += ["supplyco"]
+```
+
+If anyone imports TradeLink into Ordering, Loyalty, Supplies or the Shared Kernel again, that test goes red and names the file and line.
+
+ACLs aren't free: they're extra code, and every new thing you need from the other system needs translating. Use one when the other model is messy, likely to change or simply different from yours, and when your own model matters. If the other system's model is clean and close to yours, being a Conformist may be fine.
+
+<PreferenceBlock for="hands-on" title="Let SupplyCo back in, and watch the guard catch it">
+
+On a copy of `lesson-9-done`, add `from supplyco.tradelink import TL_SUBMIT` as line 3 of `cafe/supplies/reactions.py`, then run `python -m pytest -q --tb=line`. The hexagon test fails with `cafe/supplies/reactions.py:3 imports supplyco.tradelink`. Undo it with `git restore cafe/supplies/reactions.py`.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Outside systems have their own models and words; letting them spread into yours is called corruption.
+- An Anti-Corruption Layer translates both ways at the edge, so your model only ever speaks its own language.
+- Define a port in your own words first (Supplier, Purchase Order, Confirmation), then write the ACL as an adapter that plugs into it.
+- Test the translation on its own with a stand-in for the outside system, and use a fake supplier everywhere else.
+- Guard the edge with a test, and choose an ACL over conforming when the other model is messy, changing or very different from yours.
+</KeyPoints>

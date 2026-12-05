@@ -1,0 +1,233 @@
+---
+title: Race Conditions
+description: Learn what a race condition is and why read-modify-write steps, including `count += 1`, aren't safe when threads share data. Make the café's Saturday rush lose 15 updates on every run, see how a race can hide, and catch it in a test.
+estimatedMinutes: 30
+recommendedLessons:
+  - concurrency-and-async/threads
+  - databases-and-data-modelling/isolation-and-lost-updates
+  - databases-and-data-modelling/transactions-and-acid
+  - debugging-and-troubleshooting/bugs-that-hide
+  - tdd/test-driving-a-bug-fix
+  - concurrency-and-async/processes-and-the-gil
+  - concurrency-and-async/choosing-a-concurrency-model
+relatedCheatsheets:
+  - concurrency-bugs-and-their-fixes
+  - threads-vs-processes-vs-async
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+At the end of the last Lesson, six barista threads made the morning rush in 0.3 seconds, but the milk count said 19 when it should have said 14. Five updates to the count simply vanished. That wasn't bad luck. It was a **race condition**: a bug where the result depends on the timing of threads that share something.
+
+Race conditions are some of the hardest bugs in software. They often don't show up on your laptop, then appear on a busy server. They disappear when you add a `print` to look at them. They hide in the most ordinary-looking code, such as `count += 1`. And the same bug turns up far beyond threads: two web requests updating one database row, two programs writing one file, or two tills selling the last brownie.
+
+This Lesson takes the bug apart before Lesson 4 fixes it. You'll learn the pattern behind almost every race, called **read-modify-write**, and why `+=` is one of them. You'll see why the café's kitchen forces the race to happen on every run, so you can study it, and how easily a race hides when the timing changes.
+
+In three Terminal Labs you'll run the café's Saturday rush, where four baristas lose 15 updates on every run, make the bug hide by changing one number, look inside `count += 1`, and add a test that catches the race. The last Step links the same bug to databases, where it's called a lost update.
+</Overview>
+
+<Step id="what-is-a-race" title="What a race condition is">
+A **race condition** happens when two or more threads use the same data at the same time, at least one of them changes it, and the result depends on exactly when each thread runs. The threads are "racing", and the answer depends on who gets there first.
+
+In the café it looks like this. The milk count is written on a whiteboard. Ana and Ben both pour a latte at the same moment:
+
+1. Ana reads the board: 20.
+2. Ben reads the board: 20.
+3. Ana pours, then writes 19.
+4. Ben pours, then writes 19.
+
+Two lattes were poured, but the board went down by one. Ben's write didn't add to Ana's change; it **overwrote** it, because Ben was working from a number that was already out of date. One update is lost.
+
+Nothing crashed, and there was no error message. That's what makes races so dangerous: the program carries on with a wrong number, and you only find out later, when the café runs out of milk that the board says it still has.
+
+Two things are needed for a race: **shared** data, and at least one thread **changing** it. Remove either and the race goes away. Data that nobody changes, such as the menu, is safe to share, and data that only one thread uses, such as its own local variables, is safe to change.
+</Step>
+
+<Step id="the-saturday-rush" title="The Saturday rush">
+The morning rush had one bug in six drinks. At `lesson-3-start`, the kitchen has a bigger test of it: `kitchen/rush.py`, the Saturday rush. Four baristas each pour five lattes from the same milk stock, which starts at 40.
+
+```python caption="kitchen/rush.py: four barista threads each take milk five times from one shared Stock"
+def rush(pour_seconds: float = POUR_SECONDS) -> int:
+    """Run the rush, and return how much milk the stock count says is left."""
+    stock = Stock({"milk": MILK}, pour_seconds=pour_seconds)
+
+    def barista() -> None:
+        for _ in range(LATTES_EACH):
+            stock.take("milk")
+
+    threads = [threading.Thread(target=barista) for _ in range(BARISTAS)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    return stock.left("milk")
+```
+
+Four baristas times five lattes is 20 portions, so 40 − 20 = 20 should be left. The program prints how much the count says is left, what it should be, and the difference: the **lost updates**.
+
+It uses the same `Stock.take` as the threaded kitchen: read the count, pour for 0.1 seconds, write the count back. The `pour_seconds` argument lets you change how long the pour takes, and the `--pour` option sets it from the command line.
+
+In this Terminal Lab you'll start Lesson 3, read the rush and run it twice.
+
+<TerminalLab id="reproduce-the-race" />
+</Step>
+
+<Step id="read-modify-write" title="Read, modify, write">
+Almost every race condition follows one pattern, called **read-modify-write**:
+
+1. **Read** a shared value into your own variable.
+2. **Modify** your copy: add, subtract, append.
+3. **Write** your copy back to the shared place.
+
+Each step is fine on its own. The trouble is the gap **between** the read and the write. If another thread writes in that gap, your write throws its change away, because your copy was made before it happened.
+
+Here is the first round of the Saturday rush, with all four baristas, one row for each moment:
+
+| Moment | Barista 1  | Barista 2  | Barista 3  | Barista 4  | Board |
+| ------ | ---------- | ---------- | ---------- | ---------- | ----- |
+| 1      | reads 40   | reads 40   | reads 40   | reads 40   | 40    |
+| 2      | pours      | pours      | pours      | pours      | 40    |
+| 3      | writes 39  | writes 39  | writes 39  | writes 39  | 39    |
+
+Four lattes, and the board only went down by one: three updates lost. Every round of the rush goes the same way, and there are five rounds, so the board goes 40, 39, 38, 37, 36, 35. Twenty lattes were poured, the board went down by five, and **15 updates were lost**. That's exactly what the program printed.
+
+The part between the read and the write, where another thread must not get in, is called a **critical section**. Lesson 4 protects it with a lock.
+
+<PreferenceBlock for="visual" title="Picture the four notepads">
+
+Picture each barista copying "40" from the whiteboard onto their own notepad, walking off to pour, then coming back and writing "39" from their notepad over whatever is on the board. The notepads are the threads' own variables. The board is the shared data. Nobody ever looks at the board again before writing.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="plus-equals-is-not-atomic" title="Why += isn't safe either">
+The café's `take` makes the three steps easy to see, with a slow pour in the middle. But most real races hide inside a single, innocent-looking line:
+
+```python caption="One line, three steps"
+count += 1
+```
+
+It looks like one action, but Python does it as three: load the value of `count`, add 1 to it, and store the result back in `count`. That's read-modify-write again. A thread switch can happen between the load and the store, and if another thread changes `count` in that moment, one of the two updates is lost.
+
+An action is **atomic** when no other thread can ever see it half-done or get in between its parts. `count += 1` is **not** atomic. Neither is `stock[item] = stock[item] - 1`, `total = total + price` or `if count > 0: count -= 1`.
+
+You can see the separate steps with Python's `dis` module, which shows the **bytecode**: the small instructions Python actually runs. Bytecode names change between Python versions, but the shape is always the same: a load, an add, a store.
+
+```text caption="Python 3.15's bytecode for count += 1, trimmed to the important lines"
+LOAD_NAME                0 (count)
+LOAD_SMALL_INT           1
+BINARY_OP               13 (+=)
+STORE_NAME               0 (count)
+```
+
+A thread can be paused after any one of those instructions. That's all a race needs.
+</Step>
+
+<Step id="forcing-the-race" title="Forcing the race on purpose">
+If `count += 1` can lose updates, why doesn't every threaded program get its counts wrong all the time? Because the gap between load and store is tiny. In the standard build of Python, a thread normally keeps running until it starts to wait or until its turn is up, which is every **5 milliseconds** by default (`sys.getswitchinterval()` tells you). A thread switch landing in the exact few instructions between a load and a store is rare. Rare isn't never: run it millions of times a day on a busy server and it will happen.
+
+That's a problem for learning, because you can't study a bug that only appears once in a million runs. So the café **forces** the race. `Stock.take` sleeps between the read and the write (the 0.1-second pour), and a sleeping thread always lets the others run. Every barista reads before anyone writes, every time, so you lose exactly 15 updates on every run.
+
+Real programs force it on their own, all the time, by doing slow things between the read and the write: asking a database, calling a web service, writing a log line. Any wait in the middle of a read-modify-write turns a rare race into a common one.
+
+Developers who want to hunt for races use the same tricks: a `time.sleep(0)` between the read and the write, or `sys.setswitchinterval` set to something tiny, so threads switch far more often.
+
+Change the pour to 0 and the gap is gone again. Nothing pauses between the read and the write, so the race **hides**: the count comes out right. The bug is still there in the code; it just doesn't show.
+
+In this Terminal Lab you'll hide the race and bring it back, check the switch interval, and look inside `count += 1`.
+
+<TerminalLab id="hide-and-seek" />
+</Step>
+
+<Step id="why-races-hide" title="Why races are so hard to find">
+Races are sometimes called **heisenbugs**: bugs that change or disappear when you look at them. Several things make them slippery:
+
+| What changes                         | What happens to the race                                                       |
+| ------------------------------------ | ------------------------------------------------------------------------------ |
+| A faster or slower computer          | The gap between read and write shrinks or grows                                |
+| More load: more users, more threads  | More chances for two threads to collide                                         |
+| Adding a `print` or a debugger       | It changes the timing, and the bug often vanishes while you watch              |
+| A different Python build             | Free-threaded Python (Lesson 6) runs threads truly at once, so races show more |
+| Tests with tiny, quick data          | The work is too fast for threads to overlap, so the tests pass                 |
+
+Read-modify-write isn't the only shape. A close cousin is **check-then-act**: you check something, then act on what you saw, but it changed in between.
+
+```python caption="Check-then-act: two baristas can both see one portion left, and both take it"
+if stock.left("milk") > 0:  # check: there's milk
+    stock.take("milk")      # act: but another barista may have taken it since
+```
+
+Two baristas both see "1 left", and both pour. The count goes to −1. The fix is the same as for read-modify-write: the check and the act must happen as one step, with no other thread in between.
+
+<PreferenceBlock for="reading-writing" title="Spot the races">
+
+Write down three places in programs you've used where two people or two programs could change the same thing at once: a shared document, a bank balance, a seat booking. For each one, write the read, the modify and the write, and say what's lost if two happen together.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="catch-it-in-a-test" title="Catch the race in a test">
+A bug isn't really known until a test shows it. At `lesson-3-done`, the kitchen has `tests/test_race.py`:
+
+```python caption="tests/test_race.py: one test expected to fail until the race is fixed, and one that shows how a race hides"
+@pytest.mark.xfail(strict=True, reason="a lost update: two baristas read the same count (fixed in Lesson 4)")
+def test_the_rush_counts_every_portion_of_milk():
+    assert rush() == 20  # 40 to start with, and 4 baristas pour 5 lattes each
+
+
+def test_with_an_instant_pour_the_race_hides():
+    # Nothing lets another thread in between reading and writing the count, so this passes. The bug is still
+    # there: it just doesn't show, which is what makes race conditions so hard to find.
+    assert rush(pour_seconds=0) == 20
+```
+
+The first test says what the rush **should** do: leave 20 portions. It's marked `xfail`, "expected to fail". pytest runs it, and when it fails, reports an `x` instead of an `F`, so the test suite stays green while the bug is known and written down.
+
+`strict=True` is the important part. If the test ever **passes**, pytest reports that as a failure. So the day someone fixes the race, the suite tells them to remove the `xfail` mark, and the test becomes a normal one that guards the fix.
+
+The second test is a warning. It passes, even though the code is broken, because with an instant pour nothing gets between the read and the write. A test that runs racy code only once, with quick data, proves very little.
+
+In this Terminal Lab you'll bring in the test, run the suite, ask pytest why the test is expected to fail, and make it fail for real.
+
+<TerminalLab id="catch-the-race" />
+</Step>
+
+<Step id="the-same-bug-in-a-database" title="The same bug in a database">
+Race conditions aren't only a threads problem. Anything that runs at the same time as something else, and shares data with it, can race: two web requests, two processes, two servers.
+
+Databases have exactly the same bug, under the name **lost update**. Two web requests each run:
+
+```sql caption="Read, then write: two requests running this at once lose an update"
+SELECT stock FROM products WHERE name = 'Brownie';   -- read: both see 5
+UPDATE products SET stock = 4 WHERE name = 'Brownie'; -- write: both write 4
+```
+
+Each request is like one barista thread: it reads the count, works out the new value in its own code, and writes it back. Two sales, and the stock only went down by one. Databases & Data Modelling's [Isolation & Lost Updates](/courses/databases-and-data-modelling/isolation-and-lost-updates/) Lesson reproduces this with two tills selling brownies, and fixes it inside the database, with one atomic `UPDATE products SET stock = stock - 1` and with a transaction that takes its lock before it reads (`BEGIN IMMEDIATE`).
+
+The fixes follow the same three ideas wherever the race is:
+
+| Idea                                            | In threads                          | In a database                                       |
+| ----------------------------------------------- | ----------------------------------- | --------------------------------------------------- |
+| Make the read-modify-write one atomic step       | A lock around it (Lesson 4)         | `SET stock = stock - 1` in one `UPDATE`             |
+| Let only one worker in at a time                 | `threading.Lock` (Lesson 4)         | Transactions and row locks                          |
+| Don't share the thing at all                     | Pass messages on a queue (Lesson 5) | Give each worker its own rows, or queue the changes |
+
+<PreferenceBlock for="listening" title="Explain the lost update">
+
+Explain out loud, without code, why four baristas pouring twenty lattes leave the board at 35 instead of 20. Use the words "read", "pour" and "write". Then explain why the same thing happens to two web requests selling brownies.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A race condition happens when threads share data, at least one changes it, and the result depends on timing. Nothing crashes: the data is just wrong.
+- Most races are read-modify-write: read a shared value, change your copy, write it back. A write made from an out-of-date copy throws another thread's change away, a lost update.
+- `count += 1` isn't atomic: Python loads, adds and stores in separate steps, and a thread switch can land in between.
+- Races hide when the gap between read and write is tiny, so the café forces one with a slow pour: four baristas lose 15 updates on every run, and an instant pour hides the bug.
+- A strict `xfail` test records a known race and fails the day it's fixed, so the mark gets removed; the same lost update happens in databases.
+</KeyPoints>

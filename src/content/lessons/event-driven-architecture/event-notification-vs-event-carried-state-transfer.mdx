@@ -1,0 +1,134 @@
+---
+title: Event Notification vs Event-Carried State Transfer
+description: Learn the difference between an event that only says something changed and one that carries everything a subscriber needs, by watching the café's kitchen break when the till goes offline, then fixing it.
+estimatedMinutes: 18
+recommendedLessons:
+  - event-driven-architecture/publish-subscribe-vs-queues
+  - event-driven-architecture/choreography-vs-orchestration
+  - kafka/schemas-and-serialisation
+relatedCheatsheets:
+  - eda-patterns-at-a-glance
+  - reliability-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+When the Learn Café's till takes an order, it publishes an `OrderPlaced` event. But how much should that event say? At the moment it says almost nothing: "order 1 was placed". The kitchen, the stock room and the loyalty scheme each have to ask the till for the rest: what was ordered, who it's for and what it cost.
+
+That style is called **event notification**: the event is a nudge that says something changed, and anyone who cares calls back for the details. The other style is **event-carried state transfer**: the event carries everything a subscriber needs, so nobody has to ask. Both are common in real systems, and choosing between them is one of the first design decisions you make with events.
+
+This Lesson builds on Publish/Subscribe vs Queues, where every part got its own copy of `OrderPlaced`. Here you look inside that copy. The next Lesson, Choreography vs Orchestration, uses full events to let several parts work through a checkout together.
+
+In the two Terminal Labs you'll take the till offline and watch three parts of the café fail because they can't ask it anything. Then you'll bring in the change that puts the whole order into the event, and watch the same order go through with the till still offline.
+</Overview>
+
+<Step id="a-thin-event" title="An event that only says something changed">
+At the start of this Lesson, `OrderPlaced` holds a single number: the order id.
+
+```python caption="OrderPlaced at lesson-4-start, in cafe/messages.py"
+@dataclass(frozen=True)
+class OrderPlaced(Event):
+    order_id: int
+```
+
+So when the kitchen hears that order 1 was placed, it still doesn't know what to make. Its handler calls back to the till straight away:
+
+```python caption="The kitchen's handler at lesson-4-start, in cafe/kitchen.py"
+    def on_order_placed(self, event):
+        if self.down:
+            raise RuntimeError("kitchen is down")
+        order = self.find_order(event.order_id)
+        if self.queue is not None:
+            for item in order.items:
+                self.queue.put((item, order.order_id))
+            return
+        self.made.append(order.order_id)
+        print(f"kitchen: making {', '.join(order.items)} for order {order.order_id}")
+```
+
+`find_order` is the till's own method, handed to the kitchen when the café is built. The stock room and the loyalty scheme do exactly the same. This is **event notification**: the event is a small "something changed" message, and each subscriber goes back to the source to find out what.
+
+It has real strengths. The event is tiny and never goes out of date, because the details are always read fresh from the till. And the till stays the one place that owns orders.
+</Step>
+
+<Step id="asking-back" title="Asking back ties everyone to the till">
+The weakness is that asking back quietly undoes much of what events gave you. The kitchen no longer calls the till to be told what to do, but it still calls the till to find out what was ordered. If the till is slow, the kitchen is slow. If the till is offline, the kitchen can't work at all, even though the order was already announced.
+
+The café can pretend the till has gone offline straight after taking an order, with `--break till`. In this Terminal Lab you'll see what that does.
+
+<TerminalLab id="thin-events-and-a-broken-till" />
+
+Every part that asked back failed. Only the screen kept going, because it only ever needed the order number. The coupling you removed with events has crept back in as **runtime coupling**: the parts don't call the till to give orders, but they still need it to be up.
+
+There's a second, quieter cost. Every event now causes several extra calls to the till: one from each subscriber. With three subscribers that's three lookups per order. On a busy day, the till spends more time answering questions than taking orders.
+</Step>
+
+<Step id="carry-the-state" title="Put the whole order in the event">
+**Event-carried state transfer** turns this around. The event carries the state that changed, so subscribers can act on it alone. At `lesson-4-done`, `OrderPlaced` holds the whole order:
+
+```python caption="OrderPlaced at lesson-4-done, in cafe/messages.py"
+@dataclass(frozen=True)
+class OrderPlaced(Event):
+    """Carries everything a subscriber needs, so none of them has to ask the till."""
+
+    order_id: int
+    customer: str | None
+    items: tuple
+    total: int
+```
+
+The till fills it in when it publishes the event, and the kitchen reads straight from it:
+
+```python caption="The kitchen's handler at lesson-4-done: no lookup, it reads the event"
+    def on_order_placed(self, event):
+        if self.down:
+            raise RuntimeError("kitchen is down")
+        if self.queue is not None:
+            for item in event.items:
+                self.queue.put((item, event.order_id))
+            return
+        self.made.append(event.order_id)
+        print(f"kitchen: making {', '.join(event.items)} for order {event.order_id}")
+```
+
+The kitchen, stock room and loyalty scheme no longer take `find_order` at all. Each one only needs the bus.
+
+In this Terminal Lab you'll bring in the change and place the same order with the till offline.
+
+<TerminalLab id="events-that-carry-the-order" />
+</Step>
+
+<Step id="choosing" title="Choosing how much an event carries">
+Neither style is always right. Here's how they compare:
+
+| Compare | Event notification | Event-carried state transfer |
+| --- | --- | --- |
+| What the event holds | Just an id: "order 1 changed" | Everything a subscriber needs |
+| Subscribers need the source to be up | Yes, to ask for details | No |
+| Size of each event | Tiny | Bigger |
+| Details can be out of date | No, they're read fresh | Yes: the event is a snapshot of that moment |
+| Who decides what's shared | Each subscriber asks for what it wants | The publisher decides what goes in |
+
+Carrying state has costs too. The event becomes a **contract**: once the kitchen reads `items` from it, the till can't rename or remove that field without breaking the kitchen. The Lesson Event Schemas & Versioning shows how to change an event safely. And because the event is a snapshot, a subscriber that keeps its own copy of the data has to accept that its copy can be a little behind.
+
+A good rule of thumb: carry the facts about what happened that subscribers will need, such as the items, customer and total. Don't stuff in everything the till knows "just in case". And if the data is private, large or changes every second, a notification plus a careful lookup can still be the better choice.
+
+<PreferenceBlock for="reading-writing" title="Decide for yourself">
+
+Imagine the café adds a `CustomerMoved` event when someone changes their address. Write two or three sentences in your Notes: would you send just the customer id, or the whole new address? Think about who subscribes (the delivery drivers, the loyalty newsletter) and what happens if the customer service system is offline.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Event notification sends a small "something changed" event, and subscribers call back to the source for the details.
+- Calling back ties every subscriber to the source: if it is slow or down, they are too.
+- Event-carried state transfer puts the data subscribers need in the event, so they can act alone.
+- A full event is a snapshot and a contract: it can be out of date, and its fields can't change freely.
+- Carry the facts subscribers really need about what happened, not everything the publisher knows.
+</KeyPoints>

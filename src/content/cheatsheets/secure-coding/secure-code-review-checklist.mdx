@@ -1,0 +1,127 @@
+---
+title: Secure Code Review Checklist
+description: What to check when you review a change for security, Lesson by Lesson. Input, injection, passwords and logins, access control, secrets, output, rate limits, dependencies and safe defaults, each with what the Learn Café's API does, plus quick searches for red flags.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    FastAPI: '0.165.1'
+    pip-audit: '2.10.1'
+    curl: '8.7'
+    Git: '2.54'
+---
+
+## How to use it
+
+A **code review** is reading someone's change before it's merged. For security, read the **diff** (only what changed) and follow every value from where it comes in to where it's used and sent out. Ask "how could someone make this do what it shouldn't?" Each check names the **OWASP Top 10:2025** risk it guards against. The café's examples are from `main` in the practice repository. **Only ever attack your own local copy.**
+
+![Follow the input through the change, in four steps, with the reviewer's question at each. 1, it comes in, in the body, query, path or headers: who sent it, and are they logged in and allowed to do this? Lessons 4, 5 and 10. 2, it is checked, against an allow-list with bounds and sizes: is it checked on the server, against what's allowed? Lesson 2. 3, it is used, in SQL, HTML, a shell command or a file: is it a parameter or escaped, never pasted in? Lessons 3 and 7. 4, it goes out, in the answer or the log: only public fields, and no stack traces, passwords or tokens? Lessons 6 and 10.](/cheatsheets/secure-coding/follow-the-input.svg)
+
+## Input (A05, A06)
+
+| ✓ | Check | In the café |
+| --- | --- | --- |
+| ☐ | Every value from outside is checked **on the server**: body, query, path, headers, files | The app's 1 to 20 picker doesn't count |
+| ☐ | Checks use an **allow-list** (what's allowed), not a deny-list (what isn't) | `item_id` matches `^[a-z-]+$` |
+| ☐ | Numbers have bounds; text and lists have a maximum length | `quantity` 1 to 20, `note` up to 200 characters |
+| ☐ | Unknown fields are refused, so a client can't set its own price | `extra="forbid"`: `422` |
+
+## Injection: SQL, shell and HTML (A05)
+
+| ✓ | Check | In the café |
+| --- | --- | --- |
+| ☐ | SQL takes input as **parameters**, never pasted in with `f"…"`, `+` or `%` | `name LIKE ?`, with `(f"%{q}%",)` |
+| ☐ | No `shell=True`, `os.system` or `eval`. Run programs as a list: `subprocess.run(["git", "log"])` | The café runs no commands |
+| ☐ | Everything put into HTML is **escaped**, so `<script>` shows as text | `html.escape(order["note"])` on the kitchen screen |
+| ☐ | File paths from input can't climb out with `../` | The café takes no file names |
+
+```diff caption="git diff lesson-3-start lesson-3-done -- cafe/app.py (the fix, trimmed to the changed lines)"
+-    rows = db.query(f"SELECT id, name, price_pence FROM menu WHERE available = 1 AND name LIKE '%{q}%'")
++    # q goes in as a parameter (the ?), never pasted into the SQL, so the database treats it as data, not code.
++    rows = db.query("SELECT id, name, price_pence FROM menu WHERE available = 1 AND name LIKE ?", (f"%{q}%",))
+```
+
+## Passwords and logins (A04, A07)
+
+| ✓ | Check | In the café |
+| --- | --- | --- |
+| ☐ | Passwords are stored as a **slow, salted hash**, never plain or MD5/SHA | `hashlib.scrypt`, a random 16-byte salt each |
+| ☐ | Hashes are compared in constant time | `hmac.compare_digest` |
+| ☐ | Every failed login gets the **same answer**, so it never says which emails exist | "The email or password is wrong." |
+| ☐ | Wrong guesses are limited | 5 a minute for each email, then `429` + `Retry-After` |
+
+## Access control (A01)
+
+| ✓ | Check | In the café |
+| --- | --- | --- |
+| ☐ | Every endpoint knows **who** is asking, unless it's public on purpose | Missing token: `401` |
+| ☐ | It checks the thing **belongs** to them, not only that they're logged in | `order["customer_id"] != account["id"]` |
+| ☐ | Someone else's thing looks the same as a missing one | Sam's `GET /orders/2`: `404` |
+| ☐ | Roles are checked on the server, never taken from the request | `staff_only` for `/kitchen`: `403` |
+
+## Secrets and configuration (A02, A04)
+
+| ✓ | Check | In the café |
+| --- | --- | --- |
+| ☐ | No keys, passwords or tokens in the code or in Git (it keeps them for ever) | `CAFE_SECRET_KEY`, from the environment |
+| ☐ | Missing or weak secret: **fail closed**, refuse to start | Under 32 characters: "Refusing to start." |
+| ☐ | Servers listen only where they must; no debug mode in production | `127.0.0.1` only |
+| ☐ | Answers carry safe headers | Below |
+
+## Errors and logs (A09, A10)
+
+| ✓ | Check | In the café |
+| --- | --- | --- |
+| ☐ | Errors are plain answers: no stack traces, SQL or server paths | Problem Details, five fields |
+| ☐ | A check that breaks says **no** (fails closed), never yes | No key, no tokens at all |
+| ☐ | Security events are logged and someone is alerted; never log passwords or tokens | The log shows each `401` and `429` |
+
+## Dependencies (A03, A08)
+
+| ✓ | Check | In the café |
+| --- | --- | --- |
+| ☐ | Every package version is **pinned** | `anyio==4.16.0` in `requirements.txt` |
+| ☐ | New or upgraded packages are audited, and the audit runs in CI | `pip-audit -r requirements.txt` |
+| ☐ | Packages come from a trusted place, spelt right (look-alike names exist) | PyPI only |
+| ☐ | Never `pickle.load` or `yaml.load` untrusted data | JSON only |
+
+## Secure by default (A01, A02)
+
+| ✓ | Check | In the café |
+| --- | --- | --- |
+| ☐ | A **new** endpoint is safe even if its author forgets security | A login is needed unless the path is in `PUBLIC` |
+| ☐ | Making something public is a written choice someone reviews | `PUBLIC = {"/menu", "/menu/search", "/login"}` |
+| ☐ | Tests prove each fix, so the hole can't come back | `tests/test_access.py`, `tests/test_defaults.py` |
+
+## Quick checks before you approve
+
+```bash caption="Search the code for red flags: SQL built from strings, MD5, keys in the code, shell=True, eval, pickle"
+git grep -n -E 'f"(SELECT|INSERT|UPDATE|DELETE)|md5|sha1\(|SECRET_KEY = |shell=True|eval\(|pickle|verify=False' -- cafe/
+```
+
+```text caption="At lesson-1-start it finds three of the café's weaknesses (at main it finds nothing)"
+cafe/app.py:93:    rows = db.query(f"SELECT id, name, price_pence FROM menu WHERE available = 1 AND name LIKE '%{q}%'")
+cafe/passwords.py:8:    return hashlib.md5(password.encode()).hexdigest()
+cafe/tokens.py:8:SECRET_KEY = "learn-cafe-secret-2026"
+```
+
+A search only finds what it looks for: it can't see a missing check, such as the order that never asks whose it is. Still read the diff.
+
+```text caption="pip-audit -r requirements.txt at lesson-9-start (at main: No known vulnerabilities found)"
+Found 3 known vulnerabilities in 1 package
+Name  Version ID              Fix Versions
+----- ------- --------------- ------------
+anyio 4.14.1  PYSEC-2026-4025 4.14.2
+anyio 4.14.1  PYSEC-2026-4023 4.14.2
+anyio 4.14.1  PYSEC-2026-4024 4.14.2
+```
+
+```text caption="curl -s -D - -o /dev/null http://127.0.0.1:8000/menu at main (date, server and content-length trimmed)"
+HTTP/1.1 200 OK
+content-type: application/json
+x-content-type-options: nosniff
+x-frame-options: DENY
+referrer-policy: no-referrer
+cache-control: no-store
+content-security-policy: default-src 'none'; frame-ancestors 'none'
+```

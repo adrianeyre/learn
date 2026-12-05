@@ -1,0 +1,225 @@
+---
+title: Threads
+description: Learn what a thread is, and start and join threads with Python's threading module. Give every order in the café's morning rush its own barista thread, measure the speed-up against the one-at-a-time baseline, and see that threads share memory, which is both useful and risky.
+estimatedMinutes: 30
+recommendedLessons:
+  - concurrency-and-async/why-concurrency
+  - concurrency-and-async/race-conditions
+  - concurrency-and-async/locks-and-deadlocks
+  - databases-and-data-modelling/isolation-and-lost-updates
+  - command-line/processes-jobs
+  - debugging-and-troubleshooting/bugs-that-hide
+relatedCheatsheets:
+  - threads-vs-processes-vs-async
+  - concurrency-bugs-and-their-fixes
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+In the last Lesson, one barista made the six-order morning rush in 1.8 seconds, and the stopwatch showed that almost all of that time was spent **waiting** on the coffee machine. Waiting is the easiest thing in the world to overlap: if six baristas each start a drink at the same moment, the six waits happen together, and the whole rush takes about as long as one drink.
+
+In Python, the simplest way to get more baristas is a **thread**. A thread is a separate line of work inside the same running program. Every Python program starts with one, the main thread, and the standard library's `threading` module lets you start more. While one thread waits, for a `sleep`, a network reply or a file, the others carry on.
+
+Threads have a catch, and it's the reason the next three Lessons exist. All the threads in a program share the same memory: the same variables, the same lists, the same stock count. That's what makes them so easy to use, because every barista can see the same order list and the same milk. It's also what makes them risky, because two baristas can change the same thing at the same moment.
+
+In this Lesson you'll start and join your first thread, give every order in the morning rush its own thread, and measure the speed-up against Lesson 1's baseline. In three Terminal Labs you'll watch a thread start and finish, run the threaded kitchen and read how it works, and then look closely at what the threads share, including a milk count that comes out wrong.
+</Overview>
+
+<Step id="what-is-a-thread" title="What a thread is">
+When you run `python -m kitchen.sequential`, your computer starts a **process**: a running copy of the Python program, with its own memory holding every variable, list and object the program creates. Inside that process, one **thread** runs the code, line by line. A thread is like a bookmark that says "this is the line I'm on now", plus the stack of function calls that got it there.
+
+A program can have more than one thread. Each one has its own bookmark, so each can be at a different line, in a different function, doing a different job. But they all live in the same process, so they all see the same memory.
+
+| Café                                     | Python                                                    |
+| ---------------------------------------- | --------------------------------------------------------- |
+| The kitchen                              | The process: one running program, with its own memory     |
+| A barista                                | A thread: one line of work, at its own place in the code  |
+| The order each barista is making         | Each thread's own local variables                         |
+| The milk count on the whiteboard         | Shared memory: objects every thread can read and change   |
+
+Who decides which thread runs at any moment? Not your code. The operating system **schedules** threads: it lets one run for a little while, then switches to another, many times a second, and whenever a thread starts to wait (for `sleep`, a file or the network) it switches to one that's ready. You don't control the order, and it can be different on every run. Keep that in mind; it matters a lot from Lesson 3 on.
+
+<PreferenceBlock for="visual" title="Picture the bookmarks">
+
+Picture `kitchen/barista.py` printed on a long sheet, with six bookmarks on it, one for each barista thread. Some sit on the `time.sleep` line (waiting on the machine), one is on `stock.take` (pouring). They move independently down the same sheet. That's six threads running the same code, each at its own place.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="start-and-join" title="Start a thread, then join it">
+Making a thread takes two things: the **function** it should run, called its **target**, and the **arguments** to give that function.
+
+```python caption="Create a thread that will run time.sleep(1)"
+import threading
+import time
+
+thread = threading.Thread(target=time.sleep, args=(1,))
+```
+
+Creating the `Thread` object doesn't run anything yet. Two methods do the rest:
+
+- `thread.start()` starts the thread. It returns **immediately**: the new thread runs the target in the background, while the thread that called `start` carries on with its next line.
+- `thread.join()` waits until the thread has finished. Call it when you need the thread's work to be done before you go on.
+
+```python caption="Start the thread, check on it, wait for it, and check again"
+thread.start()
+print(thread.is_alive())  # True: it's still sleeping
+thread.join()             # wait here until it finishes
+print(thread.is_alive())  # False: it's done
+```
+
+`args` is a **tuple**, even for one argument: `(1,)` with a comma. Writing `args=(1)` is just the number 1 in brackets, and the new thread fails with `TypeError: Value after * must be an iterable, not int`.
+
+Every Python program already has one thread, called `MainThread`, which runs your script. `threading.current_thread()` returns the thread that's running the line you're on, and `threading.active_count()` counts the threads that are alive.
+
+In this Terminal Lab you'll start a thread, watch it be alive and then finished, meet the main thread, and see what happens when a thread's target fails.
+
+<TerminalLab id="first-thread" />
+</Step>
+
+<Step id="a-thread-per-order" title="A barista thread for every order">
+At `lesson-2-done`, the kitchen has a new program, `kitchen/threaded.py`. It makes the same six orders as `sequential.py`, but gives each one its own thread:
+
+```python caption="kitchen/threaded.py: one thread per order, all started, then all joined"
+def main() -> None:
+    orders = morning_rush()
+    stock = Stock({"milk": 20})  # one stock count, shared by every thread
+    ready: list[str] = [""] * len(orders)  # one list, shared too: each thread fills in its own slot
+
+    def barista(slot: int, order: Order) -> None:
+        ready[slot] = make_drink(order, stock)
+
+    threads = [
+        threading.Thread(target=barista, args=(slot, order), name=f"barista-{order.number}")
+        for slot, order in enumerate(orders)
+    ]
+    with stopwatch(f"{len(orders)} orders"):
+        for thread in threads:
+            thread.start()  # start every barista...
+        for thread in threads:
+            thread.join()  # ...then wait for every one of them to finish
+    for drink in ready:
+        print(drink)
+```
+
+Three things to notice:
+
+1. **A thread's target can't return a value to you.** `start` and `join` don't hand back what the function returned. So `barista` stores its result in the `ready` list, in its own **slot** (position), and the main thread prints the list once every thread has finished.
+2. **Start them all, then join them all.** Two separate loops. If you wrote `thread.start()` then `thread.join()` inside one loop, each barista would finish before the next one started: one after another again, just with extra steps.
+3. **Names help.** `name="barista-1"` shows up in error messages and debuggers, so you can tell which thread went wrong.
+
+The drinks print in order 1 to 6, but that's only because each thread fills in its own slot and the main thread prints the list at the end. The threads themselves finish in whatever order the operating system lets them.
+
+In this Terminal Lab you'll start Lesson 2, bring in `threaded.py`, read it, and run it.
+
+<TerminalLab id="thread-per-order" />
+</Step>
+
+<Step id="measure-the-speed-up" title="Measure the speed-up">
+Compare the two runs, made with exactly the same orders and the same drink times:
+
+| Run                          | On the clock | Working |
+| ---------------------------- | ------------ | ------- |
+| `python -m kitchen.sequential` | 1.8s         | 0.0s    |
+| `python -m kitchen.threaded`   | 0.3s         | 0.0s    |
+
+Six times faster, and the reason is simple: each drink waits 0.3 seconds, and with six threads all six waits overlap. The rush now takes about as long as its slowest drink, plus a tiny bit for starting the threads.
+
+That speed-up only happened because the work was **waiting**. While a thread sleeps, Python lets another thread run, so six sleeping threads cost almost nothing. CPU-bound work is different: in the standard build of Python, only one thread can run Python code at any instant (Lesson 6 explains why), so threads don't speed up pure calculation. Threads are the right tool for I/O-bound work: talking to the network, files and databases.
+
+How many threads is too many? Each thread needs some memory and some work from the operating system to switch to and from it. A handful, or a few dozen, is fine; thousands start to cost real memory and switching time. For lots of small waits, Lesson 7's thread pools reuse a few threads, and Lesson 8's `asyncio` handles thousands of waits on a single thread.
+
+<PreferenceBlock for="hands-on" title="Start and join in one loop">
+
+On your `lesson-2` branch, change `threaded.py` so each thread is joined straight after it's started, in the same loop. Predict the time, then run `python -m kitchen.threaded`. (It goes back to 1.8 seconds, because each barista waits for the last one to finish before starting, and the milk count comes out right again, at 14. Keep that second result in mind for the next Steps.) Undo it with `git restore kitchen/threaded.py`.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="threads-share-memory" title="Threads share memory: the useful part">
+Look again at `threaded.py`. The `barista` function uses two variables it didn't create: `ready` and `stock`. They belong to `main`, and every thread reaches them, because **all threads in a process share the same memory**. Nothing is copied: there's one `ready` list and one `Stock` object, and six threads use them.
+
+That's very convenient:
+
+- **No copying.** Passing a big list or a stock count to a thread is free; it's the same object.
+- **Results are easy to collect.** Each thread writes its drink into its own slot of `ready`, and the main thread reads them all at the end.
+- **Everyone sees the same state.** When one barista changes the stock count, every other barista can see the change straight away.
+
+Writing to **separate** slots, as `ready` does, is safe: no two threads ever touch the same slot, so nothing can collide. Each thread also has its own **local variables**, such as `slot` and `order` inside `barista`, which no other thread can see.
+
+```python caption="Safe sharing: every thread writes only its own slot"
+ready[slot] = make_drink(order, stock)  # slot 0 for barista-1, slot 1 for barista-2, ...
+```
+
+The trouble starts when several threads change the **same** thing.
+</Step>
+
+<Step id="shared-memory-is-risky" title="Threads share memory: the risky part">
+Look at the last line of the threaded run:
+
+```text caption="The end of python -m kitchen.threaded"
+Milk left: 19 (started with 20, 6 drinks made)
+```
+
+Six drinks were made, so six portions of milk were used, and 20 − 6 = 14 should be left, as in the sequential run. The threaded kitchen says 19. Five portions have gone missing from the count, and it happens on every run.
+
+All six threads share one `Stock`, and `take` works in three steps:
+
+```python caption="kitchen/stock.py: read, pour, write"
+left = self.counts[item]  # 1. read the count off the board
+if self.pour_seconds:
+    time.sleep(self.pour_seconds)  # 2. pour (slow, like any I/O)
+self.counts[item] = left - amount  # 3. write the new count back
+```
+
+All six baristas finish brewing at about the same moment. Each one reads the count, and they all read 20. Each one pours, and while they pour, nobody has written anything yet. Then each writes back what it worked out: 20 − 1 = 19. Six baristas each wrote 19, so the count says 19.
+
+This is a **race condition**: the result depends on the timing of threads that share something, and here the timing makes five of the six updates vanish. The sequential kitchen never had this problem, because only one barista touched the count at a time. Lesson 3 takes this bug apart, and Lesson 4 fixes it with a lock.
+
+In this Terminal Lab you'll compare the two runs, run the threaded kitchen again to see the count is wrong every time, and find the three steps in the code.
+
+<TerminalLab id="what-threads-share" />
+
+<PreferenceBlock for="reading-writing" title="Write the timeline">
+
+Write the six baristas' steps in a table, one column per barista and one row per moment: "read 20", "pour", "write 19". Then write the same table for the sequential kitchen, where each barista starts only after the last one wrote. Where exactly does the threaded version go wrong?
+
+</PreferenceBlock>
+</Step>
+
+<Step id="using-threads-well" title="Using threads well">
+Threads are the oldest and most widely supported way to do concurrency, and Python's `threading` module gives you the basics in a few lines. A few habits keep them under control:
+
+| Habit                                         | Why                                                                          |
+| --------------------------------------------- | ---------------------------------------------------------------------------- |
+| Start all the threads, then join all of them  | Joining inside the same loop runs them one after another                     |
+| Always `join` the threads you start           | Otherwise the program may use results that aren't ready, or exit too early   |
+| Give each thread its own slot or its own data | Writing to separate places can't collide                                     |
+| Treat anything two threads **change** as dangerous | Shared changes cause race conditions (Lessons 3 and 4)                  |
+| Name your threads                             | `barista-3` in an error message beats `Thread-3`                             |
+| Use threads for waiting, not for calculating  | Waits overlap; pure Python calculation doesn't speed up (Lesson 6)           |
+
+Two more things you'll see in real code:
+
+- **Daemon threads.** `threading.Thread(..., daemon=True)` marks a thread as a background helper: Python won't wait for it when the program ends, and just stops it. That's handy for something like a heartbeat, but a daemon thread can be stopped halfway through a job, so don't give one anything that must finish.
+- **Exceptions.** If a thread's target raises an error, that thread prints a traceback and stops, but the error doesn't reach the thread that called `join`, which carries on as if nothing happened (you saw `joined` printed after the traceback). Lesson 7's `concurrent.futures` fixes that: it hands the error back to you.
+
+<PreferenceBlock for="listening" title="Talk it through">
+
+Explain to someone (or out loud to yourself) why the threaded rush takes 0.3 seconds and not 1.8, using only café words: baristas, the machine, waiting. Then explain why the milk count says 19. If you can explain both without code, you've got the two big ideas of this Lesson.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A thread is a separate line of work inside one process. Create one with `threading.Thread(target=..., args=(...,))`, run it with `start()`, and wait for it with `join()`.
+- Start all the threads first and join them afterwards; starting and joining in one loop runs them one after another.
+- Threads speed up I/O-bound work because their waits overlap: the morning rush takes 0.3 seconds with a thread per order, against 1.8 seconds one at a time.
+- Threads share memory. Writing to separate places, such as each thread's own slot in a list, is safe and convenient.
+- When threads change the same thing, such as the shared milk count, updates can be lost: six threads leave the count at 19 instead of 14, a race condition.
+</KeyPoints>

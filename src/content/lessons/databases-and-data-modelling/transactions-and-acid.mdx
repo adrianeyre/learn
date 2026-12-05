@@ -1,0 +1,261 @@
+---
+title: Transactions & ACID
+description: See the café save half an order when it runs out of Brownies, then group every step into a transaction with BEGIN, COMMIT and ROLLBACK so a failure leaves nothing behind. Learn what atomicity, consistency, isolation and durability mean with café examples, fix place_order, and prove the fix with a test.
+estimatedMinutes: 30
+recommendedLessons:
+  - databases-and-data-modelling/why-databases
+  - databases-and-data-modelling/tables-rows-and-keys
+  - ddd/aggregates-and-invariants
+  - api-design/idempotency-and-safe-retries
+  - tdd/test-driving-a-bug-fix
+  - databases-and-data-modelling/isolation-and-lost-updates
+  - sql-and-postgresql/changing-data
+relatedCheatsheets:
+  - sql-at-a-glance
+  - data-modelling-and-normal-forms
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    SQLite: '3.54.1'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+Placing an order at the Learn Café isn't one change to the database. It's several: add the order, add a line for each item on it, and take each item off the stock count. Most of the time every step works. But what if the café runs out of Brownies on the last step, or the till crashes in the middle? Without help, the steps that already ran stay saved, and the café is left with **half an order**: an order and its lines on the books, the Latte taken off the stock, but the Brownies never taken off.
+
+A **transaction** fixes this. It groups several changes so the database treats them as one: either **all** of them are kept, or **none** of them are. You start one with `BEGIN`, keep it with `COMMIT`, and throw it away with `ROLLBACK`. Every relational database has them, from SQLite on a phone to PostgreSQL behind a bank, and the promises they make have a famous name: **ACID**, for atomicity, consistency, isolation and durability.
+
+This matters in real work because failures are normal. Disks fill up, networks drop, a constraint you forgot about says no, and code has bugs. A program that changes several rows without a transaction will, sooner or later, leave the data in a state that no correct program would ever have written. Those half-done changes are hard to spot and harder to clean up.
+
+In three Terminal Labs you'll watch the café's `place_order` save half an order, wrap the same steps in `BEGIN` ... `ROLLBACK` and `BEGIN` ... `COMMIT` by hand in the SQLite shell, then bring in a test that proves a failure mid-order leaves no trace, and the fix that makes it pass.
+</Overview>
+
+<Step id="half-an-order" title="Half an order">
+Here's what `place_order` in `cafe/orders.py` does when Priya (customer 1) orders a Latte and some Brownies. Each step is its own SQL statement:
+
+| Step | SQL it runs                                                 | What it changes                     |
+| ---- | ----------------------------------------------------------- | ----------------------------------- |
+| 1    | `INSERT INTO orders ...`                                    | a new order, number 28              |
+| 2    | `INSERT INTO order_lines ...` for the Latte                 | the order's first line              |
+| 3    | `UPDATE stock SET on_hand = on_hand - 1 ...` for the Latte  | 200 Lattes left becomes 199         |
+| 4    | `INSERT INTO order_lines ...` for the Brownies              | the order's second line             |
+| 5    | `UPDATE stock SET on_hand = on_hand - 11 ...` for Brownies  | **fails**: only 10 Brownies are left |
+
+Step 5 fails because of a rule you met in Tables, Rows & Keys: the `stock` table has `CHECK (on_hand >= 0)`, and 10 minus 11 is -1. The database refuses that **one statement**, and `place_order` stops with an error. The till prints "Could not place the order", which sounds fine.
+
+The trouble is steps 1 to 4. The café's `connect()` opens the database with `autocommit=True`, which means **each statement is saved the moment it runs**. Steps 1 to 4 ran, so they're saved. Nobody asked the database to undo them, so it doesn't.
+
+The café now has an order it never took payment for, a line saying it sold 11 Brownies it never had, and a Latte missing from the stock count. Every report you write in Querying with SQL would quietly count them. This is what a **half-done change** looks like, and it's exactly the problem a transaction solves.
+
+In this Terminal Lab you'll start Lesson 7, try to place that order, and look at what was left behind.
+
+<TerminalLab id="half-an-order" />
+</Step>
+
+<Step id="all-or-nothing" title="A transaction: all or nothing">
+A **transaction** is a group of statements that the database treats as one change. You mark where it starts and how it ends:
+
+| Command    | What it does                                                                          |
+| ---------- | ------------------------------------------------------------------------------------- |
+| `BEGIN`    | Start a transaction. From now on, nothing is saved for good yet.                       |
+| `COMMIT`   | Keep **every** change since `BEGIN`, all at once, and end the transaction.             |
+| `ROLLBACK` | Throw away **every** change since `BEGIN`, as if none of it happened, and end it.      |
+
+Here's Priya's order as one transaction. If every step works, the last line is `COMMIT`:
+
+```sql caption="Placing an order inside one transaction"
+BEGIN;
+INSERT INTO orders (customer_id, placed_at) VALUES (1, '2026-04-27 08:00');
+INSERT INTO order_lines (order_id, menu_item_id, quantity, price_pence) VALUES (28, 3, 1, 280);
+UPDATE stock SET on_hand = on_hand - 1 WHERE menu_item_id = 3;
+INSERT INTO order_lines (order_id, menu_item_id, quantity, price_pence) VALUES (28, 12, 2, 300);
+UPDATE stock SET on_hand = on_hand - 2 WHERE menu_item_id = 12;
+COMMIT;
+```
+
+If any step fails, you send `ROLLBACK` instead, and the order, its lines and the stock are exactly as they were before `BEGIN`.
+
+Inside a transaction, **your own connection sees your changes** straight away: after the `INSERT`, a `SELECT` on the same connection finds order 28. That lets each step use the results of the one before. Nothing is final, though, until `COMMIT`.
+
+Think of it like a card payment at the till. The customer taps, the bank checks the money is there, takes it from one account and adds it to another. If anything goes wrong in the middle, you don't want the money taken but never arrived. Either the whole payment goes through, or none of it does.
+
+<PreferenceBlock for="visual" title="Picture a tray at the counter">
+
+Picture a tray. Between `BEGIN` and `COMMIT`, everything for the order goes on the tray: the order slip, each line, each item taken off the shelf. `COMMIT` hands the whole tray over the counter in one go. `ROLLBACK` puts everything back on the shelves and screws up the slip. Nobody ever walks away with half a tray.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="commit-and-roll-back" title="Roll back by hand in the shell">
+The SQLite shell (`python -m sqlite3`) works the same way as the café's code: each statement is saved straight away, **unless** you type `BEGIN` first. So you can try a transaction by hand, one statement at a time, and look around in the middle.
+
+You'll run Priya's order with 11 Brownies again, but this time inside a transaction. The Brownie step fails as before. Then, instead of leaving the other steps saved, you'll roll them all back.
+
+One thing to watch for. When the Brownie `UPDATE` fails, the database undoes **that statement** only. The transaction is still open, and steps 1 to 4 are still in it. Look at the orders straight after the error and you'll still see order 28. It's `ROLLBACK` that throws them away.
+
+In this Terminal Lab you'll open the shell, start a transaction, run each step of the order, see the error, then roll back and check nothing was kept.
+
+<TerminalLab id="roll-back-by-hand" />
+
+<TryIt>
+
+On your own computer, run the order again in the shell with `Brownie` quantity 2 instead of 11, and finish with `COMMIT;` rather than `ROLLBACK;`. Then quit, open the shell again, and `SELECT * FROM stock WHERE menu_item_id IN (3, 12);`: you'll see 199 Lattes and 8 Brownies, kept for good.
+
+</TryIt>
+</Step>
+
+<Step id="errors-do-not-roll-back" title="An error doesn't roll back for you">
+It's tempting to think an error inside a transaction cancels the whole thing. In SQLite, as in most databases, it doesn't: a failed statement undoes **itself**, and leaves the decision about the rest to you. If you carry on and `COMMIT` anyway, the steps that worked are kept, and you're back to half an order:
+
+```text caption="COMMIT after the error keeps the steps that worked: half an order again"
+(.venv) you@laptop:~/learn-db-practice (lesson-7)$ python -m cafe.build
+Built cafe.db: 8 customers, 12 menu items, 27 orders, 46 order lines.
+(.venv) you@laptop:~/learn-db-practice (lesson-7)$ python -m sqlite3 cafe.db
+sqlite3 shell, running on SQLite version 3.54.1
+Connected to 'cafe.db'
+
+Each command will be run using execute() on the cursor.
+Type ".help" for more information; type ".quit" or CTRL-D to quit.
+sqlite> BEGIN;
+sqlite> INSERT INTO orders (customer_id, placed_at) VALUES (1, '2026-04-27 08:00');
+sqlite> UPDATE stock SET on_hand = on_hand - 1 WHERE menu_item_id = 3;
+sqlite> UPDATE stock SET on_hand = on_hand - 11 WHERE menu_item_id = 12;
+IntegrityError (SQLITE_CONSTRAINT_CHECK): CHECK constraint failed: on_hand >= 0
+sqlite> COMMIT;
+sqlite> SELECT * FROM orders WHERE id > 27;
+(28, 1, '2026-04-27 08:00')
+sqlite> SELECT * FROM stock WHERE menu_item_id IN (3, 12);
+(3, 199)
+(12, 10)
+```
+
+So the rule your code must follow is:
+
+1. `BEGIN`.
+2. Run every step.
+3. If **any** step raises an error, `ROLLBACK`, then let the error carry on up so the caller knows the order failed.
+4. Only if every step worked, `COMMIT`.
+
+Some errors are worse than others: in a few cases (such as running out of disk space) SQLite rolls the whole transaction back itself. Your code shouldn't rely on knowing which. Always roll back on any error, and the database ends up in the same safe place every time.
+</Step>
+
+<Step id="atomicity-and-consistency" title="ACID: atomicity and consistency">
+The promises a transaction makes are known by four letters, **ACID**. They're worth knowing by name: you'll see them in database documentation, job interviews and design discussions. Here are the first two.
+
+**Atomicity: all or nothing.** "Atom" comes from the Greek for "can't be cut". The steps in a transaction can't be split: either every one of them happens, or none does. For the café: an order, its lines and the stock taken off are kept together, or not at all. You've just seen atomicity with `ROLLBACK`.
+
+**Consistency: from one valid state to another.** Before a transaction starts, the data follows all the rules; when it ends, it still does. There are two kinds of rule:
+
+| Kind of rule              | Who checks it                                 | In the café                                                         |
+| ------------------------- | --------------------------------------------- | ------------------------------------------------------------------- |
+| Constraints in the schema | The database, on every statement               | `CHECK (on_hand >= 0)`, `NOT NULL`, foreign keys, primary keys      |
+| Rules of the business     | Your code, by doing the right steps together   | Every item on an order is taken off the stock; an order has lines   |
+
+The database can't know the café's business rules on its own. What it gives you is atomicity, so that **your** steps, which keep those rules, are never left half done. Constraints and atomicity together keep the data consistent: the `CHECK` says no to the Brownies, and `ROLLBACK` makes sure the Latte, the order and its lines go too.
+
+<PreferenceBlock for="reading-writing" title="Spot the rule">
+
+The café adds loyalty points: every order earns the customer one point per £1 spent. Write down the statements placing an order now needs, and say which ones must be in the same transaction. Then write one sentence describing the consistent state the transaction must keep. (One answer: the order, its lines, the stock updates and the points update all go in one transaction, so "points always match what each customer has spent" stays true.)
+
+</PreferenceBlock>
+</Step>
+
+<Step id="isolation-and-durability" title="ACID: isolation and durability">
+**Isolation: transactions don't see each other's half-done work.** While a till is part-way through an order, another connection, such as the manager's office computer, sees the data as it was **before** the transaction started. It never sees the half-finished order. Here are two connections to the same `cafe.db`: the till takes 2 Brownies off inside a transaction, and the office looks before and after the till commits:
+
+```python caption="Two connections: the office can't see the till's change until it commits"
+from cafe.db import connect
+
+till, office = connect(), connect()
+till.execute("BEGIN")
+till.execute("UPDATE stock SET on_hand = on_hand - 2 WHERE menu_item_id = 12")
+print("Till sees:  ", till.execute("SELECT on_hand FROM stock WHERE menu_item_id = 12").fetchone())
+print("Office sees:", office.execute("SELECT on_hand FROM stock WHERE menu_item_id = 12").fetchone())
+till.execute("COMMIT")
+print("Office sees:", office.execute("SELECT on_hand FROM stock WHERE menu_item_id = 12").fetchone())
+```
+
+```text caption="What it prints on a fresh cafe.db"
+Till sees:   (8,)
+Office sees: (10,)
+Office sees: (8,)
+```
+
+The till sees its own change (8). The office still sees 10 until the till commits, then 8. Isolation gets harder when two connections **change** the same row at once, and different databases offer different strengths of it. That's the whole of the next Lesson, Isolation & Lost Updates.
+
+**Durability: once committed, it stays.** When `COMMIT` comes back without an error, the change is safely on disk. A power cut a second later doesn't lose it. SQLite does this with a **journal**: before it changes `cafe.db`, it writes what it needs to undo the change into a file next to it, `cafe.db-journal`. If the power goes half-way through a commit, the next connection to open `cafe.db` finds the journal and undoes the half-written change. Either way, you get the whole transaction or none of it: never a broken file. (Compare that with the spreadsheet in Why Databases?, where a crash while saving could leave half a file.)
+
+| Letter | Promise                                        | Café example                                                     |
+| ------ | ---------------------------------------------- | ---------------------------------------------------------------- |
+| **A**  | All of the transaction or none of it           | No order is kept without its lines and its stock taken off       |
+| **C**  | Rules hold before and after                    | Stock never goes below 0; every sale shows in the stock count     |
+| **I**  | Others don't see half-done work                | The office sees 10 Brownies until the till commits               |
+| **D**  | Committed means kept, even after a crash       | Priya's order survives the power going off a second later        |
+</Step>
+
+<Step id="transactions-in-code" title="Put place_order in a transaction, and test it">
+Typing `BEGIN` and `ROLLBACK` in the shell is how you learn it. In the café's code, `place_order` has to do it every time. Here's the change, as a diff (`-` lines removed, `+` lines added; the steps in the middle only move in by one indent):
+
+```diff caption="cafe/orders.py: every step of place_order inside one transaction"
+     placed_at = placed_at or datetime.now().strftime("%Y-%m-%d %H:%M")
++    conn.execute("BEGIN")
++    try:
+         cursor = conn.execute("INSERT INTO orders (customer_id, placed_at) VALUES (?, ?)", (customer_id, placed_at))
+         ...
+         conn.execute("UPDATE stock SET on_hand = on_hand - ? WHERE menu_item_id = ?", (quantity, item_id))
++    except BaseException:
++        conn.execute("ROLLBACK")
++        raise
++    conn.execute("COMMIT")
+     return order_id
+```
+
+It follows the rule from earlier exactly. `try` runs the steps. `except BaseException` catches **anything** that goes wrong, from a `CHECK` failure to an item that isn't on the menu to someone pressing Ctrl-C, rolls back, then `raise` sends the same error on to the caller. `COMMIT` only runs if the `try` finished.
+
+How do you know it works? With a test that makes a step fail on purpose and checks **nothing changed**. `lesson-7-done` has it, in `tests/test_transactions.py`:
+
+```python caption="A failure mid-order must leave every table as it was, from tests/test_transactions.py"
+def everything(conn):
+    """Every row of the tables an order touches, to compare before and after."""
+    return [
+        conn.execute(f"SELECT * FROM {table} ORDER BY 1, 2").fetchall()
+        for table in ("orders", "order_lines", "stock")
+    ]
+
+
+def test_running_out_of_stock_half_way_leaves_no_half_done_order(db):
+    before = everything(db)
+    with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed: on_hand >= 0"):
+        place_order(db, 1, {"Latte": 1, "Brownie": 11}, "2026-04-27 08:00")
+    assert everything(db) == before
+```
+
+The test takes a snapshot of every row in `orders`, `order_lines` and `stock`, makes `place_order` fail on its second item, then checks the snapshot is unchanged. One missing `ROLLBACK`, one stray row, and it fails. A second test does the same with an item that isn't on the menu, a third checks no transaction is left open, and a fourth checks that a committed order is there for a different connection.
+
+In this Terminal Lab you'll bring in the tests, watch the two "half-done" tests fail, bring in the fix, and place the order again.
+
+<TerminalLab id="test-and-fix" />
+</Step>
+
+<Step id="keep-them-short" title="Keep transactions short and complete">
+Now that you have transactions, a few habits keep them working well:
+
+- **Put together what must happen together.** The order, its lines and the stock belong in one transaction. Two different customers' orders don't: one failing shouldn't cancel the other.
+- **Keep them short.** While a transaction is changing data, SQLite won't let another connection change anything else until it commits (the next Lesson shows this). Never wait for a person, a payment provider or a slow network call in the middle of a transaction. Gather everything first, then `BEGIN`, change, `COMMIT`.
+- **Always finish them.** Every `BEGIN` needs a `COMMIT` or a `ROLLBACK` on every path, including errors. A transaction left open holds its locks and its changes in limbo.
+- **Let one place own the transaction.** `place_order` starts and ends its own. If you call it from a function that has already run `BEGIN`, SQLite says `cannot start a transaction within a transaction`. Bigger programs decide on one layer (often the one handling a request) that begins and commits.
+
+Libraries often do some of this for you. Python's `sqlite3` module can open transactions on its own when you don't use `autocommit=True`, and ORMs, which turn rows into objects, usually wrap each unit of work in a transaction. The café's code writes `BEGIN`, `COMMIT` and `ROLLBACK` itself, so you can see exactly what the database is asked to do. Whatever tool you use, the idea is the same, and so are the four letters.
+
+Migrations, in Lesson 9, use transactions too: SQLite can even roll back a `CREATE TABLE` or `ALTER TABLE`, so a migration that fails half-way leaves the schema as it was.
+</Step>
+
+<KeyPoints>
+- Without a transaction, each statement is saved as it runs, so a failure part-way through placing an order leaves half an order: an order and lines on the books, but stock only partly taken off.
+- A transaction groups statements into one change: `BEGIN` starts it, `COMMIT` keeps all of it and `ROLLBACK` throws all of it away.
+- ACID: atomicity (all or nothing), consistency (the rules hold before and after), isolation (others don't see half-done work) and durability (committed means kept, even after a crash).
+- A failed statement only undoes itself, so code must `ROLLBACK` on any error and `COMMIT` only when every step worked, as the café's `place_order` now does.
+- A test that makes a step fail on purpose, then checks every row is unchanged, proves a failure leaves no half-done change.
+</KeyPoints>

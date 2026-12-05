@@ -1,0 +1,187 @@
+---
+title: Props, Outputs & Cross-Stack References
+description: Pass settings into the café's stack with a typed props interface, publish values with CfnOutput, and share the messaging stack's queue with the café's stack, reading the weak Fn::GetStackOutput reference CDK makes and the strong Export and Fn::ImportValue it can make instead.
+estimatedMinutes: 25
+recommendedLessons:
+  - aws-cdk/apps-stacks-constructs
+  - terraform/variables-outputs-locals
+  - terraform/remote-state-locking
+relatedCheatsheets:
+  - typescript-for-cdk
+  - cdk-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    aws-cdk-lib: '2.278.0'
+    AWS CDK CLI: '2.1149.0'
+    Node.js: '26.14.0'
+    TypeScript: '7.0.2'
+    Git: '2.54'
+---
+
+<Overview>
+So far the café's stack has decided everything for itself. Real apps aren't like that. The same stack might be built twice with different settings, or need something that lives somewhere else. In this Lesson the café's stack learns to take **props**: settings handed in from outside, such as the café's name. Because they're written as a TypeScript **interface**, a missing or wrong setting is caught on your computer, before anything goes near AWS.
+
+The café also gets a second stack, `CafeMessaging`, holding a queue the kitchen reads "order placed" messages from. Splitting an app into stacks is common: the queue is shared by other teams and rarely changes, while the café's code changes every day. But the café's stack needs to know the queue's address, and that means one stack using a resource from another. That's a **cross-stack reference**, and the CDK writes it for you.
+
+You'll also publish values with **`CfnOutput`**. An output is a named value that `cdk deploy` prints at the end, such as the menu bucket's real name, and that other stacks and tools can read. Cross-stack references are built from outputs too, so you'll see both kinds: the **weak** reference new apps use, and the older **strong** Export that locks two stacks together.
+
+In the Terminal Labs you'll read the props, let TypeScript catch a missing setting, find the outputs in the template, follow the queue from one stack to the other, and synthesise a strong reference to compare. Everything runs on your own computer, with no AWS account.
+</Overview>
+
+<Step id="typed-props" title="Pass settings in with typed props">
+Every construct takes three arguments: scope, id and **props**. Until now the café's stack only took the standard `cdk.StackProps`, and the app passed none. To give it settings of its own, write an **interface**, a list of the settings and their types:
+
+```ts caption="CafeStackProps, in lib/cafe-stack.ts at lesson-4-done"
+export interface CafeStackProps extends cdk.StackProps {
+  readonly cafeName: string;
+  readonly orderPlacedQueue: sqs.IQueue;
+}
+```
+
+- **`extends cdk.StackProps`** keeps every normal stack setting, such as `env` and `description`, and adds the café's own.
+- **`cafeName: string`** must be text. **`orderPlacedQueue: sqs.IQueue`** must be a queue. `IQueue` means "anything that behaves like a queue", whether this app made it or not.
+- **`readonly`** means the stack reads each setting once, when it's made, and can't change it.
+
+The stack's constructor then takes `props: CafeStackProps`. With no `?` after `props`, they're required. Inside, `props.cafeName` is used like any other value: the café's stack tags every resource with it. In `bin/`, the app hands the values in:
+
+```ts caption="The app passes the café's settings in, in bin/learn-cdk-practice.ts"
+const messaging = new MessagingStack(app, 'CafeMessaging');
+new CafeStack(app, 'Cafe', {
+  cafeName: 'Learn Café',
+  orderPlacedQueue: messaging.orderPlacedQueue,
+});
+```
+
+Your own constructs work exactly the same way: a `ShelfProps` interface for a `Shelf` construct, say. You'll write one in Writing Your Own Constructs. Bring in the Lesson's code, and read the props:
+
+<TerminalLab id="read-the-props" />
+
+<TryIt>
+
+```bash caption="Start Lesson 4, bring in its code, and read the props"
+git switch --create lesson-4 lesson-4-start
+git merge lesson-4-done
+cat lib/messaging-stack.ts
+cat lib/cafe-stack.ts
+cat bin/learn-cdk-practice.ts
+```
+
+</TryIt>
+</Step>
+
+<Step id="type-checks" title="Let TypeScript check the settings">
+Typed props are worth the extra lines because TypeScript checks them. Forget `cafeName`, misspell it as `cafeNmae`, or pass a number where a queue should go, and the **TypeScript compiler**, `tsc`, refuses before anything is synthesised.
+
+`npx cdk synth` runs `tsc` first (look at the `app` line in `cdk.json`), so a mistake in the props stops the synth. You can also run the check on its own with **`npx tsc --noEmit`**, which type-checks every file without writing any JavaScript. Your editor runs the same checks as you type, and underlines the mistake in red.
+
+That's much better than finding out during a deploy, ten minutes later, in someone's AWS account. Try it:
+
+<TerminalLab id="missing-prop" />
+
+<TryIt>
+
+```bash caption="Delete the cafeName line in your editor, then type-check, and put it back"
+git diff
+npx tsc --noEmit
+git restore bin/learn-cdk-practice.ts
+npx tsc --noEmit
+```
+
+</TryIt>
+</Step>
+
+<Step id="cfn-output" title="Publish a value with CfnOutput">
+Some values only exist once the stack is deployed. The café's menu bucket has no fixed name, so CloudFormation makes one up, such as `cafe-menubucketc8a69de7-pl5mn7bv4k9j`. How do you find out what it chose? With an **output**:
+
+```ts caption="An output for the menu bucket's name, in lib/cafe-stack.ts"
+new cdk.CfnOutput(this, 'MenuBucketName', {
+  value: menuBucket.bucketName,
+  description: 'The S3 bucket that holds the menu page',
+});
+```
+
+- The **id**, `MenuBucketName`, becomes the output's name in the template.
+- The **value** is usually a **token**, such as `menuBucket.bucketName`. At synth time the bucket has no name yet, so the template holds `Ref: MenuBucketC8A69DE7`, and CloudFormation fills in the real name when it makes the bucket.
+- The **description** says what it is, for anyone reading it later.
+
+When you deploy, `cdk deploy` ends by listing every output as `Stack.Name = value`, and `aws cloudformation describe-stacks` can read them any time. Scripts, other teams and other stacks can use them, so the café's README can say "the menu bucket's name is in the `MenuBucketName` output". Outputs are also how one stack's values reach another, as the next Step shows.
+
+<TerminalLab id="find-the-outputs" />
+
+<TryIt>
+
+```bash caption="Synthesise, and find the café's outputs in its template"
+npx cdk synth --quiet
+npx cdk synth Cafe | grep -A 12 'Outputs:'
+```
+
+</TryIt>
+</Step>
+
+<Step id="share-a-resource" title="Share a resource between two stacks">
+The queue is made in `CafeMessaging`, and the café's stack uses it. In TypeScript that's easy: the messaging stack keeps the queue in a `public readonly` property, and the app passes `messaging.orderPlacedQueue` in as a prop. But each stack is its own CloudFormation template, deployed on its own, and a template can't point at a resource in another template. So the CDK writes a **cross-stack reference** for you, in two halves:
+
+1. **The producer** (`CafeMessaging`) gets an extra **output** holding the queue's URL, with a made-up name such as `PublishOutputRefOrderPlacedQueue56ED05A507BE6F66`. You never wrote it.
+2. **The consumer** (`Cafe`) reads that output with **`Fn::GetStackOutput`**, naming the stack, the Region and the output.
+
+The CDK also notes that `Cafe` **depends on** `CafeMessaging`, so the queue must exist first. `cdk deploy Cafe` deploys `CafeMessaging` before it, and `cdk ls --show-dependencies` shows the order.
+
+This is a **weak** reference, which is what `cdk init` sets for new apps in `cdk.json`: `"@aws-cdk/core:defaultCrossStackReferences": "weak"`. Weak means the stacks aren't locked together. You can change or delete `CafeMessaging` on its own, and CloudFormation won't stop you. The flip side is that nothing stops you either: delete the queue, and the café's stack keeps pointing at a queue that's gone until you deploy it again. So when you remove something another stack uses, change the consumer first.
+
+<TerminalLab id="follow-the-reference" />
+
+<TryIt>
+
+```bash caption="List the stacks in order, then find both halves of the reference"
+npx cdk ls --show-dependencies
+npx cdk synth CafeMessaging | grep -A 3 'Outputs:'
+grep CrossStackReferences cdk.json
+npx cdk deploy Cafe
+```
+
+</TryIt>
+</Step>
+
+<Step id="strong-references" title="Strong references: Export and ImportValue">
+Before weak references existed, the CDK always made **strong** ones, and apps without the setting in `cdk.json` still do. You'll meet them in older projects, so it's worth knowing what they look like:
+
+1. **The producer's** output gets an **Export**: a name, unique in the account and Region, such as `CafeMessaging:ExportsOutputRefOrderPlacedQueue56ED05A52FD82BCF`.
+2. **The consumer** reads it with **`Fn::ImportValue`** and that name.
+
+CloudFormation keeps a list of which stacks import each export, and it **refuses** to delete or change an export while anything imports it. That protects you: you can't delete the queue while the café uses it. But it can trap you too. Stop using the queue in `Cafe` and the CDK removes both the import and the export in one go. CloudFormation updates `CafeMessaging` first, so it tries to delete the export while `Cafe` still imports it, and fails with an error like `Export … cannot be deleted as it is in use by Cafe`. People call this the **deadly embrace**. The way out is two deploys: first stop importing, then remove the export.
+
+| Question | Weak (new apps) | Strong (older apps) |
+| --- | --- | --- |
+| The producer gets | An output | An output with an Export |
+| The consumer reads it with | `Fn::GetStackOutput` | `Fn::ImportValue` |
+| Delete the producer's resource while it's used? | Allowed: the consumer points at nothing until you deploy it | Refused by CloudFormation |
+| Remove a reference | One deploy | Two deploys, to avoid the deadly embrace |
+
+You can switch strength for one command with **`-c`** (short for `--context`), which overrides a setting in `cdk.json` without changing any file:
+
+<TerminalLab id="strong-reference" />
+
+<TryIt>
+
+```bash caption="Synthesise strong references for one command, then check you're back to weak"
+npx cdk synth CafeMessaging -c @aws-cdk/core:defaultCrossStackReferences=strong | grep -A 5 'Outputs:'
+npx cdk synth Cafe -c @aws-cdk/core:defaultCrossStackReferences=strong | grep -B 3 'Fn::ImportValue'
+npx cdk synth Cafe | grep -c ImportValue
+```
+
+</TryIt>
+
+<PreferenceBlock for="hands-on" title="Look for the reference in your own app">
+
+If you have a CDK app at work, open its `cdk.json` and look for `@aws-cdk/core:defaultCrossStackReferences`. If it isn't there, the app makes strong references. Run `npx cdk synth --quiet`, then `grep -l ImportValue cdk.out/*.template.json` to list the templates that import an export from another stack.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A typed props interface, such as `CafeStackProps extends cdk.StackProps`, lists the settings a stack or construct needs, and `tsc` (which `cdk synth` runs first) catches a missing or wrong one on your computer.
+- `new cdk.CfnOutput(this, 'MenuBucketName', { value, description })` publishes a named value; `cdk deploy` prints it, and other stacks and tools can read it.
+- Passing a resource from one stack to another as a prop makes a cross-stack reference: an output in the producing stack, a reference in the consuming stack, and a dependency so the producer deploys first.
+- New apps make weak references (`Fn::GetStackOutput`), which don't lock the stacks together; strong references (an Export and `Fn::ImportValue`) stop the export being removed while it's used, which can cause the deadly embrace.
+</KeyPoints>

@@ -1,0 +1,206 @@
+---
+title: Why Package Kubernetes Apps?
+description: See why copying the café's Kubernetes YAML once per environment breaks down, what a package manager adds, and where Helm and GitOps each help. Compare two hand-made copies, watch them drift, then install both environments from one Helm chart.
+estimatedMinutes: 25
+recommendedLessons:
+  - kubernetes-fundamentals/what-is-kubernetes
+  - kubernetes-fundamentals/configmaps-and-secrets
+  - kubernetes-fundamentals/deployments-and-replicasets
+  - helm-and-gitops/installing-upgrading-releases
+  - helm-and-gitops/what-is-gitops
+relatedCheatsheets:
+  - helm-cli-essentials
+  - gitops-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Helm: '4.3.2'
+    kind: '0.33.0'
+    Kubernetes: '1.37.0'
+    kubectl: '1.36.1'
+    Docker Engine: '29.10'
+---
+
+<Overview>
+In the Kubernetes Fundamentals Course you ran the Learn Café on a cluster from a folder of YAML files: a ConfigMap, a Secret, a PersistentVolumeClaim, a Deployment and a Service. That works well for one copy of the café. Real teams run the same app in several places, called **environments**: a small **dev** environment to try changes in, and a bigger **prod** (production) environment that customers use. Each one needs almost the same YAML, with a few settings changed.
+
+The quickest way to get there is to copy the folder once per environment and edit the copies. This Lesson shows why that quick fix turns into a slow problem: the copies drift apart, every change has to be made in several places, and nothing records what was installed, or when. Then it shows what a **package manager** adds, and meets the two tools this Course is about. **Helm** packages the YAML into one **chart** with different **values** for each environment. **GitOps** keeps what each environment should run in a Git repository, and lets a tool called Argo CD make the cluster match it.
+
+In three Terminal Labs you'll start the Course's practice cluster, compare the café's two hand-made copies line by line, run both of them on the cluster and watch one of them drift, then install both environments from a single Helm chart instead.
+</Overview>
+
+<Step id="one-cafe-many-places" title="One café, many places">
+The Learn Café doesn't run in just one place. Before a change reaches customers, the team tries it somewhere safe first:
+
+| Environment | Who uses it                     | What it needs                                 |
+| ----------- | ------------------------------- | --------------------------------------------- |
+| **dev**     | The café's developers           | One small Pod, a little storage, a test greeting |
+| **prod**    | The café's customers            | Three Pods, more memory, the real greeting    |
+
+Both environments run **the same app** from **the same image**. Only a handful of settings are different: how many Pods, how much memory, which greeting, how much storage. Everything else, such as the health checks, the ports, the security settings and the Service, should be exactly the same. If prod is different from dev in a way nobody planned, then testing in dev tells you less about what will happen in prod.
+
+So the question this Course answers is: **how do you keep several environments the same where they should be, and different only where you mean them to be?**
+
+On a Kubernetes cluster, each environment usually gets its own **namespace**, a named area that keeps its objects apart from the others. The café uses `cafe-dev` and `cafe-prod`, so both can have a Deployment called `cafe` without clashing.
+</Step>
+
+<Step id="copy-paste-yaml" title="The quick fix: copy the YAML">
+The fastest way to get a second environment is to copy the folder of YAML and edit the copy. Somebody at the café did exactly that. The Sample App's `helm/copy-paste/` folder holds the result: `dev/` and `prod/`, each a copy of the café's five manifests, edited by hand.
+
+```text caption="The café's YAML, copied once per environment"
+copy-paste/
+├── dev/     configmap, secret, pvc, deployment, service
+└── prod/    the same five files, edited for prod
+```
+
+Copying feels free, but every copy is another file to read, review and keep up to date. Two environments means 268 lines of YAML in which only a few lines are meant to be different. A third environment, such as a **staging** copy of prod for final checks, would add another 134.
+
+This Course runs on a practice cluster made by **kind** (Kubernetes in Docker) on your own computer. One command sets up everything each Lesson needs: the cluster, the café's image and, in later Lessons, your own Git repository. To set it up for real, install the tools listed in the [Sample App instructions](https://github.com/adrianeyre/learn/tree/main/sample-app#helm--gitops), then run:
+
+<TryIt>
+
+```bash caption="Download the Learn repository and get ready for Lesson 1"
+git clone https://github.com/adrianeyre/learn.git
+cd learn/sample-app/helm
+bash start.sh 1
+```
+
+</TryIt>
+
+In this Terminal Lab you'll start the cluster, then put the two copies side by side and find every line that's different.
+
+<TerminalLab id="copies-side-by-side" />
+</Step>
+
+<Step id="where-copies-break" title="Where copies break down">
+The `diff` in the last Lab found a line that nobody meant to change. Someone made the café's liveness probe wait 10 seconds instead of 5 in dev, because the Pod was being restarted while it was still starting up. The fix worked, so they moved on, and prod never got it. That's **drift**: copies that started the same slowly become different, one forgotten edit at a time.
+
+Copies cause the same problems again and again:
+
+| Problem                    | What it looks like at the café                                                         |
+| -------------------------- | -------------------------------------------------------------------------------------- |
+| **Changes in many places** | Shipping image `learn-cafe:1.1` means editing the image line in every environment's copy |
+| **Drift between copies**   | The probe fix reached dev but never reached prod                                       |
+| **Hard to see the difference** | To learn how prod differs from dev, you have to `diff` 268 lines                  |
+| **No record of releases**  | `kubectl apply` doesn't remember what it installed, so "what's running?" has no clear answer |
+| **Changes made by hand**   | Someone runs `kubectl scale` in prod, and the files no longer say what's running      |
+
+The last two problems aren't about copying files at all: they're about how changes reach the cluster. `kubectl apply` sends whatever is in the files on your computer at that moment. Once it's done, nothing checks that the cluster still matches those files, and nothing keeps a list of what was applied.
+
+In this Terminal Lab you'll run both copies on the cluster, then change prod by hand and see that nothing notices.
+
+<TerminalLab id="copies-in-the-cluster" />
+</Step>
+
+<Step id="what-a-package-manager-adds" title="What a package manager adds">
+You've used package managers before, even if you didn't call them that. On a computer, `brew install git` or `apt install git` fetches a **package** (Git and everything it needs), puts every file in the right place, and remembers what it installed. Later, one command upgrades it, and another removes it cleanly. Python's `pip` and JavaScript's `npm` do the same for code libraries.
+
+A package manager for Kubernetes apps does the same jobs for the café's YAML:
+
+| Job                     | Without one                                   | With one                                         |
+| ----------------------- | --------------------------------------------- | ------------------------------------------------ |
+| **Package**             | A folder of YAML, copied around               | One named, versioned package                     |
+| **Settings**            | Edit the YAML itself for each environment     | Pass different settings to the same package      |
+| **Install**             | `kubectl apply` file by file                  | One command installs every object together       |
+| **Upgrade and roll back** | Apply new files, and hope you kept the old ones | Each change is numbered, and you can go back   |
+| **Remove**              | Delete each object by hand, and miss one      | One command removes everything it installed      |
+| **Share**               | Email a zip file, or copy from a blog post    | Download ready-made packages from a repository   |
+
+The biggest idea is the second row. Instead of one copy of the YAML per environment, you keep **one** set of templates and a short list of settings for each environment. The templates say what's the same everywhere; the settings say only what's different.
+
+<PreferenceBlock for="visual" title="Picture a cake recipe">
+
+A café doesn't write out a new recipe for every size of cake. It keeps one recipe and changes the quantities: double everything for the big cake, use the small tin for the small one. The recipe is the template; the quantities are the settings. Copy-pasted YAML is like rewriting the whole recipe for each cake, and then finding the small-cake version still has last year's oven temperature.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="meet-helm" title="Helm: one chart, a values file per environment">
+**Helm** is the most widely used package manager for Kubernetes. Its package is called a **chart**: a folder holding the café's manifests written as **templates**, and a `values.yaml` file of default settings. Helm fills in the templates with **values** and sends the finished YAML to the cluster. Each install of a chart is called a **release**, with its own name, such as `cafe`, in its own namespace.
+
+The finished café chart in `helm/reference/charts/learn-cafe/` keeps everything prod and dev share in its templates, and each environment's differences in a short values file:
+
+```yaml caption="values-prod.yaml: everything that's different about prod"
+replicaCount: 3
+
+image:
+  tag: '1.1'
+
+cafe:
+  greeting: Welcome to the Learn Café!
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
+
+redis:
+  enabled: true
+```
+
+Now "how is prod different from dev?" has a short answer: read two small files. A fix to the probe goes into the template once, and every environment gets it. Shipping a new image means changing one `tag` line per environment, and nothing else.
+
+You'll learn how charts, releases and repositories work in the next Lesson, write this chart yourself in Lessons 4 to 6, and use Helm's install, upgrade and rollback commands in Lesson 3. For now, in this Terminal Lab, you'll clear away the hand-made copies and install both environments from the one chart.
+
+<TerminalLab id="one-chart-two-environments" />
+</Step>
+
+<Step id="meet-gitops" title="GitOps: Git says what should run">
+Helm solves the copies problem, but someone still has to run `helm install` or `helm upgrade` from their own computer. That leaves the last two problems from earlier: what's running depends on who ran which command last, and a change made by hand in the cluster goes unnoticed.
+
+**GitOps** is a way of working that fixes them. Its main idea is that a **Git repository is the source of truth**: the files in it say exactly what each environment should run. Nobody changes the cluster by hand. Instead:
+
+1. To change prod, you change prod's file in Git, usually with a **pull request** that a teammate reviews.
+2. A tool running **inside** the cluster watches the repository. When the files change, it changes the cluster to match. This Course uses **Argo CD**.
+3. The tool keeps checking. If someone changes the cluster by hand, it notices the cluster no longer matches Git, and can put it back.
+
+The café's GitOps repository, called `cafe-gitops`, holds the chart and one Argo CD **Application** per environment. An Application tells Argo CD what to deploy and where:
+
+```yaml caption="Part of apps/cafe-prod.yaml: deploy the chart with prod's values to the cafe-prod namespace"
+source:
+  repoURL: https://github.com/your-user/cafe-gitops.git
+  path: charts/learn-cafe
+  helm:
+    valueFiles:
+      - values-prod.yaml
+destination:
+  namespace: cafe-prod
+```
+
+Because every change is a commit, Git also gives you a free history of every release: who changed what, when, and why. Going back to yesterday's version is a `git revert`.
+</Step>
+
+<Step id="where-each-helps" title="Where Helm and GitOps each help">
+Helm and GitOps solve different halves of the problem, and they work best together:
+
+| Problem from this Lesson         | Helm helps by...                               | GitOps helps by...                              |
+| -------------------------------- | ---------------------------------------------- | ----------------------------------------------- |
+| Copies of the same YAML          | One chart, with a values file per environment  |                                                 |
+| Seeing what's different          | The values files hold only the differences     |                                                 |
+| Installing everything together   | `helm install` and `helm upgrade`, one command each |                                            |
+| Sharing ready-made apps          | Chart repositories, such as one for a database |                                                 |
+| Knowing what's running           | Each release has numbered revisions            | Git's history is the record of every change     |
+| Who may change prod              |                                                | Changes go through pull requests and review     |
+| Changes made by hand             |                                                | Argo CD spots drift and puts it back            |
+| Going back                       | `helm rollback`                                | `git revert`, then Argo CD syncs                |
+
+A short way to remember it: **Helm is how you package the café; GitOps is how you deliver it.** Helm turns a folder of YAML into something you can install with different settings. GitOps decides **which** settings each environment runs, keeps that decision in Git, and keeps the cluster matching it.
+
+This Course follows that order. Lessons 2 to 6 are about Helm: charts and repositories, installing and upgrading releases, then writing the café's own chart with templates, values, dependencies and hooks. Lessons 7 to 10 are about GitOps: what it is, Argo CD, promoting a change from dev to prod, and rolling back.
+
+<PreferenceBlock for="reading-writing" title="Your own copies">
+
+Think of a project you know that runs in more than one place: a website with a test site, an app with a staging server, or even a document with a "final" and a "final-v2". Write down what's different between the copies, and how you'd find out. Then write down which row of the table above would help most.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Real apps run in several environments, such as dev and prod, that should be the same except for a few settings.
+- Copying the YAML once per environment means making every change in several places, and the copies drift apart, like the probe fix that reached dev but not prod.
+- A package manager adds one versioned package, settings per environment, and one command each to install, upgrade, roll back and remove.
+- Helm packages the café as a chart, with templates for what's the same and a values file for what's different in each environment.
+- GitOps keeps what each environment should run in Git, and a tool such as Argo CD makes the cluster match it, spotting changes made by hand.
+</KeyPoints>

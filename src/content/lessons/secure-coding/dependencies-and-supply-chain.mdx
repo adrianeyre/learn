@@ -1,0 +1,216 @@
+---
+title: Dependencies & Supply Chain
+description: Find a known vulnerability deep in the café's dependency tree with pip-audit, read the advisory to decide whether the café is affected, and upgrade it. Learn how pinning, lock files and hash checking protect you, and how typosquatting tricks you.
+estimatedMinutes: 30
+recommendedLessons:
+  - secure-coding/thinking-like-an-attacker
+  - secure-coding/secure-by-default
+  - docker/registries-and-tags
+  - command-line/searching
+relatedCheatsheets:
+  - owasp-top-10-at-a-glance
+  - secure-code-review-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pip-audit: '2.10.1'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+The Learn Café's API is a few hundred lines of Python. The code it runs on is many thousands: FastAPI, the web server, the libraries they use, and the libraries those use. Each of those is a **dependency**: a package someone else wrote that your program needs. Every line of it runs with the same power as your own code, so a weakness in any of them is a weakness in the café.
+
+This is the café's **supply chain**: everyone and everything between a stranger typing code on the other side of the world and that code running on the café's server. Attackers like the supply chain, because breaking one popular package can break thousands of programs at once. In the café's threat model it's trust boundary B4, "packages from PyPI → our code".
+
+In this Lesson you'll find a real, published vulnerability in one of the café's packages, AnyIO, which the café never imports itself. You'll read the **advisory** (the notice that describes a vulnerability) and decide whether the café is actually affected. Then you'll upgrade, check again and run the tests. Along the way you'll learn how **pinning**, **lock files** and **hash checking** make sure you install exactly what you meant to, and how **typosquatting** tries to make you install something else.
+
+In the Terminal Labs you'll run `pip-audit` to find the vulnerable package, use `grep` to check whether the café uses the broken parts, upgrade AnyIO and watch `pip-audit` come back clean, then use `pip hash` and `--require-hashes` to catch a package that isn't the one you asked for.
+</Overview>
+
+<Step id="other-peoples-code" title="Most of the café is other people's code">
+Look at the café's `requirements.txt` and you'll find **46 packages**, each with an exact version. The café only asked for five of them on purpose: FastAPI to build the API, uvicorn to serve it, httpx2 to drive the test client, pytest to run the tests and pip-audit to check them all. Everything else is there because those packages need it.
+
+A package you ask for yourself is a **direct dependency**. A package that one of your dependencies needs is a **transitive dependency** (or indirect dependency). Draw them all and you get a **dependency tree**:
+
+```text caption="Part of the café's dependency tree, with AnyIO three levels down"
+the café's code
+├── fastapi
+│   ├── starlette
+│   │   └── anyio          ← the café never imports this itself
+│   ├── pydantic
+│   │   └── pydantic_core
+│   └── anyio
+├── uvicorn
+│   ├── click
+│   └── h11
+└── pytest
+    ├── pluggy
+    └── iniconfig
+```
+
+Most of a modern program's code is transitive dependencies that nobody on the team chose by name. That's fine, and it's how software gets built quickly. But it means you can't keep the café safe by only reading the café's own code. You also need to know:
+
+- **What you depend on**, all the way down the tree.
+- **Whether any of it has a known vulnerability**: a weakness that has been found, fixed and published.
+- **That what you install is what you meant to install**, and not a copy someone swapped or a package with a similar name.
+
+The rest of this Lesson takes those three in turn.
+</Step>
+
+<Step id="find-the-vulnerable-package" title="Find a known vulnerability with pip-audit">
+When someone finds a security weakness in a package, the package's maintainers usually fix it, release a new version and publish an **advisory**: a short notice saying which versions are affected, what an attacker could do, and which version fixes it. Each advisory gets an id. You'll see a few kinds:
+
+- **CVE** ids, such as `CVE-2026-63349`, from the worldwide Common Vulnerabilities and Exposures list.
+- **GHSA** ids, such as `GHSA-3w57-8xmc-8v26`, from GitHub's advisory database.
+- **PYSEC** ids, such as `PYSEC-2026-4023`, from the Python Packaging Authority's database of Python advisories.
+
+One vulnerability often has all three, as **aliases** of each other. Most of these databases are gathered in one place, **OSV** (Open Source Vulnerabilities, at osv.dev).
+
+Nobody can read every advisory for 46 packages by hand. **`pip-audit`** does it for you: it reads your list of packages and versions, asks the advisory database about each one, and lists every known vulnerability with the version that fixes it. It's a **software composition analysis** tool, a name for anything that checks what your software is made of. It needs the internet, because the database changes every day.
+
+At `lesson-9-start` the café's code is exactly as you left it after Lesson 8. Nothing in the café's own code has changed, and yet it has a problem: since the versions were pinned, advisories have been published for one of them.
+
+In this Terminal Lab you'll start Lesson 9, count the café's packages, look at AnyIO, and run `pip-audit` against `requirements.txt`.
+
+<TerminalLab id="audit-the-cafe" />
+</Step>
+
+<Step id="read-the-advisory" title="Read the advisory: is the café affected?">
+`pip-audit` tells you a vulnerability **exists** in a version you use. It can't tell you whether **your** program uses the broken part. That's your job, and it decides how urgent the fix is: drop everything today, or upgrade in the normal way this week.
+
+Add `--desc` to `pip-audit` and it prints each advisory's description. Here is one of the three, `PYSEC-2026-4024`:
+
+```text caption="The description of PYSEC-2026-4024 from pip-audit -r requirements.txt --desc, wrapped onto several lines to fit"
+### Impact AnyIO starts process-pool workers with stderr connected to a pipe but never drains that pipe.
+The worker redirects stdin and stdout to /dev/null to protect its protocol, but does not redirect stderr
+even though the documentation says all three standard streams are redirected. Worker code that writes
+enough attacker-influenced data to stderr can fill the pipe, block before returning the stdout protocol
+response, and wedge the awaiting process-pool call. Anyone who runs untrusted or faulty code that writes
+too much to `stderr` is at risk. ### Patches This vulnerability will be patched in v4.14.2.
+### Workarounds Closing `sys.stderr` in the target function should at least prevent the deadlock.
+```
+
+Read every advisory with the same five questions:
+
+1. **Which versions?** The affected range and the first fixed version. Here, every version before 4.14.2 is affected, and 4.14.2 fixes it. The café has 4.14.1.
+2. **Which part of the package?** Here, AnyIO's **process pool** (`to_process`), a way to run work in separate Python processes.
+3. **What would an attacker need?** Here, a way to make code in a process-pool worker write a lot to `stderr`.
+4. **What could they do?** Here, jam the call that is waiting for the worker: a denial of service.
+5. **Is there a workaround?** Something to do until you can upgrade. Here, closing `sys.stderr` in the worker.
+
+The other two follow the same pattern. `PYSEC-2026-4023` is about `anyio.run_process()` and `anyio.open_process()`, which start other programs: they don't drop the extra permissions they're told to. `PYSEC-2026-4025` is about secure (TLS) connections that AnyIO's `connect_tcp()` or `TLSStream.wrap()` make to websites with non-English letters in their names.
+
+So the question for each one is: **does anything in the café call those functions?** Not just the café's own code, but FastAPI, Starlette and uvicorn, the packages that bring AnyIO in. A search with `grep` answers it in seconds.
+
+In this Terminal Lab you'll search the café's code and its dependencies for the parts of AnyIO the advisories name.
+
+<TerminalLab id="is-the-cafe-affected" />
+
+Here is the verdict, written down the way you would in a ticket:
+
+| Advisory          | The broken part                          | Does the café use it?                                           | Affected? |
+| ----------------- | ---------------------------------------- | --------------------------------------------------------------- | --------- |
+| `PYSEC-2026-4023` | `run_process()`, `open_process()`        | No: nothing in the café, FastAPI, Starlette or uvicorn calls it | No        |
+| `PYSEC-2026-4024` | the process pool, `to_process`           | No: nothing calls it                                            | No        |
+| `PYSEC-2026-4025` | TLS connections from `connect_tcp()`     | Only httpx2, which only the tests use, with no network at all   | No        |
+
+The café isn't affected today, so this is a **normal** upgrade, not an emergency. **Upgrade anyway.** "Not affected" is a judgement, and judgements can be wrong. Next month someone might add a feature that starts a process. And an audit that always shows three "known, not affected" lines teaches everyone to ignore it, until the day a fourth line matters. Upgrading is cheap; keeping track of exceptions isn't.
+
+If the answer had been **yes**, you'd upgrade straight away, use the workaround if you couldn't, and look in the café's logs for signs that someone had already used it.
+</Step>
+
+<Step id="upgrade-and-check" title="Upgrade, then check again">
+Every advisory says AnyIO 4.14.2 fixes it. That's the **smallest** safe upgrade. The café's fix, at `lesson-9-done`, goes to **4.16.0**, the newest version, because:
+
+- A newer version fixes everything the older ones fixed, and maybe more that hasn't got an advisory yet.
+- Small, regular upgrades are easier than one huge leap in two years' time.
+- The tests will tell you if anything broke.
+
+Before a bigger jump, read the package's **changelog** (the list of what changed in each version), looking for anything marked "breaking". For AnyIO, 4.14.1 to 4.16.0 is the same major version, 4, so nothing should break: in **semantic versioning**, only a change to the first number is allowed to break things.
+
+The fix is a one-line change to `requirements.txt`. Then you install it, audit again and run every test. All three matter: the audit proves the vulnerability has gone, and the tests prove the café still works.
+
+In this Terminal Lab you'll see the one-line fix, bring it in, install it, audit again and run the tests.
+
+<TerminalLab id="upgrade-anyio" />
+
+<PreferenceBlock for="hands-on" title="Make the upgrade by hand">
+
+Instead of `git checkout`, open `requirements.txt` in your editor and change `anyio==4.14.1` to `anyio==4.14.2`, the smallest fix. Run `pip install -r requirements.txt`, `pip-audit -r requirements.txt` and `python -m pytest -q`. The audit should be clean with 4.14.2 too. Then try `anyio==4.14.0` and see `pip-audit` find the same three again.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="pinning-and-lock-files" title="Pin every version, and lock the whole tree">
+Look at any line of the café's `requirements.txt`, such as `anyio==4.16.0`. The `==` **pins** the package: it means "exactly this version and no other". Compare the other ways to write it:
+
+| In `requirements.txt` | What you get                                           | The risk                                                              |
+| --------------------- | ------------------------------------------------------ | --------------------------------------------------------------------- |
+| `anyio`               | whatever is newest on the day you install              | two computers get different code; a bad release arrives without asking |
+| `anyio>=4.14`         | 4.14 or anything newer, even 5.0                       | a breaking change or a bad release arrives without asking             |
+| `anyio==4.16.0`       | exactly 4.16.0, on every computer, every time          | it doesn't change until you change it, so you must keep it up to date |
+
+Pinning gives you **repeatable** installs: your laptop, your teammate's laptop, the tests in CI and the live server all run exactly the same code. If a package's new release turns out to be broken or malicious, a pinned project doesn't pick it up by accident. The price is the last column: a pin is frozen, so a pinned version that **becomes** vulnerable stays vulnerable until someone upgrades it, exactly as you just saw with AnyIO. Pinning and auditing go together.
+
+Notice that the café pins **every** package, not just the ones it asked for. Pin only FastAPI and its own dependencies could still change underneath you. A file that pins the whole dependency tree, direct and transitive, is a **lock file**. Most tools make one for you from a short list of what you actually want:
+
+- **pip-tools** turns a `requirements.in` of direct dependencies into a pinned `requirements.txt` with `pip-compile`.
+- **uv** and **Poetry** keep a `uv.lock` or `poetry.lock` next to `pyproject.toml`.
+- In JavaScript, npm keeps a `package-lock.json`.
+
+Commit the lock file to git, install from it everywhere, and update it on purpose: in a pull request, with the tests and `pip-audit` running in CI. Tools such as **Dependabot** and **Renovate** open those pull requests for you when a new version or an advisory appears.
+</Step>
+
+<Step id="hash-checking" title="Check the package is the one you meant">
+A pin says **which version** you want. It doesn't prove the file you download **is** that version. If someone took over the download server, or a mirror your company uses, or sat in the middle of your network connection, they could hand you a different file with the right name.
+
+A **hash** solves this. A hash function such as **SHA-256** turns any file into a short fingerprint, 64 characters long. Change a single byte of the file and the fingerprint is completely different, and nobody can make a different file with the same fingerprint. So if you write down a package's hash when you first choose it, you can check every later download against it.
+
+pip does this with **hash-checking mode**. Each line of the requirements file carries one or more `--hash=sha256:…` values, and `--require-hashes` makes pip refuse any package whose download doesn't match, and any package that has no hash at all. `pip-compile --generate-hashes` writes the hashes for you; `pip hash` works one out for a file you have.
+
+The café's `requirements.txt` pins versions but has no hashes, to keep it short to read. A real project should add them.
+
+In this Terminal Lab you'll download AnyIO 4.16.0, work out its hash, use it to download the package again safely, and then see what pip does when the hash doesn't match.
+
+<TerminalLab id="check-the-hash" />
+</Step>
+
+<Step id="typosquatting" title="Typosquatting and other tricks">
+`pip-audit` only knows about vulnerabilities that someone has found and published. Some attacks never get an advisory, because the package was **meant** to be harmful. A Python package can run code the moment you install it, with all your permissions, so the attack can happen before you ever import it.
+
+The commonest trick is **typosquatting**: publishing a harmful package with a name one slip away from a popular one, and waiting for someone to mistype it. One wrong letter in `pip install` and you've run a stranger's code:
+
+| You meant | A typosquatter might publish   | The trick                                 |
+| --------- | ------------------------------ | ----------------------------------------- |
+| `fastapi` | `fastpi`, `fast-api`           | a missing letter, an added hyphen         |
+| `requests`| `reqeusts`, `request`          | two letters swapped, an `s` left off      |
+| `uvicorn` | `uvicron`                      | two letters swapped                       |
+
+Other tricks to know about:
+
+- **Dependency confusion**: a company uses a private package called, say, `cafe-tills`. An attacker publishes a public `cafe-tills` with a higher version number, and a badly set-up installer picks the public one.
+- **Account takeover**: an attacker steals a real maintainer's password and publishes a harmful new version of a real package. Pinning protects you until you upgrade; reading what changed before you upgrade protects you after.
+- **Abandoned packages**: a package nobody looks after any more, which never gets its vulnerabilities fixed.
+
+Before you add **any** new dependency to the café, check:
+
+- **The spelling**, letter by letter, against the project's own documentation. Copy the install command rather than typing it.
+- **Its page on pypi.org**: who maintains it, when it was last released, whether it links to a real source repository, and whether it's widely used. A brand-new package with a famous-sounding name is a warning sign.
+- **Whether you need it at all.** The café checks passwords with Python's own `hashlib` instead of a package. Every dependency you don't add is one you never have to audit.
+
+<PreferenceBlock for="reading-writing" title="Write the café's dependency policy">
+
+Write five rules for adding or upgrading a package in the café, as you would for a team's README. For example: "Every package is pinned with `==` and a hash", "`pip-audit` runs in CI on every pull request", "A new package needs a second person to check its name and PyPI page". Compare your rules with this Lesson's Key Points.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Your program runs on its dependencies, and theirs: a vulnerability anywhere in the dependency tree is a vulnerability in your program.
+- `pip-audit -r requirements.txt` checks every pinned package against published advisories and names the version that fixes each one. Run it in CI, not just once.
+- `pip-audit` says a vulnerability exists; reading the advisory and searching your code tells you whether you're affected and how urgent it is. Upgrade either way, then audit again and run the tests.
+- Pin every package with `==` in a lock file, so every install is the same, and add hashes with `--require-hashes` so a swapped file is refused.
+- Typosquatting and other tricks never appear in an audit, so check a new package's spelling and PyPI page before you add it, and add as few as you can.
+</KeyPoints>

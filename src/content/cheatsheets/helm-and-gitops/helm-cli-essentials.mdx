@@ -1,0 +1,99 @@
+---
+title: Helm CLI Essentials
+description: The everyday helm commands for the Learn Café's chart on a kind cluster. Install, upgrade and roll back releases, look inside them, check a chart before you install it, and find and share charts in repositories.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Helm: '4.3.2'
+    kind: '0.33.0'
+    Kubernetes: '1.37.0'
+    kubectl: '1.36.1'
+    podinfo chart: '6.17.0'
+---
+
+## How Helm works
+
+A **chart** is a package of Kubernetes manifests written as templates, with default settings in `values.yaml`. Helm fills in the templates with your **values** and sends the YAML to the cluster. Each install of a chart is a **release**, with its own name and namespace. Every install, upgrade and rollback adds a numbered **revision**, kept as a Secret in the release's namespace. Examples run at the top of your `cafe-gitops` repository and install the café's chart, `charts/learn-cafe`, as the release `cafe` in the namespace `cafe-dev`. `$C` is short for `charts/learn-cafe` (`C=charts/learn-cafe`), and the Redis dependency is downloaded first with `helm dependency build $C`.
+
+![The chart, with its templates and values.yaml, and your values from -f files and --set go into helm, which fills in the templates and sends them to the cluster as the release cafe in cafe-dev. Each command adds a revision: 1 install, 2 upgrade, 3 upgrade, 4 rollback to 1. Only the newest revision is deployed; the rest are superseded. A rollback never deletes history: it adds a copy of an old revision.](/cheatsheets/helm-and-gitops/release-revisions.svg)
+
+## Install
+
+| Command                                                                 | What it does                                        |
+| ----------------------------------------------------------------------- | --------------------------------------------------- |
+| `helm install cafe $C -n cafe-dev --create-namespace`                   | Install the chart in a folder as the release `cafe` |
+| `helm install cafe $C -n cafe-dev -f $C/values-dev.yaml`                | Use a values file (repeat `-f`: the last one wins)  |
+| `helm install cafe $C -n cafe-dev --set replicaCount=3`                 | Set one value (`--set-string` always gives text)    |
+| `helm install cafe $C -n cafe-dev --wait --timeout 5m`                  | Wait until the Pods are ready                       |
+| `helm install cafe $C -n cafe-dev --dry-run=server`                     | Check everything with the cluster, change nothing   |
+| `helm install menu-board podinfo/podinfo --version 6.17.0 -n podinfo`   | Install from a repository, at a fixed version       |
+| `helm install till-screen oci://ghcr.io/stefanprodan/charts/podinfo -n podinfo` | Install straight from an OCI registry |
+
+Without `-n`, Helm uses your kubectl context's namespace. Which value wins: `values.yaml` < each `-f` file, in order < `--set`.
+
+## Upgrade
+
+| Command                                                         | What it does                                       |
+| --------------------------------------------------------------- | -------------------------------------------------- |
+| `helm upgrade cafe $C -n cafe-dev -f $C/values-dev.yaml`        | Change a release: adds a revision                  |
+| `helm upgrade --install cafe $C -n cafe-dev`                    | Upgrade, or install if it isn't there yet          |
+| `helm upgrade cafe $C -n cafe-dev --reuse-values --set replicaCount=2` | Keep last time's values, change one         |
+| `helm upgrade cafe $C -n cafe-dev --reset-values`               | Go back to the chart's own defaults                |
+| `helm upgrade cafe $C -n cafe-dev --rollback-on-failure`        | Roll back by itself if it fails (was `--atomic`)   |
+
+With no `-f` or `--set`, `upgrade` keeps last time's values. Give **any**, and it starts again from the chart's defaults, so pass every values file each time, or add `--reuse-values`.
+
+## Look at releases
+
+| Command                                       | What it does                                         |
+| --------------------------------------------- | ---------------------------------------------------- |
+| `helm list -n cafe-dev`                       | Releases in a namespace (`-A` all; also `--failed`)  |
+| `helm status cafe -n cafe-dev`                | Its state, revision and notes                        |
+| `helm history cafe -n cafe-dev`               | Every revision, with what happened                   |
+| `helm get values cafe -n cafe-dev`            | The values you gave (`--all`, `--revision 1`)        |
+| `helm get manifest cafe -n cafe-dev`          | The YAML Helm sent to the cluster                    |
+| `helm get hooks cafe -n cafe-dev`             | The smoke-test hook and the test Pod                 |
+
+```text caption="helm history cafe -n cafe-dev after two upgrades and a rollback (dates, chart and app version trimmed)"
+REVISION  STATUS      DESCRIPTION
+1         superseded  Install complete
+2         superseded  Upgrade complete
+3         superseded  Upgrade complete
+4         deployed    Rollback to 1
+```
+
+## Roll back, test and remove
+
+| Command                                         | What it does                                           |
+| ----------------------------------------------- | ------------------------------------------------------ |
+| `helm rollback cafe -n cafe-dev`                | Go back to the revision before this one                |
+| `helm rollback cafe 1 -n cafe-dev --wait`       | Go back to revision 1 and wait until it's ready        |
+| `helm test cafe -n cafe-dev`                    | Run the chart's test Pods (`templates/tests/`)         |
+| `helm uninstall cafe -n cafe-dev`               | Delete the release and every object it made            |
+| `helm uninstall cafe -n cafe-dev --keep-history` | The same, but keep the history: `helm list --uninstalled` |
+
+## Check a chart before you install it
+
+| Command                                                   | What it does                                    |
+| --------------------------------------------------------- | ----------------------------------------------- |
+| `helm create learn-cafe`                                  | Make a new chart with example templates         |
+| `helm lint $C -f $C/values-dev.yaml`                      | Look for mistakes, with these values            |
+| `helm template cafe $C -f $C/values-dev.yaml`             | Print the YAML, without a cluster               |
+| `helm template cafe $C -s templates/service.yaml`         | Only what one template makes                    |
+| `helm template cafe $C --debug`                           | Show the broken YAML when it won't render       |
+
+## Repositories and registries
+
+| Command                                                   | What it does                                        |
+| --------------------------------------------------------- | --------------------------------------------------- |
+| `helm repo add podinfo https://stefanprodan.github.io/podinfo` | Add a chart repository, by a name you choose   |
+| `helm repo update`                                        | Download each repository's latest list of charts    |
+| `helm repo list`                                          | Your repositories; `repo remove podinfo` drops one  |
+| `helm search repo podinfo`                                | Search them (`--versions` lists every version)      |
+| `helm show values podinfo/podinfo`                        | A chart's defaults; also `show chart`, `show readme` |
+| `helm pull podinfo/podinfo --version 6.17.0 --untar`      | Download a chart into a folder to read it           |
+| `helm package $C`                                         | Make `learn-cafe-0.3.0.tgz` from the folder         |
+| `helm registry login REGISTRY`                            | Log in to an OCI registry                           |
+| `helm push learn-cafe-0.3.0.tgz oci://REGISTRY/charts`    | Share a packaged chart in an OCI registry           |
+
+An OCI registry needs no `repo add`: use its `oci://` address in `install`, `show`, `pull` and `upgrade`.

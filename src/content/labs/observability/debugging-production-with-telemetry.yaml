@@ -1,0 +1,319 @@
+# Terminal Labs for Observability › Debugging Production with Telemetry
+labs:
+  - id: spot-the-spike
+    title: See the objective missed, and look at the metrics
+    intro: You're in the practice repository with its virtual environment active. Start Lesson 10, where receipts now show loyalty points, send the usual 20 orders, then check the objectives and the order-time metric. Your times will differ a little from these; the verdicts won't.
+    prompt: '(.venv) you@laptop:~/learn-observability-practice (lesson-9)$'
+    points: 30
+    steps:
+      - guide: "`git switch --create` makes a new branch from a tag and switches to it. `lesson-10-start` is the café after Lesson 9, plus one new commit: each receipt shows the customer's loyalty points."
+        task: Type `git switch --create lesson-10 lesson-10-start` and press Enter.
+        hint: '`-c` is the short form of `--create`. The branch name comes first, then the tag.'
+        accept:
+          - git switch --create lesson-10 lesson-10-start
+          - git switch -c lesson-10 lesson-10-start
+          - git checkout -b lesson-10 lesson-10-start
+        output: |
+          Switched to a new branch 'lesson-10'
+        prompt: '(.venv) you@laptop:~/learn-observability-practice (lesson-10)$'
+        explain: You're on your own `lesson-10` branch. If you already have one, use `--force-create` (or `-C`) to start it again.
+
+      - guide: '`python -m cafe up` starts Orders on port 8401 and Kitchen on port 8402, in the background, with an empty `telemetry/` folder.'
+        task: Type `python -m cafe up` and press Enter.
+        hint: After `python -m cafe` comes one word, `up`.
+        accept:
+          - python -m cafe up
+          - python3 -m cafe up
+        output: |
+          Orders   http://127.0.0.1:8401   writes to telemetry/orders.log
+          Kitchen  http://127.0.0.1:8402   writes to telemetry/kitchen.log
+          Stop them with: python -m cafe down
+        explain: Both services are running in the background.
+
+      - guide: Send the usual 20 orders. In production there's no load script printing every order, so pipe its report into `tail -1`, which keeps only the last line, the summary.
+        task: Type `python load.py | tail -1` and press Enter.
+        hint: The pipe `|` sends the output into `tail`. `-1` means one line.
+        accept:
+          - python load.py | tail -1
+          - python load.py | tail -n 1
+          - python load.py | tail -n1
+          - python3 load.py | tail -1
+        output: |
+          20 orders: 18 placed, 2 failed. Slowest: #1 flat white (oat), 1109 ms.
+        explain: The two blueberry muffins still fail, as always. But the slowest order took over a second. In Lesson 9 it took about 450 ms.
+
+      - guide: Stop the café so it writes out the metrics it's still holding.
+        task: Type `python -m cafe down` and press Enter.
+        hint: After `python -m cafe` comes one word, `down`.
+        accept:
+          - python -m cafe down
+          - python3 -m cafe down
+        output: |
+          Stopped Orders and Kitchen
+        explain: The final totals are in `telemetry/orders-metrics.jsonl`.
+
+      - guide: Check the objectives, as an alert would.
+        task: Type `python -m cafe slo` and press Enter.
+        hint: After `python -m cafe` comes one word, `slo`.
+        accept:
+          - python -m cafe slo
+          - python3 -m cafe slo
+        output: |
+          OBJECTIVE                            TARGET   MEASURED        GOOD  BUDGET USED
+          Orders are placed                    99.0%     90.0%    18 of 20       1000%  MISSED
+          Orders are ready within 500 ms       95.0%     90.0%    18 of 20        200%  MISSED
+        explain: "**The alert fires.** The latency objective, met in Lesson 9, is now `MISSED`: 2 of 20 orders took over 500 ms, where the budget allows 1, so 200% of the budget is used. That's the symptom. It says customers are being let down, not why."
+
+      - guide: "`python -m cafe metrics cafe.order.duration` shows the order-time histogram, split by item, with each item's mean, max and percentiles."
+        task: Type `python -m cafe metrics cafe.order.duration` and press Enter.
+        hint: The metric's name comes after `metrics`, with a space between.
+        accept:
+          - python -m cafe metrics cafe.order.duration
+          - python3 -m cafe metrics cafe.order.duration
+        output: |
+          orders  cafe.order.duration  (histogram, ms)  How long each order took, from asking to answer
+            item=blueberry muffin  count 2    mean   17  max   22  p50 ≤ 25    p95 ≤ 25    p99 ≤ 25
+            item=cappuccino        count 1    mean  112  max  112  p50 ≤ 250   p95 ≤ 250   p99 ≤ 250
+            item=cheese toastie    count 3    mean  401  max  835  p50 ≤ 250   p95 ≤ 1000  p99 ≤ 1000
+            item=croissant         count 2    mean   43  max   58  p50 ≤ 50    p95 ≤ 75    p99 ≤ 75
+            item=flat white        count 4    mean  439  max 1087  p50 ≤ 250   p95 ≤ 2500  p99 ≤ 2500
+            item=hot chocolate     count 2    mean  240  max  398  p50 ≤ 100   p95 ≤ 500   p99 ≤ 500
+            item=latte             count 3    mean  332  max  448  p50 ≤ 500   p95 ≤ 500   p99 ≤ 500
+            item=tea               count 3    mean   96  max  106  p50 ≤ 250   p95 ≤ 250   p99 ≤ 250
+        explain: "A **flat white** took 1,087 ms and a **cheese toastie** 835 ms, though the p50 of each is still at most 250 ms: most are quick, a few are very slow. The two have nothing in common, and there's no customer attribute to say whose orders they were, on purpose, since Lesson 4. The metrics have said where to look, roughly. They can't say why."
+
+  - id: follow-the-trace
+    title: Follow the slowest order from its trace to its logs
+    intro: You're on your lesson-10 branch, with the telemetry from the last Lab in telemetry/. List the slowest traces, draw the slowest, read its attributes, check the second slowest, find its log lines by trace id, then test your hypothesis against the loyalty code. Your trace ids will be different from these.
+    prompt: '(.venv) you@laptop:~/learn-observability-practice (lesson-10)$'
+    points: 30
+    steps:
+      - guide: '`python -m cafe trace --slowest` lists the traces with the slowest first. `--limit 5` keeps it to five.'
+        task: Type `python -m cafe trace --slowest --limit 5` and press Enter.
+        hint: Two options after `python -m cafe trace`, each starting with two hyphens.
+        accept:
+          - python -m cafe trace --slowest --limit 5
+          - python -m cafe trace --limit 5 --slowest
+          - python3 -m cafe trace --slowest --limit 5
+        output: |
+          TRACE ID                          STARTED          TIME  SPANS  STATUS  ROOT SPAN
+          1f929ba6a475b57a31a9017e8f01f139  19:18:30.566  1087 ms      9  OK      orders: POST /orders
+          8a460b6906a3ba41fc9525c642ee2bf3  19:18:30.810   835 ms      7  OK      orders: POST /orders
+          b016363aef19884396ec1e93c691814f  19:18:30.624   448 ms      9  OK      orders: POST /orders
+          78624dbc46e962c202b874dbf0147220  19:18:30.766   428 ms      9  OK      orders: POST /orders
+          64aa1312fc95ad60d40ced55172a3fb9  19:18:31.365   413 ms      9  OK      orders: POST /orders
+        explain: 'Two traces stand out, at 1,087 ms and 835 ms: the flat white and the cheese toastie from the metrics. The rest are the usual oat-milk drinks, at about 450 ms. Your trace ids will be different, so use the first one in **your** list in the next steps.'
+
+      - guide: '`python -m cafe trace <id>` draws one trace as a waterfall. The first few characters of the id are enough.'
+        task: Type `python -m cafe trace 1f929b` and press Enter (or the start of your own slowest trace id).
+        hint: "`python -m cafe trace`, a space, then the first six characters of the slowest trace's id."
+        accept:
+          - python -m cafe trace 1f929b
+          - python -m cafe trace 1f929ba6a475b57a31a9017e8f01f139
+          - python -m cafe trace 1f929ba6
+          - python3 -m cafe trace 1f929b
+        output: |
+          Trace 1f929ba6a475b57a31a9017e8f01f139: 9 spans across 2 services, 1087 ms
+
+                                         0 ms                             1087 ms
+          orders   POST /orders          ████████████████████████████████████████  1087 ms
+          orders     take payment        █                                           10 ms
+          orders     call kitchen        ███████████████                            409 ms
+          kitchen      POST /tickets      ██████████████                            390 ms
+          kitchen        grind beans      █                                          21 ms
+          kitchen        pull shot        █                                          28 ms
+          kitchen        fetch oat milk    ███████████                              300 ms
+          kitchen        steam milk                   █                              40 ms
+          orders     loyalty points                     █████████████████████████   667 ms
+        explain: "It's an oat-milk flat white, so `fetch oat milk` is there at 300 ms, inside `call kitchen`, as always. But the longest bar is **`loyalty points`**, the new step, at 667 ms on its own: longer than the whole Kitchen visit."
+
+      - guide: Add `--attributes` to see what each span recorded about itself.
+        task: Type `python -m cafe trace 1f929b --attributes` and press Enter.
+        hint: The same command as before, with `--attributes` on the end.
+        accept:
+          - python -m cafe trace 1f929b --attributes
+          - python -m cafe trace 1f929ba6a475b57a31a9017e8f01f139 --attributes
+          - python -m cafe trace 1f929ba6 --attributes
+          - python -m cafe trace --attributes 1f929b
+          - python3 -m cafe trace 1f929b --attributes
+        output: |
+          Trace 1f929ba6a475b57a31a9017e8f01f139: 9 spans across 2 services, 1087 ms
+
+                                         0 ms                             1087 ms
+          orders   POST /orders          ████████████████████████████████████████  1087 ms
+                     http.request.method = POST
+                     url.path = /orders
+                     http.route = /orders
+                     cafe.order_id = 2
+                     cafe.item = flat white
+                     cafe.customer = C-1004
+                     cafe.milk = oat
+                     http.response.status_code = 201
+          orders     take payment        █                                           10 ms
+                       cafe.total_pence = 340
+          orders     call kitchen        ███████████████                            409 ms
+                       http.request.method = POST
+                       url.full = http://127.0.0.1:8402/tickets
+                       server.address = 127.0.0.1
+                       server.port = 8402
+                       http.response.status_code = 200
+          kitchen      POST /tickets      ██████████████                            390 ms
+                         http.request.method = POST
+                         url.path = /tickets
+                         http.route = /tickets
+                         http.response.status_code = 200
+          kitchen        grind beans      █                                          21 ms
+          kitchen        pull shot        █                                          28 ms
+          kitchen        fetch oat milk    ███████████                              300 ms
+          kitchen        steam milk                   █                              40 ms
+          orders     loyalty points                     █████████████████████████   667 ms
+                       cafe.customer = C-1004
+                       cafe.loyalty.pages_read = 61
+        explain: "The `loyalty points` span says **`cafe.customer = C-1004`** and **`cafe.loyalty.pages_read = 61`**. A trace can name the customer, because it's a record of one order, not a series to store for every customer. New hypothesis: C-1004's loyalty lookup is slow, because it reads 61 pages."
+
+      - guide: Test it. If the second slowest order is also C-1004's, with a slow `loyalty points` step, the item doesn't matter. `tail -3` keeps the last three lines, which are the `loyalty points` span and its attributes.
+        task: Type `python -m cafe trace 8a460b --attributes | tail -3` and press Enter (or the start of your own second slowest trace id).
+        hint: The second id from the list, then `--attributes`, then a pipe into `tail -3`.
+        accept:
+          - python -m cafe trace 8a460b --attributes | tail -3
+          - python -m cafe trace 8a460b --attributes | tail -n 3
+          - python -m cafe trace 8a460b6906a3ba41fc9525c642ee2bf3 --attributes | tail -3
+          - python3 -m cafe trace 8a460b --attributes | tail -3
+        output: |
+          orders     loyalty points            █████████████████████████████████   681 ms
+                       cafe.customer = C-1004
+                       cafe.loyalty.pages_read = 61
+        explain: The cheese toastie, which has no milk at all, spent 681 ms in `loyalty points`, for the same customer, reading the same 61 pages. The hypothesis survives the test. It's not the item, and it's not the milk; it's C-1004's loyalty lookup.
+
+      - guide: Every log line carries the `trace_id` of the order it belongs to, so `grep` with the slowest trace's whole id finds that order's lines in `telemetry/orders.log`.
+        task: Type `grep 1f929ba6a475b57a31a9017e8f01f139 telemetry/orders.log` and press Enter (with your own slowest trace id).
+        hint: '`grep`, the whole 32-character trace id, then the log file.'
+        accept:
+          - grep 1f929ba6a475b57a31a9017e8f01f139 telemetry/orders.log
+          - grep '1f929ba6a475b57a31a9017e8f01f139' telemetry/orders.log
+        output: |
+          {"time": "2026-12-03T19:18:31.652Z", "level": "INFO", "service": "orders", "correlation_id": "760fd9cf3ebf46fe", "message": "loyalty points read", "trace_id": "1f929ba6a475b57a31a9017e8f01f139", "span_id": "e9511721915b2261", "order_id": 2, "points": 6000, "pages_read": 61}
+          {"time": "2026-12-03T19:18:31.653Z", "level": "INFO", "service": "orders", "correlation_id": "760fd9cf3ebf46fe", "message": "order placed", "trace_id": "1f929ba6a475b57a31a9017e8f01f139", "span_id": "b2b083cef1defc33", "order_id": 2, "item": "flat white", "milk": "oat", "total_pence": 340, "duration_ms": 1086.6}
+        explain: 'Out of hundreds of log lines, the two for this order. **`loyalty points read`** says `"points": 6000, "pages_read": 61`: C-1004 has made 6,000 orders before, and the lookup read 61 pages to count them. Then `order placed`, with `"duration_ms": 1086.6`.'
+
+      - guide: 'Finally, test the cause directly, without the café running. `python -c` runs a line of Python: ask the loyalty code for the points of C-1004 and of C-1006, a newer customer. Each answer is `(points, pages read)`.'
+        task: Type `python -c "from cafe import loyalty; print(loyalty.points('C-1004'), loyalty.points('C-1006'))"` and press Enter.
+        hint: Put the Python in double quotes and the customer ids in single quotes. "Show me" fills it in.
+        accept:
+          - python -c "from cafe import loyalty; print(loyalty.points('C-1004'), loyalty.points('C-1006'))"
+          - python3 -c "from cafe import loyalty; print(loyalty.points('C-1004'), loyalty.points('C-1006'))"
+        output: |
+          (6000, 61) (12, 1)
+        explain: "C-1004's 6,000 past orders take 61 reads; C-1006's 12 take one. At about 10 ms a read, that's about 610 ms for the café's most loyal customer, on every order. Found without a debugger, from the telemetry alone."
+
+  - id: fix-and-check
+    title: Fix the lookup, and check the objective again
+    intro: You're on your lesson-10 branch and know the cause. Bring in the new test and watch it fail, bring in the fix and watch it pass, then send the orders again and check the same objective that fired.
+    prompt: '(.venv) you@laptop:~/learn-observability-practice (lesson-10)$'
+    points: 30
+    steps:
+      - guide: '`git checkout <tag> -- tests/` copies the tests from `lesson-10-done` into your working folder. They include a new one for the slow lookup.'
+        task: Type `git checkout lesson-10-done -- tests/` and press Enter.
+        hint: The tag, then two hyphens, then the folder.
+        accept:
+          - git checkout lesson-10-done -- tests/
+          - git checkout lesson-10-done -- tests
+          - git restore --source lesson-10-done tests/
+          - git restore --source=lesson-10-done tests/
+        output: ''
+        explain: No news is good news. You have the new test, but the loyalty code still counts a page at a time.
+
+      - guide: Run every test. `-q` (quiet) prints a dot for each test that passes and an `F` for each that fails, and `--tb=no` leaves out the long details of each failure.
+        task: Type `python -m pytest -q --tb=no` and press Enter.
+        hint: Two options after `python -m pytest`, each starting with hyphens.
+        accept:
+          - python -m pytest -q --tb=no
+          - python -m pytest --tb=no -q
+          - pytest -q --tb=no
+        output: |
+          ....................F...............................                     [100%]
+          =========================== short test summary info ============================
+          FAILED tests/test_loyalty.py::test_a_regular_customer_waits_no_longer_than_anyone_else
+          1 failed, 51 passed in 11.47s
+        explain: "**Red**: the new test says a regular customer should wait no longer than anyone else, so C-1004's points must take one read, and they take 61. Now the bug is written down, and can't quietly come back."
+
+      - guide: Bring in the fix from `lesson-10-done`. It's the code from the last Step, which reads each customer's balance in one go.
+        task: Type `git checkout lesson-10-done -- cafe/loyalty.py` and press Enter.
+        hint: The same command as before, with the file `cafe/loyalty.py`.
+        accept:
+          - git checkout lesson-10-done -- cafe/loyalty.py
+          - git restore --source lesson-10-done cafe/loyalty.py
+          - git restore --source=lesson-10-done cafe/loyalty.py
+        output: ''
+        explain: '`points` now reads one balance, whoever the customer is.'
+
+      - guide: Run every test again, quietly.
+        task: Type `python -m pytest -q` and press Enter.
+        hint: '`python -m pytest`, then `-q`.'
+        accept:
+          - python -m pytest -q
+          - pytest -q
+        output: |
+          ....................................................                     [100%]
+          52 passed in 9.32s
+        explain: '**Green**: all 52 tests pass, including the new one. Your times will differ.'
+
+      - guide: Passing tests aren't the end. Check what customers feel. Start the café again.
+        task: Type `python -m cafe up` and press Enter.
+        hint: After `python -m cafe` comes one word, `up`.
+        accept:
+          - python -m cafe up
+          - python3 -m cafe up
+        output: |
+          Orders   http://127.0.0.1:8401   writes to telemetry/orders.log
+          Kitchen  http://127.0.0.1:8402   writes to telemetry/kitchen.log
+          Stop them with: python -m cafe down
+        explain: A fresh start, with an empty `telemetry/` folder, so the old slow orders don't count.
+
+      - guide: Send the same 20 orders, keeping only the summary.
+        task: Type `python load.py | tail -1` and press Enter.
+        hint: The pipe `|` sends the output into `tail`. `-1` means one line.
+        accept:
+          - python load.py | tail -1
+          - python load.py | tail -n 1
+          - python load.py | tail -n1
+          - python3 load.py | tail -1
+        output: |
+          20 orders: 18 placed, 2 failed. Slowest: #1 flat white (oat), 489 ms.
+        explain: The slowest order is under 500 ms again. It's still C-1004's oat-milk flat white, and the oat milk still takes about 300 ms, but the loyalty lookup is one read now.
+
+      - guide: Stop the café so it writes out its metrics.
+        task: Type `python -m cafe down` and press Enter.
+        hint: After `python -m cafe` comes one word, `down`.
+        accept:
+          - python -m cafe down
+          - python3 -m cafe down
+        output: |
+          Stopped Orders and Kitchen
+        explain: The final totals are in `telemetry/orders-metrics.jsonl`.
+
+      - guide: Check the same objectives that fired.
+        task: Type `python -m cafe slo` and press Enter.
+        hint: After `python -m cafe` comes one word, `slo`.
+        accept:
+          - python -m cafe slo
+          - python3 -m cafe slo
+        output: |
+          OBJECTIVE                            TARGET   MEASURED        GOOD  BUDGET USED
+          Orders are placed                    99.0%     90.0%    18 of 20       1000%  MISSED
+          Orders are ready within 500 ms       95.0%    100.0%    20 of 20          0%
+        explain: "**Orders are ready within 500 ms** is met again: 100.0%, with none of its budget used. The symptom has gone, so the investigation is over. (The blueberry muffins still miss the other objective. That's a different cause, and the next mystery for the café to solve.)"
+
+      - guide: For a last look, list the slowest traces again.
+        task: Type `python -m cafe trace --slowest --limit 3` and press Enter.
+        hint: Two options after `python -m cafe trace`, each starting with two hyphens.
+        accept:
+          - python -m cafe trace --slowest --limit 3
+          - python -m cafe trace --limit 3 --slowest
+          - python3 -m cafe trace --slowest --limit 3
+        output: |
+          TRACE ID                          STARTED          TIME  SPANS  STATUS  ROOT SPAN
+          cfcb59f3bb8fc631e5d25048fcf6e424  19:19:54.330   460 ms      9  OK      orders: POST /orders
+          17a2c907adb0f8f1cac3934b35205ede  19:19:54.898   431 ms      9  OK      orders: POST /orders
+          c2906085e1871d6ace1db66cc800716f  19:19:54.533   431 ms      9  OK      orders: POST /orders
+        explain: The slowest orders are back to the usual oat-milk drinks, at about 450 ms, and nothing takes a second any more. The café is back where it was, with loyalty points on every receipt.

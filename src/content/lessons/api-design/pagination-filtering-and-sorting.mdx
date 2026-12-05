@@ -1,0 +1,168 @@
+---
+title: Pagination, Filtering & Sorting
+description: Split the café's long list of orders into pages, compare offset and cursor pagination, and add filters and sorting that carry on from one page to the next, then page through a morning's orders with curl.
+estimatedMinutes: 20
+recommendedLessons:
+  - api-design/resources-and-urls
+  - api-design/errors-that-help
+  - api-design/idempotency-and-safe-retries
+relatedCheatsheets:
+  - api-design-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    FastAPI: '0.165.1'
+    pytest: '9.2.0'
+    Git: '2.54'
+    curl: '8.7'
+---
+
+<Overview>
+Some resources grow and grow. The café takes a few hundred orders a day, so after a year `GET /orders` would send many thousands of them in one answer. That's slow for the server, slow over a phone's connection, and wasteful, because the kitchen screen only wants the orders being made right now, and the loyalty app only wants one customer's. An API that hands out long lists needs three things: a way to send them a **page** at a time, a way to **filter** them down to what the client wants, and a way to **sort** them.
+
+**Pagination** means splitting a long list into pages. There are two common ways to do it. **Offset pagination** says "skip the first 20, then give me 10", like page numbers in a book. **Cursor pagination** says "give me 10 after this one", like a bookmark. Offset is simpler, but when new orders keep arriving, as they do at a busy café, it can show you the same order twice or skip one completely. A cursor doesn't. You'll meet both in almost every API you use, from online shops to social media feeds, so it pays to know their trade-offs.
+
+This Lesson builds on the resource URLs from Resources & URLs and the Problem Details errors from Errors That Help. The next Lesson, Idempotency & Safe Retries, deals with a different kind of repeat: the same order sent twice.
+
+In the first Terminal Lab you'll see the café send every order at once and ignore a `limit`. In the second you'll move to `lesson-6-done`, where the café has a whole morning of 23 orders, and page through them with `curl` by following the `next` link, even while a new order arrives. In the third you'll filter and sort, follow the pages to the end, and see the errors for a page that's too big and a cursor that's made up.
+</Overview>
+
+<Step id="one-long-list" title="One very long list">
+At the start of this Lesson, `GET /orders` returns a list of every order there is:
+
+```python caption="Listing orders at lesson-6-start, in cafe/app.py"
+@app.get("/orders", response_model=OrderList)
+def list_orders():
+    return OrderList(items=[to_order(o) for o in orders.values()])
+```
+
+With three orders, that's fine. But a list that only ever grows gets slower every day. The server has to fetch, shape and send every order. The client has to download all of it and hold it in memory. And most clients don't want most of it: the kitchen screen wants the orders that are `placed` or `brewing`, and Sam Okafor's loyalty app wants only Sam's.
+
+There's a worse problem hidden here too. If the list gets big enough, one request can tie the server up for long enough to slow it down for everyone else. An API should never let one request ask for an unlimited amount of work.
+
+In this Terminal Lab you'll start the Lesson, serve the café and ask for its orders, then try asking for just one.
+
+<TerminalLab id="everything-at-once" />
+</Step>
+
+<Step id="offset-pagination" title="Offset pagination: skip some, take some">
+The simplest way to split a list into pages is with two query parameters. A **query parameter** is a `name=value` setting after the `?` in a URL. `limit` says how many to send, and `offset` says how many to skip first:
+
+```text caption="Offset pagination: page 1, page 2 and page 3 of the orders, five at a time"
+GET /orders?limit=5&offset=0
+GET /orders?limit=5&offset=5
+GET /orders?limit=5&offset=10
+```
+
+Offset pagination is popular because it's easy to build, since most databases have `LIMIT` and `OFFSET` built in, and easy to understand. A client can jump straight to page 7 with `offset=30`, and show "page 2 of 5" if the API also sends the total.
+
+But it has a serious problem when the list changes while someone is reading it. Picture the café's manager reading today's orders newest first, five at a time:
+
+1. The manager asks for page 1, `offset=0`. They get orders 23, 22, 21, 20 and 19.
+2. Before they ask for page 2, a customer places order 24. It goes to the top of the list, and every other order moves down one place.
+3. They ask for page 2, `offset=5`. The API skips the first five, which are now 24, 23, 22, 21 and 20, and sends 19, 18, 17, 16 and 15. **Order 19 appears twice.**
+
+It goes wrong the other way when an order is removed. If order 21 is cancelled after page 1, everything moves **up** one place, `offset=5` starts at order 17, and **order 18 is never seen at all**. For a report of the day's takings, a repeated or missing order is a real mistake.
+
+Offset is also slow deep into a long list. To answer `offset=100000`, most databases still have to count their way past the first hundred thousand rows before they can send the next ten.
+
+<PreferenceBlock for="visual" title="Watch the rows shift">
+
+Draw the orders as a column of numbered boxes, 23 at the top. Draw a frame round the first five, then a second frame round boxes 6 to 10. Now add box 24 at the top and redraw the second frame round boxes 6 to 10 again. Which box is inside both frames? Then cross out box 21 instead, and find the box that ends up in neither.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="cursor-pagination" title="Cursor pagination: carry on from here">
+**Cursor pagination** fixes this by remembering **where** you got to, not **how many** you've seen. Each page ends with a **cursor**: a token meaning "carry on after this one". The client sends it back to get the next page. It's like a bookmark: however many pages are added to the front of the book, your bookmark still marks the same place.
+
+The café's cursor holds the last order's `placed_at` time and its id, so the next page starts with the first order that comes after it. The id is a **tie-breaker**: if two orders were placed in the same second, the id still puts them in one fixed order. The cursor is then encoded with Base64, a way of writing any data as letters and numbers, so it fits neatly in a URL:
+
+```python caption="Making a cursor, in cafe/pages.py at lesson-6-done"
+def encode(order: dict) -> str:
+    key = f"{order['placed_at'].isoformat()}|{order['id']}"
+    return base64.urlsafe_b64encode(key.encode()).decode().rstrip("=")
+```
+
+The cursor is **opaque**: clients should treat it as a meaningless string, pass it back exactly as they got it, and never build or change one themselves. That leaves the café free to change what's inside it later. Even better, the café doesn't make clients build URLs at all. Each page has a `next` field holding the **whole URL** of the next page, and on the last page `next` is `null`:
+
+```json caption="The shape of a page of orders at lesson-6-done (the five orders are left out)"
+{
+  "items": [],
+  "next": "/orders?limit=5&cursor=MjAyNi0wMy0wMlQxMTowNjowMCswMDowMHwxOQ"
+}
+```
+
+Here are the trade-offs side by side:
+
+| Question                                             | Offset (`?offset=10`)            | Cursor (`?cursor=…`)                          |
+| ---------------------------------------------------- | -------------------------------- | --------------------------------------------- |
+| Does a new or removed order repeat or skip one?      | Yes                              | No                                            |
+| Can a client jump straight to page 7?                | Yes                              | No, only to the next page                     |
+| Is "page 2 of 5" easy to show?                       | Yes, with a total count          | Not easily                                    |
+| Does it stay fast deep into a long list?             | No, the database counts past rows | Yes, it starts straight after the cursor      |
+| How hard is it to build?                             | Very easy                        | A little harder: the sort must be fixed and unique |
+
+So use **offset** for small lists that rarely change, or where people really need page numbers, such as search results. Use **cursor** for long or busy lists, such as orders, messages or a feed, where every row must be seen exactly once. The café uses cursors.
+</Step>
+
+<Step id="page-through-orders" title="Page through the orders">
+At `lesson-6-done`, `GET /orders` takes a `limit` (10 if you don't say, and never more than 50) and a `cursor`. It sorts the orders newest first and returns one page, with a `next` link.
+
+The café now starts with a whole morning: 23 orders from 08:15 to 11:30, from customers C42 (Sam Okafor) and C7 (Priya Shah). The newest are still being made.
+
+In this Terminal Lab you'll move to `lesson-6-done`, ask for the first five orders, and follow the `next` link to the next five. Then you'll place a new order part-way through, follow the same link again and check that nothing moved.
+
+<TerminalLab id="follow-the-next-link" />
+
+That last step is the offset problem from earlier, put to the test. With `offset=5`, the second page would have started with order 19 again. The cursor said "after order 19", so the new order 24 made no difference.
+
+<PreferenceBlock for="hands-on" title="Follow every page to the end">
+
+Carry on from the second page: follow each `next` link in turn until `next` is `null`. Count the orders you see. With order 24 added there are 24, so how many pages of five is that? Then try `?limit=10` and `?limit=50` and see how the number of pages changes.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="filter-and-sort" title="Filtering and sorting">
+Pages make a long list manageable. **Filters** make it shorter in the first place, by asking for only the orders the client cares about. **Sorting** says what order they come in. Both are query parameters on the same URL, because they describe which part of the same resource, `/orders`, you want:
+
+| Query parameter                   | What it does                                          |
+| --------------------------------- | ----------------------------------------------------- |
+| `status=placed`                   | Only orders with that status                          |
+| `customer_id=C42`                 | Only that customer's orders                           |
+| `sort=-placed_at`                 | Newest first (the default). The `-` means "backwards" |
+| `sort=placed_at`                  | Oldest first                                          |
+| `limit=5`                         | Five on each page, from 1 to 50                       |
+
+```python caption="The orders list's query parameters, in cafe/app.py at lesson-6-done"
+@app.get("/orders", response_model=OrderPage)
+def list_orders(
+    limit: int = Query(10, ge=1, le=50, description="How many orders on each page"),
+    cursor: str | None = Query(None, description="Where to carry on from: copy it from the last page's next link"),
+    status: Status | None = Query(None, description="Only orders with this status"),
+    customer_id: str | None = Query(None, description="Only this customer's orders"),
+    sort: Literal["placed_at", "-placed_at"] = Query("-placed_at", description="-placed_at is newest first"),
+):
+```
+
+A few things make these work well:
+
+- **Filters and sorting carry on into the `next` link.** If page 1 is "C42's collected orders, oldest first", page 2 must be too. The café puts them into `next` for you, so the client just follows it.
+- **Only some fields can be sorted on.** `sort` accepts exactly `placed_at` or `-placed_at`. Sorting by any field a client names would be slow without a database index for each one, and cursors only work when the sort order is fixed. Anything else, such as `sort=price`, is a 422 Problem Details error naming the `sort` parameter.
+- **Limits have a maximum.** `limit` is between 1 and 50, so no request can ask for everything at once.
+- **Bad input gets a helpful error.** A `limit` of 500 is a 422 that names the `limit` parameter. A made-up cursor is a 400 that says to start again without one.
+
+In this Terminal Lab you'll ask for Sam Okafor's collected orders, oldest first, three at a time, and follow the pages until `next` is `null`. Then you'll try a page that's too big and a cursor that's made up.
+
+<TerminalLab id="filter-and-sort" />
+</Step>
+
+<KeyPoints>
+- Any list that keeps growing needs pagination, filtering and sorting, with a maximum page size so one request can't ask for everything.
+- Offset pagination (`?offset=10`) is simple and allows "jump to page 7", but repeats or skips rows when the list changes, and slows down deep into a long list.
+- Cursor pagination hands out an opaque cursor meaning "carry on after this one", so every row is seen exactly once, but a client can only go to the next page.
+- Give each page a `next` link holding the whole URL of the next page, with the filters and sort order carried in it, and set `next` to `null` on the last page.
+- Allow sorting only on chosen fields with a tie-breaker, and answer a limit that's too big or a made-up cursor with a helpful Problem Details error.
+</KeyPoints>

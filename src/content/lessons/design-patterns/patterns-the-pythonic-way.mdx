@@ -1,0 +1,329 @@
+---
+title: Patterns the Pythonic Way
+description: "In Python, functions are objects you can pass around, so several patterns shrink: the café's discounts become plain functions, the kitchen's listeners become any callable, and you'll see closures and decorators do the same jobs with less code."
+estimatedMinutes: 25
+recommendedLessons:
+  - design-patterns/strategy
+  - design-patterns/observer
+  - design-patterns/state
+relatedCheatsheets:
+  - patterns-at-a-glance
+  - which-pattern-when
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+The patterns in this Course come from a 1994 book written mostly with C++ and Smalltalk in mind. In C++ at that time, almost everything had to be a class: if you wanted to hand someone "a way of working out a discount", you had to wrap it in an object. Python is different. In Python a **function is an object too**, so you can pass it around, keep it in a list or a dictionary, and hand it back from another function. That changes how several patterns look. Some shrink to a few lines, and a few almost disappear.
+
+This matters in real work because Python code that copies the textbook too closely is easy to spot: lots of small classes with one method each, and names like `HappyHourDiscountStrategy`. Experienced Python developers reach for a function first, and for a class when the thing needs to remember something or do more than one job. You'll meet the Pythonic way all over the standard library and in web frameworks: `sorted(key=...)` takes a function, Flask's `@app.route` is a decorator, and `functools.cache` wraps a function in a memory.
+
+The last Lesson, State, gave every stage of an order its own class, and that one stays a class. This Lesson goes back to two earlier patterns and slims them down: Strategy (Lesson 2), where each discount was a class with one `apply` method, and Observer (Lesson 3), where every listener needed an `order_ready` method. Then it looks at Python's own tools, **closures** and the `@decorator` syntax, and at which patterns should stay as classes and why. The next and final Lesson, Choosing a Pattern & Avoiding Pattern Overload, asks the bigger question: when do you need a pattern at all?
+
+In the Terminal Labs you'll read the café's class-based discounts, then go to the end of the Lesson and see them as plain functions. In the Python shell you'll make a discount out of a one-line `lambda`, and subscribe a list's `append` method to the kitchen.
+</Overview>
+
+<Step id="functions-are-objects" title="Functions are objects too">
+In many languages a function is something you can only **call**. In Python you can also treat it like any other value. Watch what happens when you leave the brackets off:
+
+```python caption="A function is a value you can store, pass and put in a dictionary"
+def shout(text):
+    return text.upper() + "!"
+
+say = shout                      # no brackets: store the function itself, don't call it
+say("latte")                     # 'LATTE!'
+
+actions = {"shout": shout, "quiet": str.lower}
+actions["quiet"]("LATTE")        # 'latte'
+```
+
+Because a function can be stored, passed in, kept in a list or returned from another function just like a number or a string, Python is said to have **first-class functions**. "First-class" means "allowed everywhere a value is allowed".
+
+Now look at the café's discounts as Lesson 2 left them. Each one is a class with a `name` and a single `apply` method:
+
+```python caption="Two of the four discount classes, in cafe/discounts.py at lesson-9-start"
+class HappyHour:
+    """20% off, from 3pm to 5pm."""
+
+    name = "happy hour"
+
+    def apply(self, subtotal):
+        return subtotal - subtotal * 20 // 100
+
+
+class Loyalty:
+    """£1 off for loyalty card holders."""
+
+    name = "loyalty"
+
+    def apply(self, subtotal):
+        return max(subtotal - 100, 0)
+```
+
+Each class holds no data that changes and does exactly one thing. You make one with `HappyHour()` only so you can call `.apply` on it. That's a sign: **a class with one method and nothing to remember is a function wearing a costume.** The class was the only way to pass a behaviour around in the languages the pattern was first written for. Python doesn't need the costume.
+
+In 1996, Peter Norvig showed that 16 of the 23 patterns in the Gang of Four book become simpler, or vanish into the language, in dynamic languages such as Lisp, which (like Python) have first-class functions. That doesn't make the patterns wrong. The *idea* of each pattern still matters; Python just lets you write it with less.
+
+In this Terminal Lab you'll start the Lesson and look at the discounts and the order that uses them.
+
+<TerminalLab id="one-method-discounts" />
+</Step>
+
+<Step id="strategy-as-functions" title="Strategy becomes plain functions">
+Strategy's idea is: keep each way of doing a job separate, and let the code that needs the job pick one and use it. The "strategy" only needs one thing: something you can call with a subtotal that gives back a total. A function is exactly that.
+
+```python caption="The discounts as plain functions, in cafe/discounts.py at lesson-9-done"
+def no_discount(subtotal):
+    return subtotal
+
+
+def happy_hour(subtotal):
+    """20% off, from 3pm to 5pm."""
+    return subtotal - subtotal * 20 // 100
+
+
+def loyalty(subtotal):
+    """£1 off for loyalty card holders."""
+    return max(subtotal - 100, 0)
+
+
+def staff(subtotal):
+    """Staff pay half price."""
+    return subtotal // 2
+
+
+def name_of(discount):
+    """A discount's name for the till screen, such as "happy hour"."""
+    return discount.__name__.replace("_", " ")
+```
+
+The order now stores a function, and calls it:
+
+```python caption="The order calls its discount directly, in cafe/orders.py at lesson-9-done"
+        self.discount = no_discount
+```
+
+```python caption="Order.total(), in cafe/orders.py at lesson-9-done"
+    def total(self):
+        return self.discount(self.subtotal())
+```
+
+What about each class's `name`? Every Python function already knows its own name: `happy_hour.__name__` is the string `"happy_hour"`. The small helper `name_of` swaps the underscore for a space, so the till screen still says "happy hour".
+
+The pattern hasn't gone away. The order still doesn't know or care which discount it has, and a new discount is still one new function with no change to `Order`, so the code is still **open for extension and closed for modification** (the Open/Closed idea from the SOLID Course). What's gone is the boilerplate: no class, no `self`, no `.apply`, no `()` to make an object first.
+
+There's a bonus. *Any* function with the right shape is now a discount, even a **lambda**: a small function with no name, written on one line as `lambda subtotal: subtotal - 20`. One of the new tests proves it:
+
+```python caption="A lambda as a discount, in tests/test_discounts.py at lesson-9-done"
+def test_any_function_with_the_right_shape_is_a_discount():
+    order = Order(1)
+    order.add(Latte())
+    order.discount = lambda subtotal: subtotal - 20
+    assert order.total() == 300
+```
+
+You'll find this pattern everywhere in Python. `sorted(drinks, key=price)` takes a function to decide the order. `max`, `min` and `filter` take one too. Each is a Strategy with no class in sight.
+
+In this Terminal Lab you'll go to the end of the Lesson, read the new discounts, and try a `lambda` discount in the Python shell.
+
+<TerminalLab id="discounts-become-functions" />
+</Step>
+
+<Step id="observer-with-callables" title="Observer listeners become any callable">
+In Lesson 3 the kitchen told every subscriber when an order was ready by calling `listener.order_ready(number)`. That meant every listener had to be an object with a method called exactly `order_ready`. If you only wanted to ring a bell, you still had to write a class.
+
+At `lesson-9-done` the kitchen just calls each listener:
+
+```python caption="The kitchen calls each listener, in cafe/kitchen.py at lesson-9-done"
+    def subscribe(self, listener):
+        """listener is any function (or other callable) that takes an order number."""
+        self.listeners.append(listener)
+
+    def unsubscribe(self, listener):
+        self.listeners.remove(listener)
+
+    def start(self, order):
+        order.start_brewing()
+
+    def finish(self, order):
+        order.mark_ready()
+        for listener in self.listeners:
+            listener(order.number)
+```
+
+A **callable** is anything you can call with brackets: a function, a lambda, a class, or a **bound method**, which is a method already tied to one object. `Screen("Counter screen").order_ready` is a bound method: call it with a number and it runs `order_ready` on that one screen. So the shift at the till now wires up three listeners of three different kinds:
+
+```python caption="Three kinds of listener, in cafe/__main__.py at lesson-9-done"
+    kitchen.subscribe(Screen("Counter screen").order_ready)
+    kitchen.subscribe(Screen("Window screen").order_ready)
+    kitchen.subscribe(lambda number: print(f"Kitchen bell: ding! Order {number}"))
+```
+
+The screens didn't change at all. The kitchen bell needed no class, just one `lambda`. And the tests got simpler too. Instead of building a pretend screen to check the kitchen, a test subscribes a list's own `append` method, so every order number the kitchen announces lands in the list:
+
+```python caption="A list's append method as a listener, in tests/test_kitchen.py at lesson-9-done"
+def test_every_subscriber_hears_when_an_order_is_ready():
+    counter = Screen("Counter screen")
+    heard = []
+    kitchen = Kitchen()
+    kitchen.subscribe(counter.order_ready)
+    kitchen.subscribe(heard.append)
+
+    order = ready_order(kitchen)
+
+    assert order.status == "ready"
+    assert counter.lines == ["Counter screen: order 7 is ready"]
+    assert heard == [7]
+```
+
+Python's standard library does the same. `atexit.register(save_the_till)` calls your function when Python exits, and a `tkinter` button takes `command=` with any callable. They're Observers that only ask for a function.
+
+<PreferenceBlock for="reading-writing" title="Why unsubscribe still works with heard.append">
+
+`unsubscribe` calls `self.listeners.remove(listener)`, which looks for an *equal* item in the list. Each time you write `heard.append` Python makes a new bound-method object, so it isn't the *same* object that was subscribed. But two bound methods are equal when they wrap the same method of the same object, so `remove` still finds it. A `lambda` is different: two lambdas are never equal, even with identical code. To unsubscribe one, keep it in a variable first: `bell = lambda number: ...`, then `kitchen.subscribe(bell)` and later `kitchen.unsubscribe(bell)`.
+
+</PreferenceBlock>
+
+In this Terminal Lab you'll see what changed in the kitchen, run the shift with its new kitchen bell, and subscribe a list to the kitchen yourself.
+
+<TerminalLab id="listeners-become-callables" />
+</Step>
+
+<Step id="closures" title="Closures: functions that make functions">
+Plain functions are great for fixed discounts. But say the café wants a "10% off" for students and a "50% off" for a staff party next week. Writing `ten_percent_off` and `fifty_percent_off` by hand would repeat the same sum. With a class you'd store the percentage in `__init__`. With functions you can do the same with a **closure**.
+
+```python caption="A closure that makes discounts (an example, not in the practice repository)"
+def percent_off(percent):
+    """Make a discount that takes percent% off."""
+
+    def discount(subtotal):
+        return subtotal - subtotal * percent // 100
+
+    return discount
+
+
+student = percent_off(10)
+print(student(540))             # 486
+print(percent_off(50)(540))     # 270
+```
+
+`percent_off` doesn't work out a discount itself. It builds a new function, `discount`, and hands it back. The inner function uses `percent`, which belongs to the outer function. Normally a function's variables disappear when it finishes, but here the inner function **closes over** `percent`: it keeps it, for as long as the inner function exists. That's why it's called a closure. `student` is a function that will always take 10% off, and it fits straight into `order.discount` like any other discount.
+
+A closure is a small, tidy way to make a **parameterised strategy**: a strategy with a setting chosen when it's made. It's also the same trick the Factory Lesson used in a different form. The café's factory keeps classes in dictionaries:
+
+```python caption="Classes kept in a dictionary, in cafe/factory.py at lesson-9-done"
+DRINKS = {"espresso": Espresso, "latte": Latte, "cappuccino": Cappuccino, "tea": Tea}
+ADD_ONS = {"oat-milk": OatMilk, "extra-shot": ExtraShot, "vanilla-syrup": VanillaSyrup}
+```
+
+That only works because in Python **classes are objects too**. `DRINKS["latte"]` is the `Latte` class itself, and calling it with `()` makes a drink. A language without that would need a separate "creator" class for each drink. So the Factory Lesson was already the Pythonic way, and nothing in `cafe/factory.py` changes here.
+</Step>
+
+<Step id="decorators" title="Python's @decorator: wrapping a function">
+Lesson 4's Decorator pattern wrapped a drink in add-on objects, each adding to the description and cost and passing the rest on. Python has its own feature with almost the same name: the `@decorator` syntax. A Python **decorator** is a function that takes a function and returns a new function that wraps it.
+
+```python caption="A decorator that prints a line before each call (an example, not in the practice repository)"
+import functools
+
+
+def logged(function):
+    """Wrap a function so it prints a line each time it's called."""
+
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        print(f"calling {function.__name__}")
+        return function(*args, **kwargs)
+
+    return wrapper
+
+
+@logged
+def happy_hour(subtotal):
+    return subtotal - subtotal * 20 // 100
+
+
+print(happy_hour(540))
+print(happy_hour.__name__)
+```
+
+```text caption="What it prints"
+calling happy_hour
+432
+happy_hour
+```
+
+Writing `@logged` above `def happy_hour` is shorthand for `happy_hour = logged(happy_hour)`. From then on, calling `happy_hour` calls `wrapper`, which prints a line and then calls the real `happy_hour`. `wrapper` is a closure: it remembers `function`. (`*args, **kwargs` just means "whatever arguments you were given, pass them all on".)
+
+`functools.wraps` copies the wrapped function's name and docstring onto the wrapper. Without it, `happy_hour.__name__` would be `"wrapper"`, and the café's `name_of(happy_hour)` would show "wrapper" on the till screen. Always use it when you write a decorator.
+
+The standard library has ready-made decorators. `@functools.cache` remembers each answer, so a slow function only works it out once for each argument:
+
+```python caption="functools.cache remembers answers (an example, not in the practice repository)"
+import functools
+
+
+@functools.cache
+def price_list(drink):
+    print(f"looking up {drink}...")
+    return {"latte": 320, "espresso": 220}[drink]
+
+
+print(price_list("latte"))      # looking up latte... then 320
+print(price_list("latte"))      # just 320: the answer was remembered
+```
+
+Python decorators and the Decorator pattern share an idea, wrapping something to add behaviour without changing it, but they're not the same thing. The pattern wraps **objects**, at run time, and you can stack any mix of them on a drink: oat milk, then an extra shot. A Python decorator wraps a **function**, usually once, where the function is written. You'll meet them all over real code: `@property`, `@staticmethod`, `@pytest.fixture`, and Flask's `@app.route("/menu")`, which subscribes a function to a web address.
+</Step>
+
+<Step id="what-stays-a-class" title="What stays a class, and why">
+None of this means "never write classes". Look at what the café kept as classes at `lesson-9-done`, and why.
+
+**Command stays a class.** A till command needs *two* operations, `execute` and `undo`, plus `describe`, and it has to **remember** things between them, such as the discount it replaced. A single function can't hold two operations and a memory as neatly:
+
+```python caption="SetDiscount, in cafe/commands.py at lesson-9-done"
+class SetDiscount:
+    def __init__(self, order, discount):
+        self.order = order
+        self.discount = discount
+        self.previous = None
+
+    def execute(self):
+        self.previous = self.order.discount
+        self.order.discount = self.discount
+
+    def undo(self):
+        self.order.discount = self.previous
+
+    def describe(self):
+        return f"set discount to {name_of(self.discount)}"
+```
+
+It now stores discount *functions* and puts the old one back on undo; the class and the function work together happily.
+
+**State stays a class.** Each stage of an order, such as `Placed` or `Brewing`, has a `name`, a list of `buttons` and several moves it allows or refuses. That's a bundle of data and many methods, which is exactly what a class is for.
+
+Two more patterns are built into Python so deeply that you rarely write them at all:
+
+- **Iterator**, a way to step through a collection one item at a time, is what every `for` loop uses. Writing a function with `yield` (a **generator**) gives you a full iterator in a few lines.
+- **Singleton**, "there must only ever be one of these", is usually just a **module**. Python only runs a module's code once, however many times it's imported, so a module-level variable is already a single shared object.
+
+So here's the rule of thumb:
+
+- **One method and nothing to remember?** Use a function.
+- **Several methods, or data that changes between calls?** Use a class.
+- **A setting chosen once, then one method?** A closure or a class both work; pick whichever reads more clearly to your team.
+
+Classes are still fine. A class with one method that's part of a family with shared code, or that a framework expects, can be the right choice. The point isn't to remove classes; it's to stop writing them only because a book from 1994 did.
+</Step>
+
+<KeyPoints>
+- In Python, functions (and classes) are objects: you can pass them around, store them in lists and dictionaries, and return them from other functions.
+- A one-method class with nothing to remember is a sign a function would do: Strategy becomes plain functions, and Observer listeners become any callable, such as a bound method, `heard.append` or a lambda.
+- A closure is a function that makes functions and remembers their settings, such as `percent_off(10)`.
+- A Python `@decorator` wraps a function to add behaviour; use `functools.wraps`, and try `functools.cache`. It shares an idea with the Decorator pattern but wraps functions, not objects.
+- Keep classes where they earn their keep: Command needs execute, undo and a memory; State's stages have several methods each.
+</KeyPoints>

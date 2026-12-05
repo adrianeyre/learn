@@ -1,0 +1,177 @@
+---
+title: Contracts with OpenAPI
+description: Read the OpenAPI document FastAPI writes for the Learn Café's API, publish it as a contract, and catch a change that breaks it with a contract test. Then weigh up contract-first and code-first design.
+estimatedMinutes: 20
+recommendedLessons:
+  - api-design/versioning-and-breaking-changes
+  - api-design/request-and-response-shapes
+  - tdd/why-test-first
+relatedCheatsheets:
+  - api-design-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    FastAPI: '0.165.1'
+    pytest: '9.2.0'
+    Git: '2.54'
+    curl: '8.7'
+---
+
+<Overview>
+The Learn Café's till, kitchen screen and delivery app were each written by someone reading the café's API. What they read, and what they rely on, is a promise: these URLs, these methods, these fields, with these types. That promise is the API's **contract**. Break it, and a client that worked yesterday stops working today, often without anyone noticing until a customer does.
+
+**OpenAPI** is the standard way to write that contract down. It's a document, in JSON or YAML, that lists every URL, what each one accepts and what each one answers. Because a computer can read it, tools can turn it into documentation, example requests, client code and, most usefully, tests. FastAPI writes one for the café's API automatically, straight from the code.
+
+This Lesson builds on the last one, where the café learnt which changes break clients and moved to `/v2` to make one safely. Now you'll make sure no breaking change slips out by accident. You'll publish the contract as a file, and add a **contract test** that fails if the API stops keeping any promise in it.
+
+In the Terminal Labs you'll explore the café's OpenAPI document with `curl`, print it with `python -m cafe openapi`, check it matches the published contract, run the contract test, and then watch the test catch a change that sends money as a number instead of a string. The last Step compares **contract-first** and **code-first** design, so you can choose the right one for your team.
+</Overview>
+
+<Step id="what-a-contract-is" title="An API's contract">
+When you sign up for a phone plan, the contract says what you get and what you pay. Neither side can quietly change it. An API's contract is the same idea: it says what the API offers, and clients build on it.
+
+For the café's API, the contract covers:
+
+- **the URLs and methods**, such as `GET /v2/menu` and `POST /v2/orders`;
+- **what goes in**: path and query parameters, headers like `Idempotency-Key`, and the shape of the request body;
+- **what comes out**: the status codes, and the shape of each response body, field by field;
+- **the types**: `total.amount` is a string such as `"3.20"`, not a number.
+
+You've met all of these in this Course. Until now, though, the contract lived only in the code and in people's heads. A developer at the delivery company couldn't easily check it, and nothing stopped a café developer from changing it by mistake.
+
+**OpenAPI** fixes the first problem. It's an open standard (once called Swagger) for describing HTTP APIs in a single document. One document, read by people and tools alike, so everyone works from the same promise. A **contract test** fixes the second: a test that compares the API with its published contract and fails when they don't match.
+</Step>
+
+<Step id="read-the-openapi-document" title="Read the café's OpenAPI document">
+FastAPI builds the OpenAPI document from the code: from each route's URL and method, and from the Pydantic models that describe requests and responses. It serves the document at `/openapi.json`, and an interactive page built from it at `/docs`.
+
+The document has four main parts:
+
+- **`openapi`**: which version of the OpenAPI standard it uses, here `3.1.0`.
+- **`info`**: the API's title and version.
+- **`paths`**: every URL, and under each one, each method with its parameters, request body and possible responses.
+- **`components`**: the shared building blocks. Under `schemas` is the shape of every model, such as `Money`, `Order` and `NewOrder`. A path points to one with a **`$ref`** (a reference), such as `#/components/schemas/Order`, so each shape is written down once and reused.
+
+A **schema** is a description of a shape: which fields an object has, the type of each one, and which are required. The `Money` schema says `amount` is a string and must always be there, and `currency` is a string that can only be `GBP`.
+
+The `/docs` page is called **Swagger UI**. It reads `/openapi.json` and turns it into a page where you can read every URL and even send requests from your browser. Nobody wrote that page by hand: it comes free with the contract.
+
+In this Terminal Lab you'll start the café, then use `curl` to fetch the document and pick out its paths and the `Money` schema. `python -m json.tool` is part of Python: it lays JSON out over many lines so you can read it.
+
+<TerminalLab id="explore-the-openapi-document" />
+
+<PreferenceBlock for="hands-on" title="Try it in Swagger UI">
+
+With the café running, open http://127.0.0.1:8000/docs in a browser. Find `POST /v2/orders`, choose **Try it out**, and place an order for a latte. Then scroll to **Schemas** at the bottom and open `Money`. Everything on that page comes from `/openapi.json`.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="publish-the-contract" title="Publish the contract, and test the API keeps it">
+The document at `/openapi.json` always describes the code as it is _now_. That's useful, but it can't tell you whether today's API still keeps yesterday's promises, because it changes whenever the code does. To check that, you need a fixed copy of the promise.
+
+So `lesson-9-done` adds three things:
+
+- **`python -m cafe openapi`** prints the OpenAPI document without starting the server.
+- **`contract/openapi.json`** is the **published contract**: that output, saved and committed to Git. It's what the café hands to the delivery company. It only changes when the café chooses to change its promises.
+- **`cafe/contract.py`** and **`tests/test_contract.py`** compare the published contract with the API the code describes today, and list every promise that's been broken.
+
+The checker follows the rules from the last Lesson. Adding is safe, because clients ignore what they don't know about. Taking away or changing is not:
+
+```python caption="The rules the contract checker follows, from cafe/contract.py at lesson-9-done"
+def breaking_changes(published: dict, current: dict) -> list[str]:
+    problems = []
+    for path, operations in published["paths"].items():
+        for method in operations.keys() & METHODS:
+            if method not in current["paths"].get(path, {}):
+                problems.append(f"{method.upper()} {path} was removed")
+
+    now = current.get("components", {}).get("schemas", {})
+    for name, schema in published.get("components", {}).get("schemas", {}).items():
+        if name not in now:
+            problems.append(f"{name} was removed")
+            continue
+        for field, field_schema in schema.get("properties", {}).items():
+            if field not in now[name].get("properties", {}):
+                problems.append(f"{name}.{field} was removed")
+            elif type_of(field_schema) != type_of(now[name]["properties"][field]):
+                problems.append(
+                    f"{name}.{field} changed from {type_of(field_schema)} to {type_of(now[name]['properties'][field])}"
+                )
+        for field in set(now[name].get("required", [])) - set(schema.get("required", [])):
+            if field not in schema.get("properties", {}):
+                problems.append(f"{name}.{field} is new and required")
+    return problems
+```
+
+It looks for four kinds of broken promise: a URL or method that's gone, a schema that's gone, a field that's gone or has changed type, and a new field that clients must now send. The contract test is one line: there should be no problems.
+
+```python caption="The contract test, from tests/test_contract.py at lesson-9-done"
+def test_the_api_keeps_its_published_contract():
+    assert breaking_changes(PUBLISHED, app.openapi()) == []
+```
+
+Two more tests in the same file check the checker itself: removing `Order.total` must be spotted, and adding a new optional field must be allowed. A real team might use a ready-made tool for this, such as `oasdiff` or Schemathesis, but the idea is the same.
+
+In this Terminal Lab you'll bring in the contract, check the published file matches the code, and run the contract test.
+
+<TerminalLab id="publish-and-check-the-contract" />
+</Step>
+
+<Step id="catch-a-breaking-change" title="Catch a breaking change">
+Picture a café developer tidying up. They notice money amounts are strings, like `"3.20"`, and think numbers would be neater. It's a one-line change to the `Money` model. Every page on the till still looks fine. What could go wrong?
+
+Plenty, for clients. The delivery app might do `amount.split(".")` to show pounds and pence, which crashes on a number. A number also loses its trailing zero: `3.20` becomes `3.2`. And as you saw earlier in the Course, numbers with decimal points can't hold every amount of money exactly. With the change, the café answers like this:
+
+```json caption="GET /v2/menu/latte on the breaking-change branch: the amount is now the number 3.2"
+{"id":"latte","name":"Latte","price":{"amount":3.2,"currency":"GBP"}}
+```
+
+The practice repository has that change on a branch called `breaking-change`. In this Terminal Lab you'll look at it, and watch the contract test catch it before any client sees it.
+
+<TerminalLab id="break-the-contract" />
+
+When the contract test fails, you have two honest choices:
+
+1. **Put the API back**, so it keeps its promise. Here, that means keeping `amount` as a string.
+2. **Make the change on purpose, in a new version**, as the café did with `/v2` in the last Lesson. Then publish the new contract, and tell clients when the old one will stop.
+
+The one thing you mustn't do is copy the new output over `contract/openapi.json` to make the test pass. That's like changing a contract after it's signed and hoping nobody reads it again.
+</Step>
+
+<Step id="contract-first-or-code-first" title="Contract-first or code-first?">
+The café wrote its code first, and let FastAPI write the contract from it. That's **code-first**. The other way round is **contract-first** (also called design-first): you write the OpenAPI document by hand, agree it with the people who'll use the API, and only then write code that keeps it.
+
+**Code-first** fits when:
+
+- one team owns both the API and its main clients, so they can change together;
+- the framework writes a good contract from the code, as FastAPI does, so there's one source of truth;
+- you're moving fast and the API is still taking shape.
+
+Its risk is that the contract becomes whatever the code happens to do, including mistakes. A published copy and a contract test, as the café now has, turn a code-first contract into a real promise.
+
+**Contract-first** fits when:
+
+- several teams, or other companies, will build against the API, so they need to agree the shape before anyone writes code;
+- client and server are built at the same time: the client team can work against a **mock server**, a pretend API that answers from the contract;
+- the API is public or long-lived, so its design deserves review before it's set in code.
+
+Its cost is that you have two things to keep in step, the document and the code. Contract tests, or code generated from the document, keep them honest.
+
+Most teams mix the two. A common path is to design a new API contract-first, review it with its clients, then keep it in step with a code-first framework and a contract test. Whichever way the contract is written, what matters is that it's published, versioned and checked.
+
+<PreferenceBlock for="reading-writing" title="Write a contract first">
+
+Imagine the café wants a new `GET /v2/offers` URL for today's special offers. Write the contract for it in plain English first: the query parameters, the fields in each offer with their types, and the status codes. Then list who you'd show it to before writing any code, and what you'd want them to check.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- An API's contract is its promise to clients: the URLs, methods, request and response shapes, types and status codes they rely on.
+- OpenAPI is the standard way to write that contract down. FastAPI writes it from the code and serves it at /openapi.json, with Swagger UI at /docs.
+- Publish a fixed copy of the contract, and add a contract test that fails when the API removes or changes anything clients rely on.
+- When the contract test fails, put the API back or make the change in a new version. Never just overwrite the published contract.
+- Code-first suits one team moving fast; contract-first suits many teams or public APIs that must agree the design before coding.
+</KeyPoints>

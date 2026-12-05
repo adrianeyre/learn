@@ -1,0 +1,281 @@
+---
+title: Polymorphism & Duck Typing
+description: Make one call, item.label(), work for a drink, a scone and a gift card, each answering in its own way. See why a chain of type checks is a smell, why type(x) == Drink breaks on a subclass, and replace the chain in the café's receipt with polymorphic methods. Then meet duck typing, where a class that inherits from nothing can still go on a receipt.
+estimatedMinutes: 30
+recommendedLessons:
+  - oop/inheritance
+  - oop/abstraction-with-abcs-and-protocols
+  - oop/composition-over-inheritance
+  - solid/open-closed
+  - solid/liskov-substitution
+  - design-patterns/strategy
+  - clean-code/spotting-code-smells
+relatedCheatsheets:
+  - oop-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+At the end of the last Lesson, every item on the café's menu could say what it's called and what it costs: a large latte says "Large latte" and £3.70, a day-old scone says "Scone (day-old)" and £1.25. But the receipt doesn't trust them. Before it asks for a label, it checks each item's type: `if type(item) == Drink: ... elif type(item) == Food: ... elif item.name == "gift-card":`. The VAT does the same. Add a new kind of item, and both chains need changing.
+
+**Polymorphism** is the fix. The word means "many shapes": one call, such as `item.label()`, goes out to many types of object, and each one answers in its own way. The code making the call doesn't need to know or care which type it's talking to. The receipt just says `item.label()`, and the drink, the scone and the gift card each work out their own answer.
+
+Python takes this further than most languages with **duck typing**: "if it walks like a duck and quacks like a duck, it's a duck". Python doesn't check what class an object is before calling a method on it; it only cares that the method is there. So a gift card that isn't a `MenuItem` at all, or a charity donation that inherits from nothing, can go on the receipt, as long as it has `label()`, `unit_price()` and `vat_in()`.
+
+In three Terminal Labs you'll find the type checks and see why `type(x) == Drink` is a trap, remove the chain from the receipt yourself and watch a test tell you what else has to change, then put a donation on a receipt to see duck typing at work.
+</Overview>
+
+<Step id="one-call-many-types" title="Polymorphism: one call, many answers">
+You've already used polymorphism without knowing its name. Python's `len()` works on a string, a list and a dictionary, and each one counts in its own way:
+
+```python caption="One call, three types (run with python -c)"
+print(len("café"), len([1, 2, 3]), len({"latte": 2}))
+```
+
+```text caption="What it prints"
+4 3 1
+```
+
+A string counts its letters, a list its items, a dictionary its keys. `len()` doesn't have an `if` for each type; it asks the object, and the object answers.
+
+The café already does this in one place. Since the last Lesson, `Order.total()` asks every item for its own price:
+
+```python caption="Order.total() in cafe/orders.py at lesson-6-start"
+    def total(self) -> int:
+        """Return the price of the whole order, in pence."""
+        return sum(item.unit_price() * quantity for item, quantity in self.lines())
+```
+
+There's no type check in sight. A `Drink` adds 50p if it's large, a `Food` halves it if it's day-old, and a plain `MenuItem` returns its price. `total()` sends the same message to each, `unit_price()`, and gets back the right answer for each. That's polymorphism: **the caller stays the same, and each type brings its own behaviour**.
+
+By the end of this Lesson, every item for sale answers the same three calls in its own way:
+
+```python caption="one_call.py, run from the top of the repository at lesson-6-done (not in the café)"
+from cafe.menu import Drink, Food, GiftCard
+
+for item in [Drink("latte", 320, size="large"), Food("scone", 250, day_old=True), GiftCard(1000)]:
+    print(item.label(), item.unit_price(), round(item.vat_in(item.unit_price())))
+```
+
+```text caption="What python one_call.py prints: a label, a price and the VAT in pence, from three different classes"
+Large latte 370 62
+Scone (day-old) 125 21
+Gift card 1000 0
+```
+</Step>
+
+<Step id="type-checks-are-a-smell" title="A chain of type checks is a smell">
+Here is the receipt at `lesson-6-start`:
+
+```python caption="receipt() in cafe/receipts.py at lesson-6-start"
+    for item, quantity in order.lines():
+        if type(item) == Drink:
+            label = item.label()
+        elif type(item) == Food:
+            label = item.label()
+        elif item.name == "gift-card":
+            label = "Gift card"
+        lines.append(row(f"{label} x{quantity}", format_price(item.unit_price() * quantity)))
+```
+
+A **code smell** is a sign that something may be wrong, even though the code works. A chain of type checks is one of the best known, for three reasons:
+
+- **Knowledge in the wrong place.** The receipt knows that a gift card is called "Gift card". That fact belongs to the gift card.
+- **Every new type means a new branch.** And not in one place: `Order.vat()` has the same chain. Miss one, and the till is wrong.
+- **The branches often do the same thing.** Here, the `Drink` and `Food` branches are identical. The chain is asking a question it doesn't need the answer to.
+
+**`type(x) == Drink` is the worst way to check.** It asks "were you made from exactly `Drink`?", so it says no to a subclass. Suppose the café adds iced drinks. An iced latte **is a** drink, and should be taxed like one:
+
+```python caption="iced_drink.py, run from the top of the repository at lesson-6-start (not in the café)"
+from cafe.menu import Drink
+from cafe.orders import Order
+from cafe.receipts import receipt
+
+
+class IcedDrink(Drink):
+    """A drink served over ice. Still a drink, so still 20% VAT."""
+
+    def label(self) -> str:
+        return f"Iced {self.name}"
+
+
+iced = IcedDrink("latte", 320)
+print(type(iced) == Drink, isinstance(iced, Drink))
+order = Order()
+order.add(iced)
+print(order.vat())
+print(receipt(order))
+```
+
+```text caption="What python iced_drink.py prints at lesson-6-start"
+False True
+0
+Traceback (most recent call last):
+  File "/home/you/learn-oop-practice/iced_drink.py", line 18, in <module>
+    print(receipt(order))
+          ~~~~~~~^^^^^^^
+  File "/home/you/learn-oop-practice/cafe/receipts.py", line 29, in receipt
+    lines.append(row(f"{label} x{quantity}", format_price(item.unit_price() * quantity)))
+                        ^^^^^
+UnboundLocalError: cannot access local variable 'label' where it is not associated with a value
+```
+
+`type(iced) == Drink` is `False`, so the iced latte falls through every branch. The VAT quietly comes out as 0, and the receipt crashes because no branch set `label`. **`isinstance(iced, Drink)`** is `True`: it asks "are you a `Drink`, or a subclass of one?", which respects "is-a". So if you must check a type, use `isinstance`, never `type(...) ==`.
+
+But `isinstance` would still leave a chain to keep up to date. The real fix is to stop asking. In this Terminal Lab you'll start Lesson 6, find the checks, and compare `type()` with `isinstance` on a real latte.
+
+<TerminalLab id="find-the-type-checks" />
+</Step>
+
+<Step id="let-each-object-answer" title="Replace the chain with a method">
+To remove a chain of type checks, ask what each branch is **for**, then give every type a method that does that job. The receipt's branches all work out a label, and every item already has `label()`. So the whole chain becomes one line:
+
+```python caption="receipt() in cafe/receipts.py at lesson-6-done"
+def receipt(order: Order) -> str:
+    """Return the receipt for an order."""
+    lines = ["LEARN CAFE"]
+    for item, quantity in order.lines():
+        lines.append(row(f"{item.label()} x{quantity}", format_price(item.unit_price() * quantity)))
+    lines.append(row("Total", format_price(order.total())))
+    lines.append(row("VAT included", format_price(order.vat())))
+    return "\n".join(lines)
+```
+
+The receipt no longer imports `Drink` or `Food`. It doesn't know they exist. Make that change on its own, though, and a test fails: the gift card is still a plain `MenuItem`, so its `label()` says "Gift-card", not "Gift card". The chain was hiding a special case, and now the special case must move to where it belongs: **the gift card has to answer for itself**.
+
+The VAT chain goes the same way. Its branches decide how much of a price is VAT, so every item gets a method for that, `vat_in(pence)`. A menu item's answer is a sixth, because 20% VAT is included in the price:
+
+```python caption="vat_in() on MenuItem at lesson-6-done"
+    def vat_in(self, pence: int) -> float:
+        """How much of a price paid for this is VAT: a sixth, because 20% VAT is included."""
+        return pence / 6
+```
+
+`Drink` and `Food` inherit it, and `Order.vat()` just adds up each item's answer:
+
+```python caption="Order.vat() in cafe/orders.py at lesson-6-done"
+    def vat(self) -> int:
+        """Return the VAT already included in the total, in pence. Each item knows its own VAT."""
+        return round(sum(item.vat_in(item.unit_price() * quantity) for item, quantity in self.lines()))
+```
+
+This is the move the SOLID Principles Course calls the [Open–Closed Principle](/courses/solid/open-closed/): the receipt and the VAT are now **closed** to change but **open** to new kinds of item. An iced drink, a sandwich or a voucher can be added without touching either. The iced latte from the last Step now prints "Iced latte x1 £3.20" with 53p of VAT, and nobody changed the receipt.
+
+In this Terminal Lab you'll delete the receipt's chain yourself, see which test fails and why, then take the rest of the change from the `lesson-6-done` tag.
+
+<TerminalLab id="remove-the-type-chain" />
+</Step>
+
+<Step id="duck-typing" title="Duck typing: what it can do, not what it is">
+So how does the gift card answer for itself? You might expect `class GiftCard(MenuItem)`. But the last Lesson's "is-a" test says no: a gift card isn't something you eat or drink, it has no menu price that a large size could change, and it pays no VAT. So at `lesson-6-done`, `GiftCard` inherits from nothing:
+
+```python caption="GiftCard in cafe/menu.py at lesson-6-done"
+class GiftCard:
+    """A gift card. It isn't food or drink, so it isn't a MenuItem, but the till can sell it just the same."""
+
+    def __init__(self, value: int) -> None:
+        self.name = "gift-card"
+        self.value = value
+
+    def unit_price(self) -> int:
+        return self.value
+
+    def label(self) -> str:
+        return "Gift card"
+
+    def vat_in(self, pence: int) -> float:
+        """Gift cards have no VAT: it is paid when the card is spent."""
+        return 0.0
+```
+
+It isn't a `MenuItem`, yet the order and the receipt work with it perfectly. That's **duck typing**: "if it walks like a duck and quacks like a duck, then it's a duck". Python never asks an object what class it is before calling a method. When the receipt runs `item.label()`, Python just looks for a `label` method on that object, and calls it.
+
+| Compared | Polymorphism through inheritance | Duck typing |
+| --- | --- | --- |
+| How a type joins in | It's a subclass: `Drink(MenuItem)` | It has the right methods: `label()`, `unit_price()`, `vat_in()` |
+| What it shares with the others | Code and promises from the parent | Only method names and what they mean |
+| Café example | A drink and a scone | The gift card and a charity donation |
+| Python checks it | When a method is called | When a method is called |
+
+The last row matters: in Python, **both kinds are the same to the interpreter**. Inheritance is one way to give a class the right methods, with shared code thrown in. Duck typing says it's the methods that count.
+
+The menu keeps only food and drink. The till sells everything in `FOR_SALE`, which is the menu plus a £10 `GiftCard(1000)`, and `find_item("gift-card")` looks there.
+
+In this Terminal Lab you'll ask everything the till sells for its label and VAT, check the gift card isn't a `MenuItem`, and put a `Donation`, a class from the examples folder that inherits from nothing, on a receipt.
+
+<TerminalLab id="a-donation-that-quacks" />
+
+<PreferenceBlock for="hands-on" title="Sell something new without touching the till">
+
+Write your own class in a file at the top of the repository, say a `Newspaper` that costs 150p and has no VAT. Give it `label()`, `unit_price()` and `vat_in(pence)`, and nothing else. Copy the last three lines of `examples/duck_typing.py` to put it on a receipt with a latte. Run it with `python yourfile.py`. You didn't change a line of `cafe/`. Then delete `vat_in()` and run it again, to see the next Step's error for yourself.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="when-the-duck-doesnt-quack" title="When an object can't do what's asked">
+Duck typing is flexible, but the check happens late: only when the method is called. Here's a biscuit that has a label and a price but no `vat_in()`:
+
+```python caption="biscuit.py, run from the top of the repository at lesson-6-done (not in the café)"
+from cafe.orders import Order
+from cafe.receipts import receipt
+
+
+class Biscuit:
+    """Has a label and a price, but no vat_in()."""
+
+    def label(self) -> str:
+        return "Biscuit"
+
+    def unit_price(self) -> int:
+        return 80
+
+
+order = Order()
+order.add(Biscuit())
+print(order.total())
+print(receipt(order))
+```
+
+```text caption="What python biscuit.py prints: the total works, the VAT doesn't"
+80
+Traceback (most recent call last):
+  File "/home/you/learn-oop-practice/biscuit.py", line 18, in <module>
+    print(receipt(order))
+          ~~~~~~~^^^^^^^
+  File "/home/you/learn-oop-practice/cafe/receipts.py", line 24, in receipt
+    lines.append(row("VAT included", format_price(order.vat())))
+                                                  ~~~~~~~~~^^
+  File "/home/you/learn-oop-practice/cafe/orders.py", line 44, in vat
+    return round(sum(item.vat_in(item.unit_price() * quantity) for item, quantity in self.lines()))
+                 ~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/you/learn-oop-practice/cafe/orders.py", line 44, in <genexpr>
+    return round(sum(item.vat_in(item.unit_price() * quantity) for item, quantity in self.lines()))
+                     ^^^^^^^^^^^
+AttributeError: 'Biscuit' object has no attribute 'vat_in'
+```
+
+The order took the biscuit, and even worked out the total. Only when the VAT asked for `vat_in()` did it fail, with an `AttributeError`. In a real till, that could be halfway through serving someone.
+
+So the set of methods a duck must have, here `label()`, `unit_price()` and `vat_in()`, is a real agreement, even though no code writes it down yet. The next Lesson, [Abstraction with ABCs & Protocols](/courses/oop/abstraction-with-abcs-and-protocols/), writes it down as a **Protocol** called `Sellable`, so `mypy` can find the missing method before the code runs.
+
+**When is a type check fine?** `isinstance` still has honest uses: at the edges of a program, where data comes in from outside and you need to know what you've got (is this a string or a number?), and in a method such as `__eq__` that compares with "anything". The smell is a chain of checks that **chooses behaviour**: "if it's a drink, do this; if it's food, do that". That behaviour belongs on the objects.
+
+<PreferenceBlock for="reading-writing" title="Find a type chain in your own code">
+
+Search a project you know for `isinstance(` or `type(`. For each chain you find, write down what all the branches are for in one sentence, such as "work out the label". That sentence is the name of the method that could replace the chain. Jot your answers in **Take notes**.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Polymorphism means one call, many types: `item.label()` goes to a drink, a scone or a gift card, and each answers in its own way, so the caller needs no `if` for each type.
+- A chain of `type(...) ==` or `isinstance` checks that chooses behaviour is a smell; replace it with a method every type has, as the café's receipt now calls only `item.label()` and `item.unit_price()`.
+- Never use `type(x) == Drink`: it says no to a subclass such as an iced drink. Prefer `isinstance`, and prefer a polymorphic method to both.
+- Duck typing: Python cares what an object can do, not what it is. `GiftCard` and a `Donation` inherit from nothing, yet go on a receipt because they have `label()`, `unit_price()` and `vat_in()`.
+- A missing method is only found when it's called, as an `AttributeError`; the next Lesson writes the agreement down as a Protocol so `mypy` can check it first.
+</KeyPoints>

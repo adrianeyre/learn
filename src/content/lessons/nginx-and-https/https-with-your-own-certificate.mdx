@@ -1,0 +1,228 @@
+---
+title: HTTPS with Your Own Certificate
+description: Make your own certificate authority and a certificate for localhost with openssl, turn on HTTPS in Nginx with listen ssl, ssl_certificate and ssl_certificate_key, send plain HTTP to HTTPS with a 301, check the certificate and the connection with curl --cacert and openssl s_client, and keep only TLS 1.2 and 1.3 switched on.
+estimatedMinutes: 30
+recommendedLessons:
+  - networking-for-developers/tls-https
+  - nginx-and-https/what-nginx-does
+  - http-and-curl/curl-in-depth
+  - http-and-curl/methods-status-codes
+relatedCheatsheets:
+  - tls-openssl-commands
+lastVerified:
+  date: 2026-12-05
+  tools:
+    nginx: '1.30.8'
+    curl: '8.23.0'
+    OpenSSL: '3.5.9'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+Every website should use **HTTPS**: HTTP sent inside an encrypted **TLS** connection, so nobody on the way can read or change what's sent, and the browser knows it's talking to the real site. Most apps don't do the TLS part themselves. The web server in front of them does it, and that's one of Nginx's main jobs. In this Lesson you turn on HTTPS for the Learn Café.
+
+HTTPS needs a **certificate**, and a certificate needs someone to sign it. A real website gets one from a public certificate authority, which you'll see in the next Lesson. On your own computer there's no public domain to prove, so you'll do what developers and companies do for local and internal sites: make your **own certificate authority** with `openssl`, and use it to sign a certificate for `localhost`.
+
+Then you'll give the certificate to Nginx with `listen 8443 ssl`, `ssl_certificate` and `ssl_certificate_key`, send every plain HTTP request to HTTPS with a `301` redirect, and switch off the old TLS versions that have known weaknesses. The ideas behind TLS (certificates, the chain of trust and the handshake) are explained in Networking for Developers' [TLS & HTTPS](/courses/networking-for-developers/tls-https/) Lesson. This Lesson is about making the files and writing the config.
+
+In four Terminal Labs you'll make the certificate authority and the certificate yourself, turn on HTTPS and the redirect, check the certificate and the connection with `curl --cacert` and `openssl s_client`, and watch Nginx refuse TLS 1.1. To start at this Lesson's beginning, run `scripts/nginx-lesson.sh 5` in the `sample-app` folder.
+</Overview>
+
+<Step id="nginx-does-the-tls" title="Nginx does the HTTPS for the café">
+When HTTPS is on, the browser and Nginx do a **TLS handshake** first. Nginx sends its certificate, proves it holds the matching **private key**, and the two agree on keys to encrypt everything after that. Then the HTTP request travels inside the encrypted connection. Nginx decrypts it, and passes it on to the café's app as plain HTTP inside the private Docker network. This is called **TLS termination**: the encrypted connection ends at Nginx.
+
+At the café, think of a sealed envelope service at the front counter. Customers hand over sealed envelopes; only the counter has the key to open them. The kitchen never deals with envelopes at all, so it can't get them wrong.
+
+That's why TLS belongs in Nginx:
+
+- the café's app stays simple: it never sees a certificate or a key;
+- there's one place to renew the certificate and change the TLS settings, however many copies of the app run behind it;
+- Nginx is fast at the maths that TLS needs.
+
+Nginx needs two files to do this:
+
+| File                    | What it is                                                                                   | Who sees it                  |
+| ----------------------- | -------------------------------------------------------------------------------------------- | ---------------------------- |
+| The **certificate**     | Says "this public key belongs to `localhost`", signed by a certificate authority             | Sent to every client         |
+| The **private key**     | The secret half of the key pair. It proves the certificate is Nginx's own, not a copy        | Never leaves the server      |
+
+How a certificate, its signature and the handshake work is explained in [TLS & HTTPS](/courses/networking-for-developers/tls-https/). Here you need one fact from it: a client trusts a certificate only if it was signed by a **certificate authority** (**CA**) the client already trusts.
+
+<PreferenceBlock for="visual" title="Draw where the encryption ends">
+
+Draw three boxes in a row: your laptop, Nginx, and the café's app. Draw a padlocked pipe from the laptop to Nginx, labelled "HTTPS on 8443", and a plain pipe from Nginx to the app, labelled "HTTP on 8000, inside Docker's network". The padlock ends at Nginx. Add a key next to Nginx (the private key) and a card on the pipe (the certificate, sent to the laptop).
+
+</PreferenceBlock>
+</Step>
+
+<Step id="make-a-ca" title="Make your own certificate authority">
+A public CA such as Let's Encrypt only signs a certificate for a domain you can prove you control on the internet, and `localhost` isn't one. So you'll make a small CA of your own. It's just a key and a certificate that signs itself. Then you'll use it to sign a certificate for `localhost`. You'll do it with **`openssl`**, the command-line toolkit for keys and certificates, in four commands:
+
+```bash caption="Make a CA, a key and signing request for localhost, sign it, and check it (run in the tools shell, in nginx/)"
+openssl req -x509 -newkey rsa:2048 -noenc -keyout certs/ca.key -out certs/ca.crt -days 365 -utf8 -subj "/CN=Learn Café Local CA" -quiet
+openssl req -new -newkey rsa:2048 -noenc -keyout certs/server.key -out certs/server.csr -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" -quiet
+openssl x509 -req -in certs/server.csr -CA certs/ca.crt -CAkey certs/ca.key -out certs/server.crt -days 90 -copy_extensions copy
+openssl verify -CAfile certs/ca.crt certs/server.crt
+```
+
+They're long, but each part has one job:
+
+| Part                                     | What it means                                                                                           |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `openssl req`                            | Make a certificate **request**, or with `-x509`, a certificate that signs itself: the CA                |
+| `-newkey rsa:2048`                       | Make a new 2048-bit RSA key pair at the same time                                                       |
+| `-noenc`                                 | Don't lock the key with a password, so Nginx can read it when it starts                                 |
+| `-keyout …` / `-out …`                   | Where to write the private key / the certificate or request                                             |
+| `-days 365` / `-days 90`                 | How long it's valid: a year for the CA, 90 days for the server's certificate, like a Let's Encrypt one  |
+| `-subj "/CN=…"`                          | The **subject**: who it's for. `CN` is the common name. `-utf8` lets the CA's name have an é            |
+| `-addext "subjectAltName=…"`             | The **subject alternative names** (SANs): every name it's valid for. Clients check these, not the CN    |
+| `-quiet`                                 | Don't print a dot for every step of making the key                                                      |
+| `openssl x509 -req -CA … -CAkey …`       | Sign the request with the CA's certificate and key, making `server.crt`                                 |
+| `-copy_extensions copy`                  | Copy the SANs from the request into the certificate                                                     |
+| `openssl verify -CAfile certs/ca.crt`    | Check the certificate was really signed by that CA                                                      |
+
+The middle step makes a **certificate signing request** (**CSR**), `server.csr`: the server's public key and names, asking to be signed. That's exactly what you'd send to a real CA. The private key stays behind.
+
+You'll run these in the **tools shell**, a container with OpenSSL 3.5.9 and curl 8.23.0, so they work the same on every computer (macOS comes with LibreSSL instead, which takes different options). Its working folder is the `sample-app/nginx/` folder, so `certs/` there is `nginx/certs/` on your computer, which Nginx reads as `/etc/nginx/certs/`. Git ignores everything in it, so you can't commit a key by mistake.
+
+**Never add this CA to your computer's or your browser's trust store.** Anyone with `ca.key` could then sign a certificate for any website, your bank included, and your computer would believe it. Trust it only for one command at a time, with `curl --cacert` or `openssl -CAfile`, as this Lesson does.
+
+In this Terminal Lab you'll open the tools shell, make the CA and the server's certificate, and read them back.
+
+<TerminalLab id="make-the-certificates" />
+
+The Sample App can also do all four commands for you: `docker compose -f compose.nginx.yaml run --rm make-certs` runs `nginx/make-certs.sh`, which holds exactly these commands. `scripts/nginx-lesson.sh` uses it to make the certificates for later Lessons if they aren't there yet.
+</Step>
+
+<Step id="listen-ssl" title="Turn on HTTPS in Nginx">
+HTTPS gets its own `server` block. This is the new one in this Lesson's end config:
+
+```nginx caption="The start of the HTTPS server block, nginx/lessons/05-https-with-your-own-certificate/end/default.conf"
+# HTTPS.
+server {
+    listen 8443 ssl;
+    http2 on;
+    server_name localhost;
+
+    # The certificate (sent to every client) and its private key (never leaves the server).
+    ssl_certificate /etc/nginx/certs/server.crt;
+    ssl_certificate_key /etc/nginx/certs/server.key;
+```
+
+| Directive                                    | What it does                                                                                     |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `listen 8443 ssl;`                           | Listen on port 8443 and speak TLS on it. Without `ssl`, Nginx would expect plain HTTP there      |
+| `http2 on;`                                  | Also offer HTTP/2, which browsers and `curl` use over TLS when they can                          |
+| `ssl_certificate …/server.crt;`              | The certificate to send. Paths are inside the container: `nginx/certs/` is `/etc/nginx/certs/`   |
+| `ssl_certificate_key …/server.key;`          | The private key that matches it                                                                  |
+
+Below these, the block holds everything the café's old `server` block had: the `root` for the web pages, the `proxy_set_header` lines, and every `location`, unchanged. The café's pages and API now live on HTTPS.
+
+On a real server, HTTPS uses port **443**, the port browsers try for `https://` addresses, so the line is `listen 443 ssl;` and nobody types a port. The café uses 8443, and 8080 for HTTP, because ports below 1024 are special on many computers, and other programs may already use 80 and 443.
+
+If Nginx can't read either file, it won't load the config: `nginx -t` names the missing file. That's why this Lesson makes the certificates first.
+</Step>
+
+<Step id="redirect-to-https" title="Send plain HTTP to HTTPS">
+Visitors will still type `learn-cafe.example` without `https://`, and old links will still say `http://`. So the plain HTTP server stays, but its only job now is to send everyone to HTTPS:
+
+```nginx caption="The plain HTTP server block in the end config"
+# Plain HTTP: move every request to HTTPS. In production this is port 80 to 443, and the :8443 is left off.
+server {
+    listen 8080;
+    server_name localhost;
+
+    return 301 https://$host:8443$request_uri;
+}
+```
+
+`return 301` answers with **301 Moved Permanently** and a `Location` header, so browsers and `curl -L` go there instead. The address is built from two **variables**, values Nginx fills in for each request:
+
+| Variable         | What it holds                                         | For `http://localhost:8080/api/orders?status=ready` |
+| ---------------- | ----------------------------------------------------- | --------------------------------------------------- |
+| `$host`          | The host name the client asked for, without the port  | `localhost`                                         |
+| `$request_uri`   | The whole path, with the query string                 | `/api/orders?status=ready`                          |
+
+So the visitor lands on the same page over HTTPS: `https://localhost:8443/api/orders?status=ready`. On a real server, HTTP is port 80 and HTTPS is 443, so the line is `return 301 https://$host$request_uri;`, with no port at all.
+
+A redirect can't protect the very first request: it went out as plain HTTP before the redirect came back. The next Lesson adds **HSTS**, which tells browsers to skip plain HTTP altogether.
+
+In this Terminal Lab you'll put the end config in place, test and reload it, then see the redirect and the café's pages over HTTPS.
+
+<TerminalLab id="turn-on-https" />
+</Step>
+
+<Step id="check-the-connection" title="Check the certificate and the connection">
+When HTTPS doesn't work, you need to see what the server is really sending. Two tools do that.
+
+**`curl --cacert certs/ca.crt`** trusts your CA for this one request. `curl` then checks the whole certificate, as a browser would: the chain ends at a CA it trusts, a SAN matches the name in the address, and today is between the dates. Without `--cacert`, `curl` only trusts the CAs your computer ships with, so it refuses your café's certificate with error `60`. Never fix that with `curl -k`, which turns the checks off.
+
+**`openssl s_client`** does just the TLS handshake and prints what it found, with no HTTP in the way:
+
+| Command                                                                      | What it shows                                                     |
+| ---------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| `openssl s_client -connect localhost:8443 -CAfile certs/ca.crt -brief`       | A short summary: TLS version, cipher, certificate, `Verification` |
+| `openssl s_client -connect localhost:8443 -CAfile certs/ca.crt`              | Everything: the chain, the certificate itself, the session        |
+
+Add `< /dev/null` to each, so `s_client` closes the connection as soon as the handshake is done, instead of waiting for you to type a request.
+
+To read the certificate the server sends, pipe `s_client` into `openssl x509 -noout -subject -issuer -dates -ext subjectAltName`: who it's for, who signed it, its dates and its SANs. Reading the certificate the server sends, rather than the file, is the surest way to check the right certificate is loaded. A forgotten reload, for example, means Nginx still sends the old one.
+
+In this Terminal Lab you'll see `curl` refuse the certificate without your CA, then use `s_client` to look at the connection, the chain and the certificate.
+
+<TerminalLab id="inspect-the-connection" />
+
+<PreferenceBlock for="hands-on" title="See what your browser says">
+
+Open `https://localhost:8443/` in your browser. It warns you that the connection isn't private, because your CA isn't in its trust store, which is exactly right. Open the certificate details from the warning and find the issuer, `Learn Café Local CA`, and the dates. Don't add an exception or install the CA; close the tab.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="modern-tls" title="Modern TLS settings">
+TLS has versions. Old ones have known weaknesses that let attackers read or change traffic, so browsers have dropped them:
+
+| Version              | Released | Use it?                                                         |
+| -------------------- | -------- | --------------------------------------------------------------- |
+| SSL 2 and SSL 3      | 1995–96  | No. Broken; SSL 3 by the POODLE attack                          |
+| TLS 1.0 and TLS 1.1  | 1999–06  | No. Weak hashes and ciphers; formally retired in 2021 (RFC 8996) |
+| TLS 1.2              | 2008     | Yes, for older clients                                           |
+| TLS 1.3              | 2018     | Yes. Faster (one round trip) and only strong ciphers             |
+
+These are the TLS settings in the café's HTTPS server:
+
+```nginx caption="The TLS settings in the end config"
+    # Only TLS 1.2 and 1.3: SSL 3, TLS 1.0 and TLS 1.1 have known weaknesses. Let the client choose the cipher,
+    # because every cipher TLS 1.2 and 1.3 allow here is a strong one.
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:TLS:10m;
+    ssl_session_timeout 1d;
+```
+
+| Directive                            | What it does                                                                                                     |
+| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| `ssl_protocols TLSv1.2 TLSv1.3;`     | Only these versions. A client that offers only TLS 1.1 or older is refused during the handshake                 |
+| `ssl_prefer_server_ciphers off;`     | Let the client pick the **cipher** (the way of encrypting). Every one left is strong, and the client knows best whether it has fast hardware for AES |
+| `ssl_session_cache shared:TLS:10m;`  | Remember finished handshakes in 10 MB of memory shared by all workers, so a returning client can skip most of the handshake |
+| `ssl_session_timeout 1d;`            | Keep each remembered session for a day                                                                           |
+
+Nginx 1.30's own default for `ssl_protocols` is already `TLSv1.2 TLSv1.3`, but write it anyway: the config then says what you meant, and it doesn't change if a default does. Don't pick ciphers by hand unless you must: a list copied from an old blog post is how weak ciphers come back. For a ready-made, up-to-date set of settings, the Mozilla SSL Configuration Generator's **Intermediate** profile matches the café's.
+
+Keep TLS 1.2 for now: some older phones, tools and company networks don't speak TLS 1.3 yet. A site where every client is modern can use `ssl_protocols TLSv1.3;` alone.
+
+In this Terminal Lab you'll connect with TLS 1.2, try TLS 1.1 and see it refused twice (by `curl` itself, then by Nginx), and see that `curl` normally gets TLS 1.3 and HTTP/2.
+
+<TerminalLab id="old-tls-refused" />
+
+When you've finished, leave Nginx running for the next Lesson, Real Certificates: Let's Encrypt & ACME, or stop everything with `docker compose -f compose.nginx.yaml down`. Keep `nginx/certs/`: every later Lesson uses it.
+</Step>
+
+<KeyPoints>
+- `openssl req -x509` makes a local certificate authority, and `openssl req -new` then `openssl x509 -req -CA` make and sign a certificate for `localhost` with the right subject alternative names; trust that CA only per command, never in your computer's trust store.
+- `listen 8443 ssl;` with `ssl_certificate` and `ssl_certificate_key` turns on HTTPS (443 in production), and a plain HTTP server with `return 301 https://$host:8443$request_uri;` sends every visitor to the same page over HTTPS.
+- `curl --cacert certs/ca.crt` checks the chain, the name and the dates against your CA; without it `curl` refuses with error 60, and `-k` is never the fix.
+- `openssl s_client -connect localhost:8443 -CAfile certs/ca.crt` shows the handshake, the chain and `Verification: OK`; piped into `openssl x509 -noout -subject -issuer -dates -ext subjectAltName`, it reads the certificate the server really sends.
+- `ssl_protocols TLSv1.2 TLSv1.3;` keeps only the modern versions: SSL 3, TLS 1.0 and TLS 1.1 have known weaknesses, so a client that offers only them is refused.
+</KeyPoints>

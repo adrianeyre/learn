@@ -1,0 +1,202 @@
+---
+title: Terraform in the Cloud
+description: Use the AWS provider to make a small set of café resources in AWS, a private S3 bucket holding the menu and a DynamoDB table for orders, work out what they cost before you apply, and destroy every one of them.
+estimatedMinutes: 25
+recommendedLessons:
+  - kubernetes-cloud/container-registries
+  - kubernetes-cloud/cloud-identity-and-access
+  - terraform/plan-apply
+  - terraform/remote-state-locking
+relatedCheatsheets:
+  - terraform-cli-essentials
+  - hcl-reference
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Terraform: '1.17.3'
+    AWS provider: '6.74.0'
+    AWS CLI: '2.39'
+    Git: '2.54'
+cloud: true
+---
+
+<CostCallout>
+
+This Lesson creates real things in AWS: a private **S3 bucket** holding one small file (the café's menu, under 1 KB) and an **on-demand DynamoDB table** with nothing in it. Neither is charged by the hour. You pay for what's stored and for each request, so for this Lesson the likely cost is **well under 1p**, even if you forget the Clean-up Step for a few days.
+
+The **AWS Free Tier** covers all of it: new accounts get Free Tier credits, and DynamoDB's always-free allowance includes 25 GB of storage. Prices change, so check the [S3 pricing page](https://aws.amazon.com/s3/pricing/), the [DynamoDB on-demand pricing page](https://aws.amazon.com/dynamodb/pricing/on-demand/) and the [AWS Free Tier page](https://aws.amazon.com/free/). Always finish with the Clean-up Step. The Terminal Labs cost nothing, so you can practise there first, or only there.
+
+</CostCallout>
+
+<Overview>
+Everything so far has run in Docker on your own computer. Most teams use Terraform for something bigger: a **cloud provider** such as AWS, which rents out storage, databases and servers by the hour, the gigabyte or the request. In this Lesson the café gets a small set of real AWS resources: a private **S3 bucket** (AWS's file storage) holding the menu page, and a **DynamoDB table** (AWS's key-value database) for orders.
+
+The point of this Lesson is how little changes. The code is in the same kind of `.tf` files, and you run the same `init`, `validate`, `plan`, `apply` and `destroy`. What's new is the **AWS provider**, signing in so Terraform can act for you, and one habit that matters more in the cloud than anywhere else: **reading the plan as a bill** before you apply it, and destroying everything when you're done. This is the Course's only Cloud Lesson: every other Lesson stays free on your own computer.
+
+It builds on everything before it, especially Plan & Apply and Variables, Outputs & Locals, and the café's AWS code here is what the Terraform in CI/CD Lesson applies automatically, keeping its state in S3 as Remote State & Locking described.
+
+There are five Terminal Labs. You'll read the café's AWS code, meet the errors you see before you sign in, read the plan and its cost, apply it and look at what you made with the AWS CLI, and finally destroy it all and check nothing is left. If you have an AWS account, each Step also has the real commands to run.
+</Overview>
+
+<Step id="the-cafe-in-aws" title="The café's AWS code">
+At `lesson-8-start` the practice repository has a new folder, `aws`. Terraform works on the `.tf` files in **one folder at a time**, and each folder that you run Terraform in is called a **root module**, with its own state. So the `aws` folder is a separate little project: running Terraform in it never touches the Docker café, and running it in the main folder never touches AWS. Its state is a local `terraform.tfstate` file in `aws`, for now.
+
+`main.tf` has four resources:
+
+- **`aws_s3_bucket`**: a bucket to keep files in. Bucket names are shared by everyone in AWS, so instead of a fixed `bucket` name it gives a **`bucket_prefix`**, `learn-cafe-menu-`, and AWS adds a unique ending. **`force_destroy = true`** lets `terraform destroy` delete the bucket even when files are still in it. Without it, deleting a bucket that isn't empty fails.
+- **`aws_s3_bucket_public_access_block`**: turns on all four of S3's "block public access" settings, so nobody can make the bucket or its files public by mistake.
+- **`aws_s3_object`**: the file itself, `menu.html`, uploaded from the folder. `etag = filemd5(…)` gives Terraform a fingerprint of the file, so if you change the menu, the next plan uploads it again.
+- **`aws_dynamodb_table`**: the orders table. **`billing_mode = "PAY_PER_REQUEST"`** is **on-demand**: you pay for each read and write, and nothing at all while nobody uses it. `hash_key` names the field that identifies each order.
+
+<TerminalLab id="read-the-aws-code" />
+
+<TryIt>
+
+```bash caption="Start Lesson 8 and read the café's AWS code"
+git switch --create lesson-8 lesson-8-start
+cd aws
+cat main.tf
+```
+
+</TryIt>
+</Step>
+
+<Step id="provider-and-tags" title="The AWS provider, its Region and default tags">
+The provider is in `versions.tf`:
+
+```hcl caption="aws/versions.tf at lesson-8-start"
+terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "6.74.0"
+    }
+  }
+}
+
+provider "aws" {
+  region = var.region
+
+  # Every resource gets these tags, so you can find (and tidy up) the café's things in your AWS account.
+  default_tags {
+    tags = {
+      Project   = "learn-cafe"
+      ManagedBy = "terraform"
+    }
+  }
+}
+```
+
+- **`hashicorp/aws`** is the **AWS provider**, written by HashiCorp with AWS. Like the Docker provider, it's pinned to one exact version, and the lock file `.terraform.lock.hcl` records its checksums.
+- **`region`** says which **Region** to work in. A Region is one of AWS's groups of data centres, such as `eu-west-2` in London. `variables.tf` sets it to `eu-west-2` by default, and every resource is made there.
+- **`default_tags`** adds the same **tags** to every resource the provider makes. A tag is a name and value stuck on a resource, like a label. `Project = "learn-cafe"` lets you find everything the café made in your account, and see what it costs, and `ManagedBy = "terraform"` warns people not to change it by hand. In the plan they appear as `tags_all`.
+
+Notice what's **not** here: no password, no keys, nothing that proves who you are. Never put AWS keys in `.tf` files, where they'd end up in Git and in the state. The provider finds your sign-in by itself, as you'll see next.
+</Step>
+
+<Step id="sign-in" title="Sign in to AWS">
+`terraform init` and `terraform validate` don't talk to AWS, so they work straight away. `terraform plan` does: the AWS provider has to ask AWS what already exists. For that it needs **credentials**, something that proves who you are. Get ready, then ask AWS who you are before you've signed in:
+
+<TerminalLab id="init-and-sign-in" />
+
+Without credentials, `terraform plan` fails too, with "No valid credential sources found". You'll see that error at the start of the next Lab, so you'll know it when you meet it.
+
+The AWS provider looks for credentials in the same places as the **AWS CLI**, `aws`, AWS's command-line tool. So once the AWS CLI is signed in, Terraform is too. You need the AWS CLI installed ([AWS CLI install guide](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html)) and an AWS account. Then use one of these:
+
+- **`aws login`** signs you in through your web browser, with the same user name and password you use for the AWS website, and keeps short-lived credentials for the CLI. It's the simplest choice for your own account.
+- **`aws configure sso`** sets up sign-in through **IAM Identity Center**, which most companies use: you sign in once in the browser, then `aws sso login` each day.
+
+Either way, the credentials are **temporary** and stay in your home folder, never in the code. Long-lived access keys work too, but they're easy to leak, so avoid them. The Cloud Identity & Access Lesson explains AWS identities in more detail.
+
+<TryIt title="Run it in your own AWS account">
+
+```bash caption="Get ready, sign in to AWS in your browser, and check who you are"
+terraform init
+terraform validate
+aws login
+aws sts get-caller-identity
+```
+
+</TryIt>
+</Step>
+
+<Step id="plan-and-cost" title="Read the plan as a bill">
+In the cloud, a plan is also a bill. Before you apply, go through each `+` and ask: what is it, and how is it charged? Cloud prices come in three kinds:
+
+- **By the hour**, whether you use it or not: servers, databases that are always on, load balancers, NAT gateways. These are the ones that surprise people, because they cost money while they sit there.
+- **By how much you store**: S3 files, DynamoDB items, disks. Usually priced per gigabyte per month.
+- **By how much you use it**: requests, reads and writes, data sent out to the internet.
+
+The Lab starts where the last one stopped, before you've signed in. Meet the error, sign in, then read the café's plan with those three kinds of cost in mind:
+
+<TerminalLab id="plan-in-aws" />
+
+| In the plan                            | How it's charged                       | For this Lesson    |
+| -------------------------------------- | -------------------------------------- | ------------------ |
+| `aws_s3_bucket.menu`                   | Nothing for the bucket itself          | Free               |
+| `aws_s3_object.menu`                   | Storage per GB-month, and per request  | A fraction of 1p   |
+| `aws_s3_bucket_public_access_block`    | A setting, not something stored        | Free               |
+| `aws_dynamodb_table.orders` (on-demand) | Storage, and per read and write        | Free while it's empty |
+
+Nothing is charged by the hour, so the total is well under a penny. If a plan ever shows something like `aws_instance`, `aws_db_instance`, `aws_nat_gateway` or `aws_lb`, stop and look up its price first: those **are** charged by the hour. The AWS Pricing Calculator works out a monthly cost for a whole set of resources.
+
+<TryIt title="Run it in your own AWS account">
+
+```bash caption="See exactly what Terraform will make in your account"
+terraform plan
+```
+
+</TryIt>
+</Step>
+
+<Step id="apply-and-look" title="Make the café's resources, and look at them">
+Apply, and the four resources exist in a few seconds. Terraform works out the order itself: the bucket comes first, because the public access block and the file both use its id. From here until the Clean-up Step, they're in your account.
+
+Then look at them from outside Terraform, with the AWS CLI. **`terraform output -raw`** prints an output's value with no quotes, which is handy inside another command with `$( )`.
+
+<TerminalLab id="apply-in-aws" />
+
+<TryIt title="Run it in your own AWS account">
+
+```bash caption="Make the resources, then list your buckets and read the menu back from S3"
+terraform apply
+terraform output
+aws s3 ls
+aws s3 cp s3://$(terraform output -raw menu_bucket)/menu.html -
+```
+
+</TryIt>
+
+<PreferenceBlock for="hands-on" title="Change the menu and plan again">
+
+Edit `menu.html`, for example add `<li>Flat white £3.00</li>`, then run `terraform plan`. Only `aws_s3_object.menu` changes, because its `etag` (the file's fingerprint) is different. Apply it and read the file back with `aws s3 cp` to see the new menu. Put the file back with `git restore menu.html` before you clean up.
+
+</PreferenceBlock>
+</Step>
+
+<CleanUpStep id="clean-up" title="Clean up everything">
+If you only did the Labs, there's nothing to clean up. If you ran the commands in your own account, delete everything now, from the `aws` folder. `terraform destroy` deletes every resource in this folder's state, in the reverse of the order they were made. Thanks to `force_destroy = true`, the bucket goes even though the menu file is in it.
+
+Then **check for yourself**, with the AWS CLI: there should be no `learn-cafe-menu-` bucket and no `learn-cafe-orders` table. Checking matters, because anything Terraform doesn't know about, such as something made by hand, isn't in its state and isn't destroyed.
+
+<TerminalLab id="clean-up-aws" />
+
+<TryIt title="Run it in your own AWS account">
+
+```bash caption="Delete everything this Lesson made, then check no bucket or table is left"
+terraform destroy
+aws s3 ls
+aws dynamodb list-tables
+```
+
+</TryIt>
+
+`terraform destroy` asks you to type `yes`, after showing a plan in which every resource has a `-`. If it fails part-way, run it again: it only tries what's still there. When the checks come back empty, you can leave the `aws` folder with `cd ..`. Nothing is left in your account, and nothing more can be charged.
+</CleanUpStep>
+
+<KeyPoints>
+- The AWS provider makes real cloud resources with the same files and the same init, plan, apply and destroy as the Docker café; `default_tags` labels everything it makes.
+- Terraform uses the AWS CLI's sign-in: run `aws login` or `aws configure sso`, check it with `aws sts get-caller-identity`, and never put keys in `.tf` files.
+- Read the plan as a bill before you apply: look for anything charged by the hour. The café's bucket, file and on-demand table cost well under 1p.
+- Destroy every resource when you're done, then check with the AWS CLI that nothing is left; `force_destroy` lets a bucket go even with files in it.
+</KeyPoints>

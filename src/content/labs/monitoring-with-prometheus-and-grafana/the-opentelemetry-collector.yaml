@@ -1,0 +1,236 @@
+labs:
+  - id: see-what-the-collector-does
+    title: See what a traces-only Collector does
+    intro: You're in the Sample App's `sample-app` folder. You'll start Lesson 8's stack, where the Collector has only a traces pipeline, and check what reaches each store.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 30
+    steps:
+      - guide: "`scripts/monitoring-lesson.sh 8` resets the stack and starts it from Lesson 8's starting point. `monitoring/lessons/08-the-opentelemetry-collector.env` points the Collector at `monitoring/lessons/08-the-opentelemetry-collector/otel-collector/`, whose `config.yaml` only passes traces on to Tempo."
+        task: Type `scripts/monitoring-lesson.sh 8` and press Enter.
+        hint: The script is in the `scripts` folder. Put a space before the 8.
+        accept:
+          - scripts/monitoring-lesson.sh 8
+          - ./scripts/monitoring-lesson.sh 8
+        output: |
+          › docker compose -f compose.monitoring.yaml down --volumes
+          › docker compose -f compose.monitoring.yaml --env-file monitoring/lessons/08-the-opentelemetry-collector.env up --detach --build --wait
+           Network learn-cafe-monitoring_default Created
+           Container learn-cafe-monitoring-cafe-1 Healthy
+           Container learn-cafe-monitoring-kitchen-1 Healthy
+           Container learn-cafe-monitoring-traffic-1 Healthy
+           Container learn-cafe-monitoring-alertmanager-1 Healthy
+           Container learn-cafe-monitoring-otel-collector-1 Healthy
+           Container learn-cafe-monitoring-loki-1 Healthy
+           Container learn-cafe-monitoring-grafana-1 Healthy
+           Container learn-cafe-monitoring-tempo-1 Healthy
+           Container learn-cafe-monitoring-pager-1 Healthy
+           Container learn-cafe-monitoring-prometheus-1 Healthy
+          ✓ Lesson 8 is ready: Grafana http://localhost:3000, Prometheus http://localhost:9090
+        explain: Everything is up and healthy, including the Collector. But "healthy" only means it's running, not that every signal is getting through.
+
+      - guide: Set `COMPOSE_FILE` so the next `docker compose` commands use the monitoring stack's file.
+        task: Type `export COMPOSE_FILE=compose.monitoring.yaml`.
+        hint: No spaces around the `=`.
+        accept:
+          - export COMPOSE_FILE=compose.monitoring.yaml
+        output: ''
+        explain: Set.
+
+      - guide: Wait half a minute, then ask Loki which services it has logs from, as you did in Lesson 2.
+        task: Type `docker compose run --rm logcli labels --quiet service_name`.
+        hint: "`labels`, then `--quiet`, then the label's name."
+        accept:
+          - docker compose run --rm logcli labels --quiet service_name
+          - docker compose run --rm logcli labels -q service_name
+        output: |2
+           Container learn-cafe-monitoring-logcli-run-b42f62408731 Creating
+           Container learn-cafe-monitoring-logcli-run-b42f62408731 Created
+        explain: Nothing at all. The café and the kitchen are writing their log files, but no pipeline has a `file_log` receiver, so nobody reads them.
+
+      - guide: The span metrics are made by the Collector's `span_metrics` connector. Ask Prometheus whether it has any.
+        task: "Type `docker compose run --rm promtool query instant http://prometheus:9090 'count(traces_span_metrics_calls_total)'`."
+        hint: Put the query in single quotes, after Prometheus's address.
+        accept:
+          - "docker compose run --rm promtool query instant http://prometheus:9090 'count(traces_span_metrics_calls_total)'"
+          - docker compose run --rm promtool query instant http://prometheus:9090 count(traces_span_metrics_calls_total)
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-9fee716777f4 Creating
+           Container learn-cafe-monitoring-promtool-run-9fee716777f4 Created
+        explain: No result, so no span metrics either. (Prometheus still scrapes the café's own `/metrics`, so `http_requests_total` is fine; it doesn't need the Collector.)
+
+      - guide: "The Collector's own metrics are on port 8888. `otelcol_receiver_accepted_*` counts what each receiver took in, and `otelcol_exporter_sent_*` counts what each exporter sent on. `grep -E` keeps lines that start with either name."
+        task: "Type `docker compose run --rm tools curl -s http://otel-collector:8888/metrics | grep -E '^otelcol_(receiver_accepted|exporter_sent)'`."
+        hint: Put the pattern for `grep -E` in single quotes. `^` means "at the start of the line".
+        accept:
+          - "docker compose run --rm tools curl -s http://otel-collector:8888/metrics | grep -E '^otelcol_(receiver_accepted|exporter_sent)'"
+        output: |2
+           Container learn-cafe-monitoring-tools-run-81f53f1e3554 Creating
+           Container learn-cafe-monitoring-tools-run-81f53f1e3554 Created
+          otelcol_exporter_sent_spans{exporter="otlp_grpc/tempo",server_address="tempo",server_port="4317"} 42
+          otelcol_receiver_accepted_spans{receiver="otlp",transport="http"} 46
+        explain: 'Only spans: 46 received over OTLP/HTTP, and 42 sent to Tempo. The other 4 are waiting in the `batch` processor, which sends every 2 seconds. No log records and no metric points pass through at all: exactly what the one `traces` pipeline says.'
+
+  - id: route-all-three-signals
+    title: Route logs, metrics and traces through one Collector
+    intro: The Lesson 8 stack is running and `COMPOSE_FILE` is set. You'll load the finished Collector config, with a pipeline for each signal, check it, restart the Collector and see all three signals arrive.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 30
+    steps:
+      - guide: "`monitoring/otel-collector/config.yaml` is the finished config: the `file_log` receiver, the `resource` and `memory_limiter` processors, the `span_metrics` connector, exporters for Loki and Prometheus, and three pipelines. Copy it over this Lesson's starting file. (You could make the same changes in your editor.)"
+        task: Type `cp monitoring/otel-collector/config.yaml monitoring/lessons/08-the-opentelemetry-collector/otel-collector/config.yaml`.
+        hint: The finished file first, then the Lesson's file.
+        accept:
+          - cp monitoring/otel-collector/config.yaml monitoring/lessons/08-the-opentelemetry-collector/otel-collector/config.yaml
+          - cp monitoring/otel-collector/config.yaml monitoring/lessons/08-the-opentelemetry-collector/otel-collector/
+        output: ''
+        explain: Copied. The running Collector hasn't noticed; it reads its config only when it starts.
+
+      - guide: 'Check the config before restarting. `docker compose run --rm --no-deps otel-collector` runs a second, short-lived Collector from the same image with the same files, and `validate --config=…` builds the config without starting anything. `--no-deps` stops Compose starting the services it depends on.'
+        task: Type `docker compose run --rm --no-deps otel-collector validate --config=/etc/otelcol/config.yaml`.
+        hint: The path is inside the container, where the Lesson's folder is mounted at `/etc/otelcol`.
+        accept:
+          - docker compose run --rm --no-deps otel-collector validate --config=/etc/otelcol/config.yaml
+          - docker compose run --rm --no-deps otel-collector validate --config /etc/otelcol/config.yaml
+        output: |2
+           Container learn-cafe-monitoring-otel-collector-run-087f0f32d8b4 Creating
+           Container learn-cafe-monitoring-otel-collector-run-087f0f32d8b4 Created
+        explain: No output means it's valid. A pipeline naming a component that isn't defined, or a typo in a setting, would have been reported here instead, and the running Collector would still be fine.
+
+      - guide: Restart the Collector so it reads the new config.
+        task: Type `docker compose restart otel-collector`.
+        hint: '`restart`, then the service name.'
+        accept:
+          - docker compose restart otel-collector
+        output: |2
+           Container learn-cafe-monitoring-otel-collector-1 Restarting
+           Container learn-cafe-monitoring-otel-collector-1 Started
+        explain: The Collector is running with three pipelines now.
+
+      - guide: Ask Loki again which services it has logs from.
+        task: Type `docker compose run --rm logcli labels --quiet service_name`.
+        hint: Press the up arrow to find it in your history.
+        accept:
+          - docker compose run --rm logcli labels --quiet service_name
+          - docker compose run --rm logcli labels -q service_name
+        output: |2
+           Container learn-cafe-monitoring-logcli-run-216d3624fcd3 Creating
+           Container learn-cafe-monitoring-logcli-run-216d3624fcd3 Created
+          cafe
+          kitchen
+        explain: 'Logs are flowing. The `file_log` receiver has `start_at: beginning`, so it read each file from the start, including everything written before the restart.'
+
+      - guide: 'Wait a minute, then check the span metrics. This query gives the number of spans a second for each service, from the `span_metrics` connector.'
+        task: "Type `docker compose run --rm promtool query instant http://prometheus:9090 'sum by (service_name) (rate(traces_span_metrics_calls_total[1m]))'`."
+        hint: Put the query in single quotes.
+        accept:
+          - "docker compose run --rm promtool query instant http://prometheus:9090 'sum by (service_name) (rate(traces_span_metrics_calls_total[1m]))'"
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-fb7ca9d8b617 Creating
+           Container learn-cafe-monitoring-promtool-run-fb7ca9d8b617 Created
+          {service_name="cafe"} => 0.7040977777777777 @[1796332149.894]
+          {service_name="kitchen"} => 0.37057777777777773 @[1796332149.894]
+        explain: Spans became metrics, for both services. The café makes more spans than the kitchen, because every customer request is a café span, but only orders reach the kitchen. No change to the app was needed.
+
+      - guide: Look at the Collector's own counts again.
+        task: "Type `docker compose run --rm tools curl -s http://otel-collector:8888/metrics | grep -E '^otelcol_(receiver_accepted|exporter_sent)'`."
+        hint: Press the up arrow to find it in your history.
+        accept:
+          - "docker compose run --rm tools curl -s http://otel-collector:8888/metrics | grep -E '^otelcol_(receiver_accepted|exporter_sent)'"
+        output: |2
+           Container learn-cafe-monitoring-tools-run-1e8d3fa45191 Creating
+           Container learn-cafe-monitoring-tools-run-1e8d3fa45191 Created
+          otelcol_exporter_sent_log_records{exporter="otlp_http/loki",server_address="loki",server_port="3100",url_path="/otlp/v1/logs"} 146
+          otelcol_exporter_sent_metric_points{exporter="otlp_http/prometheus",server_address="prometheus",server_port="9090",url_path="/api/v1/otlp/v1/metrics"} 44
+          otelcol_exporter_sent_spans{exporter="otlp_grpc/tempo",server_address="tempo",server_port="4317"} 74
+          otelcol_receiver_accepted_log_records{receiver="file_log",transport=""} 146
+          otelcol_receiver_accepted_spans{receiver="otlp",transport="http"} 74
+        explain: "All three signals pass through one Collector now: log records from `file_log` to Loki, spans from `otlp` to Tempo, and metric points to Prometheus. There's no `receiver_accepted_metric_points` line because these metric points weren't received: the `span_metrics` connector made them inside the Collector. (The counts started again from 0 when the Collector restarted.)"
+
+  - id: sample-the-traces
+    title: Keep every failed trace and 1 in 10 of the rest
+    intro: All three signals flow through the Collector. You'll make the kitchen fail 1 order in 10, load a config with tail sampling, and use the Collector's own metrics to see what it kept.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: Turn on the kitchen's fault switch so it fails 1 ticket in 10. `error_rate` is a number from 0 to 1.
+        task: 'Type `docker compose run --rm tools curl -s -X PUT http://kitchen:8000/faults --json ''{"error_rate": 0.1}''`.'
+        hint: Put the JSON in single quotes, with double quotes inside it.
+        accept:
+          - 'docker compose run --rm tools curl -s -X PUT http://kitchen:8000/faults --json ''{"error_rate": 0.1}'''
+          - 'docker compose run --rm tools curl -s -X PUT http://kitchen:8000/faults --json ''{"error_rate":0.1}'''
+        output: |2
+           Container learn-cafe-monitoring-tools-run-d27971dca18b Creating
+           Container learn-cafe-monitoring-tools-run-d27971dca18b Created
+          {"delay_seconds":0.0,"error_rate":0.1}
+        explain: Now some traces have a failed span, the kind you'd never want sampling to throw away.
+
+      - guide: "`examples/sampling.yaml` in this Lesson's folder is the finished config plus tail sampling: a second traces pipeline, `traces/sampled`, with the `tail_sampling` processor, fed by the `forward` connector. Copy it over the Lesson's config."
+        task: Type `cp monitoring/lessons/08-the-opentelemetry-collector/examples/sampling.yaml monitoring/lessons/08-the-opentelemetry-collector/otel-collector/config.yaml`.
+        hint: The example file first, then the Lesson's `otel-collector/config.yaml`.
+        accept:
+          - cp monitoring/lessons/08-the-opentelemetry-collector/examples/sampling.yaml monitoring/lessons/08-the-opentelemetry-collector/otel-collector/config.yaml
+        output: ''
+        explain: Copied.
+
+      - guide: Validate it before restarting, as before.
+        task: Type `docker compose run --rm --no-deps otel-collector validate --config=/etc/otelcol/config.yaml`.
+        hint: Press the up arrow to find it in your history.
+        accept:
+          - docker compose run --rm --no-deps otel-collector validate --config=/etc/otelcol/config.yaml
+          - docker compose run --rm --no-deps otel-collector validate --config /etc/otelcol/config.yaml
+        output: |2
+           Container learn-cafe-monitoring-otel-collector-run-606f80a7694b Creating
+           Container learn-cafe-monitoring-otel-collector-run-606f80a7694b Created
+        explain: Valid. Both traces pipelines, the `forward` connector and the three sampling policies all fit together.
+
+      - guide: Restart the Collector to load it.
+        task: Type `docker compose restart otel-collector`.
+        hint: '`restart`, then the service name.'
+        accept:
+          - docker compose restart otel-collector
+        output: |2
+           Container learn-cafe-monitoring-otel-collector-1 Restarting
+           Container learn-cafe-monitoring-otel-collector-1 Started
+        explain: The Collector is sampling now. It holds each trace for 5 seconds (`decision_wait`), then keeps it or drops it.
+
+      - guide: 'Wait about 4 minutes so there''s plenty to count. Then compare spans in with spans out to Tempo. `otelcol_processor_tail_sampling_count_traces_sampled` counts each policy''s decisions: `sampled="true"` is a trace that policy wanted to keep.'
+        task: "Type `docker compose run --rm tools curl -s http://otel-collector:8888/metrics | grep -E '^otelcol_(receiver_accepted_spans|exporter_sent_spans|processor_tail_sampling_count_traces_sampled)'`."
+        hint: Three names inside the brackets, joined by `|`.
+        accept:
+          - "docker compose run --rm tools curl -s http://otel-collector:8888/metrics | grep -E '^otelcol_(receiver_accepted_spans|exporter_sent_spans|processor_tail_sampling_count_traces_sampled)'"
+        output: |2
+           Container learn-cafe-monitoring-tools-run-c251a828aa38 Creating
+           Container learn-cafe-monitoring-tools-run-c251a828aa38 Created
+          otelcol_exporter_sent_spans{exporter="otlp_grpc/tempo",server_address="tempo",server_port="4317"} 85
+          otelcol_processor_tail_sampling_count_traces_sampled{decision="not_sampled",policy="keep-errors",sampled="false"} 212
+          otelcol_processor_tail_sampling_count_traces_sampled{decision="not_sampled",policy="keep-slow",sampled="false"} 220
+          otelcol_processor_tail_sampling_count_traces_sampled{decision="not_sampled",policy="some-of-the-rest",sampled="false"} 191
+          otelcol_processor_tail_sampling_count_traces_sampled{decision="sampled",policy="keep-errors",sampled="true"} 8
+          otelcol_processor_tail_sampling_count_traces_sampled{decision="sampled",policy="some-of-the-rest",sampled="true"} 29
+          otelcol_receiver_accepted_spans{receiver="otlp",transport="http"} 475
+        explain: 'Of 475 spans received, only 85 went to Tempo, under a fifth. Of 220 traces, `keep-errors` kept all 8 with a failed span, `keep-slow` kept none (nothing is slow), and `some-of-the-rest` picked 29, close to 1 in 10. A trace is kept if any policy says keep.'
+
+      - guide: 'Sampling only changes what goes to Tempo. The span metrics were counted from every span first. This query adds up the server spans in the last 2 minutes, by service and status.'
+        task: 'Type `docker compose run --rm promtool query instant http://prometheus:9090 ''sum by (service_name, status_code) (increase(traces_span_metrics_calls_total{span_kind="SPAN_KIND_SERVER"}[2m]))''`.'
+        hint: Put the query in single quotes, with double quotes around `SPAN_KIND_SERVER`.
+        accept:
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''sum by (service_name, status_code) (increase(traces_span_metrics_calls_total{span_kind="SPAN_KIND_SERVER"}[2m]))'''
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-2cabd396de2b Creating
+           Container learn-cafe-monitoring-promtool-run-2cabd396de2b Created
+          {service_name="cafe", status_code="STATUS_CODE_UNSET"} => 114.28462586070609 @[1796332382.804]
+          {service_name="kitchen", status_code="STATUS_CODE_UNSET"} => 37.71392653403301 @[1796332382.804]
+          {service_name="cafe", status_code="STATUS_CODE_ERROR"} => 4.571385034428244 @[1796332382.804]
+          {service_name="kitchen", status_code="STATUS_CODE_ERROR"} => 4.571385034428244 @[1796332382.804]
+        explain: "About 114 good café requests and 4.6 failed ones in 2 minutes: every request, not just the sampled ones. (`increase` estimates, so the numbers aren't whole.) The kitchen's failed tickets and the café's failed orders match one for one. If `span_metrics` came after sampling, these counts would be far too low, and the error rate far too high."
+
+      - guide: Turn the kitchen's fault switch off again.
+        task: Type `docker compose run --rm tools curl -s -X DELETE http://kitchen:8000/faults`.
+        hint: '`-X DELETE`, then the address.'
+        accept:
+          - docker compose run --rm tools curl -s -X DELETE http://kitchen:8000/faults
+        output: |2
+           Container learn-cafe-monitoring-tools-run-b5f46bd4ff6e Creating
+           Container learn-cafe-monitoring-tools-run-b5f46bd4ff6e Created
+          {"delay_seconds":0.0,"error_rate":0.0}
+        explain: The kitchen is healthy again. From now on the Collector keeps only about 1 trace in 10, because none fail and none are slow.

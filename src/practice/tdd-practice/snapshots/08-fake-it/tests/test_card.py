@@ -1,0 +1,18 @@
+from loyalty.card import LoyaltyCard
+
+
+def test_buying_a_drink_adds_a_stamp():
+    card = LoyaltyCard()
+
+    card.buy_drink()
+
+    assert card.stamps == 1
+
+
+def test_eight_drinks_earn_a_free_drink():
+    card = LoyaltyCard()
+
+    for _ in range(8):
+        card.buy_drink()
+
+    assert card.rewards == 1

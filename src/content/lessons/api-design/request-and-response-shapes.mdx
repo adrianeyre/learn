@@ -1,0 +1,180 @@
+---
+title: Request & Response Shapes
+description: Give every request and response in the café's API one consistent shape, with snake_case names, envelopes for lists, money as an amount and a currency, and dates in ISO 8601. Use FastAPI models to refuse requests that don't fit with 422, and to keep internal fields out of every answer.
+estimatedMinutes: 20
+recommendedLessons:
+  - api-design/http-methods-and-status-codes
+  - api-design/errors-that-help
+  - api-design/contracts-with-openapi
+  - ddd/entities-and-value-objects
+relatedCheatsheets:
+  - api-design-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    FastAPI: '0.165.1'
+    pytest: '9.2.0'
+    curl: '8.7'
+    Git: '2.54'
+---
+
+<Overview>
+The café's API now has resource URLs, the right methods and honest status codes. But look inside its answers and they still feel like a first draft. One order says `orderTotal`, another field says `customer`. The total is `5.800000000000001`. The date is `02/03/2026 08:15`, which is 2 March in London and 3 February in New York. The menu tells anyone who asks what each latte **costs the café**. And a list of orders is a bare list, with nowhere to put anything else.
+
+This Lesson is about the **shape** of what goes in and out of an API: which fields there are, what they're called, and what kind of value each one holds. A consistent shape is what lets the till, the kitchen screen and the delivery app read every answer the same way, and it's a **promise**: once clients depend on a field, changing it breaks them. So it's worth getting right now, before Versioning & Breaking Changes shows how hard it is to change later.
+
+You'll learn four habits that keep shapes consistent: one naming style, envelopes around lists, money as an exact amount with its currency, and dates in ISO 8601. Then you'll meet **models**: small Python classes, written with a library called Pydantic, that FastAPI uses to check every request (answering `422` when one doesn't fit) and to filter every response (so internal fields never leak out).
+
+In the first Terminal Lab you'll read the café's messy answers. In the second you'll move to the end of the Lesson and read the same answers in their new shape. In the third you'll send requests that don't fit, and watch FastAPI turn them away.
+</Overview>
+
+<Step id="shapes-that-dont-match" title="Answers that don't agree with each other">
+A request or response **body** is usually **JSON** (JavaScript Object Notation): text made of objects in curly brackets `{}`, lists in square brackets `[]`, strings in double quotes, numbers, `true`, `false` and `null`. JSON says nothing about what the fields should be called or what they mean. That's up to the API's designer, and at `lesson-4-start` nobody decided.
+
+Here's what to look out for in this Terminal Lab:
+
+- **Mixed naming.** Some names are `snake_case` (`cost_price`), some `camelCase` (`orderTotal`), and `customer` holds an id, not a customer.
+- **Money as a float.** A **float** is the kind of number computers use for fractions. It can't hold most decimals exactly, so £3.20 plus £2.60 comes out as `5.800000000000001`.
+- **A date nobody can be sure of.** `02/03/2026 08:15` could be 2 March or 3 February, and it doesn't say which time zone.
+- **An internal field.** `cost_price` is what a latte costs the café to make. The café's competitors would love to know it, and no client needs it.
+- **A bare list.** `GET /orders` answers `[...]`, a list on its own.
+
+<TerminalLab id="look-at-the-shapes" />
+</Step>
+
+<Step id="naming-and-envelopes" title="One naming style, and envelopes for lists">
+**Pick one naming style and use it everywhere.** The café uses **snake_case**, lower case words joined by underscores, such as `customer_id` and `placed_at`, because it's Python's own style. **camelCase** (`customerId`) is just as good, and common in JavaScript APIs. What matters is that it's the same in every request and every response, so nobody has to remember which field uses which.
+
+Name fields for what they hold. At `lesson-4-done`, `customer` becomes `customer_id`, because it holds an id. `items`, a list of menu ids, becomes `lines`, where each line has an `item_id` and a `quantity`, so two lattes are one line with quantity 2 instead of `"latte"` written twice.
+
+**Wrap lists in an envelope.** An **envelope** is an object around the real data. Instead of a bare list:
+
+```json caption="A bare list of orders, at lesson-4-start"
+[{"id": 1, ...}, {"id": 2, ...}, {"id": 3, ...}]
+```
+
+the café answers with an object that has the list inside, under `items`:
+
+```json caption="A list of orders in an envelope, at lesson-4-done"
+{"items": [{"id": 1, ...}, {"id": 2, ...}, {"id": 3, ...}]}
+```
+
+It looks like extra typing, but it leaves room. When the café has hundreds of orders, Pagination, Filtering & Sorting adds a `next_cursor` field **beside** `items`, and every client that reads `items` keeps working. With a bare list there's nowhere to add anything without breaking every client. The café uses the same `items` envelope for every list: the menu, all orders, and one customer's orders.
+
+A **single** thing, such as `GET /orders/1`, is answered with the object itself, not wrapped. It's already an object, so new fields can be added to it later.
+</Step>
+
+<Step id="money-and-dates" title="Money and dates that can't be misread">
+**Money is never a float.** The café now keeps prices in whole **pence** inside the server (`320` for a latte), so sums are always exact. In answers, a price is a small object with two fields:
+
+```json caption="How the café sends a price at lesson-4-done"
+{"amount": "3.20", "currency": "GBP"}
+```
+
+- `amount` is a **string**, in pounds and pence. Many JSON readers turn every number into a float, which could turn `5.80` back into `5.800000000000001`. A string arrives exactly as it was sent.
+- `currency` says what the amount is in, as a three-letter ISO 4217 code: `GBP` is British pounds. "3.20" means nothing on its own; the day the café opens in Dublin, `EUR` won't need a new field.
+
+This is the same idea as `Money` in Domain-Driven Design's Entities & Value Objects Lesson: an amount and a currency that belong together.
+
+**Dates are ISO 8601, in UTC.** **ISO 8601** is the international standard way to write dates and times, biggest part first: year, month, day, then the time.
+
+```json caption="When order 1 was placed, before and after"
+"created": "02/03/2026 08:15"
+"placed_at": "2026-03-02T08:15:00Z"
+```
+
+The `T` separates the date from the time, and the `Z` at the end means **UTC** (Coordinated Universal Time, the same as London's winter time). Every programming language can read this format, it sorts correctly as text, and there's no doubt about which day or which time zone. Each client turns it into local time for the person reading it. The name changed too: `placed_at` says which moment it is, where `created` could mean anything.
+</Step>
+
+<Step id="models-and-response-models" title="Models describe the shape">
+At `lesson-4-done`, the café writes each shape down once, as a **model**: a Python class in `cafe/models.py` that lists each field and its type. The models use **Pydantic**, the library FastAPI is built on for checking data. Here's the `Order` and its `Money`:
+
+```python caption="Two response models, in cafe/models.py at lesson-4-done"
+class Money(BaseModel):
+    amount: str = Field(examples=["5.80"], description="Pounds and pence, as a string so it's never rounded")
+    currency: Literal["GBP"] = "GBP"
+
+
+class Order(BaseModel):
+    id: int
+    customer_id: str
+    lines: list[OrderLine]
+    total: Money
+    status: Status
+    placed_at: datetime
+```
+
+A route names its model with `response_model`. FastAPI then turns whatever the route returns into exactly that shape: dates become ISO 8601, and **any field the model doesn't list is left out**.
+
+```python caption="A route with a response model, in cafe/app.py at lesson-4-done"
+@app.get("/orders/{order_id}", response_model=Order)
+def get_order(order_id: int):
+    return to_order(find_order(order_id))
+```
+
+That's how internal fields stop leaking. Inside the server, every menu item still has a `cost_pence`, and every order remembers which `till` it came from. Neither is in the `MenuItem` or `Order` model, so neither ever reaches a client. Leaking internal fields is bad for three reasons:
+
+- **It gives away secrets.** Cost prices, staff notes or other customers' details can end up in front of anyone.
+- **It ties you down.** If clients start using `till`, you can never rename or remove it, even though it was never meant to be part of the API.
+- **It shows how you're built.** Database column names and internal ids help an attacker guess how to break in, which the Secure Coding Course looks at closely.
+
+The safest habit is an **allow list**: a response lists the fields it sends, rather than sending everything and trying to remember what to hide. A new field added to the database later stays private until someone deliberately adds it to a model.
+
+In this Terminal Lab, stop the server in your first terminal with **Ctrl+C**, then move to the end of the Lesson.
+
+<TerminalLab id="meet-the-models" />
+</Step>
+
+<Step id="requests-that-dont-fit" title="Requests that don't fit are turned away">
+Models check what comes **in**, too. When a route takes a model as a parameter, FastAPI reads the JSON body and checks it against the model **before** the café's code runs. If it doesn't fit, FastAPI answers `422 Unprocessable Content` and lists every problem it found.
+
+```python caption="The request models for a new order, in cafe/models.py at lesson-4-done"
+class NewOrderLine(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    item_id: str = Field(examples=["latte"])
+    quantity: int = Field(default=1, ge=1, le=20)
+
+
+class NewOrder(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    customer_id: str = Field(examples=["C42"])
+    lines: list[NewOrderLine] = Field(min_length=1)
+```
+
+- `quantity: int = Field(default=1, ge=1, le=20)` means a whole number, **g**reater than or **e**qual to 1 and **l**ess than or **e**qual to 20, and 1 if it's left out. Nobody orders zero lattes, or five hundred.
+- `lines: ... = Field(min_length=1)` means an order needs at least one line.
+- `extra="forbid"` means any field the model doesn't list is an error, not quietly ignored. A client still sending the old `customer` field finds out straight away, instead of placing orders for nobody.
+
+And the route just names the model:
+
+```python caption="Placing an order with a request model, in cafe/app.py at lesson-4-done"
+@app.post("/orders", status_code=201, response_model=Order)
+def place_order(new_order: NewOrder, response: Response):
+    if any(line.item_id not in MENU for line in new_order.lines):
+        raise HTTPException(status_code=400, detail="Bad request")
+    ...
+```
+
+Notice the two kinds of "no". A `422` comes from FastAPI, for a request whose **shape** is wrong. The `400` still comes from the café's own code, for a request with the right shape that still makes no sense, such as a "lattee". Only the café knows what's on its menu.
+
+In this Terminal Lab, carry on in your second terminal with the café still running at `lesson-4-done`.
+
+<TerminalLab id="requests-that-dont-fit" />
+
+Those `422` answers are FastAPI's own default shape: a `detail` list, with `type`, `loc` (where the problem is), `msg` and `input` for each problem. It's accurate, but it was written for programmers, and it looks nothing like the café's `400`, `404` and `409` answers. Errors That Help, the next Lesson, gives every error one helpful shape.
+
+<PreferenceBlock for="hands-on" title="Find more requests that don't fit">
+
+With the café running at `lesson-4-done`, try an order with no lines at all, `curl -i --json '{"customer_id":"C42","lines":[]}' http://127.0.0.1:8000/orders`, and a status that doesn't exist, `curl -i -X PATCH --json '{"status":"lost"}' http://127.0.0.1:8000/orders/3`. Both answer `422`. Read each `msg` and find the line in `cafe/models.py` that caused it: `min_length=1` for the first, and the `Status` list of allowed values for the second.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Pick one naming style, such as snake_case, and name each field for what it holds, such as `customer_id` instead of `customer`.
+- Wrap lists in an envelope like `{"items": [...]}`, so fields such as a next-page cursor can be added later without breaking clients.
+- Send money as an exact amount and a currency, `{"amount": "5.80", "currency": "GBP"}`, never as a float, and dates as ISO 8601 in UTC, such as `2026-03-02T08:15:00Z`.
+- Request models make FastAPI refuse a request that doesn't fit with `422`, before your code runs; `extra="forbid"` catches fields the API doesn't know.
+- Response models are an allow list: only the fields they name are sent, so internal fields such as `cost_pence` and `till` never leak.
+</KeyPoints>

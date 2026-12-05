@@ -1,0 +1,276 @@
+---
+title: Immutability
+description: Learn why changing a list in place causes bugs when someone else is holding the same list, and how Python's mutable default argument trap shares one list between calls. Reproduce both bugs in the café's report, then fix them with tuples, frozen dataclasses and dataclasses.replace, so every change makes a new value and old ones stay as they were.
+estimatedMinutes: 30
+recommendedLessons:
+  - functional-programming-concepts/pure-functions
+  - functional-programming-concepts/what-is-functional-programming
+  - clean-code/small-focused-functions
+  - debugging-and-troubleshooting/bugs-that-hide
+  - functional-programming-concepts/higher-order-functions
+  - functional-programming-concepts/comprehensions-and-generators
+  - functional-programming-concepts/functional-core-imperative-shell
+relatedCheatsheets:
+  - functional-python-at-a-glance
+  - pure-or-not-side-effects-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    hypothesis: '6.170.27'
+    Git: '2.54'
+---
+
+<Overview>
+A value is **immutable** when it can't be changed after it's made. Instead of changing it, you make a new value with the change in it, and the old one stays exactly as it was. Numbers and strings in Python already work this way: `"tea".upper()` gives you a new string, `"TEA"`, and leaves `"tea"` alone. Lists, dictionaries and most objects don't. They can be changed **in place**, and every part of the program holding them sees the change.
+
+That matters because two names can point at the **same** list. When one function sorts it, adds to it or edits an item in it, every other function holding that list sees it change under its feet. The café's report has two bugs like this. It says the first sale was at 09:26, when the café opened at 07:32, because a function sorted the list of sales it was given. And reading the sales file twice gives 38 sales instead of 19, because of a famous Python trap: a default argument that's a list is made only once and shared by every call.
+
+In this Lesson you'll learn which Python values can change and which can't, why two names can share one value, and how the mutable default argument trap works. Then you'll fix the café's report with three tools: **tuples** instead of lists, **frozen dataclasses** instead of dictionaries, and **`dataclasses.replace`** to make a changed copy instead of editing the original.
+
+In three Terminal Labs you'll catch a list being changed under the report's feet, look inside a function to find the default list that's shared between calls, then freeze the café's sales, check that nothing can change them, run the tests and commit.
+</Overview>
+
+<Step id="values-that-can-change" title="Values that can change, and values that can't">
+Some Python values can be changed after they're made, and some can't:
+
+| Immutable: can't be changed                | Mutable: can be changed in place                 |
+| ------------------------------------------ | ------------------------------------------------ |
+| `int`, `float`, `bool`: `320`, `0.9`, `True` | `list`: `["tea", "latte"]`                      |
+| `str`: `"latte"`                           | `dict`: `{"tea": 4}`                             |
+| `tuple`: `("tea", "latte")`                | `set`: `{"tea", "latte"}`                        |
+| `frozenset`: `frozenset({"tea"})`          | Most objects of classes you write                |
+
+Every operation on an immutable value hands back a **new** value. Adding to a tuple makes a new tuple:
+
+```python caption="Adding to a tuple makes a new tuple; the old one is unchanged"
+names = ("tea", "latte")
+more = names + ("scone",)
+print(names, more)
+# ('tea', 'latte') ('tea', 'latte', 'scone')
+```
+
+A mutable value has methods that change it **in place** and usually return `None`: `list.append`, `list.sort`, `dict.update`, `set.add`. That's Python's hint that the method changed the value you already had, instead of giving you a new one.
+
+<PreferenceBlock for="visual" title="Picture a printed receipt">
+
+An immutable value is like a printed receipt. You can't change it; if a customer adds a cake, you print a new receipt, and the old one still says what it said. A mutable value is like a whiteboard: anyone standing in front of it can rub something out, and everyone looking at it sees the change.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="two-names-one-list" title="Two names, one list">
+In Python, a variable is a **name** for a value, not a box with its own copy inside. `today = orders` doesn't copy the list: it gives the same list a second name. Change it through either name, and both see the change:
+
+```python caption="today and orders are two names for the same list"
+orders = ["latte", "scone"]
+today = orders
+today.append("tea")
+print(orders)
+# ['latte', 'scone', 'tea']
+```
+
+The same happens when you **pass a list to a function**. The function's parameter is one more name for the caller's list. If the function changes it, the caller's list has changed too.
+
+That's what's wrong with the café's `biggest_order`. To find the biggest order, it sorts the list it was given:
+
+```python caption="biggest_order in cafe/report.py at lesson-3-start: sorts the caller's list in place"
+def biggest_order(sales):
+    """The receipt line with the most items on it."""
+    sales.sort(key=lambda sale: sale["quantity"], reverse=True)
+    return sales[0]
+```
+
+`daily_report` calls `biggest_order(sales)`, and a few lines later prints `sales[0]["time"]` as the first sale. But by then `sales` has been sorted biggest first, so its first item is the six croissants at 09:26. Nothing about `daily_report`'s own code looks wrong. The bug is in a different function, which changed a list that wasn't its own.
+
+The fix is to make a **new** sorted list and leave the caller's alone. `sorted(sales, ...)` does that: it returns a new list and never touches the one you gave it.
+
+In this Terminal Lab you'll start Lesson 3, see two names share one list, then catch `biggest_order` reordering the café's sales and moving the first sale to 09:26.
+
+<TerminalLab id="changed-under-your-feet" />
+</Step>
+
+<Step id="mutable-default-argument" title="The mutable default argument trap">
+The café's `load_sales` has a second, sneakier bug. It takes the list to add the sales to as an argument, with an empty list as the default:
+
+```python caption="load_sales in cafe/report.py at lesson-3-start"
+def load_sales(path, sales=[]):
+    """Read every line of every receipt in a sales file."""
+    with open(path, newline="") as file:
+        for row in csv.DictReader(file):
+            row["item"] = row["item"].strip().lower()
+            row["quantity"] = int(row["quantity"])
+            sales.append(row)
+    return sales
+```
+
+It looks as if every call without a list gets a fresh, empty one. It doesn't. Python works out a default value **once**, when it runs the `def`, and keeps it with the function. Every call that leaves out `sales` gets that **same** list. The first call fills it with 19 sales; the second adds 19 more to it and returns it again, with 38.
+
+The usual fix is to use `None` as the default, and make a new list inside the function:
+
+```python caption="The safe pattern: None as the default, and a new list on every call"
+def add(item, basket=None):
+    if basket is None:
+        basket = []
+    basket.append(item)
+    return basket
+
+
+print(add("latte"), add("scone"))
+# ['latte'] ['scone']
+```
+
+With `basket=[]` as the default instead, the same two calls print `['latte', 'scone'] ['latte', 'scone']`: both calls changed and returned the one shared list.
+
+The functional fix goes further: a function that **reads** sales shouldn't add them to someone else's list at all. It should make its own and return it. Then there's nothing to share.
+
+In this Terminal Lab you'll look inside `load_sales` at the default list Python keeps with it, watch it fill up, and prove that two calls return the very same list.
+
+<TerminalLab id="mutable-default-trap" />
+
+<PreferenceBlock for="listening" title="Say when the default is made">
+
+Read the `def` line out loud and add "made once, now": "`sales` defaults to an empty list, made once, now". If the default is a list, a dict or a set, that sentence should make you stop and reach for `None`.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="tuples" title="Tuples: lists that can't change">
+A **tuple** is an ordered sequence, like a list, that can't be changed after it's made. It has no `append`, no `sort` and no way to replace an item. You can still loop over it, index it, count it and slice it, so for data that's finished, such as the day's sales once they've been read, a tuple does everything you need.
+
+At `lesson-3-done`, `load_sales` builds a list locally, then hands back a tuple:
+
+```python caption="load_sales in cafe/sales.py at lesson-3-done: a new list each call, returned as a tuple"
+def load_sales(path):
+    """Read every line of every receipt in a sales file."""
+    sales = []
+    with open(path, newline="") as file:
+        for row in csv.DictReader(file):
+            sale = Sale(row["receipt"], row["time"], row["item"], int(row["quantity"]), row["discount"])
+            sales.append(tidy(sale))
+    return tuple(sales)
+```
+
+Two things changed. There's no default list: `sales = []` runs on **every** call, so each call has its own. And the caller gets a tuple, so no function further on can sort it, add to it or remove from it by accident. Building a local list with `append` is fine here: nobody else can see it until it's finished and frozen.
+
+When you need the sales in a different order, `sorted()` gives you a new list and leaves the tuple alone. `biggest_order` now does exactly that:
+
+```python caption="biggest_order at lesson-3-done: sorted makes a new list"
+def biggest_order(sales):
+    """The receipt line with the most items on it."""
+    return sorted(sales, key=lambda sale: sale.quantity, reverse=True)[0]
+```
+</Step>
+
+<Step id="frozen-dataclasses" title="Frozen dataclasses">
+A tuple stops the **list** of sales changing, but at `lesson-3-start` each sale is a dictionary, and a dictionary can be changed by anyone holding it: `sale["quantity"] = 5`. The café needs each sale to be frozen too.
+
+A **dataclass** is a class Python writes most of for you: list the fields with their types, and you get a constructor, a readable `repr` and `==` that compares the fields. Add `frozen=True`, and nobody can change a field once it's made:
+
+```python caption="cafe/sales.py at lesson-3-done: each line of a receipt is a frozen Sale"
+from dataclasses import dataclass, replace
+
+
+@dataclass(frozen=True)
+class Sale:
+    """One line of a receipt: how many of an item were sold, when, and with which discount code ("" for none)."""
+
+    receipt: str
+    time: str
+    item: str
+    quantity: int
+    discount: str
+```
+
+Compared with a dictionary, a frozen dataclass gives you:
+
+| Dictionary `sale["quantity"]`              | Frozen dataclass `sale.quantity`                              |
+| ------------------------------------------ | ------------------------------------------------------------- |
+| Anyone can change or add a key             | Setting a field raises `FrozenInstanceError`                  |
+| A typo such as `sale["quantiy"]` fails only when that line runs | The fields are listed in one place, and editors spot typos |
+| Can't be put in a set or used as a dict key | Can be: two equal sales count as one in a set                |
+
+Two sales with the same fields are **equal**, even though they're different objects, because a value is defined by what's in it, not by where it lives:
+
+```python caption="Two Sale objects with the same fields are equal"
+a = Sale("R001", "07:32", "latte", 1, "")
+b = Sale("R001", "07:32", "latte", 1, "")
+print(a == b, a is b, len({a, b}))
+# True False 1
+```
+</Step>
+
+<Step id="replace-makes-new-values" title="Make a new value with replace">
+If you can't change a sale, how do you tidy it? The sales file has item names such as `" Flat White"`, with stray spaces and capitals. The old `load_sales` fixed them by changing each row in place. With frozen sales, you make a **new** sale with the change in it, using `dataclasses.replace`:
+
+```python caption="tidy in cafe/sales.py: a new Sale, with every other field copied"
+def tidy(sale):
+    """A new sale like this one, with the item name in lower case and no spaces around it."""
+    return replace(sale, item=sale.item.strip().lower())
+```
+
+`replace(sale, item=...)` copies every field of `sale`, swaps in the new `item`, and returns a new `Sale`. The original is untouched, so `tidy` is a pure function: you can call it on the same sale a hundred times and get the same answer, and the sale you passed in still says `" Flat White"` afterwards.
+
+This is the core habit of immutability. **Don't change a value; make a new one with the change in it.** It's the same habit as `money` returning a new string instead of printing, and `line_price` returning a cost instead of adding to a total.
+
+In this Terminal Lab you'll copy the frozen version into your branch, read `cafe/sales.py`, try to change a sale and a tuple and watch Python refuse, tidy a sale with `replace`, check the first sale is 07:32 again, run the tests and commit.
+
+<TerminalLab id="freeze-the-sales" />
+
+<PreferenceBlock for="hands-on" title="Freeze it yourself first">
+
+Before you run the Lab's `git restore`, try it yourself: make `cafe/sales.py` with a frozen `Sale` dataclass and a `load_sales` that returns a tuple, change `biggest_order` to use `sorted`, then change `daily_report` from `sale["item"]` to `sale.item`. Run `python -m pytest -q` after each change, then compare yours with `git diff lesson-3-done`.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="frozen-is-skin-deep" title="Frozen is only skin deep">
+A tuple or a frozen dataclass stops **its own** contents being swapped for something else. It doesn't freeze the values inside it. If one of those values is a list, the list can still change:
+
+```python caption="The tuple can't change, but the list inside it can"
+order = ("latte", ["oat milk"])
+order[1].append("extra shot")
+print(order)
+# ('latte', ['oat milk', 'extra shot'])
+```
+
+So for a value to be truly immutable, **everything inside it** must be immutable too. Every field of the café's `Sale` is a `str` or an `int`, so a `Sale` really can't change. If a sale ever needed a list of extras, it should hold a tuple of them instead.
+
+Python doesn't make immutability the rule, the way purely functional languages such as Haskell do. It's a habit you choose, and these tools make it easy:
+
+| Instead of this (changes in place)       | Write this (makes a new value)                        |
+| ---------------------------------------- | ----------------------------------------------------- |
+| `sales.sort(key=...)`                    | `sorted(sales, key=...)`                              |
+| `sales.append(sale)`, when it's not your list | `sales + (sale,)` with a tuple                    |
+| `sale["item"] = name`                    | `replace(sale, item=name)`                            |
+| `totals[item] = totals[item] + cost`     | `{**totals, item: totals.get(item, 0) + cost}` (Lesson 5) |
+| `def f(x, items=[])`                     | `def f(x, items=None)`, or return a new list          |
+</Step>
+
+<Step id="immutability-in-practice" title="Immutability in practice">
+Making new values instead of changing old ones has real benefits:
+
+- **No surprises.** If you hold a tuple of sales, nobody else can reorder it or add to it. You only have to read your own code to know what it holds.
+- **Safe to share.** You can pass the same sales to ten functions, in any order, without copying them first, because none of them can change it.
+- **Easy to test.** A test can build a `Sale`, pass it in, and check afterwards that it's still the same.
+- **Works with sets and dicts.** Frozen values can be set members and dictionary keys.
+
+It has a cost too. Making a new value takes time and memory, and building a big tuple one item at a time (`sales + (sale,)` in a loop) copies the whole tuple each time. The usual answer is the one `load_sales` uses: change a **local** list while you build it, where nobody else can see it, then hand back a frozen result. Mutation that nobody else can see does no harm.
+
+The café's report is better, but not finished. Its running totals, `sold`, `takings` and `grand_total`, are still module-level and still changed in place on every sale. Lesson 5 replaces them with values worked out by `map`, `filter` and `reduce`, so nothing is changed at all.
+
+<PreferenceBlock for="reading-writing" title="Hunt for in-place changes">
+
+Search some code you've written for `.sort(`, `.append(`, `.update(`, `del ` and `[...] =`. For each one, write down whose value is being changed: a local one the function made itself, or one it was passed or that lives at module level? The second kind is where shared-state bugs come from.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- An immutable value can't be changed after it's made: you make a new value with the change in it, and the old one stays the same.
+- Assigning or passing a list gives it another name, not a copy, so changing it in place changes it for everyone holding it.
+- Python works out a default argument once, so `def f(x, items=[])` shares one list between calls; use `None` as the default, or return a new value.
+- Use tuples, frozen dataclasses and `dataclasses.replace` to make new values, and `sorted` instead of `.sort` on a list that isn't yours.
+- Frozen is only skin deep: a value is truly immutable only if everything inside it is immutable too.
+</KeyPoints>

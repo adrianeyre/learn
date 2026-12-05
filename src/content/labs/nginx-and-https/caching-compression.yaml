@@ -1,0 +1,251 @@
+# Terminal Labs for Nginx & HTTPS › Caching & Compression.
+# Every output was captured from a real run of sample-app/compose.nginx.yaml (nginx 1.30.8, curl 8.23.0, Docker
+# 29.10.1, Docker Compose 5.8.1), starting from `scripts/nginx-lesson.sh 8`. curl ran in the tools container, so its
+# version matches. Times, dates, container ids and the pictures' Last-Modified dates and ETags (taken from the files
+# on your computer) change between runs. `docker compose run` is trimmed to the lines about the tools container.
+labs:
+  - id: expires-for-pictures
+    title: Keep pictures for 7 days
+    intro: Put this Lesson's finished config in place, test it and load it. Then open the tools shell and check which answers now tell browsers to keep them.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 30
+    steps:
+      - guide: "This Lesson's end config is your config with `expires 7d`, the menu cache and gzip added. `cp` copies it over your config, the same as making the changes in an editor and saving."
+        task: Type `cp nginx/lessons/08-caching-compression/end/default.conf nginx/conf.d/default.conf` and press Enter.
+        hint: "`cp`, the end config's path, then your config's path."
+        accept:
+          - cp nginx/lessons/08-caching-compression/end/default.conf nginx/conf.d/default.conf
+          - cp nginx/lessons/08-caching-compression/end/default.conf nginx/conf.d/
+          - cp nginx/lessons/08-caching-compression/end/default.conf nginx/conf.d
+        output: ''
+        explain: No news is good news. Nginx won't use the new config until you test it and reload.
+
+      - guide: 'Test the config first. `proxy_cache_path` makes a new folder for the cache, and `nginx -t` checks it can.'
+        task: Type `docker compose -f compose.nginx.yaml exec nginx nginx -t` and press Enter.
+        hint: '`exec nginx nginx -t`: the service, then the program and `-t`.'
+        accept:
+          - docker compose -f compose.nginx.yaml exec nginx nginx -t
+          - docker compose --file compose.nginx.yaml exec nginx nginx -t
+        output: |
+          nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+          nginx: configuration file /etc/nginx/nginx.conf test is successful
+        explain: The config is good, and the cache folder can be made.
+
+      - guide: Load it, without stopping the site.
+        task: Type `docker compose -f compose.nginx.yaml exec nginx nginx -s reload` and press Enter.
+        hint: '`-s`, a space, then `reload`.'
+        accept:
+          - docker compose -f compose.nginx.yaml exec nginx nginx -s reload
+          - docker compose --file compose.nginx.yaml exec nginx nginx -s reload
+        output: |
+          2026/12/04 14:59:31 [notice] 57#57: signal process started
+        explain: The master has the new config, with new workers.
+
+      - guide: "Open the tools shell. `run --rm tools` starts a container with curl 8.23.0 that shares Nginx's network, so `localhost:8443` is Nginx, and removes it when you exit. Its working folder is `sample-app/nginx/`."
+        task: Type `docker compose -f compose.nginx.yaml run --rm tools` and press Enter.
+        hint: '`run --rm tools`, after the usual `docker compose -f compose.nginx.yaml`.'
+        accept:
+          - docker compose -f compose.nginx.yaml run --rm tools
+          - docker compose --file compose.nginx.yaml run --rm tools
+        output: |2
+           Container learn-cafe-nginx-tools-run-50dca347ddab Creating
+           Container learn-cafe-nginx-tools-run-50dca347ddab Created
+        explain: "You're in a shell inside the tools container. The prompt shows its short id and `/work`, the `sample-app/nginx/` folder, and `#` because you're the root user in there."
+
+      - prompt: '35d5862d38cc:/work#'
+        guide: "Ask for the latte picture's headers. `-I` asks for the headers only, and `--cacert certs/ca.crt` trusts the café's own certificate authority."
+        task: Type `curl -I --cacert certs/ca.crt https://localhost:8443/images/latte.jpg` and press Enter.
+        hint: '`-I` (a capital i), then `--cacert certs/ca.crt`, then the address with `https` and port `8443`.'
+        accept:
+          - curl -I --cacert certs/ca.crt https://localhost:8443/images/latte.jpg
+          - curl --cacert certs/ca.crt -I https://localhost:8443/images/latte.jpg
+          - curl --head --cacert certs/ca.crt https://localhost:8443/images/latte.jpg
+        output: |
+          HTTP/2 200
+          server: nginx/1.30.8
+          date: Fri, 04 Dec 2026 14:59:35 GMT
+          content-type: image/jpeg
+          content-length: 11087
+          last-modified: Fri, 04 Dec 2026 14:55:53 GMT
+          etag: "6b12d479-2b4f"
+          expires: Fri, 11 Dec 2026 14:59:35 GMT
+          cache-control: max-age=604800
+          strict-transport-security: max-age=300
+          accept-ranges: bytes
+        explain: 'Two new headers from `expires 7d`: `expires` is exactly 7 days after `date`, and `cache-control: max-age=604800` is 7 days in seconds. A browser keeps the picture that long without asking again. HTTP/2 writes header names in small letters.'
+        featured: true
+
+      - guide: Now ask for the home page, `index.html`, which isn't in the pictures and CSS `location`.
+        task: Type `curl -I --cacert certs/ca.crt https://localhost:8443/index.html` and press Enter.
+        hint: The same command, with `/index.html` at the end instead.
+        accept:
+          - curl -I --cacert certs/ca.crt https://localhost:8443/index.html
+          - curl --cacert certs/ca.crt -I https://localhost:8443/index.html
+          - curl --head --cacert certs/ca.crt https://localhost:8443/index.html
+        output: |
+          HTTP/2 200
+          server: nginx/1.30.8
+          date: Fri, 04 Dec 2026 14:59:35 GMT
+          content-type: text/html; charset=utf-8
+          content-length: 636
+          last-modified: Fri, 04 Dec 2026 14:55:53 GMT
+          vary: Accept-Encoding
+          etag: "6b12d479-27c"
+          strict-transport-security: max-age=300
+          accept-ranges: bytes
+        explain: "No `expires` and no `cache-control`: the page isn't kept, so a visitor always sees the newest one. `vary: Accept-Encoding` is from gzip, which you'll meet later in this Lesson. Stay in the tools shell for the next Lab."
+
+  - id: cache-the-menu
+    title: Watch the menu go from MISS to HIT
+    intro: You're still in the tools shell (if not, run docker compose -f compose.nginx.yaml run --rm tools). Ask for the menu twice and see where each answer came from, then ask for the orders.
+    prompt: '35d5862d38cc:/work#'
+    points: 30
+    steps:
+      - guide: The menu is cached in `location = /api/menu`. Ask for its headers.
+        task: Type `curl -I --cacert certs/ca.crt https://localhost:8443/api/menu` and press Enter.
+        hint: '`curl -I --cacert certs/ca.crt`, then the address ending in `/api/menu`.'
+        accept:
+          - curl -I --cacert certs/ca.crt https://localhost:8443/api/menu
+          - curl --cacert certs/ca.crt -I https://localhost:8443/api/menu
+          - curl --head --cacert certs/ca.crt https://localhost:8443/api/menu
+        output: |
+          HTTP/2 200
+          server: nginx/1.30.8
+          date: Fri, 04 Dec 2026 14:59:35 GMT
+          content-type: application/json
+          content-length: 897
+          vary: Accept-Encoding
+          cache-control: public, max-age=300
+          expires: Fri, 04 Dec 2026 15:04:35 GMT
+          last-modified: Tue, 01 Dec 2026 09:00:00 GMT
+          etag: "682f40b31d37f9fb"
+          vary: Accept, Origin
+          strict-transport-security: max-age=300
+          x-cache-status: MISS
+        explain: '`x-cache-status: MISS`: there was no copy yet, so Nginx asked the app. The app said `cache-control: public, max-age=300`, so Nginx kept the answer for 5 minutes.'
+
+      - guide: Ask again, straight away. The up arrow brings the command back.
+        task: Type `curl -I --cacert certs/ca.crt https://localhost:8443/api/menu` and press Enter.
+        hint: The same command again.
+        accept:
+          - curl -I --cacert certs/ca.crt https://localhost:8443/api/menu
+          - curl --cacert certs/ca.crt -I https://localhost:8443/api/menu
+          - curl --head --cacert certs/ca.crt https://localhost:8443/api/menu
+        output: |
+          HTTP/2 200
+          server: nginx/1.30.8
+          date: Fri, 04 Dec 2026 14:59:35 GMT
+          content-type: application/json
+          content-length: 897
+          vary: Accept-Encoding
+          cache-control: public, max-age=300
+          expires: Fri, 04 Dec 2026 15:04:35 GMT
+          last-modified: Tue, 01 Dec 2026 09:00:00 GMT
+          etag: "682f40b31d37f9fb"
+          vary: Accept, Origin
+          strict-transport-security: max-age=300
+          x-cache-status: HIT
+        explain: "`x-cache-status: HIT`: Nginx answered from its own copy, and the app never heard about this request. The headers are the app's, kept with the copy, so `expires` still says 15:04:35, when the copy goes stale."
+        featured: true
+
+      - guide: Now the orders. They go to `location ^~ /api/`, which has no cache.
+        task: Type `curl -I --cacert certs/ca.crt https://localhost:8443/api/orders` and press Enter.
+        hint: The same command, ending in `/api/orders`.
+        accept:
+          - curl -I --cacert certs/ca.crt https://localhost:8443/api/orders
+          - curl --cacert certs/ca.crt -I https://localhost:8443/api/orders
+          - curl --head --cacert certs/ca.crt https://localhost:8443/api/orders
+        output: |
+          HTTP/2 200
+          server: nginx/1.30.8
+          date: Fri, 04 Dec 2026 14:59:35 GMT
+          content-type: application/json
+          content-length: 19
+          etag: "8a83a6ce6cb3c9ac"
+          cache-control: no-cache
+          vary: Origin
+          strict-transport-security: max-age=300
+        explain: "No `x-cache-status` at all: there's no cache in this `location`, so `$upstream_cache_status` is empty and Nginx leaves the header out. The orders say `cache-control: no-cache` too, so even a cache would have to check with the app every time."
+
+  - id: compress-with-gzip
+    title: Measure the menu with and without gzip
+    intro: Still in the tools shell, compare how many bytes the menu takes with and without compression, then read the headers that show it.
+    prompt: '35d5862d38cc:/work#'
+    points: 30
+    steps:
+      - guide: "`-s` hides curl's progress, `-o /dev/null` throws the body away, and `-w '%{size_download}\\n'` prints how many bytes of body arrived. Without `--compressed`, curl doesn't ask for gzip."
+        task: "Type `curl -s --cacert certs/ca.crt -o /dev/null -w '%{size_download}\\n' https://localhost:8443/api/menu` and press Enter."
+        hint: Put `%{size_download}\n` in single quotes.
+        accept:
+          - "curl -s --cacert certs/ca.crt -o /dev/null -w '%{size_download}\\n' https://localhost:8443/api/menu"
+          - "curl -s -o /dev/null -w '%{size_download}\\n' --cacert certs/ca.crt https://localhost:8443/api/menu"
+          - "curl --silent --cacert certs/ca.crt -o /dev/null -w '%{size_download}\\n' https://localhost:8443/api/menu"
+        output: |
+          897
+        explain: 897 bytes, the same as the menu's `content-length`. curl didn't send `Accept-Encoding`, so Nginx sent the menu as it is.
+
+      - guide: Now add `--compressed`. curl sends `Accept-Encoding` with gzip in it, and unpacks the answer when it arrives. `size_download` still counts the bytes that came over the network.
+        task: "Type `curl -s --compressed --cacert certs/ca.crt -o /dev/null -w '%{size_download}\\n' https://localhost:8443/api/menu` and press Enter."
+        hint: The same command with `--compressed` after `-s`.
+        accept:
+          - "curl -s --compressed --cacert certs/ca.crt -o /dev/null -w '%{size_download}\\n' https://localhost:8443/api/menu"
+          - "curl -s --cacert certs/ca.crt --compressed -o /dev/null -w '%{size_download}\\n' https://localhost:8443/api/menu"
+          - "curl --compressed -s --cacert certs/ca.crt -o /dev/null -w '%{size_download}\\n' https://localhost:8443/api/menu"
+        output: |
+          292
+        explain: 292 bytes instead of 897, about a third of the size, for the same menu. On every visitor's every request, that adds up.
+        featured: true
+
+      - guide: "See what Nginx says about it. `-H 'Accept-Encoding: gzip'` sends the request header yourself, and `-I` shows the answer's headers."
+        task: "Type `curl -I --cacert certs/ca.crt -H 'Accept-Encoding: gzip' https://localhost:8443/api/menu` and press Enter."
+        hint: Put the header in single quotes, with a colon and a space after `Accept-Encoding`.
+        accept:
+          - "curl -I --cacert certs/ca.crt -H 'Accept-Encoding: gzip' https://localhost:8443/api/menu"
+          - "curl -I -H 'Accept-Encoding: gzip' --cacert certs/ca.crt https://localhost:8443/api/menu"
+          - "curl --head --cacert certs/ca.crt -H 'Accept-Encoding: gzip' https://localhost:8443/api/menu"
+        output: |
+          HTTP/2 200
+          server: nginx/1.30.8
+          date: Fri, 04 Dec 2026 14:59:35 GMT
+          content-type: application/json
+          vary: Accept-Encoding
+          cache-control: public, max-age=300
+          expires: Fri, 04 Dec 2026 15:04:35 GMT
+          last-modified: Tue, 01 Dec 2026 09:00:00 GMT
+          etag: W/"682f40b31d37f9fb"
+          vary: Accept, Origin
+          strict-transport-security: max-age=300
+          x-cache-status: HIT
+          content-encoding: gzip
+        explain: "`content-encoding: gzip`: the body is compressed. `content-length` has gone, because Nginx compresses as it sends. The `etag` now starts with `W/`, a weak ETag, because the bytes differ from the app's while the menu is the same. And it's still a HIT: Nginx keeps one copy and compresses it for each client that asks."
+
+      - guide: Try the same with the latte picture, a JPEG.
+        task: "Type `curl -I --cacert certs/ca.crt -H 'Accept-Encoding: gzip' https://localhost:8443/images/latte.jpg` and press Enter."
+        hint: The same command, ending in `/images/latte.jpg`.
+        accept:
+          - "curl -I --cacert certs/ca.crt -H 'Accept-Encoding: gzip' https://localhost:8443/images/latte.jpg"
+          - "curl -I -H 'Accept-Encoding: gzip' --cacert certs/ca.crt https://localhost:8443/images/latte.jpg"
+          - "curl --head --cacert certs/ca.crt -H 'Accept-Encoding: gzip' https://localhost:8443/images/latte.jpg"
+        output: |
+          HTTP/2 200
+          server: nginx/1.30.8
+          date: Fri, 04 Dec 2026 14:59:35 GMT
+          content-type: image/jpeg
+          content-length: 11087
+          last-modified: Fri, 04 Dec 2026 14:55:53 GMT
+          etag: "6b12d479-2b4f"
+          expires: Fri, 11 Dec 2026 14:59:35 GMT
+          cache-control: max-age=604800
+          strict-transport-security: max-age=300
+          accept-ranges: bytes
+        explain: "No `content-encoding`: `image/jpeg` isn't in `gzip_types`, so Nginx sends the picture as it is, all 11087 bytes. A JPEG is compressed already, and gzip would barely shrink it."
+
+      - guide: You've finished with the tools shell.
+        task: Type `exit` and press Enter.
+        hint: Just `exit`.
+        accept:
+          - exit
+          - logout
+        output: |
+          exit
+        explain: "You're back on your own computer, and the tools container has been removed. You're at this Lesson's end point, ready for Rate Limits & Security Headers."

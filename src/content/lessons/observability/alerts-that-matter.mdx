@@ -1,0 +1,175 @@
+---
+title: Alerts That Matter
+description: Turn the café's metrics into service level objectives that customers would recognise, give each one an error budget, check them with python -m cafe slo, and alert on what customers feel rather than on every cause.
+estimatedMinutes: 25
+recommendedLessons:
+  - observability/metrics
+  - observability/what-to-measure
+  - observability/opentelemetry
+  - observability/why-observability
+relatedCheatsheets:
+  - slo-and-alerting-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    OpenTelemetry SDK: '1.45.3'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+The café now records plenty about itself: logs on every line, metrics for every order and traces across both services. But nobody can watch a screen all day. Something has to decide when a person should stop what they're doing and look. That's an **alert**, and getting alerts right is one of the hardest parts of running software. Too few, and customers find the problems before you do. Too many, and people learn to ignore them, until the one that mattered is ignored too.
+
+This Lesson uses the ideas Google's Site Reliability Engineering teams wrote down in two free books, _Site Reliability Engineering_ (2016) and _The Site Reliability Workbook_ (2018). You'll describe what "working" means to a customer as a **service level indicator**, set a target for it as a **service level objective**, and see how the gap between the target and 100% becomes an **error budget**: the amount of failure you can afford. Then you'll see why the best alerts fire on **symptoms** customers feel, such as failed or slow orders, rather than on every possible **cause**.
+
+It builds on the metrics from Lessons 4 and 5: the `cafe.orders` counter and the `cafe.order.duration` histogram are exactly what the objectives are measured from. The next Lesson puts them to work, when an objective is missed and you have to find out why.
+
+In the Terminal Labs you'll switch to `lesson-9-start`, find the café has no objectives yet, bring in its `slos.json`, then send the usual 20 orders and check the objectives with `python -m cafe slo`. One will be met. The other will be missed, by a lot.
+</Overview>
+
+<Step id="what-customers-feel" title="Start from what customers feel">
+Ask a customer whether the café is working and they won't mention memory or threads. They'll say: "I ordered a latte and got it, and it didn't take ages." Those two things, **did my order work** and **was it quick enough**, are what matter to them.
+
+A **service level indicator** (**SLI**) is a measurement of one of those things, written as a share of good events out of all events:
+
+- **Orders placed**: of all the orders customers sent, how many were placed? (Good event: the answer was `201 Created`.)
+- **Orders ready quickly**: of all the orders, how many were answered within 500 milliseconds?
+
+An SLI is always "good events ÷ all events", so it's a number between 0% and 100%, and 100% is perfect. That makes every SLI easy to read in the same way, whatever it measures.
+
+The café already counts both kinds of event. Since Lesson 4, the Orders service has a `cafe.orders` **counter**, split by `outcome` (`placed`, `failed` or `turned away`), and a `cafe.order.duration` **histogram**, which keeps every order's time in buckets. You don't need any new measurements, only a new way to read the ones you have.
+
+Notice what isn't an SLI: the oven's busy time, how long fetching oat milk takes, or how many threads are running. Those are useful when you're working out _why_ something is wrong, but no customer ever feels them directly.
+</Step>
+
+<Step id="objectives-and-budgets" title="Objectives and error budgets">
+A **service level objective** (**SLO**) is a target for an SLI: "99% of orders are placed." It's a promise the team makes to itself about how good is good enough. (A **service level agreement**, or **SLA**, is a promise in a contract, usually with money attached if it's broken. SLAs are a business decision; this Lesson is about SLOs.)
+
+Why not aim for 100%? Because nothing is perfect, and the last fraction of a per cent is hugely expensive. Customers can't tell 99.99% from 100%, because their own Wi-Fi fails more often than that. Chasing 100% means never changing anything, in case it breaks.
+
+So the gap between the target and 100% is something to spend, not something to be ashamed of. It's called the **error budget**:
+
+| Objective              | Error budget | In 20 orders     | In 10,000 orders |
+| ---------------------- | ------------ | ---------------- | ---------------- |
+| 99% of orders placed   | 1%           | 0.2 of an order  | 100 orders       |
+| 95% ready within 500 ms | 5%           | 1 order          | 500 orders       |
+
+While there's budget left, the team can ship new features and take risks. When the budget is spent, the deal changes: reliability work comes first until it's healthy again. Google's _Site Reliability Engineering_ book (chapter 3, "Embracing Risk", and chapter 4, "Service Level Objectives") explains how this turns arguments about "is it reliable enough?" into a number everyone agreed beforehand.
+
+An SLO is always measured over a **window**, such as the last 28 days. The café's `python -m cafe slo` measures over whatever metrics the services wrote since they started, which here is one run of the load script.
+
+<PreferenceBlock for="visual" title="Picture the budget as a jar">
+
+Imagine a jar of 100 sweets for every 10,000 orders. Each failed order takes one sweet out. The jar refills slowly as old orders fall out of the 28-day window. If the jar empties, no more risky changes until it fills up again. The Scene at the top of this Lesson shows the same idea as a bar that drains.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="write-the-slos" title="Write the café's objectives">
+The café keeps its objectives in a file, `slos.json`, so they're reviewed and versioned like code. Each objective names the service, the metric and what counts as a good event:
+
+```json caption="slos.json at lesson-9-done: the café's two objectives"
+{
+  "objectives": [
+    {
+      "name": "Orders are placed",
+      "service": "orders",
+      "kind": "outcome",
+      "metric": "cafe.orders",
+      "good": { "outcome": "placed" },
+      "exclude": { "outcome": "turned away" },
+      "target": 0.99
+    },
+    {
+      "name": "Orders are ready within 500 ms",
+      "service": "orders",
+      "kind": "latency",
+      "metric": "cafe.order.duration",
+      "threshold_ms": 500,
+      "target": 0.95
+    }
+  ]
+}
+```
+
+The first is an **outcome** objective. Good events are orders counted with `outcome=placed`. Orders `turned away` with `400 Bad Request` are **excluded** altogether: those are the customer's own mistakes, such as asking for something that isn't on the menu, and the café can't fix them by being more reliable. Counting them would make the café look worse for things it did right. A `502 Bad Gateway`, though, is the café's fault, so it counts against the budget.
+
+The second is a **latency** objective, written for order time: 95% of orders answered within 500 ms. Why 95% and not 99%? Oat-milk drinks already take about 450 ms because the oat milk is fetched from the back room. That's slow but acceptable, and the target leaves room for the odd one to tip over.
+
+The **threshold** must be one of the histogram's **bucket bounds**. A histogram doesn't keep each order's exact time, only how many fell into each bucket. OpenTelemetry's default buckets for `cafe.order.duration` end at these bounds, in milliseconds:
+
+```text caption="The histogram's bucket bounds, from the last line of telemetry/orders-metrics.jsonl"
+"explicit_bounds": [0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0, 7500.0, 10000.0]
+```
+
+"Within 500 ms" is easy: add up every bucket up to and including the one ending at 500. But "within 400 ms" can't be answered: an order of 300 ms and one of 450 ms both sit in the same bucket, from 250 to 500, so there's no way to tell which side of 400 each one was. If you need a different threshold, change the buckets first (OpenTelemetry calls that a **view**), then write the objective.
+
+<PreferenceBlock for="hands-on" title="Write it yourself first">
+
+Before you bring in the café's `slos.json` in the Lab below, try writing it yourself in the root of the practice repository, using the two metrics above. Then run `python -m cafe slo` against yours. If it runs, skip the step that brings in the café's file.
+
+</PreferenceBlock>
+
+In this Terminal Lab you'll start Lesson 9, see that there are no objectives yet, and bring in the café's.
+
+<TerminalLab id="write-the-objectives" />
+</Step>
+
+<Step id="check-against-the-metrics" title="Check the objectives against the metrics">
+`python -m cafe slo` reads the latest metrics in `telemetry/`, counts the good and bad events for each objective and works out how much of its error budget has been spent:
+
+- **Measured** is good events ÷ all events.
+- **Budget used** is the bad events ÷ the bad events the budget allows. 100% means exactly spent; more than 100% means the objective was missed.
+
+With the usual 20 orders, orders 9 and 17 are blueberry muffins that fail with `502 Bad Gateway`. That's 18 placed out of 20: 90.0%, against a target of 99%. The budget allowed 1% of 20 orders to fail, which is 0.2 of an order. Two failed, so the budget used is 2 ÷ 0.2 = **1000%**: ten times over. Meanwhile every order, even the slowest oat-milk latte, was answered within 500 ms, so the latency objective used none of its budget.
+
+It's a useful surprise. The health check has said `ok` all along, and the muffins have failed in every Lesson so far. Only now is there a number that says how bad it is compared with what the café promised.
+
+`python -m cafe slo` also **exits with 1** when an objective is missed, and 0 when they're all met. That small detail is what lets a script, a scheduled job or a CI pipeline act on it: the first step towards an alert.
+
+In this Terminal Lab you'll start the café, send the usual 20 orders and check the objectives, then look at the histogram's buckets to see where the 500 ms line falls. Timings depend on your computer, so yours will differ a little; the verdicts won't.
+
+<TerminalLab id="check-the-objectives" />
+</Step>
+
+<Step id="alert-on-symptoms" title="Alert on symptoms, not causes">
+Now you can decide what should wake someone up. Google's _Site Reliability Engineering_ book (chapter 6, "Monitoring Distributed Systems") puts it simply: alert on **symptoms**, the things users feel, rather than on **causes**, the things that might be behind them.
+
+| Alert on a cause (avoid paging for this)      | Alert on a symptom (page for this)           |
+| --------------------------------------------- | -------------------------------------------- |
+| "The oven has been busy for 90% of a minute"  | "Orders are failing faster than the budget allows" |
+| "Fetching oat milk took 300 ms"               | "Too many orders are taking over 500 ms"     |
+| "The Kitchen's memory use is over 80%"        | "Customers' orders are failing"              |
+
+Cause alerts go wrong in two ways. They fire when nothing is wrong for customers: the oven is busy at lunchtime, and that's fine. And they stay silent when something new goes wrong, because nobody thought to write an alert for a cause they hadn't imagined. The blueberry muffin failure is exactly that kind: there was never going to be an alert for "the kitchen's cabinet uses a different name".
+
+A symptom alert catches every cause, including the ones nobody predicted, because it watches what customers get. Causes still matter, but they belong on dashboards and in traces, for working out **why** once a symptom alert has said **that** something is wrong. Every alert should also be **actionable**: if the person paged can't do anything about it, it shouldn't page them.
+
+<PreferenceBlock for="reading-writing" title="Audit your own alerts">
+
+If you work on a team with alerts, list the last five that paged someone. For each, write "symptom" or "cause", and whether anyone needed to act. Any cause alert that nobody acted on is a candidate to turn into a dashboard instead. Jot your list in **Take notes**.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="burn-rate" title="How fast is the budget burning?">
+"The objective was missed" is too late for an alert: by then the budget is gone. Better to ask **how fast** the budget is being spent. That's the **burn rate**: how many times faster than allowed the bad events are happening.
+
+- A burn rate of **1** spends the budget exactly over the whole window: fine.
+- In the Lab, 10% of orders failed against an allowed 1%: a burn rate of **10**. Kept up for a 28-day window, that would empty the budget in under three days.
+
+_The Site Reliability Workbook_ (chapter 5, "Alerting on SLOs") suggests paging a person only for a **fast burn**, such as 14.4 times the allowed rate over the last hour, which would spend 2% of a 30-day budget in that hour, and opening a ticket for a **slow burn** that can wait until morning. It also checks a short window, such as the last 5 minutes, so the alert stops as soon as the problem does.
+
+You don't need those exact numbers to start. The idea is what matters: **alert on the rate customers are being let down, compared with what you promised**. Tools such as Prometheus, Grafana or Datadog can all compute burn rates from metrics like the café's; the café's own `python -m cafe slo` keeps it simple and shows the budget used.
+
+In the next Lesson, a new feature makes the latency objective fail too, and you'll follow it from the metrics to a trace to the logs to find out why.
+</Step>
+
+<KeyPoints>
+- A service level indicator (SLI) measures what customers feel as good events ÷ all events, such as orders placed, or orders ready within 500 ms.
+- A service level objective (SLO) is a target for an SLI, such as 99%. The gap to 100% is the error budget: failure you can afford, and spend on change.
+- Leave out events that aren't the service's fault, such as orders turned away, and pick a latency threshold that is one of the histogram's bucket bounds.
+- Alert on symptoms customers feel, not on causes, so every cause is caught, including the ones nobody predicted. Causes belong on dashboards and in traces.
+- Page on a fast burn rate, how many times faster than allowed the budget is being spent, rather than waiting for the objective to be missed.
+</KeyPoints>

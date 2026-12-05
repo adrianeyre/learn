@@ -1,0 +1,159 @@
+---
+title: Writing Safe Scripts
+description: A safe Bash script template with set -euo pipefail, trap and mktemp, exit codes, options and usage text, quoting, shellcheck and bats, and a checklist before you schedule a script with cron, using the Learn Café's scripts.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    bash: '5.2.37'
+    GNU coreutils: '9.7'
+    shellcheck: '0.12.0'
+    bats-core: '1.14.0'
+    util-linux: '2.41.5'
+    cron: '3.0pl1'
+    systemd: '257'
+---
+
+## A safe script template
+
+```bash caption="The shape of scripts/backup-menus.sh: stop at the first problem, say why, and always tidy up"
+#!/usr/bin/env bash
+# Usage: scripts/backup-menus.sh
+set -euo pipefail
+
+die() {
+  echo "backup-menus: $*" >&2
+  exit 1
+}
+[[ -d menus ]] || die "no menus folder here"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+mkdir -p backups
+cp -- menus/* "$work/"
+tar -czf "backups/menus-$(date +%F).tar.gz" -C "$work" .
+```
+
+| Line              | What it does                                    |
+| ----------------- | ----------------------------------------------- |
+| `set -e`          | Stop at the first command that fails            |
+| `set -u`          | Stop at an unset variable (`${1:-}` may be empty) |
+| `set -o pipefail` | A pipe fails if **any** command in it fails     |
+| `die`             | A message on stderr, then `exit 1`              |
+| `mktemp -d`       | Make a new, private folder in `/tmp`            |
+| `trap '…' EXIT`   | Clean up however it ends, even on Ctrl+C        |
+| `cp -- …`         | `--` ends the options, so `-x` is a file        |
+
+## IFS, and where set -e doesn't stop
+
+**IFS** holds the characters Bash splits words at: space, tab and new line. The café's scripts set it for one command only: `IFS=, read -r a b c` splits at commas. Some templates set `IFS=$'\n\t'` at the top so words don't split at spaces, but that changes every `read` in the script. Quoting is the real fix.
+
+**`set -e` doesn't stop** for a failure in an `if` or `while` test, before `&&` or `||`, or after `!`. `local n=$(cmd)` hides a failing `cmd`: write `local n`, then `n=$(cmd)`. To let a command fail on purpose: `cmd || true`.
+
+## Exit codes
+
+| Code    | Means                                                 |
+| ------- | ----------------------------------------------------- |
+| `0`     | Success                                               |
+| `1`     | Something went wrong: `no till export at …`           |
+| `2`     | Used wrongly: a bad option or argument                |
+| `126`   | Found, but can't run: `Permission denied`             |
+| `127`   | `command not found`, or not on `PATH`                 |
+| `128+N` | Stopped by signal N: `130` is Ctrl+C, `143` is `kill` |
+
+Errors go to stderr (`>&2`) with a code that isn't 0, so a test or cron can tell. Or handle a failure: `cmd || die "…"`.
+
+## Quote every expansion
+
+| Write               | Not     | Because                             |
+| ------------------- | ------- | ----------------------------------- |
+| `"$file"`           | `$file` | `specials board.txt` stays one file |
+| `"$@"`              | `$@`    | `"flat white"` stays one argument   |
+| `"$(dirname "$0")"` | `$(…)`  | Quote inside `$( )` and round it    |
+| `rm -rf "$work"`    | `$work` | A space can delete the wrong files  |
+
+Unquoted, a `$file` of `menus/specials board.txt` becomes two missing files.
+
+## Options, arguments and usage text
+
+```bash caption="getopts, as in scripts/sales-report.sh: -d DAY, -q and -h"
+while getopts ":d:qh" opt; do
+  case "$opt" in
+    d) day="$OPTARG" ;;
+    q) quiet=1 ;;
+    h) usage; exit 0 ;;
+    :) echo "-$OPTARG needs a value" >&2; usage >&2; exit 2 ;;
+    *) echo "unknown option -$OPTARG" >&2; usage >&2; exit 2 ;;
+  esac
+done
+shift $((OPTIND - 1))
+```
+
+`d:` means `-d` takes a value, in `$OPTARG`; after the `shift`, `$1` is the first argument left. `-h` prints the usage on stdout, exit code 0. A mistake prints the problem and the usage on stderr, exit code 2.
+
+| Habit                 | In the café's scripts                    |
+| --------------------- | ---------------------------------------- |
+| Count the arguments   | `[[ $# -gt 1 ]]`: too many, so exit 2    |
+| Check a number        | `case "$top" in "" \| *[!0-9]*)`: exit 2 |
+| `-` is standard input | `… \| scripts/sales-report.sh -q -`      |
+| Pass them all on      | `shift`, then `"$here/price.sh" "$@"`    |
+
+## shellcheck and bats
+
+| Command                                  | What it does                               |
+| ---------------------------------------- | ------------------------------------------ |
+| `shellcheck scripts/*.sh`                | Finds bugs without running anything        |
+| `bats test`                              | Runs every `test/*.bats` file              |
+| `bats test/stock-check.bats -f wildcard` | Runs the tests whose names match           |
+| `scripts/check.sh`                       | Both: run it before and after every change |
+
+Each warning has a code to look up, such as `SC2086`: "Double quote to prevent globbing and word splitting". A `.shellcheckrc` file turns on extra checks for the folder.
+
+```bash caption="test/stock-check.bats: run a command, then check its exit code and output"
+@test "a * in the name is not a wildcard" {
+  run scripts/stock-check.sh "s*"
+  [ "$status" -eq 1 ]
+  [ "$output" = "Unknown item: s*" ]
+}
+```
+
+`run` keeps the exit code in `$status`, the output in `$output` and each line in `${lines[@]}`. A test passes if every line in it succeeds: `ok 9 a * in the name is not a wildcard`.
+
+## Before you schedule it with cron
+
+```text caption="From cron/nightly.cron: minute, hour, day of the month, month, day of the week, then the command"
+30 23 * * * $HOME/learn-bash-practice/scripts/nightly.sh
+```
+
+`crontab cron/nightly.cron` installs it; `crontab -l` shows it. cron starts in your home folder, with a `PATH` of `/usr/bin:/bin`, none of your shell's settings and no screen.
+
+| ☐ Check               | How, in `scripts/nightly.sh`              |
+| --------------------- | ----------------------------------------- |
+| Finds its files       | `cd "$(dirname "$0")/.."`                 |
+| Sets `PATH`           | `PATH="$HOME/.local/bin:…:/usr/bin:/bin"` |
+| Needs nothing else    | No aliases or `~/.bashrc` variables       |
+| Logs everything       | `exec >>logs/nightly.log 2>&1`            |
+| Never runs twice      | `exec 9>logs/nightly.lock`, `flock -n 9`  |
+| Fails loudly          | `set -euo pipefail`, exit codes           |
+| Passes its checks     | `scripts/check.sh`                        |
+| Works as cron runs it | The `env -i` test below                   |
+
+## Test it the way cron runs it
+
+```bash caption="From your home folder, with an empty environment and cron's PATH"
+cd ~ && env -i HOME="$HOME" PATH=/usr/bin:/bin /bin/sh -c "$HOME/learn-bash-practice/scripts/nightly.sh"
+echo $? # 0, and the run is at the end of logs/nightly.log
+```
+
+At the start of Lesson 10, this failed at once: `scripts/check.sh: No such file or directory`, exit code `127`.
+
+## Or a systemd timer
+
+A **systemd timer** can replace the cron line on Linux. It logs to the journal (`journalctl --user -u cafe-nightly`), and `Persistent=true` runs a job that was missed while the computer was off. It needs a `cafe-nightly.service` that runs the script.
+
+```ini caption="cafe-nightly.timer: every day at 23:30"
+[Timer]
+OnCalendar=*-*-* 23:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
