@@ -1,0 +1,208 @@
+---
+title: Traces with Tempo
+description: Send the Learn Café's traces through the OpenTelemetry Collector to Tempo, search them with TraceQL, read a trace's waterfall to find the slow hop between the café and its kitchen, and jump from a trace to the log lines it wrote.
+estimatedMinutes: 30
+recommendedLessons:
+  - observability/traces-and-spans
+  - observability/following-a-request-across-services
+  - monitoring-with-prometheus-and-grafana/collecting-logs-with-loki
+  - monitoring-with-prometheus-and-grafana/from-principles-to-a-stack
+  - monitoring-with-prometheus-and-grafana/dashboards-with-grafana
+  - monitoring-with-prometheus-and-grafana/the-opentelemetry-collector
+relatedCheatsheets:
+  - grafana-stack-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    Docker Compose: '5.8'
+    Tempo: '3.1.1'
+    OpenTelemetry Collector Contrib: '0.166.0'
+    OpenTelemetry Python: '1.45.3'
+    Loki: '3.7.11'
+    logcli: '3.7.11'
+    Prometheus: '3.16.0'
+    Grafana: '13.3.2'
+    curl: '8.23.0'
+    jq: '1.8.2'
+cloud: false
+hrCallout: false
+---
+
+<Overview>
+A customer says "my order took ages". The café's metrics agree: orders are slow. But an order passes through the café **and** the kitchen, and each does several things. Which part is slow? Metrics add everything up, and logs tell you about one service at a time. A **trace** shows one request's whole journey, with every step timed, so the slow part stands out.
+
+This Lesson is about **Tempo**, the Grafana stack's store for traces. Tempo is built to keep every trace cheaply, and to find one fast when you know its id. You'll see how the café sends its traces: the app creates **spans**, passes the trace on to the kitchen in an HTTP header, and sends the spans through the OpenTelemetry Collector to Tempo. Then you'll learn **TraceQL**, Tempo's query language, to find traces by what happened in them, such as "orders that took over 300 milliseconds".
+
+In this Lesson's stack the kitchen has a slow hop: every ticket takes 0.4 seconds longer than it should. In the Terminal Labs you'll place an order with a trace id you chose, and fetch its trace from Tempo. You'll use metrics to see that orders are slow, TraceQL to find slow orders, and a trace's **waterfall** to find exactly which span is eating the time. Finally you'll jump from the trace to the log lines it wrote, and back again, which is how Grafana links Tempo and Loki together.
+</Overview>
+
+<Step id="spans-and-traces" title="Spans and traces, at the café">
+The Observability Course introduced traces. Here's a quick recap using the café.
+
+A **span** is one timed piece of work: it has a name, a start time, how long it took, and some **attributes** (named values, such as the HTTP route or the menu item). A **trace** is all the spans for one request, joined into a tree. Every span in a trace shares one **trace id**, and each span except the first records its **parent**: the span it happened inside.
+
+When a customer orders a tea, the café and the kitchen make five spans:
+
+```text caption="The spans of one café order, each under its parent"
+POST /orders                  cafe      the café receives the order (the root span)
+  POST kitchen:8000/tickets   cafe      the café asks the kitchen to make it
+    POST /tickets             kitchen   the kitchen receives the ticket
+      fault: delay            kitchen   the fault switch's wait, if it's on
+      make tea                kitchen   the kitchen makes the item
+```
+
+The first span has no parent, so it's the **root span**. Two kinds of span matter here: a **server** span is a service receiving a request, and a **client** span is a service sending one. The café's client span and the kitchen's server span describe the same request, seen from each end.
+</Step>
+
+<Step id="sending-traces" title="How the café sends its traces">
+Three things have to happen for a trace to reach Tempo:
+
+1. **The app makes spans.** The café uses the OpenTelemetry SDK for Python. It starts a server span for every request and a client span for every call it makes to the kitchen.
+2. **The trace crosses to the kitchen.** When the café calls the kitchen, it adds a **`traceparent`** header to the request, carrying the trace id and the id of the café's span. The kitchen reads it and makes its spans part of the same trace. This is called **context propagation**.
+3. **The spans are exported.** Each app sends its finished spans over **OTLP**, the OpenTelemetry protocol, to the address in `OTEL_EXPORTER_OTLP_ENDPOINT`. That's the Collector, which sends them on to Tempo.
+
+```text caption="A traceparent header: version, trace id, parent span id, flags"
+traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+```
+
+The trace id is 32 hex characters, and the parent span id is 16. The last `01` means "sampled": keep this trace.
+
+Two settings in `compose.monitoring.yaml` switch it all on for each service: `OTEL_SERVICE_NAME`, which becomes the `service.name` on every span, and `OTEL_EXPORTER_OTLP_ENDPOINT`. Nothing in the app names Tempo. It only knows the Collector, which you'll configure in Lesson 8.
+
+In the Lab you'll send an order with your own `traceparent` header, so you know its trace id in advance, then fetch that trace from Tempo.
+
+<TerminalLab id="send-a-trace" />
+
+Your order became a five-span trace across two services, stored in Tempo under the trace id you chose. Any client that sends a `traceparent`, such as a web front end or another service, joins its spans to the café's in the same way.
+</Step>
+
+<Step id="tempo-stores-traces" title="How Tempo stores traces">
+Tempo is deliberately simple. It stores traces in big compressed **blocks**, grouped by trace id. The café's stack keeps them on Tempo's own disk; in production they usually go in cheap object storage, such as Amazon S3 or Google Cloud Storage.
+
+This design makes one question very fast: "give me trace `4bf92f…`". Tempo can find the right block for a trace id quickly, so it's cheap to keep **every** trace for days or weeks. That matters because the trace you need is often the one you didn't expect to need.
+
+Tempo has two HTTP APIs you'll use, both on port 3200:
+
+```text caption="Tempo's two main APIs"
+GET /api/traces/<trace id>        fetch one whole trace by its id
+GET /api/search?q=<TraceQL>       find traces that match a TraceQL query
+```
+
+Where do trace ids come from? From logs (every café log line has one), from **exemplars** on metrics (a sample trace id attached to a point on a graph), or from a search. You'll use all three ideas in this Lesson.
+
+One thing to know: Tempo writes a trace id without its leading zeros. A trace id of `0f71…` in a log line may show as `f71…` in Tempo's search results. Both name the same trace.
+</Step>
+
+<Step id="traceql" title="Search traces with TraceQL">
+**TraceQL** finds traces by what's inside them. A query is a **span selector** in curly brackets: a condition that some span in the trace must meet.
+
+```traceql caption="Some TraceQL span selectors"
+{ resource.service.name = "kitchen" }
+{ span.http.route = "/orders" && duration > 300ms }
+{ status = error }
+{ name = "fault: delay" }
+```
+
+Conditions name things in three ways:
+
+- **`resource.`** attributes describe what sent the span, such as `resource.service.name`.
+- **`span.`** attributes were set on the span itself, such as `span.http.route` or `span.cafe.item`.
+- **Intrinsics** every span has, with no prefix: `name`, `duration`, `status` (`ok`, `error` or `unset`) and `kind` (`server`, `client`, `internal`).
+
+Join conditions with `&&` (and) or `||` (or). You can also compare spans with each other: `{ span.http.route = "/orders" } >> { status = error }` means "an order with a failed span somewhere under it".
+
+Tempo's search API returns the traces that match, with their root span's name and how long the whole trace took. TraceQL can also turn spans into numbers, such as how many slow spans there were each minute, but in this Course Prometheus does that job.
+</Step>
+
+<Step id="find-the-slow-hop" title="Find the slow hop">
+Here's how you'd use metrics, traces and the waterfall together when "orders are slow".
+
+1. **Metrics say something is wrong.** The Collector turns every span into **span metrics**: request counts and durations by service and span name. In Prometheus, they show that both the café's `POST /orders` and the kitchen's `POST /tickets` are slow. But the café waits for the kitchen, so of course it's slow if the kitchen is. Metrics alone can't say which one is the cause.
+2. **TraceQL finds examples.** Search for orders slower than 300 ms, and pick one.
+3. **The waterfall shows where the time went.** A **waterfall** draws each span as a bar, under its parent, starting when it started. Look for the longest span with no long child: that's where the time is actually spent, not just waited for.
+
+A span's **self time** is its time minus the time of its children. The café's `POST /orders` takes 444 ms, but nearly all of that is its child, the call to the kitchen. Inside the kitchen, `fault: delay` takes 400 ms on its own, and the real work, `make hot chocolate`, takes 40 ms. The slow hop is in the kitchen, and the waterfall names it.
+
+`show-trace.sh`, in this Lesson's folder, prints a trace as a text waterfall, so you can read one in the terminal. In Grafana you'd see the same thing as bars.
+
+<TerminalLab id="find-the-slow-hop" />
+
+Every order is slow, and every trace tells the same story: the café is quick, the kitchen's `fault: delay` span takes 400 ms. On a real system, that span would be a slow database query or a call to a struggling service, and you'd know where to look.
+</Step>
+
+<Step id="trace-to-logs" title="From a trace to its logs, and back">
+A trace tells you **where** the time went. Logs often tell you **why**: the error message, the order, the item. Because every café log line carries its `trace_id` and `span_id`, you can jump between them in both directions.
+
+**From a trace to its logs**: take the trace id and search Loki for it. Loki keeps the trace id as **structured metadata** on each line, so no parser is needed:
+
+```logql caption="Every log line one trace wrote, from both services"
+{service_name=~".+"} | trace_id="4bf92f3577b34da6a3ce929d0e0e4736"
+```
+
+**From a log line to its trace**: find the lines you care about, such as slow orders, and read their trace ids:
+
+```logql caption="Slow café orders in the logs, with the trace id of each"
+{service_name="cafe"} | json | route="/orders" | duration_ms > 300 | line_format "{{.duration_ms}} {{.trace_id}}"
+```
+
+Grafana does both with one click, because its data sources are set up to link to each other. The Tempo data source has **trace to logs** settings, and the Loki data source has a **derived field** that turns `trace_id` into a link to Tempo. You saw that link in Lesson 2.
+
+```yaml caption="The trace-to-logs setting on the Tempo data source (monitoring/grafana/provisioning/datasources/datasources.yaml)"
+tracesToLogsV2:
+  datasourceUid: loki
+  spanStartTimeShift: -1m
+  spanEndTimeShift: 1m
+  customQuery: true
+  query: '{service_name="$${__span.tags["service.name"]}"} | trace_id="$${__trace.traceId}"'
+```
+
+When you click **Logs for this span**, Grafana fills in the span's service and the trace's id, and runs that LogQL query over a time range a minute either side of the span.
+
+<TerminalLab id="from-trace-to-logs" />
+
+The trace and the logs tell one story. The waterfall showed the kitchen waiting 400 ms; its log line says the ticket took 441 ms in all, and the café's says the whole order took 444 ms.
+</Step>
+
+<Step id="traces-in-grafana" title="Traces in Grafana">
+Most days you'll read traces in Grafana, not the terminal. Open [http://localhost:3000](http://localhost:3000), choose **Explore**, and pick the **Tempo** data source.
+
+- The **Search** tab builds a TraceQL query for you from drop-downs: service name, span name, duration and status. The **TraceQL** tab lets you type one.
+- Click a trace id to open its **waterfall**. Each span is a bar; click one to see its attributes, its resource and its timing.
+- On each span, **Logs for this span** runs the Loki query from the last Step, side by side with the trace.
+- The **Node graph** draws the services in the trace as boxes and the calls between them as arrows, with how long each took.
+
+<PreferenceBlock for="hands-on" title="Find the slow hop in Grafana">
+
+In Explore, choose **Tempo**, open the **TraceQL** tab and run `{ span.http.route = "/orders" && duration > 300ms }`. Open one of the traces. Find the longest kitchen span with no long children, and click **Logs for this span** on the kitchen's `POST /tickets` span.
+
+</PreferenceBlock>
+
+<PreferenceBlock for="visual" title="Read a waterfall like a timetable">
+
+Each bar in a waterfall is one span: how far right it starts is when it began, and its length is how long it took. Bars under a bar happened inside it. A long bar full of shorter bars is just waiting; a long bar with nothing below it (or with a gap) is doing the slow work itself.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="traces-to-metrics" title="From traces to metrics">
+Traces are perfect for "why was **this** request slow?", but you can't graph or alert on them easily. So the Collector also turns every span into numbers with its **span metrics connector** before sending the spans on to Tempo. Prometheus stores them as:
+
+```promql caption="The span metrics the Collector sends to Prometheus"
+traces_span_metrics_calls_total{service_name, span_name, span_kind, status_code}
+traces_span_metrics_duration_milliseconds_bucket{service_name, span_name, span_kind, le}
+```
+
+These give you request rates, errors and durations for every service and span name, without changing the app: the **RED** metrics from the Observability Course, straight from the traces. The Tempo data source's **trace to metrics** setting links a span to these graphs in Grafana.
+
+That gives you a full loop. An alert on a metric tells you something is slow. A dashboard shows when it started. TraceQL finds slow traces, the waterfall shows the slow hop, and the logs explain it. In Lesson 8 you'll see how one Collector moves all three signals around.
+
+When you're done, stop the stack with `docker compose down --volumes`, or start the next Lesson with `scripts/monitoring-lesson.sh 8`.
+</Step>
+
+<KeyPoints>
+- A **trace** is every **span** of one request, joined by a shared trace id and each span's parent. The café passes the trace to the kitchen in a **`traceparent`** header, and both send their spans over **OTLP** to the Collector, which sends them on to **Tempo**.
+- **Tempo** stores whole traces by trace id, cheaply, so you can keep them all. Fetch one with `/api/traces/<id>`, or find traces with a **TraceQL** search such as `{ span.http.route = "/orders" && duration > 300ms }`.
+- To find the slow hop, use metrics to spot the problem, TraceQL to find example traces, and the **waterfall** to find the span with the most **self time**: here, the kitchen's `fault: delay`.
+- Every log line carries its trace id, so you can jump from a trace to its logs (`| trace_id="…"` in LogQL) and from a log line to its trace. Grafana's **trace to logs** setting and Loki's **derived field** make each jump one click.
+</KeyPoints>

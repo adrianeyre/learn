@@ -1,0 +1,121 @@
+---
+title: Event Schemas & Versioning
+description: Change the shape of an event without breaking the café's old events or the parts that read them, using versions, upcasters and tolerant readers.
+estimatedMinutes: 20
+recommendedLessons:
+  - event-driven-architecture/idempotency-ordering-and-delivery
+  - event-driven-architecture/observing-and-debugging-event-driven-systems
+  - kafka/schemas-and-serialisation
+relatedCheatsheets:
+  - reliability-checklist
+  - eda-patterns-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+The café wants receipts to show what each item cost, so someone changes `OrderPlaced`: instead of a list of item names, it now carries each item with its price. All the tests pass and new orders work. Then the manager rebuilds the dashboard from last week's events, and the café crashes. Last week's events still have the old shape, and they always will, because events are never changed.
+
+An event's **schema** is its shape: which fields it has, and what goes in each one. In an event-driven system, that shape is a **contract** with every part that reads it, including parts you don't know about, and events stored years ago. This Lesson shows which changes are safe and which break that contract, and how to make a breaking change safely with a **version number** and an **upcaster**, and how a **tolerant reader** copes with fields it has never seen.
+
+It builds on Event Sourcing and CQRS, where old events are replayed to build read models. The next Lesson, Observing & Debugging Event-Driven Systems, helps you find problems like this one faster.
+
+In the two Terminal Labs you'll make last week's events crash the new café for real, then switch to the café with versioned events and watch the same events read cleanly.
+</Overview>
+
+<Step id="events-are-a-contract" title="An event is a promise to strangers">
+When a method's arguments change, your editor shows every caller that breaks, and you fix them all in one go. Events aren't like that. The till publishes `OrderPlaced` without knowing who reads it. The kitchen, screen, stock room, loyalty scheme and dashboard all do, and next month there may be a delivery service too, written by another team.
+
+Events also live much longer than code. The café's event store keeps every event it has ever saved, and the dashboard can be rebuilt from all of them at any time. So an event's shape is a promise in two directions: to every **consumer** reading it now, and to every future version of the café that will replay it.
+
+That's why event schemas need more care than ordinary code. A change that would be fine inside one program can break a consumer you've never met, or an event stored a year ago.
+</Step>
+
+<Step id="a-breaking-change" title="A change that breaks last week">
+At `lesson-9-start`, `OrderPlaced` has changed. Its `items` used to be item names, such as `["latte", "scone"]`. Now each one is a pair of the item and its price, such as `[["latte", 320], ["scone", 280]]`. The dashboard was updated to match:
+
+```python caption="The dashboard reads (item, price) pairs at lesson-9-start, in cafe/dashboard.py"
+        for item, price in record["data"]["items"]:
+```
+
+That works for every new event. But the practice repository also keeps last week's event store in `data/last-week.jsonl`, saved by the café before the change. Its items are plain names. When the dashboard reads `"latte"` and tries to split it into an item and a price, Python unpacks the word letter by letter, finds five values instead of two, and crashes.
+
+In this Terminal Lab you'll look at last week's events, place a new order, and then rebuild the dashboard from last week to see the crash for real.
+
+<TerminalLab id="last-weeks-events" />
+</Step>
+
+<Step id="safe-and-breaking-changes" title="Safe changes and breaking changes">
+Some changes to an event are safe for everyone, and some aren't.
+
+- **Safe (additive)**: adding a new field that readers can ignore, such as `table: 4`. Old readers don't look for it, and new readers can treat it as missing in old events.
+- **Breaking**: removing a field, renaming it, or changing what it holds, such as names becoming (name, price) pairs. Something that reads the old shape will get the wrong thing.
+
+Adding a field is only safe if readers ignore fields they don't know. That's a **tolerant reader**: take what you need, and leave the rest. The café's store does this when it turns a stored record back into an event:
+
+```python caption="A tolerant reader: unknown fields are dropped, in cafe/store.py at lesson-9-done"
+def from_record(record):
+    cls = event_types()[record["type"]]
+    known = {field.name for field in dataclasses.fields(cls)}
+    # A tolerant reader: fields it doesn't know about, perhaps added by a newer version, are ignored.
+    data = {key: tuple(value) if isinstance(value, list) else value for key, value in record["data"].items() if key in known}
+```
+
+So prefer additive changes. When you really do need a breaking one, give the event a new version.
+</Step>
+
+<Step id="versions-and-upcasters" title="Versions and upcasters">
+At `lesson-9-done`, every event has a **version** number. `OrderPlaced` is now version 2, and its docstring says what changed. Events stored before versions existed have no number, so they count as version 1.
+
+```python caption="OrderPlaced says which version it is, in cafe/messages.py at lesson-9-done"
+@dataclass(frozen=True)
+class OrderPlaced(Event):
+    """Carries everything a subscriber needs, so none of them has to ask the till.
+
+    Version 2: items became (item, price) pairs. In version 1 they were just item names.
+    """
+
+    version = 2
+```
+
+An **upcaster** is a small function that turns one version of an event into the next. The store runs it on every old event as it's read, so the rest of the café only ever sees version 2. The file on disk never changes.
+
+```python caption="The upcaster from version 1 to version 2, in cafe/upcasters.py"
+def order_placed_1_to_2(data):
+    # Version 1 had a list of item names. Version 2 has (item, price) pairs. Version 1 didn't record the price
+    # of each item, so it is None: guessing it from today's menu could be wrong.
+    return {**data, "items": [[item, None] for item in data["items"]]}
+```
+
+Notice the honest `None`. Last week's events never recorded what each item cost, and today's menu price might be different, so the upcaster says "unknown" instead of guessing. An upcaster can only reshape what was recorded; it can't invent facts.
+
+Brokers such as Kafka often add a **schema registry**: a service that stores every version of each event's schema and refuses a new one that would break readers. The Kafka Course covers it in Schemas & Serialisation.
+</Step>
+
+<Step id="read-old-and-new" title="Read old and new events together">
+With versions and an upcaster in place, last week's events and this week's sit side by side, and every reader sees one shape.
+
+There's one trap worth knowing. Any event saved by `lesson-9-start`, after the shape changed but before versions were added, has the new shape but no version number, so it would be mistaken for version 1. That's why the order matters: **add the version number before, or with, the change of shape**. In this Lab you'll reset the event store before placing new orders, so it starts clean.
+
+In this Terminal Lab you'll switch to the versioned café, rebuild the dashboard from last week's events, and check the stored file never changed.
+
+<TerminalLab id="upcast-last-week" />
+
+<PreferenceBlock for="reading-writing" title="Classify a change">
+
+Write down three changes you might make to `OrderPlaced`: for example adding a `table` field, renaming `customer` to `customer_name`, and storing `total` in pounds instead of pence. In your Notes, mark each one safe or breaking, and for each breaking one, write what its upcaster would do.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- An event's schema is a contract with every consumer, including ones you don't know and events stored long ago.
+- Adding a field is usually safe; removing, renaming or changing a field's meaning is breaking.
+- A tolerant reader takes the fields it needs and ignores the rest.
+- Give events a version number, and add it before or with a breaking change.
+- An upcaster turns old versions into the newest as they're read, without ever changing what was stored.
+</KeyPoints>

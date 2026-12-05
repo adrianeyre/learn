@@ -1,0 +1,176 @@
+---
+title: Why Retrieval?
+description: See why a model doesn't know your own documents, and how Retrieval-Augmented Generation fixes it by finding the right facts first and giving them to the model with the question. Ask the café's first assistant about the brownie, paste the allergen sheet in, find that every document won't fit, then retrieve first and generate second.
+estimatedMinutes: 25
+recommendedLessons:
+  - how-llms-work/why-models-hallucinate
+  - how-llms-work/prompting-retrieval-or-fine-tuning
+  - retrieval-augmented-generation/chunking-documents
+  - retrieval-augmented-generation/building-the-retrieval-pipeline
+  - retrieval-augmented-generation/prompting-with-retrieved-context
+relatedCheatsheets:
+  - rag-pipeline-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.54.0'
+---
+
+<Overview>
+The Learn Café is adding **Ask the Café** to its ordering app: an assistant that answers customers' questions about the menu and allergens. The first version was quick to build. It sends each question to a Large Language Model and shows the answer. It sounds friendly, it answers instantly, and on its first day it tells a customer with a nut allergy that the chocolate brownie is nut-free. Since 1 December, the bakery makes it with hazelnuts.
+
+The model isn't broken. It has simply never seen the café's allergen sheet. A model knows what was in the text it learned from, and the café's own documents (this week's menu, its allergen sheet, its supplier notes) were never part of it. When it doesn't know, it doesn't say so: it writes what such an answer usually looks like. For allergens, that's dangerous.
+
+This Lesson is about the fix the rest of the Course builds: **Retrieval-Augmented Generation**, or **RAG**. Before the model answers, find the pieces of your own documents that hold the facts, and put them in the prompt with the question. **Retrieve first, then generate.** You'll also see why you can't just paste every document into every prompt, and learn to judge when that simpler approach is fine.
+
+In the Terminal Labs you'll build the Course's practice repository and ask the café's first assistant about the brownie, paste the allergen sheet into the prompt and watch the answer change, find out that all of the café's documents won't fit, then bring in a first version of retrieval and see it pick the right document by itself. Every answer comes from the **Practice Model**, a small, scripted stand-in for a real model that gives the same answer every time, so you need no account, API key or payment.
+</Overview>
+
+<Step id="what-the-model-knows" title="What a model doesn't know">
+A Large Language Model learns from a huge amount of text, once, before anyone uses it. After that its knowledge is fixed. It doesn't read your files, it doesn't check your website, and it doesn't know what changed this morning. Three kinds of fact are out of its reach:
+
+| Kind of fact | Café example | Why the model can't know it |
+| --- | --- | --- |
+| **Private** | The allergen sheet, the supplier notes | It was never published, so it was never in the training text |
+| **Recent** | "From 1 December the brownie has hazelnuts" | It changed after the model's training ended (its **knowledge cutoff**) |
+| **Specific** | The café's own opening hours and prices | Even if something like it was published, the model can't tell your café from thousands of others |
+
+So when a customer asks "Is the chocolate brownie safe for someone with a nut allergy?", the model has nothing about **this** brownie to go on. A model writes the most likely next words, and the most likely answer to that question, across everything it has read, is a confident "yes" or a confident "no". It doesn't add "but I don't actually know your recipe". Making something up that sounds right is called **hallucinating**; [Why Models Hallucinate](/courses/how-llms-work/why-models-hallucinate/), in How LLMs Work, explains why models do it.
+
+For the café, the cost of a wrong answer isn't the same for every question. A wrong opening time is annoying. A wrong allergen answer can put someone in hospital. That's why this Course uses allergen questions as its running example: they're where getting the facts right matters most.
+
+In this Terminal Lab you'll build the practice repository, set up Python, start Lesson 1 and ask the café's first assistant about the brownie.
+
+<TerminalLab id="build-and-ask" />
+
+<TryIt>
+
+```bash caption="Download the Learn repository, build the practice repository and set up Python"
+git clone https://github.com/adrianeyre/learn.git
+bash learn/src/practice/rag-practice/setup.sh
+cd learn-rag-practice
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+git switch --create lesson-1 lesson-1-start
+python -m cafe ask "Is the chocolate brownie safe for someone with a nut allergy?"
+```
+
+It needs Git and Python 3.12 or newer, on macOS, Linux or Windows (in WSL). Everything runs on your computer, offline, for free.
+
+</TryIt>
+</Step>
+
+<Step id="give-it-the-facts" title="Give the model the facts">
+Here's the surprising part. You don't need a different model, or to train this one on your documents, to get the right answer. You only need to **put the facts in the prompt**.
+
+A model reads everything in its prompt before it writes a word, and it's very good at using what it reads there. Paste the allergen sheet in front of the question and the model isn't guessing any more: the answer is right there in the text, and it uses it.
+
+```text caption="The same question, with the allergen sheet pasted in before it"
+(.venv) you@laptop:~/learn-rag-practice (lesson-1)$ python -m cafe ask "Is the chocolate brownie safe for someone with a nut allergy?" --context docs/allergens.md
+No. From 1 December the chocolate brownie is made with hazelnuts, so it isn't safe for anyone with a nut allergy.
+```
+
+The model didn't change. Its knowledge didn't change. What changed is what it was given to read, at the moment it needed it. That's the heart of this whole Course, and it's often called **grounding**: tying the answer to a source you trust, rather than the model's memory.
+
+Pasting by hand doesn't scale, of course: a customer can't be expected to find and paste the right document. The rest of this Lesson is about choosing what to paste, and letting code do it.
+</Step>
+
+<Step id="why-not-everything" title="Why not paste in everything?">
+If one document helps, why not paste **every** document into every prompt? Then the model always has everything it might need. For a tiny set of documents that can work, but it soon runs into five problems.
+
+1. **It doesn't fit.** A model can only read so much at once: its **context window**, counted in **tokens** (pieces of words). The Practice Model's window is 1,024 tokens, and the café's four short documents are already 1,160. Real models have far bigger windows, tens or hundreds of thousands of tokens, but real document collections are far bigger too: a year of menus, every supplier's specification sheet, the staff handbook.
+2. **You pay for every token, every time.** Hosted models charge for each token you send. Pasting all the documents into every question means paying to send the opening hours with every allergen question, thousands of times a day. Long prompts are slower to answer, too.
+3. **Facts get lost in the middle.** Models don't use a long prompt evenly. Researchers have found that models use facts at the start and end of a long prompt better than facts buried in the middle (Liu and others, "Lost in the Middle", 2023). The more you paste, the easier it is for the one sentence that matters to be missed.
+4. **Things leak.** `suppliers.md` is for staff only: it has what the café pays for each bake. Paste everything into every prompt and a customer can ask for it.
+5. **More text means more to go wrong.** The menu mentions almond croissants; the allergen sheet mentions almonds in the orange cake. The more nearly-relevant text there is, the more chances the model has to mix two things up.
+
+So pasting everything is fine when the documents are few, small, stable and safe to share, such as a one-off question about a single report. When they're many, growing, changing or mixed in who may see them, you want to **choose** what goes in. That choice is retrieval.
+
+In this Terminal Lab you'll ask a question the documents don't answer, paste the allergen sheet in, count the tokens in all of the café's documents, and try to paste in all of them.
+
+<TerminalLab id="paste-the-documents" />
+
+<PreferenceBlock for="reading-writing" title="Write your own rule of thumb">
+
+In **Take notes**, finish this sentence in your own words: "Paste the whole document in when …, but retrieve when …". Use at least three of the five problems above. Then check your rule against a case: a solicitor asking questions about one 20-page contract, and a support assistant answering from 4,000 help articles.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="retrieve-then-generate" title="Retrieve first, then generate">
+**Retrieval-Augmented Generation (RAG)** does it in two steps for every question:
+
+1. **Retrieve.** Search your own documents for the pieces most likely to hold the answer.
+2. **Generate.** Send those pieces to the model with the question, and let it write the answer from them.
+
+```text caption="RAG for one question, from the customer to the answer"
+"Is the brownie safe for a nut allergy?"
+        │
+        ▼
+  ┌─────────────┐   the café's documents
+  │  Retrieve   │◀── menu, allergen sheet, FAQ, …
+  └─────────────┘
+        │  the allergen sheet
+        ▼
+  ┌─────────────┐
+  │  Generate   │   the model reads the allergen sheet and the question
+  └─────────────┘
+        │
+        ▼
+"No. From 1 December the chocolate brownie is made with hazelnuts…"
+```
+
+The name comes from a 2020 research paper by Patrick Lewis and others, but the idea is older and simpler than the name: **look it up before you answer**. It's what a good member of staff does too. Asked about allergens, they don't answer from memory; they check this week's sheet.
+
+The first version of retrieval in the practice repository is deliberately simple. It scores each of the café's documents by how many of the question's words it contains, and sends the best one to the model:
+
+```python caption="cafe/search.py at lesson-1-done: find the document that shares the most words with the question"
+def search(question: str, k: int = TOP_K) -> list[tuple[Document, int]]:
+    """The k documents that share the most words with the question, with how many they share."""
+    asked = set(words(question))
+    scored = [(doc, len(asked & set(words(doc.text)))) for doc in load_documents()]
+    return sorted(scored, key=lambda pair: -pair[1])[:k]
+```
+
+`words` is a helper from the Practice Model: it lower-cases the text and drops little words such as "the" and "is", so `"Is the chocolate brownie safe…"` becomes `chocolate`, `brownie`, `safe` and so on. Counting shared words is crude, and later Lessons replace each part of it: Chunking Documents sends pieces of documents instead of whole ones, Embeddings & Vector Search finds pieces by meaning rather than exact words, and Building the Retrieval Pipeline puts it all together. But even this crude version fixes the brownie.
+
+In this Terminal Lab you'll bring in this Lesson's change, see what retrieval finds, and ask the questions again.
+
+<TerminalLab id="retrieve-first" />
+</Step>
+
+<Step id="when-rag-fits" title="When does RAG fit?">
+RAG isn't the only way to get your own facts into a model's answers. There are three common approaches, and part of the job is knowing which one fits:
+
+| Approach | What it means | Fits best when |
+| --- | --- | --- |
+| **Long context** | Paste whole documents into the prompt | A few small documents, a one-off question, or a task that needs the whole document at once, such as summarising it |
+| **RAG** | Retrieve the relevant pieces for each question | Many documents, or documents that change often, or that not everyone may see; most "answer from our documents" assistants |
+| **Fine-tuning** | Train the model further on your own examples | Teaching a **style** or **format** (how to answer), not facts that change; it's slow and costly to redo every time the menu changes |
+
+How LLMs Work compares these three in more depth in its last Lesson, [Prompting, Retrieval or Fine-Tuning?](/courses/how-llms-work/prompting-retrieval-or-fine-tuning/). For Ask the Café, RAG is the clear fit:
+
+- **The facts change every week.** The allergen sheet was updated on 1 December. With RAG, updating the document is enough; nothing needs retraining.
+- **There are many documents, and there'll be more.** Menus, allergen sheets, supplier notes, the FAQ, and every past version of each.
+- **Not every document is for everyone.** Supplier notes are for staff. Retrieval can leave out what a customer mustn't see (Keeping the Index Fresh shows how).
+- **Answers can show their source.** Because the answer comes from a document you chose, you can show the customer which one, so they can check it themselves (Citing Sources).
+
+RAG has costs of its own, and the rest of this Course is about handling them: if retrieval finds the wrong piece, the model answers confidently from the wrong facts. A RAG system is only as good as its retrieval, so you'll learn to build it carefully and to measure it.
+
+<PreferenceBlock for="visual" title="Picture the open-book exam">
+
+Picture the model sitting an exam. Without retrieval it's a closed-book exam: it answers from memory, and when it can't remember, it writes something that sounds right. Long context hands it the whole library, and hopes it finds the right page in time. RAG is an open-book exam where a helpful librarian has already marked the right page for each question. Fine-tuning is months of extra lessons before the exam: great for learning how to write answers, useless for facts that changed this morning.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A model only knows the text it was trained on, so it doesn't know your private, recent or specific facts, such as this week's allergen sheet; asked anyway, it answers confidently and can be wrong.
+- Putting the facts in the prompt grounds the answer: the same model gives the right answer when the allergen sheet is pasted in with the question.
+- Pasting in every document soon fails: it may not fit the context window, every token costs money and time, facts get lost in the middle, and staff-only documents leak.
+- Retrieval-Augmented Generation retrieves the relevant pieces of your documents first, then has the model generate the answer from them.
+- Use long context for a few small documents or whole-document tasks, RAG for many, changing or restricted documents, and fine-tuning for style rather than facts.
+</KeyPoints>

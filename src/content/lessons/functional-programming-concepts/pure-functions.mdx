@@ -1,0 +1,278 @@
+---
+title: Pure Functions
+description: Learn what makes a function pure, what side effects and hidden inputs are, and why pure functions are so easy to test. Split the café's impure pricing function into a pure one, test it with examples, then let hypothesis make up hundreds of test cases and find a money-rounding bug the examples missed.
+estimatedMinutes: 30
+recommendedLessons:
+  - functional-programming-concepts/what-is-functional-programming
+  - functional-programming-concepts/immutability
+  - tdd/testing-at-the-edges-time-randomness-and-files
+  - tdd/test-doubles-stubs-mocks-and-fakes
+  - clean-code/small-focused-functions
+  - debugging-and-troubleshooting/bugs-that-hide
+relatedCheatsheets:
+  - pure-or-not-side-effects-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    hypothesis: '6.170.27'
+    Git: '2.54'
+---
+
+<Overview>
+A **pure function** is the simplest kind of code there is to understand and to test: give it the same arguments and it always gives the same answer, and it does nothing else. It doesn't read a file, print, look at the clock or change anything outside itself. Everything it needs comes in through its arguments, and everything it does comes out as its return value.
+
+That matters because most code that's hard to test is hard for the same reason: it's tangled up with the world around it. To test the café's pricing function today you need the price list on the disk, you need to reset the day's totals first, and every run adds to a log file. Pull the calculation out into a pure function and the test becomes one line. Pure functions also open the door to **property-based testing**, where a tool makes up hundreds of test cases for you and checks a rule that should always hold.
+
+In this Lesson you'll learn to spot side effects and hidden inputs, with examples from the café. You'll split the impure `price_line` into a pure `line_price` and the parts that really must change things, write example tests for it, then meet `hypothesis`, a property-based testing library. It will find a real bug in the café's discounts, one that was there all along and that none of the example tests noticed.
+
+In three Terminal Labs you'll catch `price_line` changing things besides its answer, split out the pure `line_price` and run its tests, then let `hypothesis` find the bug, work out why it happens, fix it and commit.
+</Overview>
+
+<Step id="what-makes-a-function-pure" title="What makes a function pure">
+A function is **pure** when both of these are true:
+
+1. **Same arguments, same answer.** Its result depends only on its arguments. Call it with the same values a thousand times and you get the same answer a thousand times.
+2. **No side effects.** Calling it changes nothing outside the function. The only way it affects the rest of the program is through the value it returns.
+
+The café's `money` function is pure:
+
+```python caption="money in cafe/report.py: pure"
+def money(pence):
+    """Show an amount of pence as pounds, such as £3.20."""
+    return f"£{pence / 100:.2f}"
+```
+
+`money(9286)` is `"£92.86"`, today, tomorrow and on every computer. So you can replace any call to `money(9286)` with `"£92.86"` and the program behaves exactly the same. That property has a name, **referential transparency**, and it's what makes pure code so easy to reason about: to know what a call does, you only need its arguments.
+
+Here's a function that looks just as simple, but isn't pure:
+
+```python caption="Not pure: the answer depends on the clock"
+from datetime import date
+
+
+def is_weekend_today():
+    return date.today().weekday() >= 5
+```
+
+It takes no arguments, yet its answer changes from Friday to Saturday. The clock is a **hidden input**: something the answer depends on that isn't passed in. The pure version takes the date as an argument, `is_weekend(day)`, and leaves the job of reading the clock to whoever calls it.
+
+<PreferenceBlock for="visual" title="Picture a sealed box">
+
+Picture a pure function as a sealed box with one slot in and one slot out. Put the same thing in, and the same thing comes out, every time. Nothing leaks out of the sides, and nothing reaches in from outside. An impure function has holes in the sides: wires running off to files, to the clock and to the day's totals.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="side-effects-and-hidden-inputs" title="Side effects and hidden inputs">
+Anything a function does besides returning its answer is a **side effect**. Anything its answer depends on, besides its arguments, is a **hidden input**. Here are the common kinds, with an example of each from the café's code:
+
+| Kind                                  | Side effect or hidden input? | Café example                                              |
+| ------------------------------------- | ---------------------------- | --------------------------------------------------------- |
+| Writing a file                        | Side effect                  | `price_line` appends to `audit.log`                       |
+| Printing                              | Side effect                  | `daily_report` prints each line                           |
+| Changing a module-level variable      | Side effect                  | `price_line` adds to `grand_total`                        |
+| Changing an argument passed in        | Side effect                  | `biggest_order` sorts the caller's list                   |
+| Reading a file                        | Hidden input                 | `price_line` reads `data/prices.csv`                      |
+| Reading a module-level variable       | Hidden input                 | `best_seller()` reads `sold`                              |
+| Reading the clock                     | Hidden input                 | `daily_report` calls `datetime.now()`                     |
+| Random numbers, the network, a database | Both, usually               | (the café has none, yet)                                  |
+
+Side effects aren't bad: a program with none would be useless, because it couldn't save or show anything. The problem is side effects **hidden inside** calculations, where nobody expects them. A function called `price_line` that writes to a log is a surprise; a function called `write_audit` that writes to a log isn't.
+
+Some things are fine inside a pure function. Making and changing **local** variables is fine, because nobody outside can see them. Raising an exception for bad input is usually counted as fine too, as long as the same input always raises the same exception.
+</Step>
+
+<Step id="catch-it-in-the-act" title="Catch price_line in the act">
+The café's report prices each line of each receipt with `price_line(item, quantity, discount)`:
+
+```python caption="price_line in cafe/report.py at lesson-2-start: pricing tangled with side effects"
+def price_line(item, quantity, discount):
+    """Price one line of a receipt, in pence, and add it to the day's totals."""
+    global grand_total
+    prices = menu.load_prices()
+    cost = prices[item] * quantity
+    if discount == "STAFF":
+        cost = round(cost * 0.75)
+    elif discount == "STUDENT":
+        cost = round(cost * 0.9)
+    elif discount == "TWOFORONE":
+        cost = prices[item] * (quantity - quantity // 2)
+    sold[item] = sold.get(item, 0) + quantity
+    takings[item] = takings.get(item, 0) + cost
+    grand_total = grand_total + cost
+    with open("audit.log", "a") as log:
+        log.write(f"{item},{quantity},{discount},{cost}\n")
+    return cost
+```
+
+Its real job, working out a price, is seven lines in the middle. Around it are a hidden input (the price list file) and three side effects (`sold` and `takings`, `grand_total`, and `audit.log`). That's why its tests have to call `reset_the_day()` first, and why running them leaves `audit.log` behind.
+
+In this Terminal Lab you'll start Lesson 2, read `price_line`, call it twice with the same arguments and see what changes besides the answer, then take away its price list and watch it fail even though its arguments are fine.
+
+<TerminalLab id="catch-price-line-in-the-act" />
+</Step>
+
+<Step id="split-out-the-pure-part" title="Split out the pure part">
+You can't delete the side effects: the report really does need its totals and its log. What you can do is **separate** them from the calculation, so the calculation becomes pure and the side effects live somewhere obvious. Three moves do it:
+
+1. **Pass in what it reads.** Instead of reading the price list, `line_price` takes the item's price as an argument, `unit_price`. The caller reads the price list once and passes each price in.
+2. **Return what it would have changed.** Instead of adding the cost to the totals, `line_price` returns the cost, and the caller adds it.
+3. **Move the effects out.** What's left of `price_line`, updating the totals and writing the log, becomes a function whose name says so: `record_sale`.
+
+```python caption="cafe/pricing.py: line_price, pure"
+def line_price(unit_price, quantity, discount):
+    """What quantity items at unit_price cost, in pence, after a discount code ("" for none)."""
+    cost = unit_price * quantity
+    if discount == "STAFF":
+        cost = round(cost * 0.75)
+    elif discount == "STUDENT":
+        cost = round(cost * 0.9)
+    elif discount == "TWOFORONE":
+        cost = unit_price * (quantity - quantity // 2)
+    return cost
+```
+
+```python caption="daily_report now reads the prices once, then prices each line and records it"
+    prices = menu.load_prices()
+    sales = load_sales(path)
+    for sale in sales:
+        cost = line_price(prices[sale["item"]], sale["quantity"], sale["discount"])
+        record_sale(sale["item"], sale["quantity"], sale["discount"], cost)
+```
+
+Notice that `line_price` still changes a variable, `cost`. That's fine: `cost` is local, made fresh on every call and gone when the function returns, so nothing outside can see it change. Purity is about what a function does to the **outside world**, not how it works inside.
+
+The tests for `line_price` need nothing but values:
+
+```python caption="Example tests in tests/test_pricing.py: no files, no resets, no captured output"
+def test_two_lattes_cost_640():
+    assert line_price(320, 2, "") == 640
+
+
+def test_staff_get_25_percent_off():
+    assert line_price(480, 2, "STAFF") == 720
+```
+
+In this Terminal Lab you'll copy the split-out version into your branch, read `line_price`, call it twice, and check the report's own tests still pass.
+
+<TerminalLab id="split-out-line-price" />
+
+<PreferenceBlock for="hands-on" title="Split it yourself first">
+
+Before you run the Lab's `git restore`, try the split yourself in your editor: make `cafe/pricing.py` with `line_price`, change `price_line` into `record_sale`, and update `daily_report`. Run `python -m pytest -q` after each change. Then use `git diff lesson-2-property` to compare yours with ours.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="property-based-testing" title="Property-based testing with hypothesis">
+An example test checks one case you thought of: two lattes cost 640p. But the bugs that get through are usually in the cases you **didn't** think of. **Property-based testing** turns this round. Instead of picking examples, you write down a **property**: a rule that should be true for every possible input. A library then makes up lots of inputs and checks the rule for each one.
+
+Python's property-based testing library is **`hypothesis`**. Here are two of the café's properties:
+
+```python caption="Two properties in tests/test_pricing.py"
+from hypothesis import given
+from hypothesis import strategies as st
+
+unit_prices = st.integers(min_value=1, max_value=1000)
+quantities = st.integers(min_value=1, max_value=20)
+discounts = st.sampled_from(["", "STAFF", "STUDENT", "TWOFORONE"])
+
+
+@given(unit_prices, quantities, discounts)
+def test_a_line_never_costs_more_than_full_price(unit_price, quantity, discount):
+    assert 0 <= line_price(unit_price, quantity, discount) <= unit_price * quantity
+
+
+@given(unit_prices, quantities, quantities)
+def test_without_a_discount_the_total_is_the_sum_of_the_lines(unit_price, first, second):
+    together = line_price(unit_price, first + second, "")
+    apart = line_price(unit_price, first, "") + line_price(unit_price, second, "")
+    assert together == apart
+```
+
+Three new pieces:
+
+| Piece                         | What it does                                                                                     |
+| ----------------------------- | ------------------------------------------------------------------------------------------------ |
+| **Strategy** (`st.integers`)  | Describes the values to make up: whole numbers from 1 to 1,000, or one of a list of codes        |
+| **`@given(...)`**             | Runs the test many times (100 by default), with new values from each strategy every time         |
+| **Shrinking**                 | When a test fails, `hypothesis` tries smaller and simpler values until it finds the simplest one that still fails |
+
+The second property says that, without a discount, buying three lattes and then two costs the same as buying five at once: **a total always equals the sum of its lines**. Good properties are often like that: rules about how answers relate to each other, rather than the exact answer for one case.
+
+Property-based testing works best on pure functions. `hypothesis` calls the function hundreds of times in a second; if every call read a file, changed the day's totals and wrote to a log, you couldn't run it that often, and the totals would be nonsense afterwards. Making `line_price` pure is what makes this possible.
+</Step>
+
+<Step id="hypothesis-finds-a-bug" title="hypothesis finds a bug">
+The third property in `tests/test_pricing.py` says a discount never takes off more than it says it does:
+
+```python caption="The property that fails at lesson-2-property"
+@given(unit_prices, quantities, st.sampled_from(["STAFF", "STUDENT"]))
+def test_a_discount_never_takes_off_more_than_it_says(unit_price, quantity, discount):
+    full_price = unit_price * quantity
+    taken_off = full_price - line_price(unit_price, quantity, discount)
+    assert taken_off <= full_price * PERCENT_OFF[discount] / 100
+```
+
+Run it and it fails. `hypothesis` shrinks the failure to five items at 1p with the `STUDENT` code: 10% of 5p is half a penny, but a whole penny came off. The cause is the line `round(cost * 0.9)`. `5 * 0.9` is `4.5`, and Python's `round` sends a number that's exactly half way to the nearest **even** number, so `round(4.5)` is 4. This is **banker's rounding**, and it means the discount is sometimes rounded up.
+
+It happens at real café prices too. A hot chocolate is 350p; 25% off is 262.5p; `round(262.5)` is 262. A member of staff gets 88p off instead of 87.5p. The bug was in `price_line` from the start. None of the example tests used a price that lands on a half penny, and nobody wanted to test `price_line` more, because every test needed files and resets.
+
+The fix is to stop using floats for money. Work in whole pence and divide with `//`, which always rounds down:
+
+```python caption="cafe/pricing.py at lesson-2-done: discounts in whole pence, rounded down"
+    if discount == "STAFF":
+        cost = cost - cost * 25 // 100
+    elif discount == "STUDENT":
+        cost = cost - cost * 10 // 100
+```
+
+Now the discount is always rounded down, so it never takes off more than it says, and the café keeps the half penny.
+
+In this Terminal Lab you'll run the property tests and watch one fail, check the arithmetic in Python, find the same bug at a real price, then copy in the fix, run every test and commit.
+
+<TerminalLab id="hypothesis-finds-a-bug" />
+
+<PreferenceBlock for="listening" title="Say the property out loud">
+
+Before you write a property test, say the rule as a sentence that starts with "for every": "for every price, quantity and discount code, the line never costs more than the full price". If you can't finish the sentence without saying "except", you've found either a missing rule or a bug.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="pure-in-practice" title="Pure functions in practice">
+You've seen the benefits on one function. They add up across a program:
+
+| With pure functions                                      | Without                                                         |
+| -------------------------------------------------------- | --------------------------------------------------------------- |
+| A test is one line: values in, check the answer          | Set up files, reset totals, capture output, tidy up afterwards  |
+| `hypothesis` can try hundreds of cases a second          | Each case changes the world, so you can only try a few         |
+| To understand a call, read the function and its arguments | Read everything that might have run before it                  |
+| Safe to run twice, in any order, or at the same time     | Running twice can double a total                                |
+| A wrong answer means a bug in that function              | A wrong answer could come from anywhere                         |
+
+A few habits keep functions pure as you write them:
+
+- **Pass in what you need.** If a function wants a price, a date or a setting, make it an argument instead of reading a file, the clock or a global.
+- **Return, don't print or save.** Hand back the answer and let the caller decide what to do with it.
+- **Don't change your arguments.** Make a new list or dictionary instead of changing the one you were given. Lesson 3 is all about this.
+- **Name the impure functions honestly.** `record_sale` and `write_audit` say they change things; `line_price` says it works something out.
+
+The café's report isn't pure yet. `record_sale` still changes module-level totals, `daily_report` still reads files, prints and reads the clock. That's on purpose: each Lesson pulls more of the work into pure functions, and Lesson 10 gathers what's left, the reading and printing, into one thin layer around a pure core.
+
+<PreferenceBlock for="reading-writing" title="Sort your own functions">
+
+Pick a file of code you've written recently. Write the name of each function in one of two lists: "pure" and "has side effects or hidden inputs". For each impure one, write down what it reads or changes. Which ones could you split, the way `price_line` was split into `line_price` and `record_sale`?
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A pure function always gives the same answer for the same arguments, and changes nothing outside itself.
+- A side effect is anything a function does besides returning its answer; a hidden input is anything its answer depends on besides its arguments, such as a file, a global or the clock.
+- Make a function pure by passing in what it reads, returning what it would change, and moving the effects into functions whose names say so.
+- Changing local variables inside a function is fine; purity is about what the outside world can see.
+- Property-based tests with `hypothesis` check a rule against hundreds of made-up inputs and shrink any failure to the simplest case; they work best on pure functions.
+</KeyPoints>

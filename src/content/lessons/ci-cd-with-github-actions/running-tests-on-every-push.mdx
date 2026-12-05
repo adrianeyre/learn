@@ -1,0 +1,293 @@
+---
+title: Running Tests on Every Push
+description: Replace the Hello workflow with the café's real CI pipeline, which sets up Python, installs the pinned dependencies and runs ruff and pytest on every push and pull request, then make those checks required so a red pull request can't be merged.
+estimatedMinutes: 30
+recommendedLessons:
+  - ci-cd-with-github-actions/triggers-events
+  - clean-code/formatting-and-linters
+  - tdd/why-test-first
+  - git/pull-requests-and-collaboration
+  - ci-cd-with-github-actions/artifacts-reusable-workflows
+  - ci-cd-with-github-actions/secrets-variables
+relatedCheatsheets:
+  - workflow-syntax
+  - common-workflow-recipes
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Git: '2.47'
+    GitHub CLI: '2.103.3'
+    actions/checkout: 'v7.0.1'
+    actions/setup-python: 'v7.1.0'
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    ruff: '0.17.6'
+---
+
+<Overview>
+The Hello workflow proved that GitHub runs your workflows, but it doesn't check anything. In this Lesson it retires, and the café gets its first real **continuous integration** pipeline: a workflow called **CI** that runs the linter and the tests on every push to `main` and on every pull request.
+
+You've run those checks yourself, in Lesson 1: `ruff check .` and `python -m pytest`. A runner starts empty, though, so the workflow has to get it ready first, the same way you got your laptop ready. It checks out the code, sets up the Python version the café uses, and installs the exact versions of Flask, pytest and ruff that `requirements-dev.txt` pins. Then two jobs, **Lint** and **Test**, run side by side, and each one goes red if its command fails.
+
+A check that runs but can be ignored only helps people who look. So the second half of the Lesson makes the checks **required**: a rule on `main` that says a pull request can't be merged until **Lint** and **Test** have both passed. That's the moment CI stops being advice and becomes a safety net.
+
+In three Terminal Labs you'll swap `hello.yml` for `ci.yml`, push it and watch both jobs go green. Then you'll open a pull request with a small mistake in it, see the Lint check fail and read exactly why from the terminal. Finally, with the checks made required, you'll see the merge refused, fix the mistake, and merge once everything is green.
+</Overview>
+
+<Step id="a-ci-workflow" title="The café's CI workflow">
+The new workflow lives in `.github/workflows/ci.yml`, and replaces `hello.yml`. It starts with its name and its triggers, chosen with what you learned in the last Lesson:
+
+```yaml caption="The top of .github/workflows/ci.yml"
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+```
+
+| Trigger | Why the café wants it |
+| ------- | --------------------- |
+| `push` to `main` | Checks every change that lands on `main`, so you know `main` is always green |
+| `pull_request` into `main` | Checks a change **before** it's merged, while it's still easy to fix |
+| `workflow_dispatch` | Lets you re-run the checks by hand, for example after GitHub had a problem |
+
+Notice what's **missing**: there's no path filter. A README-only change does run the checks, which costs a few seconds. That's on purpose. Later in this Lesson the checks become **required** for pull requests, and a workflow skipped by a path filter never reports, so a pull request that only touched the README would wait forever.
+
+There's no `schedule` either. The café's dependencies are pinned to exact versions, so a Monday-morning run would test exactly the same thing as the last push. (When a dependency does need updating, Lesson 10's Dependabot opens a pull request, and the CI checks it like any other.)
+</Step>
+
+<Step id="set-up-python" title="Set up Python the café's way">
+Every job that runs the café's code starts with the same two steps:
+
+```yaml caption="Check out the code, then install the Python version in .python-version"
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version-file: .python-version
+```
+
+You met both actions in Lesson 2. Why not just use the Python that's already on the runner? Because you don't choose it. GitHub's `ubuntu-latest` image comes with whatever Python its Ubuntu version ships, and that changes when GitHub moves `ubuntu-latest` on to a newer Ubuntu. If your tests suddenly fail one day with no change of yours, that's a frustrating morning.
+
+`actions/setup-python` takes the guesswork away. It installs the exact version you ask for, puts it first on the `PATH` so that `python` and `pip` mean that version, and does it in a second or two because GitHub keeps popular versions ready on its runners.
+
+| Input | What it means |
+| ----- | ------------- |
+| `python-version-file: .python-version` | Read the version from the café's own file, which says `3.15`. Your laptop, the Dockerfile and CI then all agree |
+| `python-version: '3.15'` | Write the version in the workflow instead. Quote it: unquoted, YAML reads `3.10` as the number 3.1 |
+
+`3.15` means "the newest 3.15.x". The run's log shows the exact one it installed, such as 3.15.2.
+</Step>
+
+<Step id="install-dependencies" title="Install exactly what the café needs">
+Next, the job installs the café's packages:
+
+```yaml caption="Install the café's packages and its tools, pinned to exact versions"
+      - name: Install the dependencies
+        run: pip install -r requirements-dev.txt
+```
+
+`requirements-dev.txt` pulls in `requirements.txt` (Flask, gunicorn and the café's other packages), then adds the two tools CI needs:
+
+```text caption="requirements-dev.txt"
+-r requirements.txt
+pytest==9.2.0
+ruff==0.17.6
+```
+
+`==` **pins** each package to one exact version. That's what makes CI trustworthy: the runner installs the same `pytest` and `ruff` you installed on your laptop in Lesson 1, so if a check passes on your computer, it passes on the runner, and if a check fails on the runner, you can make it fail on your computer too. Without pins, a new release of `ruff` with a new rule could turn `main` red overnight without anyone changing a line.
+
+You might wonder about the virtual environment. On your laptop, `.venv` keeps the café's packages away from everything else. A runner is brand new and thrown away after the job, so there's nothing to keep them away from; installing straight into the Python that `setup-python` gave you is fine.
+
+Run tools as `python -m pytest`, not just `pytest`. `python -m` uses the `python` that `setup-python` put first on the `PATH`, and it also lets the tests import the café's `app` package from the repository's top folder.
+</Step>
+
+<Step id="lint-and-test" title="Lint and test, side by side">
+Now the checks themselves. The workflow has two jobs, so they run **at the same time**, on two runners:
+
+```yaml caption="The last step of each job: the check itself"
+  lint:
+    name: Lint
+    # ...the same checkout, setup-python and install steps...
+      - name: Lint with ruff
+        run: ruff check --output-format github .
+
+  test:
+    name: Test
+    # ...the same checkout, setup-python and install steps...
+      - name: Run the tests
+        run: python -m pytest
+```
+
+Both commands follow the rule from Lesson 2: they exit with 0 when everything is fine, and with an error code when something is wrong. pytest exits with an error if any test fails; ruff exits with an error if it finds any problem. A failing command fails its step, and a failing step turns its job, and the whole run, red.
+
+`--output-format github` makes ruff print each problem as a GitHub **annotation**: a special line that GitHub understands. It shows the problem in the run's summary, and on the exact line of code in the pull request's **Files changed** tab, so the person reviewing sees it without opening a log.
+
+Why two jobs instead of one job with two steps?
+
+| One job, two steps | Two jobs |
+| ------------------ | -------- |
+| The tests wait for the lint to finish | Both run at once, so the run finishes sooner |
+| If lint fails, the tests don't run at all | Each job tells you its own result: you can see "lint failed, tests passed" |
+| One check on the pull request | Two checks, **Lint** and **Test**, each of which can be required |
+
+The job's `name`, here **Lint** and **Test**, becomes the name of its **check** on every commit and pull request. Remember those names: you'll type them in when you make the checks required.
+</Step>
+
+<Step id="write-the-ci-workflow" title="Write the CI workflow and push it">
+Here's the whole of `ci.yml`. Each job repeats the setup steps, because each runs on its own empty runner. (Lesson 8 shows how to share them instead of repeating them.)
+
+```yaml caption=".github/workflows/ci.yml: lint and test every push and pull request"
+# The café's CI pipeline: lint and test every push and pull request
+# (CI/CD with GitHub Actions › Running Tests on Every Push). It replaces hello.yml.
+# Make "Lint" and "Test" required status checks, so a pull request can't merge until both pass.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version-file: .python-version
+      - name: Install the dependencies
+        run: pip install -r requirements-dev.txt
+      - name: Lint with ruff
+        run: ruff check --output-format github .
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version-file: .python-version
+      - name: Install the dependencies
+        run: pip install -r requirements-dev.txt
+      - name: Run the tests
+        run: python -m pytest
+```
+
+In this Terminal Lab you'll remove `hello.yml` with `git rm`, which deletes the file and stages the deletion in one go. You've already saved `ci.yml` in your editor. Run the lint the way CI will, commit both changes together, push, and watch the run. (To start from here instead, run `start-lesson.sh 4` on your copy.)
+
+<TerminalLab id="write-the-ci-workflow" />
+</Step>
+
+<Step id="a-failing-check" title="When a check fails">
+A green run is nice to see, but CI earns its keep when something is **wrong**. Here's a typical slip: Sam adds a useful new test to `tests/test_app.py`, but leaves behind an `import random` that he tried and then didn't need:
+
+```python caption="Sam's change to tests/test_app.py: a new test, and an import that's never used"
+import random
+
+import pytest
+
+from app.main import MENU, create_app
+
+# ...the existing tests...
+
+
+def test_the_menu_has_no_duplicates():
+    assert len(MENU) == len(set(MENU))
+```
+
+The test passes, but ruff's **F401** rule spots the unused import. Unused imports are clutter at best, and at worst a sign that some code that should use them was forgotten.
+
+Sam works on a branch and opens a pull request, so the `pull_request` event runs the CI workflow on it. Three commands show what happened, without opening a browser:
+
+| Command | What it shows |
+| ------- | ------------- |
+| `gh pr checks` | Every check on your branch's pull request, with ✓ or X, how long it took, and a link |
+| `gh run view RUN-ID --log-failed` | Only the log of the step that failed, which is usually where the answer is |
+| `ruff check .` on your laptop | The same problem, explained in full, with the line marked |
+
+In the check names, `CI/Lint (pull_request)` means "the **Lint** job of the **CI** workflow, run for a `pull_request` event". In this Terminal Lab you're Sam: check the lint first, see it fail on your laptop, push anyway, and see CI catch it.
+
+<TerminalLab id="a-failing-check" />
+
+<PreferenceBlock for="reading-writing" title="Read the error line out loud">
+
+Read a ruff line from left to right as a sentence: "In `tests/test_app.py`, on line 3, column 8, rule F401 says `random` is imported but never used." Every ruff and pytest error has the same three parts: **where**, **which rule** and **what's wrong**.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="required-status-checks" title="Make the checks required">
+Right now, the red **X** is only advice. The **Merge pull request** button still works, so a hurried person could merge Sam's change anyway, and `main` would no longer pass its own lint. A **required status check** removes that choice: GitHub won't merge a pull request into `main` until the checks you name have passed.
+
+You set this up with a **ruleset**: a set of rules for some branches. Rulesets are free for public repositories. In your repository on GitHub:
+
+1. Open **Settings**, then **Rules**, then **Rulesets**, and choose **New ruleset**, then **New branch ruleset**.
+2. Name it `Protect main`, and set **Enforcement status** to **Active**.
+3. Under **Target branches**, choose **Add target**, then **Include default branch**.
+4. Under **Branch rules**, tick **Require a pull request before merging**. Changes to `main` must now go through a pull request.
+5. Tick **Require status checks to pass**, choose **Add checks**, type `Lint` and pick it, then do the same for `Test`.
+6. Leave **Bypass list** empty, so the rules apply to everyone, you included. Choose **Create**.
+
+| Rule | What it stops |
+| ---- | ------------- |
+| Require a pull request before merging | Pushing straight to `main`; every change is proposed first |
+| Require status checks to pass | Merging while **Lint** or **Test** is red, or hasn't finished yet |
+| Block force pushes (on by default) | Rewriting `main`'s history |
+
+From now on, `git push` straight to `main` is refused with a `GH013: Repository rule violations found` error, and you make every change on a branch. That's the everyday CI routine: **branch, push, pull request, wait for green, merge**.
+
+A required check is matched by its **name**. If you rename a job, or (in the next Lesson) turn **Test** into a matrix of three jobs with new names, the old name never reports, and every pull request waits for it. When you rename a check, update the ruleset too.
+
+<PreferenceBlock for="visual" title="Picture a ticket barrier">
+
+Picture `main` behind a station's ticket barrier. Before, the barrier was open and the CI result was a sign saying "please have a ticket". A required check closes the barrier: it only opens for a pull request holding a green ticket from **Lint** and one from **Test**.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="merge-when-green" title="Merge when it's green">
+With the ruleset in place, Sam's pull request can't be merged until he fixes it. The fix is the usual one: change the code on the same branch, commit, and push. The push adds a commit to the pull request, which is a `pull_request` event (**synchronize**), so CI checks the new version straight away.
+
+Two more `gh` commands finish the job:
+
+| Command | What it does |
+| ------- | ------------ |
+| `gh pr checks --watch` | Waits, refreshing every 10 seconds, until every check has finished, then shows the result |
+| `gh pr merge --squash --delete-branch` | Merges the pull request as **one** commit on `main` (a **squash** merge), deletes the branch, and moves you to an up-to-date `main` |
+
+A squash merge turns Sam's two commits, the test and its fix, into a single tidy commit on `main`. Because that commit lands on `main`, it's a `push` to `main`, so CI runs once more there: the final check that `main` is green.
+
+In this Terminal Lab, try to merge the red pull request first, to see the ruleset at work. Then remove the unused import in your editor, and finish the job.
+
+<TerminalLab id="merge-when-green" />
+
+<TryIt>
+
+```bash caption="See every rule that applies to main, as GitHub's API reports it (uses your own repository)"
+gh api repos/{owner}/{repo}/rules/branches/main
+```
+
+</TryIt>
+</Step>
+
+<KeyPoints>
+- The café's CI workflow runs on `push` to `main`, `pull_request` into `main` and `workflow_dispatch`, with no path filter, so its checks always report.
+- Each job checks out the code, sets up the Python in `.python-version` with `actions/setup-python`, and installs the pinned `requirements-dev.txt`, so the runner matches your laptop exactly.
+- **Lint** (`ruff check --output-format github .`) and **Test** (`python -m pytest`) run as two jobs side by side; a command that exits with an error turns its job red, and ruff's GitHub format adds annotations to the pull request.
+- `gh pr checks` shows a pull request's checks, `gh run view RUN-ID --log-failed` shows only the failed step's log, and `gh pr merge --squash --delete-branch` merges once everything is green.
+- A ruleset on `main` with **Require a pull request** and **Require status checks to pass** (Lint and Test) stops anyone merging a red change; required checks are matched by job name, so update the ruleset when a name changes.
+</KeyPoints>

@@ -1,0 +1,385 @@
+# Terminal Labs for Debugging & Troubleshooting › After the Fix.
+# Every output was captured from a real run of src/practice/debug-practice/setup.sh in the python:3.15.2-slim-trixie image
+# (Python 3.15.2, pytest 9.2.0, Git 2.47.3), as a user called `you`, with the repository at ~/learn-debug-practice.
+# The commit in the last Lab was made with its date set to 2026-05-20 10:30 +01:00, so its id is reproducible; a
+# Learner's commit has their own date and so a different id. Test timings vary a little from run to run.
+labs:
+  - id: see-the-symptom
+    title: Start Lesson 10 and see the symptom
+    intro: You've built the practice repository in Lesson 1, its virtual environment is active, and you have no uncommitted changes. Start Lesson 10, run Saturday's closing stock report, and find the function behind its "Reorder:" line.
+    prompt: '(.venv) you@laptop:~/learn-debug-practice (main)$'
+    points: 30
+    steps:
+      - guide: "`git switch --create` makes a new branch from a tag. `lesson-10-start` is the café with this Lesson's bug: Saturday's stock report didn't ask for milk."
+        task: Type `git switch --create lesson-10 lesson-10-start` and press Enter.
+        hint: '`-c` is the short form of `--create`. The branch name comes first, then the tag.'
+        accept:
+          - git switch --create lesson-10 lesson-10-start
+          - git switch -c lesson-10 lesson-10-start
+          - git checkout -b lesson-10 lesson-10-start
+        output: |
+          Switched to a new branch 'lesson-10'
+        prompt: '(.venv) you@laptop:~/learn-debug-practice (lesson-10)$'
+        explain: You're on the `lesson-10` branch. If Git refuses because of uncommitted changes from another Lesson, run `git restore --staged --worktree .` to throw them away, then try again.
+
+      - guide: "`stock` starts from the morning's delivery, takes away what every order used, and prints what's left, each reorder level and what to order tonight. Saturday 9 May had 30 orders."
+        task: Type `python -m cafe stock data/days/2026-05-09.jsonl` and press Enter.
+        hint: "`python -m cafe stock`, then the path to Saturday's orders."
+        accept:
+          - python -m cafe stock data/days/2026-05-09.jsonl
+          - python3 -m cafe stock data/days/2026-05-09.jsonl
+        output: |
+          Stock                      Left  Reorder at
+          coffee beans             1686 g      1000 g
+          milk                    4000 ml     4000 ml
+          tea bags                     95          20
+          orange juice            2250 ml     1000 ml
+          croissants                   19           5
+          pains au chocolat            18           5
+          cinnamon buns                15           5
+          brownies                     10           3
+          lemon drizzle slices          1           3
+          Reorder: lemon drizzle slices
+        explain: "Milk has 4000 ml left and its reorder level is 4000 ml, yet only lemon drizzle slices are on the list. That's the symptom, reproduced: the café ordered no milk on Saturday night and ran out on Sunday."
+
+      - guide: Check whether the tests noticed.
+        task: Type `python -m pytest -q` and press Enter.
+        hint: '`-q` for the short report.'
+        accept:
+          - python -m pytest -q
+          - python -m pytest --quiet
+          - pytest -q
+        output: |
+          ..........................                                               [100%]
+          26 passed in 0.02s
+        explain: All 26 tests pass. The bug got past them, which is a clue for the 5 Whys and the regression test you'll add.
+
+      - guide: 'The "Reorder:" line comes from a function called `to_reorder` in `stock.py`. `grep -n -A2` shows its first line and the two after it.'
+        task: Type `grep -n -A2 "def to_reorder" cafe/stock.py` and press Enter.
+        hint: '`grep -n -A2`, the words in quotes, then the file.'
+        accept:
+          - grep -n -A2 "def to_reorder" cafe/stock.py
+          - grep -n -A 2 "def to_reorder" cafe/stock.py
+          - git grep -n -A2 "def to_reorder"
+        output: |
+          73:def to_reorder(stock: dict[str, int]) -> list[str]:
+          74-    """Everything at or below its reorder level."""
+          75-    return [ingredient for ingredient, level in stock.items() if level < REORDER_AT[ingredient]]
+        explain: 'The docstring says "at or below", but the code says `level < REORDER_AT[ingredient]`: strictly below. Milk at exactly 4000 ml isn''t below 4000. That''s the immediate cause. The 5 Whys will find out why it got through.'
+
+  - id: ask-why-with-evidence
+    title: Back each why with evidence
+    intro: You're on your `lesson-10` branch with the virtual environment active. Each answer in the 5 Whys must be a fact you can check, not a guess. Check why 2, why 3 and why 5 with the café's own code and tests.
+    prompt: '(.venv) you@laptop:~/learn-debug-practice (lesson-10)$'
+    points: 30
+    steps:
+      - guide: 'Why 2: "the stock report didn''t list milk". A pipe (`|`) sends the report into `tail -1`, which keeps only its last line.'
+        task: Type `python -m cafe stock data/days/2026-05-09.jsonl | tail -1` and press Enter.
+        hint: The stock command, a pipe, then `tail -1`.
+        accept:
+          - python -m cafe stock data/days/2026-05-09.jsonl | tail -1
+          - python -m cafe stock data/days/2026-05-09.jsonl | tail -n 1
+          - python -m cafe stock data/days/2026-05-09.jsonl | tail -n1
+        output: |
+          Reorder: lemon drizzle slices
+        explain: Why 2 is a fact, not a memory of what someone saw. Anyone can run this command and get the same line.
+
+      - guide: "Milk's reorder level is set in `REORDER_AT`. Check the number before you claim milk was exactly on it."
+        task: 'Type `grep -n ''"milk": 4000'' cafe/stock.py` and press Enter.'
+        hint: Single quotes around the pattern, so the double quotes inside it are searched for too.
+        accept:
+          - 'grep -n ''"milk": 4000'' cafe/stock.py'
+          - 'git grep -n ''"milk": 4000'''
+        output: |
+          37:    "milk": 4000,
+        explain: 'Line 37 is inside `REORDER_AT`: milk is reordered at 4000 ml, exactly what was left on Saturday.'
+
+      - guide: 'Why 3: "`to_reorder` lists stock below its level, and milk was at it". Test it with the smallest input that could prove it wrong: milk one millilitre below the level, then exactly on it.'
+        task: 'Type `python -c "from cafe.stock import to_reorder; print(to_reorder({''milk'': 3999}), to_reorder({''milk'': 4000}))"` and press Enter.'
+        hint: Two calls to `to_reorder` in one `print`, with 3999 and then 4000.
+        accept:
+          - 'python -c "from cafe.stock import to_reorder; print(to_reorder({''milk'': 3999}), to_reorder({''milk'': 4000}))"'
+          - 'python3 -c "from cafe.stock import to_reorder; print(to_reorder({''milk'': 3999}), to_reorder({''milk'': 4000}))"'
+        output: |
+          ['milk'] []
+        explain: "3999 ml is reordered; 4000 ml isn't. Why 3 is confirmed by an experiment, and it's also the regression test you need: a test on the edge, exactly at the level."
+
+      - guide: 'Why 5: "the tests only tried levels well below the line". Search the tests for every use of `to_reorder`.'
+        task: Type `git grep -n "to_reorder" -- tests` and press Enter.
+        hint: '`git grep -n`, the name, two dashes, then `tests`.'
+        accept:
+          - git grep -n "to_reorder" -- tests
+          - git grep -n to_reorder -- tests
+          - grep -rn "to_reorder" tests
+        output: |
+          tests/test_stock.py:4:from cafe.stock import STARTING_STOCK, OutOfStock, to_reorder, use
+          tests/test_stock.py:31:    assert to_reorder(stock) == ["milk", "croissants"]
+          tests/test_stock.py:34:def test_nothing_to_reorder_after_the_delivery():
+          tests/test_stock.py:35:    assert to_reorder(STARTING_STOCK) == []
+        explain: "Two tests. One checks the full delivery (16000 ml of milk) and the other checks levels well below the line (line 30 sets milk to 1500 ml). Neither tries a level exactly on the line, so `<` and `<=` pass both. That's the root cause: the boundary of the rule was never tested."
+
+  - id: regression-test-first
+    title: Watch the regression test fail, then fix the code
+    intro: You're on your `lesson-10` branch with the virtual environment active. Bring in the regression test from `lesson-10-done` first and watch it fail on the bug. Only then bring in the fix, and check every test and Saturday's report.
+    prompt: '(.venv) you@laptop:~/learn-debug-practice (lesson-10)$'
+    points: 30
+    steps:
+      - guide: Bring in only the test file from `lesson-10-done`, as if you'd just written the test. The code still has the bug.
+        task: Type `git checkout lesson-10-done -- tests/test_stock.py` and press Enter.
+        hint: The tag, two dashes, then the test file.
+        accept:
+          - git checkout lesson-10-done -- tests/test_stock.py
+          - git restore --source lesson-10-done --staged --worktree tests/test_stock.py
+          - git restore --source=lesson-10-done --staged --worktree tests/test_stock.py
+        output: ''
+        explain: '`tests/test_stock.py` now has `test_reorder_at_exactly_the_reorder_level`, and `cafe/stock.py` is unchanged.'
+
+      - guide: Run the stock tests before you fix anything. The new test should fail, and fail for the right reason.
+        task: Type `python -m pytest tests/test_stock.py -q` and press Enter.
+        hint: '`python -m pytest`, the test file, then `-q`.'
+        accept:
+          - python -m pytest tests/test_stock.py -q
+          - python -m pytest -q tests/test_stock.py
+          - pytest tests/test_stock.py -q
+        output: |
+          .....F                                                                   [100%]
+          =================================== FAILURES ===================================
+          __________________ test_reorder_at_exactly_the_reorder_level ___________________
+
+              def test_reorder_at_exactly_the_reorder_level():
+          >       assert to_reorder(dict(STARTING_STOCK, milk=4000)) == ["milk"]
+          E       AssertionError: assert [] == ['milk']
+          E
+          E         Right contains one more item: 'milk'
+          E         Use -v to get more diff
+
+          tests/test_stock.py:39: AssertionError
+          =========================== short test summary info ============================
+          FAILED tests/test_stock.py::test_reorder_at_exactly_the_reorder_level - Asser...
+          1 failed, 5 passed in 0.01s
+        explain: "It fails, with `assert [] == ['milk']`: an empty reorder list where milk should be. That's the bug, in a form anyone can run, and proof that this test really checks it. A test you've never seen fail might not test anything."
+
+      - guide: Now bring in the fix from `lesson-10-done`.
+        task: Type `git checkout lesson-10-done -- cafe/stock.py` and press Enter.
+        hint: The tag, two dashes, then `cafe/stock.py`.
+        accept:
+          - git checkout lesson-10-done -- cafe/stock.py
+          - git restore --source lesson-10-done --staged --worktree cafe/stock.py
+          - git restore --source=lesson-10-done --staged --worktree cafe/stock.py
+        output: ''
+        explain: The fixed `stock.py` is copied in and staged.
+
+      - guide: See exactly what changed in the code.
+        task: Type `git diff --staged cafe/stock.py` and press Enter.
+        hint: '`git diff --staged`, then the file.'
+        accept:
+          - git diff --staged cafe/stock.py
+          - git diff --cached cafe/stock.py
+        output: |
+          diff --git a/cafe/stock.py b/cafe/stock.py
+          index 888c200..7a375b0 100644
+          --- a/cafe/stock.py
+          +++ b/cafe/stock.py
+          @@ -72,4 +72,4 @@ def use(stock: dict[str, int], order: Order) -> dict[str, int]:
+
+           def to_reorder(stock: dict[str, int]) -> list[str]:
+               """Everything at or below its reorder level."""
+          -    return [ingredient for ingredient, level in stock.items() if level < REORDER_AT[ingredient]]
+          +    return [ingredient for ingredient, level in stock.items() if level <= REORDER_AT[ingredient]]
+        explain: One character, `<` to `<=`, so the code now says what the docstring always did. The fix is tiny; the test is what keeps it fixed.
+
+      - guide: Run every test, not just the new one, in case the fix broke something else.
+        task: Type `python -m pytest -q` and press Enter.
+        hint: '`-q` for the short report.'
+        accept:
+          - python -m pytest -q
+          - python -m pytest --quiet
+          - pytest -q
+        output: |
+          ...........................                                              [100%]
+          27 passed in 0.03s
+        explain: 27 tests pass, including the new one. It failed on the bug and passes on the fix, which is exactly what a regression test should do.
+
+      - guide: Close the loop with the command that showed the symptom.
+        task: Type `python -m cafe stock data/days/2026-05-09.jsonl` and press Enter.
+        hint: The same command as at the start of the first Lab.
+        accept:
+          - python -m cafe stock data/days/2026-05-09.jsonl
+          - python3 -m cafe stock data/days/2026-05-09.jsonl
+        output: |
+          Stock                      Left  Reorder at
+          coffee beans             1686 g      1000 g
+          milk                    4000 ml     4000 ml
+          tea bags                     95          20
+          orange juice            2250 ml     1000 ml
+          croissants                   19           5
+          pains au chocolat            18           5
+          cinnamon buns                15           5
+          brownies                     10           3
+          lemon drizzle slices          1           3
+          Reorder: milk, lemon drizzle slices
+        explain: 'Milk is on the list. With this report, the café would have ordered milk on Saturday night.'
+
+  - id: look-for-relatives
+    title: Look for the same bug elsewhere
+    intro: You're on your `lesson-10` branch with the fix in place. The bug was a comparison on the edge of a rule. Search the café for other comparisons and ranges, then test three of the café's other rules exactly on their edges.
+    prompt: '(.venv) you@laptop:~/learn-debug-practice (lesson-10)$'
+    points: 30
+    steps:
+      - guide: "Search for the pattern, not the line. `-E` lets you write a pattern: a space, `<` or `>`, an optional `=`, and another space. It finds every comparison in the café's code."
+        task: Type `git grep -n -E " [<>]=? " -- cafe` and press Enter.
+        hint: The pattern goes in double quotes, with a space at each end.
+        accept:
+          - git grep -n -E " [<>]=? " -- cafe
+          - git grep -nE " [<>]=? " -- cafe
+        output: |
+          cafe/menu.py:42:    sign = "-" if pence < 0 else ""
+          cafe/stock.py:64:            if needed > left[ingredient]:
+          cafe/stock.py:75:    return [ingredient for ingredient, level in stock.items() if level <= REORDER_AT[ingredient]]
+        explain: "Three comparisons. Line 75 is the one you fixed. `pence < 0` is right: 0p isn't negative. Line 64 says an order is out of stock only if it needs **more** than what's left; its edge is an order for exactly what's left."
+
+      - guide: 'Ranges have edges too. `range(15, 17)` includes 15 and 16 but not 17. Search for them.'
+        task: Type `git grep -n "range(" -- cafe` and press Enter.
+        hint: '`git grep -n`, then `range(` in quotes.'
+        accept:
+          - git grep -n "range(" -- cafe
+          - git grep -n 'range(' -- cafe
+        output: |
+          cafe/till.py:11:HAPPY_HOUR = range(15, 17)  # 3pm to 5pm, café time: 30% off drinks
+        explain: 'Happy hour is the hours 15 and 16 in café time: from 15:00 up to, but not including, 17:00. That''s right for "3pm to 5pm", but worth checking on its edges.'
+
+      - guide: "Test line 64's edge: the café starts with 30 croissants, so order exactly 30. If the comparison were wrong, it would say the café is out of stock."
+        task: 'Type `python -c "from cafe.orders import Line, Order, parse_time; from cafe.stock import STARTING_STOCK, use; print(use(STARTING_STOCK, Order(1, parse_time(''2026-05-01T10:00:00+00:00''), (Line(''Croissant'', 30),)))[''croissants''])"` and press Enter.'
+        hint: Build an `Order` with one `Line` of 30 croissants, pass it to `use`, and print the croissants left.
+        accept:
+          - 'python -c "from cafe.orders import Line, Order, parse_time; from cafe.stock import STARTING_STOCK, use; print(use(STARTING_STOCK, Order(1, parse_time(''2026-05-01T10:00:00+00:00''), (Line(''Croissant'', 30),)))[''croissants''])"'
+          - 'python3 -c "from cafe.orders import Line, Order, parse_time; from cafe.stock import STARTING_STOCK, use; print(use(STARTING_STOCK, Order(1, parse_time(''2026-05-01T10:00:00+00:00''), (Line(''Croissant'', 30),)))[''croissants''])"'
+        output: |
+          0
+        explain: "Selling the last 30 croissants works and leaves 0. Exactly what's left is allowed, so `>` is right here. (`test_out_of_stock` tries 31, one over the edge; this is the value on it.)"
+
+      - guide: "Test happy hour's edges. 14:00 UTC is 15:00 in the café in May (London is UTC+1), and 16:00 UTC is 17:00."
+        task: 'Type `python -c "from datetime import datetime; from cafe.till import is_happy_hour; print(is_happy_hour(datetime.fromisoformat(''2026-05-01T14:00:00+00:00'')), is_happy_hour(datetime.fromisoformat(''2026-05-01T16:00:00+00:00'')))"` and press Enter.'
+        hint: Two calls to `is_happy_hour`, at 14:00 and 16:00 UTC, in one `print`.
+        accept:
+          - 'python -c "from datetime import datetime; from cafe.till import is_happy_hour; print(is_happy_hour(datetime.fromisoformat(''2026-05-01T14:00:00+00:00'')), is_happy_hour(datetime.fromisoformat(''2026-05-01T16:00:00+00:00'')))"'
+          - 'python3 -c "from datetime import datetime; from cafe.till import is_happy_hour; print(is_happy_hour(datetime.fromisoformat(''2026-05-01T14:00:00+00:00'')), is_happy_hour(datetime.fromisoformat(''2026-05-01T16:00:00+00:00'')))"'
+        output: |
+          True False
+        explain: "15:00 café time is happy hour and 17:00 isn't: it starts on the hour and ends when 5pm comes. That matches the rule."
+
+      - guide: 'A point for every **whole** pound. The edges are just under a pound, exactly a pound, and just under the next pound.'
+        task: Type `python -c "from cafe.loyalty import points_for; print(points_for(99), points_for(100), points_for(1299))"` and press Enter.
+        hint: Three calls to `points_for`, with 99, 100 and 1299 pence.
+        accept:
+          - python -c "from cafe.loyalty import points_for; print(points_for(99), points_for(100), points_for(1299))"
+          - python3 -c "from cafe.loyalty import points_for; print(points_for(99), points_for(100), points_for(1299))"
+        output: |
+          0 1 12
+        explain: "99p earns nothing, £1.00 earns a point, and £12.99 earns 12, not 13. Every rule you checked is right on its edge. Say so in the write-up: it's useful to know where the bug **isn't**."
+
+  - id: write-it-up
+    title: Write it up and commit
+    intro: You're on your `lesson-10` branch with the fix and its test staged. Bring in the café's blameless write-up from `lesson-10-done`, read it, and commit the fix, the test and the write-up together with a message that says why.
+    prompt: '(.venv) you@laptop:~/learn-debug-practice (lesson-10)$'
+    points: 30
+    steps:
+      - guide: The write-up lives in a `write-ups` folder, named after the date and what happened. Bring it in from `lesson-10-done`.
+        task: Type `git checkout lesson-10-done -- write-ups` and press Enter.
+        hint: The tag, two dashes, then the folder name.
+        accept:
+          - git checkout lesson-10-done -- write-ups
+          - git checkout lesson-10-done -- write-ups/
+          - git checkout lesson-10-done -- write-ups/2026-05-10-out-of-milk.md
+        output: ''
+        explain: '`write-ups/2026-05-10-out-of-milk.md` is copied in and staged.'
+
+      - guide: Read it. Look for the headings, the 5 Whys and the root cause, and notice what it says about blame.
+        task: Type `cat write-ups/2026-05-10-out-of-milk.md` and press Enter.
+        hint: '`cat`, then the path to the write-up.'
+        accept:
+          - cat write-ups/2026-05-10-out-of-milk.md
+        output: |
+          # We ran out of milk on Sunday 10 May
+
+          **Status:** fixed in `cafe/stock.py`, with a regression test. Written up blamelessly: this is about how our code
+          and checks let the problem through, not about who wrote it.
+
+          ## What happened
+
+          Saturday's closing stock report (`python -m cafe stock data/days/2026-05-09.jsonl`) said "Reorder: lemon drizzle
+          slices", so no milk was ordered. Milk had ended the day at 4000 ml, exactly its reorder level. On Sunday the café
+          ran out of milk at about 11:00 and couldn't sell milky coffee for the rest of the morning.
+
+          ## Why (the 5 Whys)
+
+          1. Why did we run out of milk? No milk was ordered on Saturday night.
+          2. Why was none ordered? The stock report didn't list milk under "Reorder".
+          3. Why didn't it list milk? `to_reorder` only listed stock _below_ its reorder level, and milk was _at_ it.
+          4. Why did the code say "below" when the rule is "at or below"? The rule was written in a comment, not in a
+             test, and `<` and `<=` look almost the same in review.
+          5. Why didn't a test catch it? The tests only checked levels well below the reorder level, never exactly at it.
+
+          **Root cause:** the boundary of the reorder rule (exactly at the level) was never tested.
+
+          ## What we changed
+
+          - `to_reorder` now uses `<=`, so stock at its reorder level is listed.
+          - `test_reorder_at_exactly_the_reorder_level` checks the boundary, and fails if `<` comes back.
+
+          ## What we'll do next
+
+          - When a rule has a boundary ("at or below", "15:00 to 17:00", "every whole pound"), test the value exactly on it.
+        explain: 'Half a page: what happened with times and effects, the 5 Whys ending in a root cause, what changed and one habit for next time. No names anywhere: every answer is about the code, the tests or the review. You could add a line under "What we changed" saying you checked the café''s other edges and they''re right.'
+
+      - guide: Check exactly what you're about to commit.
+        task: Type `git status --short` and press Enter.
+        hint: '`git status`, then `--short` for one line per file.'
+        accept:
+          - git status --short
+          - git status -s
+        output: |
+          M  cafe/stock.py
+          M  tests/test_stock.py
+          A  write-ups/2026-05-10-out-of-milk.md
+        explain: 'Three files, all staged (the letter is in the first column): the fix (`M`, modified), the regression test, and the new write-up (`A`, added). They belong in one commit, so they travel together.'
+
+      - guide: "Commit with a message that says why. Each `-m` is a paragraph: the first is the subject, an instruction of about 50 characters; the others are the body, saying what was wrong and what's included."
+        task: Type `git commit -m "Reorder stock at its reorder level, not only below it" -m "Milk ended Saturday at exactly 4000 ml, its reorder level, but the stock report left it off the list, so we ran out on Sunday." -m "to_reorder used < where the rule is at or below. Test the boundary."` and press Enter.
+        hint: Three `-m` options, each with its paragraph in double quotes. Use Show me to fill it in.
+        accept:
+          - git commit -m "Reorder stock at its reorder level, not only below it" -m "Milk ended Saturday at exactly 4000 ml, its reorder level, but the stock report left it off the list, so we ran out on Sunday." -m "to_reorder used < where the rule is at or below. Test the boundary."
+        output: |
+          [lesson-10 381037f] Reorder stock at its reorder level, not only below it
+           3 files changed, 35 insertions(+), 1 deletion(-)
+           create mode 100644 write-ups/2026-05-10-out-of-milk.md
+        explain: 'One commit with the fix, the test and the write-up. Your commit id will be different, because it depends on the time you commit.'
+
+      - guide: See the commit as the next person will, when `git log` or `git blame` leads them to it.
+        task: Type `git log -1` and press Enter.
+        hint: '`git log`, then `-1` for the newest commit only.'
+        accept:
+          - git log -1
+          - git log -n 1
+          - git show --no-patch
+        output: |
+          commit 381037f6f6b9cbb2be432dbaa8ead0125c6c16a3
+          Author: Learn Practice <practice@learn.invalid>
+          Date:   Wed May 20 10:30:00 2026 +0100
+
+              Reorder stock at its reorder level, not only below it
+
+              Milk ended Saturday at exactly 4000 ml, its reorder level, but the stock report left it off the list, so we ran out on Sunday.
+
+              to_reorder used < where the rule is at or below. Test the boundary.
+        explain: "The subject says what the commit does; the body says why, in words, which the diff never can. Someone who finds the `<=` with `git blame` in a year's time gets the whole story, and the write-up's file name tells them where to read more. (Your date and id will be your own.)"
+
+      - guide: One last look at the branch's history.
+        task: Type `git log --oneline` and press Enter.
+        hint: '`git log`, then `--oneline`.'
+        accept:
+          - git log --oneline
+        output: |
+          381037f Reorder stock at its reorder level, not only below it
+          c0276dd The Learn Café's till, for Lesson 10: Saturday's stock report
+        explain: The bug's commit, then yours. The bug is fixed, tested, checked for relatives and written up. That's the end of the debugging loop, and of the Course.

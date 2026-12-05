@@ -1,0 +1,166 @@
+---
+title: Idempotency & Safe Retries
+description: See how a till that retries an order after a dropped connection makes two lattes, then make placing an order safe to retry with an Idempotency-Key header, proved by a test.
+estimatedMinutes: 20
+recommendedLessons:
+  - api-design/http-methods-and-status-codes
+  - api-design/errors-that-help
+  - api-design/versioning-and-breaking-changes
+  - event-driven-architecture/idempotency-ordering-and-delivery
+  - tdd/red-green-refactor
+relatedCheatsheets:
+  - api-design-checklist
+  - http-status-codes-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    FastAPI: '0.165.1'
+    pytest: '9.2.0'
+    Git: '2.54'
+    curl: '8.7'
+---
+
+<Overview>
+Networks let you down. The café's Wi-Fi drops for a second, a phone goes into a tunnel, a busy server takes too long to answer. When that happens, the program that sent a request often can't tell whether it arrived. So it does the only sensible thing: it sends it again. That's called a **retry**, and every good client does it.
+
+Retrying is harmless for some requests and a real problem for others. Asking for the menu twice gives you the menu twice. But asking the café's API to **place an order** twice makes two orders: two lattes made, and the customer charged twice. This Lesson is about making requests like that **safe to retry**, so a retry can never do the work a second time. The word for that is **idempotent**. You'll meet it in every payment API, booking system and online shop, because any of them could take your money twice.
+
+This Lesson builds on HTTP Methods & Status Codes, which said which methods are safe and which aren't, and on Errors That Help, whose Problem Details you'll use for a new error. The next Lesson, Versioning & Breaking Changes, keeps the café's API working for clients while it changes.
+
+In the Terminal Labs you'll place the same latte twice with `curl` and watch two orders appear. Then you'll run a test that proves the problem, watch it fail, and see it pass once the API understands an **`Idempotency-Key`** header. Finally, you'll retry an order with a key and get the same order back, with a header saying it was a replay.
+</Overview>
+
+<Step id="why-clients-retry" title="Why clients retry">
+The café's till sends every order to the ordering API over the café's Wi-Fi. Picture the till sending order 24, a latte for customer C42. One of three things can happen:
+
+1. **It works.** The order arrives, the API makes it and the answer, `201 Created`, comes back.
+2. **The request is lost on the way there.** The API never sees it, so no latte is made.
+3. **The answer is lost on the way back.** The API made the order, but the Wi-Fi dropped before the till heard about it.
+
+In cases 2 and 3 the till sees exactly the same thing: nothing. After a few seconds it gives up waiting. That's a **timeout**: a limit on how long a client waits for an answer. The till can't tell whether the order was made or not. If it does nothing, a customer who paid may never get their latte. So, like almost every client, it **retries**: it sends the same request again.
+
+Whether a retry is safe depends on the request:
+
+- **`GET`** only reads. Asking for an order twice changes nothing. HTTP calls `GET` **safe**.
+- **`PUT`** and **`DELETE`** are **idempotent**: doing them twice leaves things just as doing them once did. Putting customer C42's details twice still leaves one set of details. Cancelling order 24 twice still leaves order 24 cancelled.
+- **`POST`** is neither. Each `POST /orders` makes a new order. Send it twice and you get two.
+
+**Idempotent** sounds like a hard word, but it just means "doing it again does nothing more". A light switch marked "on" is idempotent: press it ten times and the light is still just on. A button that says "make a latte" isn't: press it ten times and you get ten lattes.
+</Step>
+
+<Step id="a-retry-makes-two-orders" title="A retried order makes two lattes">
+Let's watch the problem happen. You'll start the café's API in one terminal and play the till in a second terminal, using `curl`, a command that sends HTTP requests and prints the answers.
+
+The till sends a latte for customer C42. Then it "retries", sending exactly the same request again, as it would if the first answer had been lost.
+
+<TerminalLab id="one-latte-two-orders" />
+
+Both answers were `201 Created`, and the API did exactly what it was asked: it made order 24, then order 25. From the API's point of view these were two different orders that happened to look the same. Maybe C42 really did want two lattes, one for a friend. The API has no way to tell a retry from a second order. So the fix can't be guessing: the **client** has to say which order a request belongs to.
+</Step>
+
+<Step id="an-idempotency-key" title="An Idempotency-Key for every new order">
+The fix is a **header**, an extra named value sent alongside a request. The client makes up a new, unique value for each new order, called an **idempotency key**, and sends it as `Idempotency-Key`. When it retries, it sends **the same key** again.
+
+```http caption="The till's order, with an idempotency key for this order only"
+POST /orders HTTP/1.1
+Content-Type: application/json
+Idempotency-Key: till-1-0042
+
+{"customer_id": "C42", "lines": [{"item_id": "latte"}]}
+```
+
+The API remembers every key it has seen, with the order it made. Then:
+
+- **A new key** means a new order. The API makes it and remembers the key.
+- **A key it has seen, with the same request**, is a retry. The API doesn't make anything. It sends back the order it already made, with the same `201 Created`, plus an `Idempotent-Replayed: true` header so the client can tell.
+- **A key it has seen, with a different request**, is a mistake in the client: it reused a key for a new order. The API refuses with `422`, and a Problem Details error of type `idempotency-key-reused` that says what to do.
+- **No key at all** works as before, so older clients keep working.
+
+To spot "a different request", the API stores a **fingerprint** of each request's body: a short code worked out from the body that changes if anything in it changes. Here is the café's new module:
+
+```python caption="Remembering each key, in cafe/idempotency.py at lesson-7-done (shortened)"
+seen: dict[str, tuple[str, int]] = {}
+
+
+def fingerprint(body: dict) -> str:
+    return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+
+
+def already_made(key: str | None, body: dict) -> int | None:
+    """The id of the order this key already made, or None if the key is new (or there isn't one)."""
+    if key is None or key not in seen:
+        return None
+    first_fingerprint, order_id = seen[key]
+    if first_fingerprint != fingerprint(body):
+        raise Problem(422, "idempotency-key-reused", "Idempotency key already used", ...)
+    return order_id
+
+
+def remember(key: str | None, body: dict, order_id: int) -> None:
+    if key is not None:
+        seen[key] = (fingerprint(body), order_id)
+```
+
+`seen` is a Python dictionary from each key to its fingerprint and order id. The café keeps it in memory, so it empties when the server stops. A real API keeps keys in its database, next to the orders, for a day or so, then forgets them. A day is far longer than any client keeps retrying.
+
+What makes a good key? It must be **unique for each new order** and **the same on every retry of that order**. The till uses its own name and a counter, such as `till-1-0042`. Many clients use a random **UUID** instead, a long random code such as `3f6c1e2a-…` that is all but certain never to repeat.
+</Step>
+
+<Step id="a-test-first" title="A test that proves the problem">
+Before changing the API, write down what "safe to retry" means as a test. That way you know when you've fixed it, and nobody can quietly break it later. This is the red step from Test-Driven Development: a test that fails because the feature isn't there yet.
+
+```python caption="The retry test, in tests/test_idempotency.py at lesson-7-red"
+def test_a_retried_order_with_the_same_key_is_made_once():
+    before = count_orders()
+    first = client.post("/orders", json=LATTE, headers={"Idempotency-Key": "till-1-0042"})
+    retry = client.post("/orders", json=LATTE, headers={"Idempotency-Key": "till-1-0042"})
+    assert first.status_code == retry.status_code == 201
+    assert retry.json()["id"] == first.json()["id"]
+    assert count_orders() == before + 1
+```
+
+It sends two identical requests with the same key through FastAPI's **test client**, a pretend client that calls the API without a real network. Then it checks three things: both answers are `201`, both are the same order, and only one new order was made. Two more tests check that **different** keys make different orders, and that reusing a key for a **different** order is a `422` problem.
+
+Stop the server first: press **Ctrl+C** in the first terminal. Then, in that same terminal, bring the test in and run it.
+
+<TerminalLab id="see-the-test-fail" />
+</Step>
+
+<Step id="make-it-pass" title="Make placing an order safe to retry">
+Now the change itself. `place_order` asks the new module two questions: before doing anything, "has this key already made an order?", and after making an order, "remember this key".
+
+<TerminalLab id="make-it-pass" />
+
+The idempotency check comes **first**, before the API looks at the menu or makes anything. That's important: a retry must never do any of the work again. Notice too that a replay answers with the same `201 Created` and the same `Location` as the first time. To the till, a retry looks just like the original answer arriving late, which is exactly what it is.
+
+The tests also need one small change. `tests/conftest.py` now empties `idempotency.seen` before every test, as well as resetting the orders, so a key used in one test can't leak into the next.
+</Step>
+
+<Step id="retry-safely" title="Retry an order safely">
+Start the server again with the new code, and play the till once more. This time the till sends its key on every try.
+
+<TerminalLab id="retry-safely" />
+
+The retry gave back order 24 with `idempotent-replayed: true`, and the list shows one latte, not two. Reusing the key for a tea was refused with a clear Problem Details answer. (`curl` prints header names in lower case, because that's how the server sent them. HTTP header names don't care about case.)
+
+A few rules for clients that retry:
+
+- **Make a new key for each new order, before the first try,** and keep it until you get an answer. Never make a new key for a retry: that's just a second order again.
+- **Wait a little longer between each retry,** say 1 second, then 2, then 4, and give up after a few tries. This is called **backoff**. It stops a crowd of clients hammering a server that is already struggling.
+- **Only retry when it might help:** a timeout, a dropped connection, or a `5xx` answer, meaning the server had a problem. A `4xx` answer means the request itself was wrong, so sending it again won't change anything.
+
+<PreferenceBlock for="hands-on" title="Try a new key, and no key at all">
+
+With the server still running at `lesson-7-done`, send the latte again with a new key, `-H 'Idempotency-Key: till-1-0043'`. You get a new order, 25, because a new key means a new order. Send it once more with no `Idempotency-Key` at all, and you get order 26: without a key, the API behaves as it did before, so older clients keep working. Then run `curl 'http://127.0.0.1:8000/orders?limit=3'` to see all three.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Clients retry when a request times out or the connection drops, because they can't tell whether it arrived.
+- `GET` is safe and `PUT` and `DELETE` are idempotent, so they can be repeated, but each `POST /orders` makes a new order, so a retried `POST` makes a duplicate.
+- With an `Idempotency-Key` header, the client sends a new key for each new order and the same key on every retry, and the API makes the order only once.
+- A retry gets the same order back with `Idempotent-Replayed: true`, and the same key with a different body is refused as a `422` `idempotency-key-reused` problem.
+- A test that sends two identical requests with the same key, then checks there's only one new order, proves the API is safe to retry.
+</KeyPoints>

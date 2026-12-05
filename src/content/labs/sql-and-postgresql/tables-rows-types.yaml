@@ -1,0 +1,331 @@
+# Terminal Labs for SQL & PostgreSQL › Tables, Rows & Types.
+# Output captured from learn-sql-practice after ./reset.sh --lesson 2 (postgres:19.0-trixie, Docker 29.10.1,
+# Docker Compose 5.8.1), typed into psql 19.0 through `docker compose exec db psql` in a real terminal. The server's
+# time zone is UTC.
+labs:
+  - id: inspect-the-tables
+    title: Look inside the café's tables
+    intro: You're in the café's practice folder on your laptop, with its database running. Put the database back as this Lesson starts, then use psql's describe commands to see how the café's tables are built.
+    prompt: 'you@laptop:~/learn-sql-practice$'
+    points: 30
+    steps:
+      - guide: "`./reset.sh --lesson 2` rebuilds the café's database as this Lesson starts, so your tables match the ones here. It starts the database first if it isn't running."
+        task: Type `./reset.sh --lesson 2` and press Enter.
+        hint: Dot, slash, `reset.sh`, then two hyphens before `lesson`.
+        accept:
+          - ./reset.sh --lesson 2
+          - bash reset.sh --lesson 2
+          - ./reset.sh --lesson=2
+          - ./reset.sh -l 2
+        output: |
+          ✓ The café's database is ready for Lesson 2. Connect with: docker compose exec db psql
+        explain: A fresh café database, built in a few seconds. You can run it whenever you want to start again.
+
+      - guide: Connect to it with psql.
+        task: Type `docker compose exec db psql` and press Enter.
+        hint: '`docker compose exec db psql`'
+        accept:
+          - docker compose exec db psql
+          - docker compose exec -it db psql
+          - docker compose exec db psql cafe
+        output: |
+          psql (19.0 (Debian 19.0-2.pgdg13+1))
+          Type "help" for help.
+        explain: You're at the `cafe=#` prompt.
+        prompt: 'cafe=#'
+
+      - guide: '`\dt` lists the tables. Add a `+` for more detail: how much space each one takes, and a description.'
+        task: Type `\dt+` and press Enter.
+        hint: A backslash, `dt`, then a plus sign, with no space.
+        accept:
+          - \dt+
+        output: |2
+                                                                   List of tables
+           Schema |    Name     | Type  |  Owner   | Persistence | Access method |  Size   |                  Description
+          --------+-------------+-------+----------+-------------+---------------+---------+-----------------------------------------------
+           public | customers   | table | postgres | permanent   | heap          | 560 kB  | People with a loyalty card
+           public | menu_items  | table | postgres | permanent   | heap          | 48 kB   | Everything the café sells
+           public | order_lines | table | postgres | permanent   | heap          | 10 MB   | The items in each order
+           public | orders      | table | postgres | permanent   | heap          | 7184 kB | One row per order
+           public | stock       | table | postgres | permanent   | heap          | 48 kB   | What's in the stock room, and who supplies it
+           public | suppliers   | table | postgres | permanent   | heap          | 48 kB   | The companies the café buys from
+          (6 rows)
+        explain: '`order_lines`, with over 160,000 rows, takes 10 MB. The small tables each take 48 kB, because PostgreSQL stores rows in fixed-size pages and a table starts with a few of them. The descriptions are comments the café added to each table.'
+
+      - guide: '`\d` followed by a table''s name **describes** it: every column with its type, whether it may be empty (`Nullable`), and its default, then its indexes and rules.'
+        task: Type `\d menu_items` and press Enter.
+        hint: '`\d`, a space, then `menu_items`.'
+        accept:
+          - \d menu_items
+          - \d public.menu_items
+        output: |2
+                                       Table "public.menu_items"
+              Column    |     Type     | Collation | Nullable |           Default
+          --------------+--------------+-----------+----------+------------------------------
+           menu_item_id | integer      |           | not null | generated always as identity
+           name         | text         |           | not null |
+           category     | text         |           | not null |
+           price        | numeric(5,2) |           | not null |
+           description  | text         |           | not null |
+           details      | jsonb        |           | not null | '{}'::jsonb
+           available    | boolean      |           | not null | true
+           added_on     | date         |           | not null |
+          Indexes:
+              "menu_items_pkey" PRIMARY KEY, btree (menu_item_id)
+              "menu_items_name_key" UNIQUE CONSTRAINT, btree (name)
+          Check constraints:
+              "menu_items_price_check" CHECK (price > 0::numeric)
+          Referenced by:
+              TABLE "order_lines" CONSTRAINT "order_lines_menu_item_id_fkey" FOREIGN KEY (menu_item_id) REFERENCES menu_items(menu_item_id)
+        explain: 'Eight columns and five types: whole numbers (`integer`), text, exact money (`numeric(5,2)`), a JSON document (`jsonb`), true or false (`boolean`) and a `date`. Every column is `not null`, so every item must have a value for each. Below the columns: no two items can share a `name`, and a `price` must be more than 0.'
+
+      - guide: Now describe `orders`. Look at the **Nullable** column this time, and at the two timestamps.
+        task: Type `\d orders` and press Enter.
+        hint: '`\d orders`'
+        accept:
+          - \d orders
+          - \d public.orders
+        output: |2
+                                               Table "public.orders"
+              Column    |           Type           | Collation | Nullable |           Default
+          --------------+--------------------------+-----------+----------+------------------------------
+           order_id     | integer                  |           | not null | generated always as identity
+           customer_id  | integer                  |           |          |
+           ordered_at   | timestamp with time zone |           | not null |
+           channel      | text                     |           | not null |
+           status       | text                     |           | not null |
+           collected_at | timestamp with time zone |           |          |
+          Indexes:
+              "orders_pkey" PRIMARY KEY, btree (order_id)
+          Check constraints:
+              "orders_channel_check" CHECK (channel = ANY (ARRAY['counter'::text, 'app'::text, 'phone'::text]))
+              "orders_status_check" CHECK (status = ANY (ARRAY['placed'::text, 'ready'::text, 'collected'::text, 'cancelled'::text]))
+          Foreign-key constraints:
+              "orders_customer_id_fkey" FOREIGN KEY (customer_id) REFERENCES customers(customer_id)
+          Referenced by:
+              TABLE "order_lines" CONSTRAINT "order_lines_order_id_fkey" FOREIGN KEY (order_id) REFERENCES orders(order_id) ON DELETE CASCADE
+        explain: "`customer_id` and `collected_at` have nothing under Nullable, so they may be empty: a walk-in has no customer, and an order isn't collected until it's collected. `timestamp with time zone` is the long name for `timestamptz`. The check rules allow only three channels and four statuses."
+
+      - guide: Look at one row, to see what those types look like as values. The Pumpkin spice latte is item 30.
+        task: Type `SELECT name, price, available, added_on FROM menu_items WHERE menu_item_id = 30;` and press Enter.
+        hint: Four columns separated by commas, then `FROM menu_items WHERE menu_item_id = 30;`
+        accept:
+          - SELECT name, price, available, added_on FROM menu_items WHERE menu_item_id = 30;
+          - select name, price, available, added_on from menu_items where menu_item_id = 30;
+        output: |2
+                  name         | price | available |  added_on
+          ---------------------+-------+-----------+------------
+           Pumpkin spice latte |  3.90 | f         | 2026-07-01
+          (1 row)
+        explain: "Text on the left, the number `3.90` with exactly two decimal places, the boolean `f` for false (it isn't on sale yet), and a date written year first. psql lines numbers up on the right and text on the left."
+
+  - id: build-bookings
+    title: Create the café's bookings table
+    intro: "The café is starting to take table bookings, and needs somewhere to keep them: who, how many, when, an optional deposit, whether they need a high chair, and any notes. You're at the cafe=# prompt."
+    prompt: 'cafe=#'
+    points: 30
+    steps:
+      - guide: >-
+          `CREATE TABLE` makes a new table: its name, then each column's name and type in brackets, separated by
+          commas. `booking_id` is a number the database gives each booking (`GENERATED ALWAYS AS IDENTITY`) and that
+          picks out one booking (`PRIMARY KEY`). `NOT NULL` means a column must always have a value; `deposit` and
+          `notes` can be left empty. `DEFAULT false` fills in `high_chair` when nobody says.
+        task: 'Type `CREATE TABLE bookings (booking_id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, customer_name text NOT NULL, party_size integer NOT NULL, booked_for timestamptz NOT NULL, deposit numeric(6,2), high_chair boolean NOT NULL DEFAULT false, notes text);` and press Enter.'
+        hint: It's long, so press Show me to fill it in, then read it column by column.
+        accept:
+          - CREATE TABLE bookings (booking_id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, customer_name text NOT NULL, party_size integer NOT NULL, booked_for timestamptz NOT NULL, deposit numeric(6,2), high_chair boolean NOT NULL DEFAULT false, notes text);
+          - create table bookings (booking_id integer generated always as identity primary key, customer_name text not null, party_size integer not null, booked_for timestamptz not null, deposit numeric(6,2), high_chair boolean not null default false, notes text);
+        output: |
+          CREATE TABLE
+        explain: '`CREATE TABLE` is PostgreSQL saying it worked. The table exists, with seven columns and no rows yet.'
+
+      - guide: Check what you built with `\d`.
+        task: Type `\d bookings` and press Enter.
+        hint: '`\d bookings`'
+        accept:
+          - \d bookings
+          - \d public.bookings
+        output: |2
+                                              Table "public.bookings"
+               Column     |           Type           | Collation | Nullable |           Default
+          ---------------+--------------------------+-----------+----------+------------------------------
+           booking_id    | integer                  |           | not null | generated always as identity
+           customer_name | text                     |           | not null |
+           party_size    | integer                  |           | not null |
+           booked_for    | timestamp with time zone |           | not null |
+           deposit       | numeric(6,2)             |           |          |
+           high_chair    | boolean                  |           | not null | false
+           notes         | text                     |           |          |
+          Indexes:
+              "bookings_pkey" PRIMARY KEY, btree (booking_id)
+        explain: Every column is as you asked. `deposit` and `notes` are the only ones that may be empty, and the primary key got an index, `bookings_pkey`, so finding a booking by its id is fast.
+
+      - guide: >-
+          `INSERT INTO` adds a row. List the columns you're filling, then `VALUES` with a value for each, in the same
+          order. Text and timestamps go in single quotes; numbers don't. Leave out `booking_id`, `deposit`,
+          `high_chair` and `notes`, and see what the table does with them.
+        task: "Type `INSERT INTO bookings (customer_name, party_size, booked_for) VALUES ('Sam', 4, '2026-07-04 12:30');` and press Enter."
+        hint: Three columns, then three values in the same order. Sam's name and the time are in single quotes.
+        accept:
+          - "INSERT INTO bookings (customer_name, party_size, booked_for) VALUES ('Sam', 4, '2026-07-04 12:30');"
+          - "insert into bookings (customer_name, party_size, booked_for) values ('Sam', 4, '2026-07-04 12:30');"
+        output: |
+          INSERT 0 1
+        explain: '`INSERT 0 1` means one row was added. (The 0 is left over from very old versions of PostgreSQL.) The Changing Data Lesson covers `INSERT` in full.'
+
+      - guide: Add a second booking that fills in every column, including a deposit, a high chair and a note.
+        task: "Type `INSERT INTO bookings (customer_name, party_size, booked_for, deposit, high_chair, notes) VALUES ('Priya', 6, '2026-07-04 13:00', 20.00, true, 'Birthday: cake at 2');` and press Enter."
+        hint: Six columns and six values. `true` has no quotes, because it's a boolean, not text.
+        accept:
+          - "INSERT INTO bookings (customer_name, party_size, booked_for, deposit, high_chair, notes) VALUES ('Priya', 6, '2026-07-04 13:00', 20.00, true, 'Birthday: cake at 2');"
+          - "insert into bookings (customer_name, party_size, booked_for, deposit, high_chair, notes) values ('Priya', 6, '2026-07-04 13:00', 20.00, true, 'Birthday: cake at 2');"
+        output: |
+          INSERT 0 1
+        explain: Another row added.
+
+      - guide: '`SELECT *` shows every column. Look at what the database filled in for Sam.'
+        task: Type `SELECT * FROM bookings;` and press Enter.
+        hint: A star means every column.
+        accept:
+          - SELECT * FROM bookings;
+          - select * from bookings;
+        output: |2
+           booking_id | customer_name | party_size |       booked_for       | deposit | high_chair |        notes
+          ------------+---------------+------------+------------------------+---------+------------+---------------------
+                    1 | Sam           |          4 | 2026-07-04 12:30:00+00 |         | f          |
+                    2 | Priya         |          6 | 2026-07-04 13:00:00+00 |   20.00 | t          | Birthday: cake at 2
+          (2 rows)
+        explain: "The database numbered the bookings 1 and 2. Sam's `high_chair` got its default, `f` (false). Sam's `deposit` and `notes` are blank: they're **NULL**, meaning no value at all. The times gained seconds and `+00`, the time zone (UTC), because a `timestamptz` is an exact moment."
+
+      - guide: Types are rules. Try to book a party of `'two'`, in words.
+        task: "Type `INSERT INTO bookings (customer_name, party_size, booked_for) VALUES ('Tom', 'two', '2026-07-05 09:00');` and press Enter."
+        hint: The same as Sam's booking, with Tom, `'two'` and a different time.
+        accept:
+          - "INSERT INTO bookings (customer_name, party_size, booked_for) VALUES ('Tom', 'two', '2026-07-05 09:00');"
+        output: |
+          ERROR:  invalid input syntax for type integer: "two"
+          LINE 1: ...omer_name, party_size, booked_for) VALUES ('Tom', 'two', '20...
+                                                                       ^
+        explain: "Refused. `party_size` is an `integer`, and `two` isn't one. The `^` points at the value it couldn't read. In a CSV file, `two` would have gone straight in."
+
+      - guide: Now leave out the name, which is `NOT NULL`.
+        task: "Type `INSERT INTO bookings (party_size, booked_for) VALUES (2, '2026-07-05 09:00');` and press Enter."
+        hint: Only two columns this time, `party_size` and `booked_for`.
+        accept:
+          - "INSERT INTO bookings (party_size, booked_for) VALUES (2, '2026-07-05 09:00');"
+        output: |
+          ERROR:  null value in column "customer_name" of relation "bookings" violates not-null constraint
+          DETAIL:  Failing row contains (3, null, 2, 2026-07-05 09:00:00+00, null, f, null).
+        explain: "Refused again: a booking with no name breaks the `NOT NULL` rule. (**Relation** is PostgreSQL's word for a table.) The failing row shows `null` where nothing was given. It also shows booking id 3 was used up, so the next booking will be 4: ids can have gaps, and that's normal."
+
+      - guide: Dates and times must be real ones, too.
+        task: "Type `INSERT INTO bookings (customer_name, party_size, booked_for) VALUES ('Tom', 2, 'next Tuesday');` and press Enter."
+        hint: The same as before, with `'next Tuesday'` as the time.
+        accept:
+          - "INSERT INTO bookings (customer_name, party_size, booked_for) VALUES ('Tom', 2, 'next Tuesday');"
+        output: |
+          ERROR:  invalid input syntax for type timestamp with time zone: "next Tuesday"
+          LINE 1: ...r_name, party_size, booked_for) VALUES ('Tom', 2, 'next Tues...
+                                                                       ^
+        explain: "`next Tuesday` means something to a person, but not as a moment in time. Write timestamps as `'YYYY-MM-DD HH:MM'`, year first, and the database will never mix up 4 July and 7 April."
+
+  - id: null-means-unknown
+    title: Work with NULL
+    intro: "Sam's booking has no deposit and no notes: they're NULL. See how NULL behaves in comparisons and counts, and how to ask for it properly. You're at the cafe=# prompt, with the bookings table from the last Lab."
+    prompt: 'cafe=#'
+    points: 30
+    steps:
+      - guide: Look at the two columns that may be empty.
+        task: Type `SELECT customer_name, deposit, notes FROM bookings;` and press Enter.
+        hint: Three columns, from `bookings`.
+        accept:
+          - SELECT customer_name, deposit, notes FROM bookings;
+          - select customer_name, deposit, notes from bookings;
+        output: |2
+           customer_name | deposit |        notes
+          ---------------+---------+---------------------
+           Sam           |         |
+           Priya         |   20.00 | Birthday: cake at 2
+          (2 rows)
+        explain: "psql shows NULL as a blank. Sam's deposit isn't 0 and Sam's notes aren't empty text: they're unknown."
+
+      - guide: >-
+          **NULL** means "no value" or "unknown". Comparing anything with an unknown gives an unknown, even comparing
+          NULL with NULL. `IS NULL` is the way to ask "is this missing?". `AS` names each answer's column.
+        task: Type `SELECT NULL = NULL AS equal, NULL IS NULL AS is_null, 1 + NULL AS sum;` and press Enter.
+        hint: Three expressions separated by commas, each with `AS` and a name.
+        accept:
+          - SELECT NULL = NULL AS equal, NULL IS NULL AS is_null, 1 + NULL AS sum;
+          - select null = null as equal, null is null as is_null, 1 + null as sum;
+        output: |2
+           equal | is_null | sum
+          -------+---------+-----
+                 | t       |
+          (1 row)
+        explain: "`NULL = NULL` isn't true: it's NULL (blank), because two unknowns might or might not be the same. `NULL IS NULL` is `t`, true. And `1 + NULL` is NULL: adding something unknown gives something unknown."
+
+      - guide: That matters when you look for missing values. 1,536 customers didn't give a phone number. Try finding them with `=`.
+        task: Type `SELECT count(*) FROM customers WHERE phone = NULL;` and press Enter.
+        hint: "`WHERE phone = NULL`, which looks right but isn't."
+        accept:
+          - SELECT count(*) FROM customers WHERE phone = NULL;
+          - select count(*) from customers where phone = null;
+        output: |2
+           count
+          -------
+               0
+          (1 row)
+        explain: 'None! `phone = NULL` is never true, not even when the phone is NULL, so `WHERE` keeps no rows. No error warns you: this is one of the most common mistakes in SQL.'
+
+      - guide: Now ask the right way, with `IS NULL`.
+        task: Type `SELECT count(*) FROM customers WHERE phone IS NULL;` and press Enter.
+        hint: Change `= NULL` to `IS NULL`.
+        accept:
+          - SELECT count(*) FROM customers WHERE phone IS NULL;
+          - select count(*) from customers where phone is null;
+        output: |2
+           count
+          -------
+            1536
+          (1 row)
+        explain: All 1,536. Use `IS NULL` and `IS NOT NULL` for missing values, never `=` or `<>`.
+
+      - guide: '`count(*)` counts rows. `count(phone)` counts only the rows where `phone` has a value: it skips NULLs.'
+        task: Type `SELECT count(*), count(phone) FROM customers;` and press Enter.
+        hint: Two counts separated by a comma.
+        accept:
+          - SELECT count(*), count(phone) FROM customers;
+          - select count(*), count(phone) from customers;
+        output: |2
+           count | count
+          -------+-------
+            5000 |  3464
+          (1 row)
+        explain: 5,000 customers, but only 3,464 phone numbers, and 5,000 − 3,464 = 1,536. Functions like `count`, `sum` and `avg` all skip NULLs, which you'll use in the Grouping & Aggregates Lesson.
+
+      - guide: '`coalesce` gives the first value that isn''t NULL. `coalesce(deposit, 0)` means "the deposit, or 0 if there isn''t one".'
+        task: Type `SELECT customer_name, coalesce(deposit, 0) AS deposit FROM bookings;` and press Enter.
+        hint: "`coalesce(deposit, 0)`, then `AS deposit` to keep the column's name."
+        accept:
+          - SELECT customer_name, coalesce(deposit, 0) AS deposit FROM bookings;
+          - select customer_name, coalesce(deposit, 0) as deposit from bookings;
+        output: |2
+           customer_name | deposit
+          ---------------+---------
+           Sam           |       0
+           Priya         |   20.00
+          (2 rows)
+        explain: "Sam now shows 0. The table still says Sam's deposit is unknown; only this answer shows 0. Choose a stand-in like this only where it really means the same thing: no deposit taken."
+
+      - guide: '`IS NOT NULL` finds rows that do have a value. Which bookings came with notes?'
+        task: Type `SELECT customer_name FROM bookings WHERE notes IS NOT NULL;` and press Enter.
+        hint: '`WHERE notes IS NOT NULL`'
+        accept:
+          - SELECT customer_name FROM bookings WHERE notes IS NOT NULL;
+          - select customer_name from bookings where notes is not null;
+        output: |2
+           customer_name
+          ---------------
+           Priya
+          (1 row)
+        explain: "Just Priya's birthday booking. The bookings table stays until you run `./reset.sh`, so you can keep experimenting with it."

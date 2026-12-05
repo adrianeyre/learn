@@ -1,0 +1,221 @@
+---
+title: Multi-stage Builds & Image Size
+description: Measure how big your images are, see what makes them big, and use a multi-stage build to leave build tools behind so the image you ship stays small.
+estimatedMinutes: 18
+recommendedLessons:
+  - docker/writing-a-dockerfile
+  - docker/images-and-layers
+relatedCheatsheets:
+  - docker-cli-essentials
+  - dockerfile-reference
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    Python: '3.15'
+---
+
+<Overview>
+Every image you build has a size, and it's easy to end up with one far bigger than it needs to be. A big image is slow to push and pull, fills up disks on every server that runs it, and costs money to store and send. Worse, every extra program inside it is something an attacker could use if they ever broke in. This Lesson is about measuring images, finding what makes them big, and shrinking them.
+
+The most powerful tool for this is the **multi-stage build**. Building an app often needs heavy tools, such as compilers, that running it doesn't. A multi-stage build uses one stage with all the tools to build the app, then starts a fresh, small stage and copies in only the finished result. You'll find multi-stage Dockerfiles in almost every serious project, for Python, Java, Go, Node and more.
+
+In Registries & Tags you pushed the café to a registry and pulled it back. Smaller images make every push and pull quicker. This Lesson also builds on Writing a Dockerfile and Images & Layers: you'll read layers with `docker image history` to see where the space goes. In the next Lesson, Container Security Basics, a small image turns out to be a safer one too.
+
+There are two Terminal Labs. In the first, you measure the café images and compare three Python base images, including one with a full set of build tools. In the second, you build the café the easy, big way, then as a multi-stage build, compare the sizes and check the small one still works.
+</Overview>
+
+<Step id="measure-images" title="Measure your images">
+Every image takes up space. A big image is slower to download and push, fills up disks, and often holds tools an attacker could use if they broke in. So it pays to know how big your images are.
+
+`docker image ls` lists your images and their sizes. Add a repository name to see just one. Here are the café images from earlier Lessons, listed in the `learn/sample-app` folder:
+
+```bash caption="List the learn-cafe images and their sizes"
+docker image ls learn-cafe
+```
+
+```text caption="Output of docker image ls learn-cafe"
+IMAGE               ID             DISK USAGE   CONTENT SIZE   EXTRA
+learn-cafe:1.0      048fd1ff0394        237MB         50.9MB
+learn-cafe:simple   bf12514e5e42        234MB         50.8MB
+```
+
+Your IDs will be different, and you may have other `learn-cafe` images too. There are two sizes:
+
+- **Disk usage** is how much room the image takes on your computer, unpacked.
+- **Content size** is the compressed size: roughly what's downloaded when someone pulls the image.
+
+Both café images are about 235 MB on disk. Almost all of that is the Python base image they start from, not the café. The café's own code is a few kilobytes, and its libraries, Flask and gunicorn, about 20 MB.
+
+Which size matters? Content size decides how long a pull takes, so it matters most for servers that download your image. Disk usage matters on your own computer, where old images pile up. `docker system df` shows how much space all your images, containers and volumes use together.
+</Step>
+
+<Step id="compare-base-images" title="Choose a base image">
+The base image you pick in `FROM` is usually the biggest thing in your image. The official Python image comes in several **variants**, marked by the end of the tag. Here are the full and Alpine variants next to the slim one the café uses:
+
+```bash caption="Pull the full and Alpine variants of Python 3.15.2, then list the Python images"
+docker pull python:3.15.2
+docker pull python:3.15.2-alpine
+docker image ls python
+```
+
+```text caption="Output of docker image ls python"
+IMAGE                  ID             DISK USAGE   CONTENT SIZE   EXTRA
+python:3.15.2          9a432b7f5e2d       1.65GB          426MB
+python:3.15.2-alpine   0f9552bb2871       85.4MB         20.7MB
+python:3.15.2-slim     08a4c22c92b7        210MB         46.7MB
+```
+
+Same Python, very different sizes:
+
+| Variant                | Size on disk | What's inside                                                                                                                    |
+| ---------------------- | ------------ | -------------------------------------------------------------------------------------------------------------------------------- |
+| `python:3.15.2`        | 1.65 GB      | Debian Linux, Python, and **build tools** such as the `gcc` compiler, `make` and `git`, for building libraries from source code |
+| `python:3.15.2-slim`   | 210 MB       | Debian Linux and Python, with no build tools                                                                                     |
+| `python:3.15.2-alpine` | 85.4 MB      | Alpine, a tiny Linux, and Python                                                                                                 |
+
+Alpine is the smallest, but it is built differently from Debian. Some Python libraries don't come ready-built for it, so pip may have to compile them, which needs build tools after all. **Slim** is a safe, small choice for most Python apps, which is why the café uses it.
+
+<TerminalLab id="compare-base-images" />
+
+<PreferenceBlock for="reading-writing" title="Even smaller: distroless images">
+
+A **distroless** image holds only your language's runtime and its libraries: no shell, no package manager, nothing else. That makes it small and leaves an attacker very little to work with. The catch is that you can't open a shell inside it to look around when something goes wrong.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="a-big-image" title="Build a big image the easy way">
+Suppose you need build tools to install your libraries. The easy fix is to start from the full image. Save this as `Dockerfile.big` in the `sample-app` folder:
+
+```dockerfile caption="Dockerfile.big: the café on the full Python image"
+# The easy way: the full Python image, and pip keeps its downloads.
+FROM python:3.15.2
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+COPY app/ app/
+EXPOSE 8000
+CMD ["gunicorn", "--bind", "0.0.0.0:8000", "app.main:app"]
+```
+
+It leaves out the non-root user to keep it short, so don't use it for real. You build it with `--file` to choose the Dockerfile, then look at its layers with `docker image history`:
+
+```bash caption="Build Dockerfile.big as learn-cafe:big, then show its layers"
+docker build --file Dockerfile.big --tag learn-cafe:big .
+docker image history learn-cafe:big
+```
+
+```text caption="Part of the output of docker image history learn-cafe:big"
+IMAGE          CREATED         CREATED BY                                      SIZE      COMMENT
+9d8abbbc2481   5 seconds ago   CMD ["gunicorn" "--bind" "0.0.0.0:8000" "app…   0B        buildkit.dockerfile.v0
+<missing>      5 seconds ago   EXPOSE map[8000/tcp:{}]                         0B        buildkit.dockerfile.v0
+<missing>      5 seconds ago   COPY app/ app/ # buildkit                       20.5kB    buildkit.dockerfile.v0
+<missing>      5 seconds ago   RUN /bin/sh -c pip install -r requirements.t…   22MB      buildkit.dockerfile.v0
+<missing>      7 seconds ago   COPY requirements.txt . # buildkit              12.3kB    buildkit.dockerfile.v0
+<missing>      7 seconds ago   WORKDIR /app                                    8.19kB    buildkit.dockerfile.v0
+...
+<missing>      8 days ago      RUN /bin/sh -c set -ex;  apt-get update;  ap…   681MB     buildkit.dockerfile.v0
+<missing>      8 days ago      RUN /bin/sh -c set -eux;  apt-get update;  a…   208MB     buildkit.dockerfile.v0
+```
+
+`docker image history` shows the size of every layer, which is the quickest way to find what makes an image big. The café's own layers add about 22 MB. The base image's layers add the rest, including one of 681 MB that installs build tools. The `pip install` layer also holds pip's **cache**: copies of the downloads that pip keeps in case it needs them again. Here they are small, but for big libraries they add up.
+
+`docker image ls learn-cafe` now shows `learn-cafe:big` at **1.66 GB**: seven times the size of `learn-cafe:1.0`, for the same café.
+</Step>
+
+<Step id="two-stages" title="Build in one stage, run in another">
+You need the build tools while you build, but not while the café runs. A **multi-stage build** lets you have both. The Dockerfile has more than one `FROM`, and each `FROM` starts a new **stage**: a fresh image with its own layers.
+
+- The **build stage** starts from the full image and installs the libraries.
+- The **final stage** starts again from the slim image and copies in only the finished libraries.
+
+Only the last stage becomes your image. Everything else in the build stage, such as the compiler and pip's cache, is left behind. Save this as `Dockerfile.multi`:
+
+```dockerfile caption="Dockerfile.multi: build on the full image, run on the slim one"
+# Stage 1: install the libraries on the full Python image.
+FROM python:3.15.2 AS build
+WORKDIR /app
+RUN python -m venv /venv
+ENV PATH="/venv/bin:$PATH"
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+
+# Stage 2: start again from the slim image, and copy in only the libraries.
+FROM python:3.15.2-slim
+COPY --from=build /venv /venv
+WORKDIR /app
+COPY app/ app/
+ENV PATH="/venv/bin:$PATH"
+EXPOSE 8000
+CMD ["gunicorn", "--bind", "0.0.0.0:8000", "app.main:app"]
+```
+
+- `AS build` gives the first stage a name.
+- `python -m venv /venv` makes a **virtual environment**: one folder, `/venv`, that pip installs every library into. Having them all in one place makes them easy to copy.
+- `COPY --from=build` copies from the stage called `build` instead of from your computer.
+
+Notice there's no `--no-cache-dir` this time. pip's cache stays in the build stage, so it never reaches the final image.
+</Step>
+
+<Step id="build-and-compare" title="Build it and compare">
+You build a multi-stage Dockerfile just like any other. To measure what gets left behind, `--target` builds only up to a named stage, here the one called `build`:
+
+```bash caption="Build the final image, then just the build stage, and compare their sizes"
+docker build --file Dockerfile.multi --tag learn-cafe:multi .
+docker build --file Dockerfile.multi --target build --tag learn-cafe:build-stage .
+docker image ls learn-cafe
+```
+
+```text caption="Output of docker image ls learn-cafe"
+IMAGE                    ID             DISK USAGE   CONTENT SIZE   EXTRA
+learn-cafe:1.0           048fd1ff0394        237MB         50.9MB
+learn-cafe:big           9d8abbbc2481       1.66GB          415MB
+learn-cafe:build-stage   89b8643bb9cb       1.67GB          417MB
+learn-cafe:multi         1383ad8bffae        237MB         50.9MB
+learn-cafe:simple        bf12514e5e42        234MB         50.8MB
+```
+
+The build stage is 1.67 GB, but the image you'd ship, `learn-cafe:multi`, is 237 MB: about a seventh of the size. A smaller image is only useful if it still works, so always run it and check. `--target` is handy for other jobs too: teams often add a `test` stage that runs the tests, and build it with `--target test` in their build pipeline.
+
+The Lab takes you through the whole comparison: the big build, its layers, the multi-stage build, the sizes, and a check that the small café still answers.
+
+<TerminalLab id="build-in-two-stages" />
+</Step>
+
+<Step id="what-the-sample-app-does" title="Read the Sample App's Dockerfile, then tidy up">
+The Sample App's own `Dockerfile`, the one behind `learn-cafe:1.0`, is a multi-stage build too. Here are its two `FROM` lines and its `COPY --from`:
+
+```dockerfile caption="The stages in the Sample App's Dockerfile"
+FROM python:3.15.2-slim AS build
+# ... make /venv and pip install the libraries ...
+FROM python:3.15.2-slim
+COPY --from=build /venv /venv
+```
+
+Both stages use the slim image. That's because Flask and gunicorn come ready-built, so the café needs no build tools at all. So be honest about the numbers: `learn-cafe:1.0` (237 MB) is no smaller than the single-stage `learn-cafe:simple` (234 MB). Here, the slim base did the shrinking. What the two stages still give you is a tidy final stage: just Python, `/venv` and the code, with no leftovers from installing. And if the café ever needs a library that must be compiled, only the first `FROM` has to change.
+
+A few more habits keep images small:
+
+- Pick the smallest base image that works, and pin its exact version.
+- Use a `.dockerignore`, so only the files you need are sent to the build.
+- Clean up in the same `RUN` that makes a mess. A file deleted in a later layer still takes up space in the earlier one.
+
+Now tidy up. Remove the images you made in this Lesson, the two extra base images, and the two Dockerfiles. Keep `learn-cafe:1.0` and `learn-cafe:simple` for the other Lessons.
+
+<TryIt>
+
+```bash caption="Remove this Lesson's images and Dockerfiles"
+docker image rm learn-cafe:big learn-cafe:multi learn-cafe:build-stage python:3.15.2 python:3.15.2-alpine
+rm Dockerfile.big Dockerfile.multi
+```
+
+</TryIt>
+</Step>
+
+<KeyPoints>
+- `docker image ls` shows how big each image is, and `docker image history` shows which layers make it big.
+- The base image is usually most of the size: full, slim and Alpine variants of the same Python can differ by over 1.5 GB.
+- A multi-stage build has several `FROM` lines; only the last stage becomes your image, and `COPY --from` copies in just what it needs.
+- Build tools and caches left in an earlier stage never reach the image you ship, so it stays small and has less for an attacker to use.
+</KeyPoints>

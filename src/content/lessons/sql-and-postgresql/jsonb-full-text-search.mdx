@@ -1,0 +1,289 @@
+---
+title: JSONB & Full-Text Search
+description: Store, read, filter and change JSON documents in PostgreSQL's jsonb columns, index them with GIN, and search the café's menu descriptions by meaning with tsvector, tsquery and ranking.
+estimatedMinutes: 30
+recommendedLessons:
+  - sql-and-postgresql/tables-rows-types
+  - sql-and-postgresql/explain-indexes-in-postgresql
+  - sql-and-postgresql/changing-data
+  - sql-and-postgresql/filtering-sorting-limiting
+  - databases-and-data-modelling/indexes
+  - api-design/request-and-response-shapes
+relatedCheatsheets:
+  - sql-essentials
+  - psql-commands
+lastVerified:
+  date: 2026-12-05
+  tools:
+    PostgreSQL: '19.0'
+    psql: '19.0'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+Most of the café's facts fit neatly into columns: every menu item has a name, a category and a price. But some facts only apply to some items. A coffee has a caffeine count and two sizes, a cake has neither, an orange juice is served cold and a brownie happens to be gluten free. Make a column for every one of those and the table fills up with empty cells. PostgreSQL has a neater answer: a **`jsonb`** column, which holds a small JSON document in each row. The café keeps these extra facts in `menu_items.details`, and each order line's choices, such as `{"milk": "oat"}`, in `order_lines.options`.
+
+This Lesson teaches you to work with them. You'll read fields out of a document with `->` and `->>`, filter rows by what their documents contain with `@>` and `?`, and store and change documents with `INSERT` and `UPDATE`. Then you'll make those searches fast with a **GIN index**, the kind of index built for "which rows contain this?".
+
+The second half is about text. Searching the menu with `LIKE '%tea%'` finds every drink with **s-tea-med** milk in it, and `LIKE '%rolls%'` misses the bacon roll. **Full-text search** fixes both: PostgreSQL turns each description into a list of words (a **`tsvector`**), turns your search into a question about words (a **`tsquery`**), and matches the two with `@@`. You'll store the words in a column, index them, and sort the results so the best match comes first.
+
+You'll meet both in real work all the time: JSON from APIs and apps that ends up in a database, and search boxes on shops, help pages and admin tools. In four Terminal Labs you'll read the café's `details`, filter and change them, speed up a search of 163,769 order lines with an index, and build a menu search that understands words. Start the café's database first: in `learn-sql-practice`, run `./reset.sh --lesson 11`.
+</Overview>
+
+<Step id="why-jsonb" title="Some facts don't fit in columns">
+**JSON** (JavaScript Object Notation) is a way of writing data as text. An **object** is a list of `"key": value` pairs in curly brackets, an **array** is a list in square brackets, and a value can be a string, a number, `true`, `false`, `null`, or another object or array. You've seen it in API answers. Here are the Mocha's `details`:
+
+```text caption="One menu item's details: a JSON object with two arrays inside"
+cafe=# SELECT name, details FROM menu_items WHERE name = 'Mocha';
+ name  |                                                   details
+-------+-------------------------------------------------------------------------------------------------------------
+ Mocha | {"sizes": ["regular", "large"], "vegan": false, "calories": 290, "allergens": ["milk"], "caffeine_mg": 130}
+(1 row)
+```
+
+Every menu item has `allergens`, `vegan` and `calories`, but only 13 have `caffeine_mg`, 12 have `sizes`, 3 are `served` cold, and just one each is `seasonal` or `gluten_free`. As columns, that would be eight columns, mostly empty. As a document, each item carries only the keys it needs.
+
+PostgreSQL has two JSON types:
+
+| Type    | How it's stored                                    | Good for                                         |
+| ------- | -------------------------------------------------- | ------------------------------------------------ |
+| `json`  | The text exactly as you typed it, spaces and all   | Keeping a copy of exactly what an app sent       |
+| `jsonb` | Taken apart into a **b**inary form, ready to search | Almost everything: reading, filtering, indexing |
+
+`jsonb` checks the JSON is valid, throws away extra spaces, sorts the keys, and keeps only the **last** copy of a repeated key. That makes it a little slower to write but much faster to search, and only `jsonb` can use the indexes you'll meet in this Lesson:
+
+```text caption="The same text as json and as jsonb"
+cafe=# SELECT '{"vegan": true, "calories":  5, "vegan": false}'::json AS as_json, '{"vegan": true, "calories":  5, "vegan": false}'::jsonb AS as_jsonb;
+                     as_json                     |            as_jsonb
+-------------------------------------------------+---------------------------------
+ {"vegan": true, "calories":  5, "vegan": false} | {"vegan": false, "calories": 5}
+(1 row)
+```
+
+`::jsonb` is a **cast**: it turns a value into another type. A string in single quotes followed by `::jsonb` is how you write a JSON value in SQL.
+
+**When not to use it.** JSONB is for facts that vary from row to row. Anything every row has, that you join on or that has to follow strict rules (a price that must be above 0, a foreign key to `customers`), belongs in a normal column, where PostgreSQL can check its type and rules for you. The café keeps `price` as a column and `calories` in `details`.
+</Step>
+
+<Step id="read-jsonb" title="Read fields with -> and ->>">
+Two arrows read a key out of a `jsonb` value. They look almost the same, but they give back different types:
+
+| Operator         | Gives back                              | `details -> 'calories'` on the Mocha |
+| ---------------- | --------------------------------------- | ------------------------------------ |
+| `->` key         | The value, still as `jsonb`             | `290` as `jsonb`                     |
+| `->>` key        | The value as `text`                     | `'290'` as `text`                    |
+| `->` 0           | An array's first element, as `jsonb`    | `details -> 'allergens' -> 0` is `"milk"` |
+| `->>` 0          | An array's first element, as `text`     | `details -> 'allergens' ->> 0` is `milk`  |
+| `#>>` `'{a,b}'`  | Follow a **path** of keys, as `text`    | `details #>> '{sizes,1}'` is `large` |
+
+A handy way to remember it: the **extra `>`** means "and turn it into text". Use `->` when you want to keep going into the document, and `->>` at the end when you want a value to show, compare or cast. Arrays count from **0**, so `-> 0` is the first element.
+
+A key that isn't there doesn't cause an error: it gives `NULL`. The cakes have no `caffeine_mg`, so `details ->> 'caffeine_mg'` is `NULL` for all three.
+
+**Watch the type.** `->>` always gives text, and text compares letter by letter, like words in a dictionary. As text, `'5'` comes after `'400'`, because `5` comes after `4`. So `details ->> 'calories' > '400'` wrongly lists the 5-calorie Espresso. **Cast** to a number first: `(details ->> 'calories')::int > 400`. The brackets matter, because `::` binds more tightly than `->>`.
+
+`jsonb_pretty(details)` lays a document out over several lines, which helps with big ones. The `+` at the end of each line is psql's way of showing a line break inside one value.
+
+In this Terminal Lab you'll connect to the café, read the Mocha's details, and fall into the text-comparison trap, then climb out.
+
+<TerminalLab id="read-the-details" />
+</Step>
+
+<Step id="filter-jsonb" title="Filter by what a document contains">
+To find rows by their documents, you could write `WHERE details ->> 'vegan' = 'true'`. It works, but PostgreSQL has operators made for the job, and they can use an index:
+
+| Operator | Asks                                                  | Example                                         |
+| -------- | ----------------------------------------------------- | ----------------------------------------------- |
+| `@>`     | Does the left document **contain** the right one?     | `details @> '{"vegan": true}'`                  |
+| `?`      | Is this **key** there (or this string in an array)?   | `details ? 'caffeine_mg'`                       |
+| `?\|`    | Is **any** of these keys there?                        | `details ?\| array['seasonal', 'gluten_free']`   |
+| `?&`     | Are **all** of these keys there?                       | `details ?& array['sizes', 'served']`           |
+
+**`@>` (contains)** is the one you'll use most. Read `details @> '{"vegan": true, "served": "cold"}'` as "details has at least `vegan: true` and `served: cold`, and maybe more". It works inside arrays too: `details @> '{"allergens": ["nuts"]}'` finds items whose allergen list includes `nuts`, whatever else is in it. Types matter: `{"vegan": "true"}`, with the `true` in quotes, is a string, so it doesn't match `{"vegan": true}`.
+
+**`?` (exists)** asks whether a key is there at all, whatever its value. Pointed at an array, it asks whether that string is one of the elements:
+
+```text caption="Two ways to find the items that contain nuts"
+cafe=# SELECT name FROM menu_items WHERE details -> 'allergens' ? 'nuts';
+       name
+------------------
+ Almond croissant
+ Carrot cake
+(2 rows)
+
+cafe=# SELECT name FROM menu_items WHERE details @> '{"allergens": ["nuts"]}';
+       name
+------------------
+ Almond croissant
+ Carrot cake
+(2 rows)
+```
+
+Everything else in SQL still works. `->>` in a `GROUP BY` counts the options customers chose on 163,769 order lines: oat is the favourite milk, on 7,865 lines.
+
+<PreferenceBlock for="reading-writing" title="Write the WHERE clause">
+
+Write a `WHERE` clause for each question about the menu, then check your answers below. Which items are served cold? Which items have any `sizes` at all? Which items are vegan **and** come in sizes? (Answers: `details @> '{"served": "cold"}'`; `details ? 'sizes'`; `details @> '{"vegan": true}' AND details ? 'sizes'`.)
+
+</PreferenceBlock>
+</Step>
+
+<Step id="change-jsonb" title="Store and change documents">
+You store a document the same way as any other value: write it as a string in single quotes, in an `INSERT` or `UPDATE`. PostgreSQL checks it's valid JSON on the way in, so a stray comma is caught straight away, with the place it went wrong:
+
+```text caption="A comma after the last value isn't allowed in JSON (the ... stands for two lines pointing at the mistake)"
+ERROR:  invalid input syntax for type json
+...
+DETAIL:  Expected string, but found "}".
+CONTEXT:  JSON data, line 1: {"vegan": true, "calories": 160,}
+```
+
+To change part of a document, you don't have to write the whole thing again. These build a new document from the old one, and `UPDATE … SET details = …` saves it:
+
+| Expression                                   | What it does                                         |
+| -------------------------------------------- | ---------------------------------------------------- |
+| `details \|\| '{"seasonal": true}'`           | **Merge**: add these keys, replacing any already there |
+| `jsonb_set(details, '{calories}', '180')`    | **Set** the value at one path                         |
+| `details - 'seasonal'`                       | **Remove** a key                                      |
+| `details #- '{allergens,0}'`                 | Remove the value at a path (here, the first allergen) |
+
+`||` only merges the top level. Merging `{"sizes": ["large"]}` replaces the whole `sizes` array; it doesn't add `large` to it. And notice that `jsonb_set`'s new value, `'180'`, is JSON too: a number. To set a string, quote it inside: `'"oat"'`.
+
+`RETURNING details` at the end of an `UPDATE` shows the document as it was saved, so you can check the change in the same step. In this Terminal Lab you'll filter the menu by its `details`, add a new drink with a document of its own, change it, and remove it again.
+
+<TerminalLab id="filter-and-change-details" />
+</Step>
+
+<Step id="index-jsonb" title="Index JSONB with GIN">
+To answer `options @> '{"syrup": "lavender"}'`, PostgreSQL has to open all 163,769 order lines and look inside each document. `EXPLAIN` (from EXPLAIN & Indexes in PostgreSQL) shows it as a **Seq Scan**: read every row, keep the ones that match.
+
+A normal B-tree index can't help here. It sorts whole values, and "this document contains `syrup: lavender` somewhere" isn't something you can sort by. That's what a **GIN index** (Generalised Inverted Index) is for. Like the index at the back of a book, it lists every key and value that appears in any document, and for each one, the rows it appears in:
+
+| In the GIN index          | Rows                         |
+| ------------------------- | ---------------------------- |
+| key `milk`                | 15,231 order lines           |
+| `milk` = `"oat"`          | 7,865 order lines            |
+| key `syrup`               | 5,163 order lines            |
+| `syrup` = `"lavender"`    | 148 order lines              |
+
+To find the lavender syrups, PostgreSQL looks up one entry and goes straight to those 148 rows.
+
+```sql caption="A GIN index on order_lines.options"
+CREATE INDEX order_lines_options_idx ON order_lines USING gin (options);
+```
+
+| Index                                   | Helps with                                 | Doesn't help with              |
+| --------------------------------------- | ------------------------------------------ | ------------------------------ |
+| `USING gin (options)`                   | `@>`, `?`, `?\|`, `?&`                      | `options ->> 'milk' = 'oat'`   |
+| `USING gin (options jsonb_path_ops)`    | `@>` only, but smaller and often faster    | `?`, `?\|`, `?&`, `->>`         |
+| `ON order_lines ((options ->> 'milk'))` | `options ->> 'milk' = 'oat'` (a B-tree)    | `@>`, `?`                      |
+
+The last row is an **expression index**: a normal B-tree index on the result of `options ->> 'milk'`, rather than on a column. Note the double brackets. It only helps a query that uses exactly that expression. On the café's data, the `jsonb_path_ops` index is 272 kB against 376 kB for the default one.
+
+The rule of thumb: write JSONB filters with `@>` and `?`, and one GIN index on the column covers all of them. Every index has a cost, too: it takes space and slows down every `INSERT` and `UPDATE` a little, so only add the ones your queries need.
+
+<TerminalLab id="index-the-options" />
+</Step>
+
+<Step id="tsvector" title="Search words, not letters">
+`LIKE` and `ILIKE` (`LIKE` that ignores capitals) match **letters**. That goes wrong for searching text in two ways. Search the menu for `tea` and you get the Flat white, the Latte, the Mocha and six more, because their descriptions say "s**tea**med milk". Search for `rolls` and you miss the Bacon roll, because its description says "roll".
+
+**Full-text search** matches **words** instead. The first half is **`to_tsvector`**, which turns text into a **`tsvector`** (text search vector): a sorted list of the words in it, each with its positions:
+
+```text caption="A sentence turned into a tsvector"
+cafe=# SELECT to_tsvector('english', 'Croissants baked every morning');
+                to_tsvector
+-------------------------------------------
+ 'bake':2 'croissant':1 'everi':3 'morn':4
+(1 row)
+```
+
+Three things happened:
+
+| What it does                    | Example                                         | Why                                      |
+| ------------------------------- | ----------------------------------------------- | ---------------------------------------- |
+| Makes everything lower case     | `Croissants` → `croissant`                      | Capitals don't matter                    |
+| **Stems** each word to its root | `baked` → `bake`, `morning` → `morn`, `every` → `everi` | `bake`, `baked` and `bakes` all match each other |
+| Drops **stop words**            | `a`, `and`, `with`, `the` disappear             | They're in nearly every sentence, so they don't help a search |
+
+The stems, such as `everi`, look odd, but they're not meant to be read: they're only compared with other stems. The numbers are each word's position, which phrase searches and ranking use. Each remaining word is called a **lexeme**.
+
+The first argument, `'english'`, is the **text search configuration**: the language's rules for stemming and stop words. PostgreSQL 19 comes with 32 of them, from `arabic` to `yiddish`, including `simple`, which only makes words lower case and keeps every word. Always name the configuration, so a search doesn't change if the server's default language does.
+</Step>
+
+<Step id="tsquery" title="Ask with tsquery and match with @@">
+The other half is the question. **`to_tsquery`** turns a search into a **`tsquery`**, stemmed with the same rules, so `almonds` becomes `'almond'` and matches the "almond cream" in the Almond croissant. **`@@`** is the match operator: `tsvector @@ tsquery` is true when the words fit the question.
+
+```sql caption="Which descriptions mention chocolate?"
+SELECT name FROM menu_items
+WHERE to_tsvector('english', description) @@ to_tsquery('english', 'chocolate');
+```
+
+That finds 5 items, including the Cappuccino, which is "dusted with chocolate". A `tsquery` can combine words:
+
+| In `to_tsquery`    | Means                                       | Café example                                  |
+| ------------------ | ------------------------------------------- | --------------------------------------------- |
+| `&`                | Both words                                  | `steamed & milk`                              |
+| `\|`               | Either word                                 | `wrap \| roll`: the wraps, the Bacon roll, and the Pain au chocolat, "rolled around" its chocolate |
+| `!`                | Not this word                               | `milk & !chocolate`                           |
+| `<->`              | This word **followed by** that one          | `steamed <-> milk`: 6 drinks                  |
+| `:*`               | Any word starting with this                 | `bake:*`                                      |
+
+`to_tsquery` is strict: `to_tsquery('english', 'steamed milk')`, with a space and no operator, is a syntax error. For text a person typed into a search box, use one of the forgiving versions:
+
+| Function                  | Treats the text as                                                     | `steamed milk -chocolate` becomes |
+| ------------------------- | ---------------------------------------------------------------------- | --------------------------------- |
+| `plainto_tsquery`         | Plain words that must all be there; it ignores operators               | `'steam' & 'milk' & 'chocol'`: the `-` is lost, so chocolate becomes a must |
+| `websearch_to_tsquery`    | Search-engine style: `-word` for not, `"quotes"` for a phrase, `or`    | `'steam' & 'milk' & !'chocol'`    |
+
+`websearch_to_tsquery` doesn't raise a syntax error for stray symbols or brackets that a customer might type, and it understands the `-` and quotes people already use in search engines, which is why it's the usual choice behind a search box.
+
+<PreferenceBlock for="visual" title="Picture the two halves">
+
+Picture each description passed through a sieve that keeps only the important words, trimmed to their roots: that's the `tsvector`. Picture the search passed through the **same** sieve: that's the `tsquery`. `@@` lays one over the other. Because both went through the same sieve, "rolls" and "rolled" both come out as `roll`, and they line up.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="search-index-rank" title="Store, index and rank a search">
+`to_tsvector(description)` inside the `WHERE` works, but PostgreSQL has to turn every description into words again on every search. For a real table, store the words in a column of their own and index it.
+
+A **generated column** is a column PostgreSQL works out from other columns, and keeps up to date whenever they change. `STORED` means it's saved on disk, so it can be indexed:
+
+```sql caption="A search column built from the name and description, and a GIN index on it"
+ALTER TABLE menu_items ADD COLUMN search tsvector
+  GENERATED ALWAYS AS (to_tsvector('english', name || ' ' || description)) STORED;
+
+CREATE INDEX menu_items_search_idx ON menu_items USING gin (search);
+```
+
+`||` here joins two strings (the same symbol merges JSONB documents: SQL chooses by type). Putting the name in means a search for "almond" finds the Almond croissant by its name as well as its description. A GIN index suits a `tsvector` for the same reason it suits JSONB: it lists every word and the rows it appears in.
+
+On 30 menu items, the planner may still choose a Seq Scan, because reading 30 rows is quicker than using an index. On thousands of help pages or products, the index makes all the difference.
+
+**Ranking** puts the best match first. **`ts_rank(search, query)`** scores each match: higher when the searched words appear more often in that row. **`ts_headline`** shows the text with the matching words marked, as a search results page would:
+
+| Function                                         | Gives                                                   |
+| ------------------------------------------------ | ------------------------------------------------------- |
+| `ts_rank(search, query)`                         | A score: sort `DESC` for the best match first           |
+| `ts_headline('english', description, query)`     | The text with matches wrapped in `<b>…</b>`             |
+
+In this Terminal Lab you'll see why `LIKE` fails, search by words, build the search column and its index, and rank the results.
+
+<TerminalLab id="search-the-menu" />
+
+<PreferenceBlock for="hands-on" title="Search the menu your way">
+
+On your own café, try a few searches with `SELECT name FROM menu_items WHERE search @@ websearch_to_tsquery('english', '…');` and guess the answer first. What does `"soft wrap"` find, with the quotes? What about `lemon or orange`? And `croissant -almond`? (The two wraps; the Fresh orange juice and the Lemon drizzle cake; and the plain Croissant.)
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A `jsonb` column stores a JSON document in each row, for facts that vary from row to row. Write a document as a quoted string, PostgreSQL checks it's valid, and `||`, `jsonb_set` and `-` change part of it.
+- `->` reads a key as `jsonb` and `->>` as text; cast with `(details ->> 'calories')::int` before comparing numbers. `@>` asks "does it contain?" and `?` asks "is this key there?".
+- A GIN index on a `jsonb` column speeds up `@>` and `?` (or only `@>`, with `jsonb_path_ops`); a query using `->>` needs an expression index instead.
+- Full-text search matches words, not letters: `to_tsvector` turns text into stemmed words without stop words, `to_tsquery` or `websearch_to_tsquery` turns a search into a `tsquery`, and `@@` matches them.
+- Store the words in a generated `tsvector` column with a GIN index, and sort by `ts_rank` so the best match comes first.
+</KeyPoints>

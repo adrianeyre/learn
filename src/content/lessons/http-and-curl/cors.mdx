@@ -1,0 +1,225 @@
+---
+title: CORS
+description: Learn what an origin is and why browsers keep pages from reading answers from other origins, read the Origin and Access-Control-* headers with curl, recognise a preflight OPTIONS request, and fix the café's blocked ordering page by changing which origins the API allows.
+estimatedMinutes: 30
+recommendedLessons:
+  - http-and-curl/headers-content-types
+  - http-and-curl/methods-status-codes
+  - http-and-curl/anatomy-of-an-http-request
+  - secure-coding/cross-site-scripting-and-output-encoding
+  - secure-coding/secure-by-default
+  - http-and-curl/cookies-sessions
+relatedCheatsheets:
+  - curl-essentials
+  - http-headers-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    curl: '8.23.0'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+Sooner or later every web developer meets the same red message in the browser's console: a request was **blocked by CORS policy**. The page looks right, the API is running, and `curl` gets a perfectly good answer from the same address. Yet the browser won't let the page see it. This Lesson explains why, and how to fix it properly rather than by guessing.
+
+The reason is a rule built into every browser, the **same-origin policy**. A web page may only read answers from its own **origin**: the same scheme, host and port it came from. It stops a page you happen to visit from quietly reading your bank balance or your café basket from another site, using your cookies. **CORS** (Cross-Origin Resource Sharing) is the polite way round that rule: the API names the other origins it trusts, in `Access-Control-*` headers, and the browser lets those pages read its answers. For some requests the browser even asks first, with a **preflight** `OPTIONS` request, before it sends the real one.
+
+CORS is enforced by the **browser**, not by the server and not by `curl`. That's why `curl` is such a good tool for it: it ignores CORS completely, so it can show you exactly which headers the server sends to each origin. You'll pretend to be a browser by adding the `Origin` header yourself, and send a preflight by hand.
+
+In three Terminal Labs you'll read the café's CORS headers for an origin it trusts and one it doesn't, send preflight requests and read the answers, and then fix the café's blocked new ordering page by changing the Sample App's CORS setting. Start the café first: in the `sample-app` folder, run `docker compose -f compose.http.yaml up --detach --build --wait`.
+</Overview>
+
+<Step id="origins" title="An origin is a scheme, a host and a port">
+The Learn Café has three things running on your laptop, each on its own **port**:
+
+| What it is                                      | Its address               |
+| ----------------------------------------------- | ------------------------- |
+| The café's API, which you've used all Course    | `http://localhost:8000`   |
+| The café's website, which shows the menu        | `http://localhost:3000`   |
+| A new ordering page that Priya is building      | `http://localhost:5173`   |
+
+An **origin** is the first part of an address: the **scheme** (`http` or `https`), the **host** (`localhost`, `learn.cafe`) and the **port** (`8000`). The path, the query string and anything after them don't count. Two addresses have the **same origin** only if all three parts match exactly.
+
+Here's how other addresses compare with the API's origin, `http://localhost:8000`:
+
+| Address                                   | Same origin? | Why                                       |
+| ----------------------------------------- | ------------ | ----------------------------------------- |
+| `http://localhost:8000/api/menu`          | Yes          | Only the path is different                |
+| `http://localhost:8000/api/orders?status=ready` | Yes    | Paths and query strings don't count       |
+| `http://localhost:3000`                   | No           | A different port                          |
+| `https://localhost:8000`                  | No           | A different scheme                        |
+| `http://127.0.0.1:8000`                   | No           | A different host name, even though it's the same computer |
+| `http://api.localhost:8000`               | No           | A different host                          |
+
+That third column is where people get caught out. `localhost` and `127.0.0.1` reach the same café, but the browser compares the **names**, not where they lead. So the café's website on port 3000 and its API on port 8000 are two different origins, even though they run on one laptop. On the real internet it's the same: `https://learn.cafe` and `https://api.learn.cafe` are different origins.
+
+When a browser sends a request from a page to another origin, it adds an **`Origin`** request header saying where the page came from, such as `Origin: http://localhost:3000`. The server can't see the page, only that header.
+</Step>
+
+<Step id="same-origin-policy" title="The same-origin policy keeps pages apart">
+Your browser holds a lot of secrets: the cookies that keep you signed in to your bank, your email and the café's loyalty scheme. It sends those cookies along with every request to their site, **whichever page started the request**. That's handy, and also dangerous.
+
+Imagine you open a page on `http://free-cake.example`. A script on that page could ask your browser to fetch `http://localhost:8000/api/basket`. Your browser would helpfully attach your café cookie. If the script could then **read** the answer, it would know what's in your basket, and could send it anywhere.
+
+The **same-origin policy** stops that. It's a rule built into every browser:
+
+> A page's scripts may **read** answers only from the page's own origin.
+
+A few things about the rule matter a lot:
+
+- **It's about reading, not sending.** A page can still send a simple request to another origin (an `<img>`, a form, a plain `fetch`). The request goes out and the server answers. The browser just won't hand the answer to the page's script.
+- **It's the browser that enforces it.** The server doesn't block anything. It answers as usual, and the browser decides whether the page may see the answer.
+- **It only applies to browsers.** `curl`, a Python script or the café's till aren't web pages, have no "page origin", and ignore the rule completely. That's why the café's API works perfectly from `curl` but a web page on another port can be blocked.
+
+So the same-origin policy doesn't protect the server. It protects **you, the person using the browser**, from other pages you have open. The server still needs its own locks: the passwords, keys and tokens of the next Lesson.
+
+<PreferenceBlock for="visual" title="Picture the browser as a post room">
+
+Picture your browser as the post room of a block of flats, and each origin as a flat. A letter can be posted to any address. But when a reply comes back, the post room only hands it to the flat it's addressed to, unless the reply itself says "flat 3000 may open this too". That note on the reply is CORS.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="cors-headers" title="CORS headers say who may read the answer">
+Blocking every other origin would be too strict. The café's website on port 3000 really does need to read the menu from the API on port 8000. **CORS** (Cross-Origin Resource Sharing) lets the server **opt in**: it names, in the answer's headers, the origins that may read it.
+
+The conversation goes like this. The page's request carries an `Origin` header. The server looks at it and, if it trusts that origin, adds headers to its answer. The browser reads those headers and lets the page see the answer, or doesn't.
+
+| Header                             | Sent by      | What it says                                                              |
+| ---------------------------------- | ------------ | ------------------------------------------------------------------------- |
+| `Origin`                           | The browser  | "This request comes from a page on `http://localhost:3000`."             |
+| `Access-Control-Allow-Origin`      | The server   | "A page on this origin may read my answer." One origin, or `*` for any   |
+| `Access-Control-Allow-Credentials` | The server   | "...even when the request carried the user's cookies."         |
+| `Access-Control-Expose-Headers`    | The server   | "The page's script may also read these headers, such as `ETag`."        |
+| `Vary: Origin`                     | The server   | "My answer depends on `Origin`, so caches must keep one copy per origin." |
+
+The rule the browser follows is strict: the page may read the answer only if **`Access-Control-Allow-Origin`** is exactly the page's origin (or `*`). No header at all means **no**. A different origin means no. It's not a list either: the server sends back just the one origin that asked.
+
+The Sample App keeps its list of trusted origins in a setting, `CORS_ALLOWED_ORIGINS`, which is `http://localhost:3000` unless you change it. So the café's website may read the API, and Priya's new page on port 5173 may not.
+
+Since `curl` ignores CORS, you can play the browser: add the `Origin` header yourself with `-H` and read what the café sends back. In this Terminal Lab you'll ask as no page at all, as the café's website and as Priya's page.
+
+<TerminalLab id="read-cors-headers" />
+</Step>
+
+<Step id="simple-or-preflight" title="Simple requests and preflighted requests">
+For a plain `GET` of the menu, the browser just sends the request with `Origin`, then checks the answer's headers. If the page isn't allowed, the request has still happened; the page just can't read the result. For reading a menu, that's harmless.
+
+But some requests change things. If Priya's page could send a `DELETE` to `/api/orders/1` and the browser only checked **afterwards**, the order would already be gone. So for anything a plain web form couldn't already do, the browser **asks first**. It sends a small **preflight** request, and only sends the real one if the server says yes.
+
+A request is **simple** (no preflight) only if all of these are true. Anything else is **preflighted**:
+
+| A simple request...                         | So these need a preflight                                       |
+| ------------------------------------------- | --------------------------------------------------------------- |
+| uses `GET`, `HEAD` or `POST`                | `PUT`, `PATCH`, `DELETE`                                        |
+| sends only ordinary headers, like `Accept`  | `Authorization`, `X-API-Key`, `If-None-Match`, any custom header |
+| sends a body only as a form or plain text   | a JSON body, with `Content-Type: application/json`              |
+
+That middle row surprises people: a `GET` with an `Authorization` header is preflighted, because a form could never send one. And so is every JSON order from a web page, because forms can't send `application/json`.
+
+Here are some of the café's requests, from a page on another origin:
+
+| What the page does                                   | Preflight? | Why                                   |
+| ---------------------------------------------------- | ---------- | ------------------------------------- |
+| `GET /api/menu`                                      | No         | A plain `GET`                         |
+| `POST /api/orders` with a JSON body                  | Yes        | `Content-Type: application/json`      |
+| `PATCH /api/orders/1`                                | Yes        | `PATCH` isn't simple                  |
+| `GET /api/kitchen/queue` with `Authorization: Bearer ...` | Yes   | `Authorization` isn't simple          |
+| `GET /api/menu` with `If-None-Match`                 | Yes        | `If-None-Match` isn't simple          |
+
+Requests to the page's **own** origin are never preflighted: the same-origin policy doesn't apply to them, so neither does CORS.
+</Step>
+
+<Step id="preflight" title="Recognising a preflight">
+A **preflight** is an `OPTIONS` request that the browser sends by itself, with no body, to the address the page wants. You never write it in your code. You'll spot it in the browser's Network tab, just before the real request, and you can recognise it by three headers:
+
+| Preflight request header           | What it asks                                              |
+| ---------------------------------- | --------------------------------------------------------- |
+| `Origin`                           | "I'm a page from `http://localhost:3000`..."              |
+| `Access-Control-Request-Method`    | "...and I'd like to send a `PATCH`..."                    |
+| `Access-Control-Request-Headers`   | "...with a `content-type` header. Is that all right?"     |
+
+An `OPTIONS` request **with** `Access-Control-Request-Method` is a preflight. Without it, it's the ordinary `OPTIONS` from Methods & Status Codes, which asks which methods an address has and gets an `Allow` header back.
+
+The café answers a preflight with `204 No Content` and, if it trusts the origin, the permission headers:
+
+| Preflight answer header            | What it says                                              |
+| ---------------------------------- | --------------------------------------------------------- |
+| `Access-Control-Allow-Origin`      | "Yes, pages from that origin may ask."                    |
+| `Access-Control-Allow-Methods`     | "These methods are fine."                                 |
+| `Access-Control-Allow-Headers`     | "These request headers are fine."                         |
+| `Access-Control-Max-Age`           | "Remember this answer for 600 seconds, and don't ask again until then." |
+
+If the method and headers the page wants are on those lists, the browser sends the real `PATCH`. If the answer has no `Access-Control-Allow-Origin`, the browser stops there: **the real request is never sent**, and the page gets an error. That's the big difference from a simple request, which is sent anyway.
+
+In this Terminal Lab you'll send an ordinary `OPTIONS`, then preflights from the café's website and from Priya's page, just as a browser would.
+
+<TerminalLab id="send-a-preflight" />
+
+<PreferenceBlock for="hands-on" title="Watch a real browser send one">
+
+Open your browser's developer tools on any web app you use at work, go to the Network tab and look for `OPTIONS` requests (some browsers show them as "preflight"). Click one: its request headers include `Access-Control-Request-Method`, and the next request in the list is the real one it asked about.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="credentials" title="Cookies, the * wildcard and exposed headers">
+Three more CORS rules explain most of the puzzling errors you'll meet.
+
+**Credentials need an exact origin.** By default a cross-origin `fetch` doesn't send cookies. A page can ask for them with `credentials: 'include'`, for example to read the signed-in member's basket. Then the browser is extra careful: it lets the page read the answer only if the server sends `Access-Control-Allow-Credentials: true` **and** names the page's origin exactly. The café always does both for an origin on its list.
+
+**The `*` wildcard never works with credentials.** `Access-Control-Allow-Origin: *` means "any page may read this", which is fine for a public menu. But a browser refuses `*` on any request sent with credentials, such as cookies, so `*` can never leak an answer meant for a signed-in member. If you set the café's `CORS_ALLOWED_ORIGINS` to `*`, any page can read the menu, but no page can read Sam's basket.
+
+**Scripts only see a few answer headers.** Even when an answer is allowed, a page's script can only read a short list of safe headers, such as `Content-Type`, `Content-Length` and `Cache-Control`. To let it read others, the server lists them in `Access-Control-Expose-Headers`. The café exposes `ETag`, `Location`, `Retry-After` and its `X-RateLimit-*` headers, so Priya's page can read the `Location` of a new order.
+
+| You see in the browser                                  | Usually because                                              |
+| ------------------------------------------------------- | ------------------------------------------------------------ |
+| No `Access-Control-Allow-Origin` header is present      | The page's origin isn't on the server's list                 |
+| The value of the header must not be the wildcard `*`    | The request had credentials, and the server sent `*`         |
+| A header isn't allowed by `Access-Control-Allow-Headers` | The preflight's answer didn't list a header the page sends   |
+| The script reads `null` for a header                    | The header isn't in `Access-Control-Expose-Headers`          |
+
+One shortcut is never a fix: copying whatever `Origin` arrives into `Access-Control-Allow-Origin`, with credentials allowed. That tells every page on the internet it may read your signed-in users' answers, which is exactly what the same-origin policy was protecting them from.
+</Step>
+
+<Step id="fix-blocked-request" title="Fixing the café's blocked page">
+Priya opens her new ordering page at `http://localhost:5173` and clicks "Order a croissant". Nothing happens, and the browser's console shows an error saying the request was blocked by CORS policy, because no `Access-Control-Allow-Origin` header is present.
+
+The first thing to know is **where the fix goes**: on the **server**, the API that's answering. The page can't give itself permission; that would make the whole rule pointless. Turning off the browser's checks, or a browser extension that does, only hides the problem on one computer.
+
+Work through it the way you would at work:
+
+1. **Reproduce it with `curl`.** Send the same preflight the browser sent, with `Origin: http://localhost:5173`. No `Access-Control-Allow-Origin` comes back: that's the block.
+2. **Find the server's CORS setting.** In the Sample App it's `CORS_ALLOWED_ORIGINS`, read when the café starts.
+3. **Add exactly the origin you trust**, keeping the ones that already work. Not `*`, and not every origin.
+4. **Restart the server**, and check again with `curl`: the preflight, the real request, an origin that should still work and one that still shouldn't.
+
+`docker compose up` reads `CORS_ALLOWED_ORIGINS` from your shell, so you can set it just for one command by writing it in front:
+
+```bash caption="Restart the café trusting both the website and Priya's page"
+CORS_ALLOWED_ORIGINS=http://localhost:3000,http://localhost:5173 docker compose -f compose.http.yaml up --detach --wait
+```
+
+Compose sees that a setting has changed, so it **recreates** the café's container with the new value. The café forgets its orders when that happens, so this Lab starts from a fresh café.
+
+In this Terminal Lab you'll see the block, fix it, check the fix from every side, then put the café back the way it was.
+
+<TerminalLab id="fix-the-blocked-page" />
+
+Another fix you'll meet in real projects is to avoid crossing origins at all. Many front-end development servers can **proxy** API calls: the page asks its own origin for `/api/menu`, and the development server fetches it from port 8000 behind the scenes. To the browser, it's all one origin, so no CORS is needed. In production, a reverse proxy can put the website and the API under one origin in the same way.
+
+<PreferenceBlock for="reading-writing" title="Write the fix as a ticket">
+
+Write a short ticket for the fix as if for a colleague: what Priya saw, the `curl` command that shows the block, the one setting you changed and its new value, and the four checks that prove it works. Then check: did you name the exact origin, and did you check that an untrusted origin is still blocked?
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- An origin is a scheme, a host and a port. The same-origin policy is a browser rule: a page's scripts may only read answers from their own origin, which protects the person using the browser, not the server.
+- CORS lets a server opt in: the browser sends `Origin`, and the page may read the answer only if `Access-Control-Allow-Origin` names that origin (or `*`, which never works for a request sent with cookies).
+- CORS is enforced by browsers only. `curl` ignores it, so `curl -H 'Origin: …'` shows exactly which CORS headers a server sends to each origin.
+- A preflight is an `OPTIONS` request with `Access-Control-Request-Method`, sent before any request that isn't simple (such as `PATCH`, a JSON body or an `Authorization` header). If its answer doesn't allow the origin, the real request is never sent.
+- Fix a blocked request on the server, by adding exactly the trusted origin to its allowed list (the café's `CORS_ALLOWED_ORIGINS`), then check the preflight, the real request and an origin that should stay blocked.
+</KeyPoints>

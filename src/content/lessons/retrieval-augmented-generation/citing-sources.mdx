@@ -1,0 +1,203 @@
+---
+title: Citing Sources
+description: Ask the model to cite the chunks it used by their ids, check every citation in code before the customer sees the answer, and show the sources so customers and staff can check them. See a made-up citation withheld, and learn exactly what such a check can and can't catch.
+estimatedMinutes: 25
+recommendedLessons:
+  - retrieval-augmented-generation/prompting-with-retrieved-context
+  - retrieval-augmented-generation/building-the-retrieval-pipeline
+  - retrieval-augmented-generation/evaluating-answers
+relatedCheatsheets:
+  - rag-pipeline-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.54.0'
+---
+
+<Overview>
+Ask the Café now answers from the café's own documents, and its prompt tells the model to answer only from the chunks it's given. Most of the time the answers are right. But look at one from the customer's side: "No, the brownie isn't safe for a nut allergy." Says who? Since when? A customer with a serious allergy has no way to tell a grounded answer from a made-up one, because they look exactly the same.
+
+This Lesson makes every answer show its working. You'll ask the model to **cite** the chunks each sentence came from, by their chunk ids. Then, because a model can make up a citation just as easily as a fact, you'll **check every citation in code** before the customer sees anything: is it a chunk that was really in the prompt, and does that chunk really hold what the sentence says? If not, the answer is held back and the customer is asked to speak to staff. Last, the answer lists its **Sources** in words a person can read, so a customer or a member of staff can check it for themselves.
+
+This matters most where the café's answers matter most. An allergen answer someone can trace back to this month's allergen sheet is one they can trust, or challenge. One they can't trace is a guess with good manners.
+
+In the Terminal Labs you'll see answers with no sources, bring in this Lesson's change and watch the brownie answer cite its chunk and list its source, then ask about the hummus wrap and see the check stop an answer that cites a chunk that doesn't exist. You'll also find out what the check would have let through, and why the Course evaluates answers separately in Evaluating Answers.
+</Overview>
+
+<Step id="answers-you-cant-check" title="An answer nobody can check">
+At the start of this Lesson, Ask the Café gives good answers, but bare ones. The prompt hands the model chunks with ids, such as `<chunk id="allergens#chocolate-brownie">`, and tells it to answer only from them. Nothing asks it to say which chunk it used, so it doesn't.
+
+That's a problem for three people:
+
+| Who | What they need | What a bare answer gives them |
+| --- | --- | --- |
+| **The customer** | To know they can trust "the brownie has nuts" before eating it | An answer with no source and no date |
+| **The member of staff** | To check a complaint: "Your app said the wrap had no allergens!" | No way to tell which document the answer came from |
+| **You, the developer** | To find out whether a wrong answer came from bad retrieval or a model mistake | Only the final text |
+
+A wrong answer and a right one look the same. In this Terminal Lab you'll start Lesson 6, look at the prompt, and ask about the brownie and the hummus wrap. One of the answers is partly wrong. Nothing in either answer tells you which.
+
+<TerminalLab id="answers-without-sources" />
+</Step>
+
+<Step id="cite-by-chunk-id" title="Ask for citations by chunk id">
+The fix starts with one sentence in the system message:
+
+```text caption="The new line in cafe/prompt.py's instructions"
+After each sentence, cite the chunks it came from by their ids in square brackets, such as [faq#can-i-bring-my-dog].
+```
+
+Three choices in that sentence are deliberate:
+
+- **After each sentence.** One citation for the whole answer can't tell you which part came from where. Per sentence, every claim has a source of its own.
+- **By chunk id.** The ids are already in the prompt, in each `<chunk id="...">`, so the model only has to copy one.
+- **In square brackets, with an example.** A fixed, simple form is easy for the model to follow and easy for code to find with a regular expression.
+
+Why cite the **chunk** and not just the document, such as "allergens.md"? Because a document name is too coarse to check:
+
+| Citing by … | Example | Can code check it? | Can a person check it quickly? |
+| --- | --- | --- | --- |
+| Document name | `[allergens.md]` | Only that the file exists: the allergen sheet is 11 chunks, and any of them could be "the source" | They have to read the whole sheet to find the line |
+| Chunk id | `[allergens#chocolate-brownie]` | Yes: it must be one of the 3 chunks in this prompt, and its text must hold what the sentence says | They go straight to the brownie's section |
+
+A chunk id names the exact piece of text the model was given, so it's precise enough to check and to show. Every chunk has had an id since Chunking Documents, and Building the Retrieval Pipeline gave each one its metadata: this Lesson is where they pay off.
+
+In this Terminal Lab you'll bring in the change, see the new instruction, and ask about the brownie again.
+
+<TerminalLab id="cite-by-chunk-id" />
+</Step>
+
+<Step id="show-the-sources" title="Show the sources">
+A chunk id is for code. A customer needs something they can read. So after the check, `cafe/citations.py` turns each cited id into a line built from the chunk's metadata:
+
+```python caption="cafe/citations.py at lesson-6-done: a readable source for every cited chunk"
+def sources(answer: str, chunks: list[Chunk]) -> list[str]:
+    """Where each cited chunk came from, for the customer to check."""
+    by_id = {c.id: c for c in chunks}
+    cited = dict.fromkeys(cid for cid in CITATION.findall(answer) if cid in by_id)
+    return [f"{by_id[cid].source} › {by_id[cid].heading} (updated {by_id[cid].updated})" for cid in cited]
+```
+
+`dict.fromkeys` keeps each id once, in the order it was first cited. The result is what you saw under the brownie answer:
+
+```text caption="The brownie answer, with its source"
+(.venv) you@laptop:~/learn-rag-practice (lesson-6)$ python -m cafe ask "Is the chocolate brownie safe for someone with a nut allergy?"
+No. From 1 December the chocolate brownie is made with hazelnuts, so it isn't safe for anyone with a nut allergy. [allergens#chocolate-brownie]
+
+Sources:
+  allergens.md › Chocolate brownie (updated 2026-12-01)
+```
+
+Each part of that line does a job:
+
+- **The document and section** tell the customer where to look, and in the café's app can be a link that opens the exact section.
+- **The date** tells them how fresh it is. "Updated 1 December" next to "from 1 December the brownie has hazelnuts" is reassuring. A source last updated in March would be a reason to ask.
+- **Only cited chunks are listed**, not every chunk that was retrieved. The orange cake chunk was in the prompt too, but the answer didn't use it, so listing it would only confuse.
+
+Showing sources changes who can catch a mistake. Before, only you could, by reading logs. Now a customer who knows the wrap has sesame can tap the source and see "Contains wheat (gluten) and sesame" for themselves, and a member of staff answering a complaint can see exactly what the assistant was looking at. Showing the source doesn't make an answer right, but it lets people find out when it isn't.
+
+<PreferenceBlock for="visual" title="Picture a footnote">
+
+Picture a page in a reference book. Each claim ends with a small number, and at the bottom of the page each number points to the exact source and page. A chunk id is the small number; the Sources list is the footnotes. A claim with no number isn't necessarily wrong, but you can't follow it anywhere.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="check-in-code" title="Check every citation in code">
+Asking for citations isn't enough on its own, because a model can cite a chunk that was never in the prompt, or cite a real chunk that doesn't say what the sentence says. A citation is just more text the model wrote. So the code checks each one before the customer sees anything, with two rules:
+
+1. **The citation must exist.** Every cited id must be one of the chunks that were in this prompt.
+2. **The citation must support the sentence.** The cited chunks must contain at least half of the sentence's words (ignoring little words such as "the" and "is").
+
+```python caption="cafe/citations.py at lesson-6-done: the two rules"
+CITATION = re.compile(r"\[([^\]\s]+)\]")
+SUPPORT = 0.5  # the share of a sentence's words that its cited chunks must contain
+
+
+def check(answer: str, chunks: list[Chunk]) -> list[str]:
+    """Problems with the answer's citations: none means every citation is a chunk in the prompt that supports it."""
+    if answer == REFUSAL:
+        return []
+    by_id = {c.id: c for c in chunks}
+    problems = []
+    if not CITATION.search(answer):
+        problems.append("the answer doesn't cite any chunk")
+    for sentence in _sentences(answer):
+        cited = CITATION.findall(sentence)
+        missing = [cid for cid in cited if cid not in by_id]
+        problems += [f"[{cid}] isn't one of the chunks in the prompt" for cid in missing]
+        if not cited or missing:
+            continue
+        said = set(words(CITATION.sub("", sentence)))
+        found = set(words(" ".join(by_id[cid].text for cid in cited)))
+        if said and len(said & found) / len(said) < SUPPORT:
+            problems.append(f"{' '.join(f'[{cid}]' for cid in cited)} doesn't support: {CITATION.sub('', sentence).strip()}")
+    return problems
+```
+
+Reading it from the top:
+
+- `CITATION` finds anything in square brackets with no spaces inside, such as `[allergens#chocolate-brownie]`.
+- The refusal, "I don't know. Please ask a member of staff.", needs no citation, so it passes.
+- An answer with **no** citations at all is a problem: the prompt asked for them, so a bare answer means the model didn't follow its instructions.
+- For each sentence, `missing` holds the cited ids that aren't in `by_id`, the chunks in this prompt. That's **rule 1**.
+- `said` is the set of the sentence's words, and `found` the words of the chunks it cites. If fewer than half of `said` are in `found`, the citation doesn't support the sentence. That's **rule 2**.
+
+If `check` returns any problems, `assistant.py` **withholds** the answer and shows "I'm not sure. Please ask a member of staff." instead. Withholding is the safe choice for an allergen assistant: an unhelpful answer costs a customer a minute at the counter, and a wrong one can cost far more. The café's app would log the draft and its problems so you can look into them; the practice repository prints them, so you can see them.
+
+In this Terminal Lab you'll ask about the hummus wrap and watch the check catch a citation to a chunk that doesn't exist. The Practice Model is authored to make this mistake every time, so you can see it; a real model makes it less often and less predictably, which is exactly why the check runs on every answer.
+
+<TerminalLab id="check-the-citations" />
+</Step>
+
+<Step id="what-the-check-misses" title="What the check can and can't catch">
+The hummus wrap answer was stopped, and that was the right outcome. But look closely at **why** it was stopped. The draft said:
+
+```text caption="The model's draft for the hummus wrap"
+Yes, the hummus wrap is vegan and contains no allergens. [faq#do-you-have-vegan-options] [allergens#hummus-wrap-2]
+```
+
+It has two problems. It cites a chunk that doesn't exist, and "contains no allergens" is wrong: the wrap has wheat and sesame. The check caught the first. Would it have caught the second on its own? You can find out by checking the same sentence with a single, real citation:
+
+```text caption="Checking the same sentence against three real chunks, one at a time"
+(.venv) you@laptop:~/learn-rag-practice (lesson-6)$ python - <<'EOF'
+> from cafe import citations, index
+> chunks = {c.id: c for c in index.load()[0]}
+> draft = "Yes, the hummus wrap is vegan and contains no allergens."
+> for cid in ["faq#do-you-have-vegan-options", "allergens#hummus-wrap", "menu#lunch"]:
+>     print(cid, citations.check(f"{draft} [{cid}]", [chunks[cid]]))
+> EOF
+faq#do-you-have-vegan-options []
+allergens#hummus-wrap []
+menu#lunch ["[menu#lunch] doesn't support: Yes, the hummus wrap is vegan and contains no allergens."]
+```
+
+An empty list means "no problems". So if the model had cited only the FAQ chunk, or even the allergen chunk that says the opposite, the check would have **passed** the wrong answer. The sentence's words are "yes", "hummus", "wrap", "vegan", "contains" and "allergens"; "no" is one of the little words that's ignored. The FAQ chunk has "hummus", "wrap" and "vegan", which is half, and that's enough. Only the lunch menu chunk, which mentions the wrap but not much else, fails.
+
+So here's what each rule does and doesn't catch:
+
+| Mistake | Example | Caught? |
+| --- | --- | --- |
+| A made-up citation | `[allergens#hummus-wrap-2]` | **Yes**, by rule 1, every time |
+| A citation to a chunk about something else | Citing the brownie chunk for a hummus wrap sentence | **Yes**, by rule 2: too few shared words |
+| A sentence with no citation | "Yes, it's vegan." | **Yes**, if the whole answer has none |
+| A real, related chunk, but a claim it doesn't make | "contains no allergens", citing the FAQ | **No**: most of the words match |
+| A claim the chunk contradicts | "contains no allergens", citing the allergen chunk that lists wheat and sesame | **No**: word overlap can't see "no" |
+
+The check is a cheap, fast, certain filter for the mistakes that are easy to spot in code. It isn't a judge of truth. Counting shared words can't tell "contains nuts" from "contains no nuts". Catching that needs something that understands meaning, which is what Evaluating Answers does: it checks each answer's **faithfulness** to its context, and keeps a set of test questions with known right answers. Real systems use both: a citation check on every answer as it happens, and evaluation of faithfulness alongside it.
+
+<PreferenceBlock for="reading-writing" title="Write the missing rule">
+
+In **Take notes**, write in your own words a third rule that would have caught "contains no allergens" when it cited only the FAQ chunk. Then write down one way your rule could wrongly stop a correct answer. Keep both: Evaluating Answers comes back to this trade-off.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Ask the model to cite after each sentence by chunk id, in a fixed form such as `[allergens#chocolate-brownie]`; a chunk id is precise enough to check and to show, where a document name isn't.
+- Check every citation in code before the customer sees the answer: each cited chunk must have been in the prompt, and must hold at least half of the sentence's words; if not, withhold the answer and send the customer to staff.
+- The check reliably catches made-up citations and citations to unrelated chunks, but not a claim a real chunk doesn't make or contradicts, so faithfulness needs evaluating too.
+- Show the sources, built from each cited chunk's document, section and date, so customers and staff can check an answer for themselves.
+</KeyPoints>

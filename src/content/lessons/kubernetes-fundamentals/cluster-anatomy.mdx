@@ -1,0 +1,176 @@
+---
+title: Cluster Anatomy
+description: Look inside your practice cluster to find the control plane, the worker Nodes and the parts that run on each, then follow one Pod from your command to a running container.
+estimatedMinutes: 16
+recommendedLessons:
+  - kubernetes-fundamentals/what-is-kubernetes
+  - docker/running-containers
+relatedCheatsheets:
+  - kubectl-essentials
+  - core-objects
+  - troubleshooting
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    kind: '0.33'
+    Kubernetes: '1.37'
+    kubectl: '1.36'
+---
+
+<Overview>
+In the last Lesson you watched Kubernetes replace a deleted Pod, but who actually did that? This Lesson opens up the cluster to show its parts. A cluster is split into the **control plane**, which makes every decision, and the **worker Nodes**, which run your apps. Each side is made of a few small programs, and each program has one clear job.
+
+Knowing the parts matters most when something goes wrong. A Pod stuck in `Pending` is a question for the scheduler. A Pod that was scheduled but never started points at the kubelet or the image on that Node. If kubectl can't connect at all, it's the API server. Engineers who run Kubernetes for a living fix problems by asking "which part's job was this?", and you'll learn to ask the same question.
+
+This Lesson builds on the `learn` cluster you made in What is Kubernetes?. It's the last Lesson about the cluster itself. From the next Lesson, Pods, you start writing your own objects as files.
+
+There are two Terminal Labs. In the first you tour the cluster: its Nodes, the Docker containers behind them, the control plane's own Pods, one Node close up, its namespaces and the API server's address. In the second you start one café Pod and follow it from your command, through the API server and the scheduler, to a container running on a Node.
+</Overview>
+
+<Step id="meet-the-cluster" title="A cluster is a team of machines">
+A Kubernetes **cluster** is a group of machines that work together to run your containers. Each machine in the cluster is called a **Node**.
+
+This Lesson uses the `learn` practice cluster you made in the last Lesson. If you deleted it, go into the `learn/sample-app` folder and make it again, then load the café image into it:
+
+<TryIt>
+
+```bash caption="Only if you deleted it: create the learn cluster again and load the café image"
+kind create cluster --name learn --config kind-cluster.yaml
+kind load docker-image learn-cafe:1.0 --name learn
+```
+
+</TryIt>
+
+`kubectl get nodes -o wide` lists the Nodes, with extra columns:
+
+```text caption="Output of kubectl get nodes -o wide (some columns left out)"
+NAME                  STATUS   ROLES           AGE     VERSION   INTERNAL-IP   OS-IMAGE                       CONTAINER-RUNTIME
+learn-control-plane   Ready    control-plane   6m12s   v1.37.0   172.19.0.4    Debian GNU/Linux 13 (trixie)   containerd://2.3.4
+learn-worker          Ready    <none>          5m57s   v1.37.0   172.19.0.2    Debian GNU/Linux 13 (trixie)   containerd://2.3.4
+learn-worker2         Ready    <none>          5m57s   v1.37.0   172.19.0.3    Debian GNU/Linux 13 (trixie)   containerd://2.3.4
+```
+
+There are three Nodes. One has the role `control-plane`: it runs the cluster. The other two are **worker Nodes**: they run your apps. In a real company each Node would be a separate computer, often a virtual machine in the cloud. With kind, each one is a Docker container on your computer, from an image called `kindest/node`. That's what makes kind so handy for practice: a whole cluster appears in a minute and disappears in seconds.
+
+```text caption="The learn cluster: three Nodes, each a Docker container on your computer"
++----------------------- your computer (Docker) -----------------------+
+|                                                                      |
+|  +- learn-control-plane -+  +- learn-worker -+  +- learn-worker2 -+  |
+|  | API server, etcd      |  | kubelet        |  | kubelet         |  |
+|  | scheduler             |  | containerd     |  | containerd      |  |
+|  | controller manager    |  | your Pods      |  | your Pods       |  |
+|  | kubelet, containerd   |  |                |  |                 |  |
+|  +-----------------------+  +----------------+  +-----------------+  |
++----------------------------------------------------------------------+
+```
+</Step>
+
+<Step id="control-plane" title="The control plane: the cluster's brain">
+The **control plane** makes every decision in the cluster. It is made of four main parts. On kind, each one runs as a Pod on the control-plane Node, in a special area called `kube-system`. `kubectl get pods --namespace kube-system` lists them:
+
+```text caption="The control plane's Pods, from kubectl get pods --namespace kube-system (other Pods left out)"
+NAME                                          READY   STATUS    RESTARTS   AGE
+etcd-learn-control-plane                      1/1     Running   0          6m57s
+kube-apiserver-learn-control-plane            1/1     Running   0          6m57s
+kube-controller-manager-learn-control-plane   1/1     Running   0          6m57s
+kube-scheduler-learn-control-plane            1/1     Running   0          6m57s
+```
+
+The four parts of the control plane all end in `-learn-control-plane`:
+
+- **API server** (`kube-apiserver`): the front door. Every request, from you or from inside the cluster, goes through it. It checks who you are and whether the request makes sense before anything else happens.
+- **etcd** (say "et-see-dee"): the cluster's memory. It is a small database that stores what you asked for and what is running. Only the API server talks to it.
+- **Scheduler** (`kube-scheduler`): picks a Node for each new Pod, based on how much room each Node has and any rules the Pod sets.
+- **Controller manager** (`kube-controller-manager`): runs loops called **controllers** that keep checking "is the cluster how it should be?" and fix it when it isn't. The one that replaced your Pod last Lesson lives here.
+
+None of these parts runs your app. They only store, decide and watch. In cloud Kubernetes services, the provider runs the control plane for you and you never see these Pods at all.
+
+<PreferenceBlock for="visual" title="Picture a restaurant">
+
+Think of the control plane as a restaurant's front of house. The API server is the waiter who takes every order. etcd is the order book. The scheduler decides which cook gets each dish. The controller manager is the manager who keeps checking that every table got what it ordered. The worker Nodes are the cooks in the kitchen.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="worker-nodes" title="Worker Nodes and the kubelet">
+The same `kube-system` list also has Pods that run on **every** Node, not just the control plane: `kindnet` and `kube-proxy`. They help Pods talk to each other:
+
+- **kube-proxy** sends traffic for a Service to the right Pods. You'll meet Services in the Services & Networking Lesson.
+- **kindnet** is kind's **network plugin**. It gives every Pod its own IP address and connects Pods across Nodes. Other clusters use other plugins, such as Calico or Cilium, but the job is the same.
+
+Each Node also runs two programs that aren't Pods at all:
+
+- The **kubelet** is the Node's agent. It asks the API server which Pods should run on its Node, then makes sure they do, and reports back how they are.
+- The **container runtime** (here, containerd) does the real work of pulling images and starting and stopping containers. The kubelet tells it what to do.
+
+`kubectl describe node` shows a Node's details. A few parts are worth knowing:
+
+```text caption="Part of the output of kubectl describe node learn-worker"
+Capacity:
+  cpu:                18
+  memory:             8122268Ki
+  pods:               110
+System Info:
+  Container Runtime Version:  containerd://2.3.4
+  Kubelet Version:            v1.37.0
+Non-terminated Pods:          (2 in total)
+  Namespace                   Name                CPU Requests  CPU Limits  Memory Requests  Memory Limits  Age
+  ---------                   ----                ------------  ----------  ---------------  -------------  ---
+  kube-system                 kindnet-wxrh9       100m (0%)     100m (0%)   50Mi (0%)        50Mi (0%)      6m50s
+  kube-system                 kube-proxy-stg2q    0 (0%)        0 (0%)      0 (0%)           0 (0%)         6m50s
+```
+
+**Capacity** is how much the Node has to share: CPUs, memory, and room for 110 Pods. The scheduler uses it to decide where Pods fit. kind Nodes share your computer, so your numbers will match your own machine. **System Info** names the kubelet and container runtime versions. **Non-terminated Pods** lists what runs there now.
+
+<PreferenceBlock for="hands-on" title="Find the kubelet on a Node">
+
+Because a kind Node is a Docker container, you can look inside it. `docker exec learn-worker systemctl is-active kubelet containerd` asks the Node's service manager about both programs. It prints `active` twice.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="namespaces" title="Namespaces and the API server">
+A **namespace** is a named area inside a cluster. It keeps objects apart, like folders keep files apart. Two Pods can have the same name if they are in different namespaces, and teams often get a namespace each so they don't tread on each other's toes.
+
+A new cluster comes with a few. Your own objects go in `default` unless you say otherwise, and `kube-system` holds the cluster's own parts. When you can't find something you made, check you're looking in the right namespace: add `--namespace` (or `-n`) to choose one, or `--all-namespaces` (or `-A`) to see them all.
+
+Every `kubectl` command is really a web request to the API server. `kubectl cluster-info` shows where it lives, and `kubectl api-resources` lists every kind of object it knows about. Its `NAMESPACED` column says whether each kind lives in a namespace. Pods and ConfigMaps do (`true`); Nodes and namespaces themselves don't (`false`).
+
+Now tour the cluster for yourself. Each command in the Lab looks at one of the parts from the last three Steps:
+
+<TerminalLab id="tour-the-cluster" />
+</Step>
+
+<Step id="follow-a-request" title="Follow one Pod from start to finish">
+Now watch the parts work together. When you ask for a Pod, it passes through the control plane to a Node in a few clear stages:
+
+1. `kubectl` sends your request to the **API server**, which checks it and saves it in **etcd**. At first, the Pod is just a record with no Node.
+2. The **scheduler** sees a Pod with no Node, picks one, and records the choice as a `Scheduled` **event**. The cluster keeps events like this for each thing that happens to an object.
+3. The **kubelet** on that Node sees a Pod meant for it. It asks the **container runtime** to find the image (`Pulled`), then create and start the container (`Created`, `Started`).
+
+```text caption="One Pod's journey through the cluster"
+kubectl run --> API server --> etcd (saved)
+                    |
+                    v
+               scheduler: "learn-worker has room"   --> event: Scheduled
+                    |
+                    v
+          kubelet on learn-worker --> containerd     --> events: Pulled, Created, Started
+```
+
+When a Pod gets stuck, the events tell you which stage it reached. No `Scheduled` event means the scheduler couldn't find a Node. `Scheduled` but no `Started` means the trouble is on the Node, often with the image.
+
+Follow a café Pod through every stage in the Lab, then delete it. The cluster itself stays, ready for the next Lesson:
+
+<TerminalLab id="follow-a-pod" />
+
+Deleting also goes through the API server. The kubelet on the Node sees the Pod is no longer wanted, and stops its container. In the next Lesson you'll write Pods properly, as files.
+</Step>
+
+<KeyPoints>
+- A cluster is a group of Nodes: the control plane makes decisions and worker Nodes run your apps.
+- The control plane has four main parts: the API server (front door), etcd (memory), the scheduler (picks a Node) and the controller manager (keeps things as they should be).
+- Every Node runs a kubelet and a container runtime, which start the containers the API server says should be there.
+- Namespaces split a cluster into named areas: your objects go in default, and the cluster's own parts are in kube-system.
+</KeyPoints>

@@ -1,0 +1,239 @@
+---
+title: Why Databases?
+description: See what goes wrong when the Learn Café keeps its orders in a spreadsheet file (two tills lose an order, every question needs a new program, and nothing keeps the data right), learn what a database management system adds, and open the café's SQLite database to run your first SQL query.
+estimatedMinutes: 25
+recommendedLessons:
+  - databases-and-data-modelling/tables-rows-and-keys
+  - command-line/reading-files
+  - command-line/searching
+  - data-structures-and-algorithms/why-data-structures-matter
+  - sql-and-postgresql/why-databases
+relatedCheatsheets:
+  - sql-at-a-glance
+  - data-modelling-and-normal-forms
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    SQLite: '3.54.1'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+Almost every app keeps **data**: the things it has to remember after it stops running, such as customers, orders and prices. The simplest place to keep data is a file. For years the Learn Café did exactly that, with one spreadsheet of every order. It works fine while one person uses it on one computer. It starts to go wrong when two tills save orders at once, when the manager asks a new question every week, and when the same fact is written down in nine places and only eight get changed.
+
+A **database** is a program built to look after data for you, so those problems don't land on your code. This Lesson shows the problems first, for real, and then what a database adds: a language for asking questions, rules that keep bad data out, all-or-nothing changes, and safe sharing between many programs at once.
+
+This Course uses **SQLite**, a small database that comes built into Python, so there's nothing extra to install and the whole database is one file on your computer. The ideas work the same way in bigger databases, such as PostgreSQL (the SQL & PostgreSQL Course teaches running one).
+
+In three Terminal Labs you'll build the café's practice repository and its database, watch two tills lose an order in the old spreadsheet but not in the database, and then open the database with `python -m sqlite3` and ask it your first questions in SQL.
+</Overview>
+
+<Step id="orders-in-a-file" title="The café's orders in a file">
+Before it had a database, the Learn Café kept its orders in a spreadsheet saved as `orders.csv`. **CSV** stands for comma-separated values: plain text where each line is a row and commas split the columns. Any spreadsheet program can open it, and any programming language can read it.
+
+```text caption="The first lines of the café's old orders file"
+(.venv) you@laptop:~/learn-db-practice (lesson-1)$ head -4 files/orders.csv
+order_id,placed_at,customer_name,customer_email,item,category,price_pence,quantity
+1,2026-04-13 08:05,Priya Shah,priya@example.com,Latte,drink,280,1
+1,2026-04-13 08:05,Priya Shah,priya@example.com,Croissant,food,250,1
+2,2026-04-13 08:40,Sam Lee,sam@example.com,Cappuccino,drink,280,2
+```
+
+The first line holds the column names. Each line after that is one item on one order: order 1 was Priya's Latte and Croissant, so it takes two lines. Prices are in **pence** (`280` is £2.80), which keeps money as whole numbers.
+
+A file like this has real strengths:
+
+- It's **simple**: you can read it, email it and open it anywhere.
+- It needs **no extra software**.
+- For a small amount of data used by one person, it's often all you need.
+
+But look closer and you'll spot things that will hurt later. Priya's name and email are on both lines of order 1, and on every other line she ever orders. The time is repeated too. And the file is only text: it doesn't know that `quantity` should be a whole number, or that `priya@example.com` is the same person every time. Whatever program reads the file has to know all of that, and get it right, every time.
+
+The rest of this Lesson puts that file under the three kinds of pressure every growing app meets: **many programs writing at once**, **new questions**, and **keeping the data right**.
+</Step>
+
+<Step id="set-up-the-practice-repository" title="Set up the café's practice repository">
+This Course uses a **Practice Repository**: the café's database and Python code in a Git repository, with a **tag** (a fixed name for a commit) wherever a Lesson starts and ends, such as `lesson-2-start` and `lesson-2-done`. Make a branch from a Lesson's starting tag and you have exactly what that Lesson expects, so you can take the Lessons in any order.
+
+You need Git and Python 3.12 or newer. On Windows, use WSL (the Windows Subsystem for Linux) and run everything inside it. To set it up for real, run these commands:
+
+<TryIt>
+
+```bash caption="Download the Learn repository, build the café's practice repository and set up Python"
+git clone https://github.com/adrianeyre/learn.git
+bash learn/src/practice/db-practice/setup.sh
+cd learn-db-practice
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+git switch --create lesson-1 lesson-1-start
+python -m cafe.build
+```
+
+</TryIt>
+
+`python3 -m venv .venv` makes a **virtual environment**: a private folder of Python packages just for this project, and `source .venv/bin/activate` switches your terminal into it (run that line again in each new terminal). The only package installed is **pytest**, which runs the tests. The database needs nothing at all, because SQLite comes inside Python.
+
+The last command, `python -m cafe.build`, builds the café's database: one file called `cafe.db`. It creates the tables from the SQL in the `migrations` folder, then fills them with the sample data in `seed.sql`. Run it again whenever you want a fresh copy.
+
+In this Terminal Lab you'll build the repository and the database, and run the tests.
+
+<TerminalLab id="build-practice-repo" />
+</Step>
+
+<Step id="two-tills-one-file" title="Two tills, one file: the lost order">
+The café has two tills. Each one saves orders to the same `orders.csv` on a shared drive. To add an order, a program has to do three things with a file:
+
+1. **Read** the whole file into memory.
+2. **Add** the new order to its copy.
+3. **Save** the whole file again, over the old one.
+
+On a quiet afternoon that's fine. In the morning rush, two tills can do it at the same moment:
+
+| Time | Till 1                                   | Till 2                                     | The file holds |
+| ---- | ---------------------------------------- | ------------------------------------------ | -------------- |
+| 1    | reads the file: 27 orders                |                                            | 27 orders      |
+| 2    |                                          | reads the file: 27 orders                  | 27 orders      |
+| 3    | adds order 28, Priya's Latte, and saves  |                                            | 28 orders      |
+| 4    |                                          | adds order 28, Sam's Croissant, and saves  | 28 orders      |
+
+Till 2 saved **its** copy, which never had Priya's Latte in it, so the Latte is gone. Nobody sees an error. The café just has one order fewer than it sold, and two orders that both think they're number 28. This is a **lost write**, and it's one of the hardest bugs to find, because it only happens when the timing is unlucky.
+
+A database works differently. The tills don't read and rewrite a file; each one **connects** to the database and asks it to "add this order". The database takes those requests one at a time, makes each change whole, and gives every order its own number. Many programs can be connected at once, and none of them overwrites another's work. (Two programs changing the **same** row is trickier, and Lesson 8, Isolation & Lost Updates, comes back to it.)
+
+In this Terminal Lab you'll look at the file, then act out the morning rush, first with the file and then with the database.
+
+<TerminalLab id="two-tills-one-file" />
+
+<PreferenceBlock for="visual" title="Picture two people editing one document">
+
+Picture two people each printing the same document, writing a note on their copy, then scanning it back in over the original. Whoever scans last wins, and the other note vanishes. A database is more like a clerk at a counter: each person hands over their note, and the clerk adds them to the file one at a time.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="asking-questions" title="Asking questions: code for every question">
+The manager wants to know: **how many Lattes have we sold?** With a file, the answer is a program. The café has one, in `cafe/files.py`:
+
+```python caption="Counting Lattes in the file: read every row and add them up"
+def sold(item, path=ORDERS_CSV):
+    """How many of `item` the café has sold: read every row and add them up, in Python."""
+    total = 0
+    for row in read_rows(path):
+        if row["item"] == item:
+            total += int(row["quantity"])
+    return total
+```
+
+```text caption="Running it"
+(.venv) you@laptop:~/learn-db-practice (lesson-1)$ python -c "from cafe.files import sold; print(sold('Latte'))"
+11
+```
+
+It works, but notice what it had to do. It read every line of the file, even the ones about croissants. It had to know that `quantity` is text in the file and turn it into a number with `int()`. And next week, when the manager asks "which drink sold best this week?" or "which customers haven't ordered yet?", someone has to write, test and run a new program each time.
+
+A database answers questions in a **query language**. For most databases that's **SQL** (Structured Query Language, said "S-Q-L" or "sequel"). You write **what** you want, and the database works out **how** to get it:
+
+```text caption="The same question, asked of the database in SQL"
+(.venv) you@laptop:~/learn-db-practice (lesson-1)$ python -m sqlite3 cafe.db "SELECT sum(quantity) FROM order_lines JOIN menu_items ON menu_items.id = order_lines.menu_item_id WHERE name = 'Latte'"
+(11,)
+```
+
+Same answer, one line, no loop. Don't worry about reading all of it yet: Lesson 4, Querying with SQL, builds up questions like this one piece at a time. What matters now is the difference:
+
+| With a file                                         | With a database                                              |
+| --------------------------------------------------- | ------------------------------------------------------------ |
+| Every question is a new program                     | Every question is one query                                  |
+| The program reads every row, every time             | The database can use an **index** to jump to the rows (Lesson 6) |
+| The program must know each column's type and format | The database already knows each column's type                |
+| Only programs in your language can ask              | Any program, in any language, can ask in SQL                 |
+</Step>
+
+<Step id="keeping-the-data-right" title="Keeping the data right">
+The third pressure is **consistency**: keeping the data correct and in agreement with itself. A file has no way to help with that, for three reasons.
+
+**The same fact is stored many times.** Priya's email is on 9 lines of the file. If she changes it, all 9 must change. Miss one and the file has two emails for her, and no way to tell which is right. Lesson 5, Normalisation, is all about storing each fact once.
+
+**Nothing checks what goes in.** A file will happily hold a quantity of `two`, a price of `-5`, an item called `Lattee`, or an order for a customer nobody has heard of. Every program that writes the file has to check everything, and one forgetful program is enough to let bad data in. A database checks for you, with **constraints**: rules attached to the data itself. Here's the café's database refusing a quantity of `two`:
+
+```text caption="The database refuses a quantity that isn't a number"
+(.venv) you@laptop:~/learn-db-practice (lesson-1)$ python -m sqlite3 cafe.db "INSERT INTO order_lines (order_id, menu_item_id, quantity, price_pence) VALUES (1, 2, 'two', 250)"
+IntegrityError (unknown): cannot store TEXT value in INTEGER column order_lines.quantity
+```
+
+**Changes can stop half-way.** Placing an order means adding the order **and** taking the items off the stock count. If the program crashes between the two, or the power goes while the file is being saved, you're left with half a change, or half a file. A database can group several changes into a **transaction** that happens completely or not at all. Lesson 7, Transactions & ACID, shows one in action.
+</Step>
+
+<Step id="what-a-database-adds" title="What a database management system adds">
+Strictly, the **database** is the data, and the **database management system** (DBMS) is the software that looks after it: SQLite, PostgreSQL, MySQL and many others. People often say "database" for both. Whatever you call it, it takes the jobs your code did badly with a file and does them properly:
+
+| The problem with a file                       | What the DBMS adds                                                          | In this Course          |
+| --------------------------------------------- | --------------------------------------------------------------------------- | ----------------------- |
+| A new program for every question              | **Queries**: ask anything in SQL, and the DBMS finds the fastest way        | Lessons 4 and 6         |
+| Nothing stops bad or contradictory data       | **Constraints**: types, keys and rules that reject bad rows                 | Lessons 2, 3 and 5      |
+| A crash leaves half a change                  | **Transactions**: several changes, all or nothing, safe once saved          | Lesson 7                |
+| Two programs writing at once lose work        | **Sharing**: many connections at once, each change kept whole               | Lessons 1 and 8         |
+| Changing the layout means rewriting the file  | **Schema changes**: add a column or a table, and keep the data              | Lesson 9                |
+
+The databases in this Course are **relational**: they keep data in **tables** of rows and columns, and link the tables with keys. Relational databases and SQL have been the standard way to keep business data since the 1980s. They're not the only kind: Lesson 10, SQL or NoSQL?, compares them with document and key-value stores.
+
+Some DBMSs, such as PostgreSQL, run as a **server**: a separate program that apps connect to over the network. **SQLite** is different. It's a library that runs **inside** your own program and keeps the whole database in one ordinary file. That makes it perfect for learning, and it's used for real in phones, browsers and many apps. Everything you learn here about tables, keys, SQL and transactions carries straight over to a server database.
+
+<PreferenceBlock for="reading-writing" title="Write the café's case for a database">
+
+Write three sentences to the café's owner explaining why the tills should save orders in a database instead of `orders.csv`. Use one example from each pressure: two tills at once, a question the manager asks, and a fact stored in many places. Then check: did you say what the database **adds** each time, not just what the file gets wrong?
+
+</PreferenceBlock>
+</Step>
+
+<Step id="meet-sqlite" title="Meet SQLite: your first query">
+Python 3.12 and newer come with a small **SQLite shell**: a program where you type SQL and see the answer straight away. Start it with `python -m sqlite3` and the name of the database file:
+
+```text caption="Open the café's database in the SQLite shell"
+(.venv) you@laptop:~/learn-db-practice (lesson-1)$ python -m sqlite3 cafe.db
+sqlite3 shell, running on SQLite version 3.54.1
+Connected to 'cafe.db'
+
+Each command will be run using execute() on the cursor.
+Type ".help" for more information; type ".quit" or CTRL-D to quit.
+sqlite>
+```
+
+A few things to know about the shell:
+
+- **End every SQL statement with a semicolon** (`;`). If you press Enter without one, the prompt changes to `...` and waits for the rest. Type `;` and press Enter to finish.
+- Commands that start with a **dot**, such as `.quit` and `.help`, belong to the shell, not to SQL. They need no semicolon.
+- It prints each row as a **Python tuple**, such as `('Croissant', 250)`. A row with one value looks like `(27,)`.
+- SQL doesn't mind capitals: `select` and `SELECT` are the same. Writing SQL words in capitals is a habit that makes them easy to spot.
+- You can also run one statement without opening the shell, by putting it in quotes after the file name, as you saw in the last two Steps.
+
+Your first query is the most common SQL statement of all, **`SELECT`**: "show me these columns, from this table, for the rows where this is true".
+
+```sql caption="The shape of a simple SELECT"
+SELECT name, price_pence      -- which columns (* means all of them)
+FROM menu_items               -- which table
+WHERE category = 'food';
+```
+
+`WHERE` picks which rows; leave it out to get every row. Text values go in **single quotes**, such as `'food'`; numbers don't. Everything after `--` on a line is a comment, which SQL ignores. A statement can spread over several lines: the shell waits for the `;`.
+
+In this Terminal Lab you'll open the café's database, list its tables, and ask it about the menu and Priya's orders.
+
+<TerminalLab id="first-query" />
+
+<PreferenceBlock for="hands-on" title="Ask your own questions">
+
+Open the shell again and try a few of your own: `SELECT * FROM customers;`, `SELECT * FROM stock;`, `SELECT name FROM menu_items WHERE price_pence > 280;`. Guess how many rows each will return before you press Enter. Nothing you `SELECT` can change the data, and `python -m cafe.build` gives you a fresh database if anything else goes wrong.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A file is simple, but when two programs read it, change it and save it at the same moment, one program's changes can vanish without any error: a lost write.
+- With a file, every new question means a new program that reads every row. A database answers questions in a query language, SQL: you say what you want, and it works out how.
+- Files can't keep data right: facts are copied in many places, nothing checks what goes in, and a crash can leave half a change.
+- A database management system adds queries, constraints, transactions and safe sharing between many connections. SQLite does it all inside your program, with the whole database in one file.
+- `python -m sqlite3 cafe.db` opens the café's database; end each SQL statement with `;`, and `SELECT columns FROM table WHERE condition;` asks a question.
+</KeyPoints>

@@ -1,0 +1,190 @@
+---
+title: Workspaces & Environments
+description: Run a dev copy of the café beside the real one, first with a Terraform workspace and then with a folder of its own, and learn when each way fits.
+estimatedMinutes: 20
+recommendedLessons:
+  - docker/container-networking
+  - git/branches
+  - terraform/modules
+  - terraform/remote-state-locking
+relatedCheatsheets:
+  - state-at-a-glance
+  - terraform-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Terraform: '1.17.3'
+    Docker provider: '4.7.0'
+    Docker Engine: '29.10'
+    PostgreSQL: '19.0'
+    Git: '2.54'
+---
+
+<Overview>
+Real teams rarely run one copy of anything. They have an **environment** for trying changes, often called `dev`, and the real one that customers use, called `prod` (short for production). Some have more, such as `staging` in between. Each environment is the same infrastructure, made separately, so a mistake in `dev` never touches `prod`.
+
+Terraform gives you two ways to do this. **Workspaces** let one folder of code keep several states, one per environment, so you switch environment with a command. **Separate folders** give each environment its own code, settings and state, usually sharing modules so there's little to copy. Both are common at work, and choosing the right one matters: the wrong choice leads to environments drifting apart, or to someone applying a change to `prod` that they meant for `dev`.
+
+This Lesson builds on Modules, whose `cafe-site` module both ways reuse, and on Remote State & Locking, whose state database holds every environment's state. The next Lesson, Terraform in CI/CD, applies changes automatically, which is where clear, separate environments pay off most.
+
+In the Terminal Labs you'll make a `dev` workspace and watch a second café appear beside the first, with its own names and ports. Then you'll make `prod` from a folder of its own, compare the two ways, and tidy everything up, including the `dev` workspace.
+</Overview>
+
+<Step id="why-environments" title="Why more than one copy?">
+The café's menu page is about to change: a new layout for the weekend. If the change has a mistake, you'd rather find it before customers do. So you try it in a copy of the café first, check it, and only then change the real one.
+
+Each copy is an **environment**:
+
+- **`dev`** (development) is where you try changes. It's fine if it breaks.
+- **`prod`** (production) is the real café that customers use. It should only get changes that worked in `dev`.
+
+Environments should be **as alike as possible**, so a change that works in `dev` also works in `prod`. But they're rarely identical: `prod` might have bigger servers, more copies, or a different web address. So you need a way to make the **same** infrastructure **more than once**, with **small differences**, and with each copy's state kept apart, so changing one can never change another.
+
+Terraform's state is the key. Each environment needs its **own state**. If `dev` and `prod` shared one state, a plan in `dev` would want to delete everything that's only in `prod`. Both ways in this Lesson give each environment its own state; they differ in how much else they share.
+</Step>
+
+<Step id="workspace-aware-code" title="Code that knows which workspace it's in">
+A **workspace** is a named state for the same code. Every backend starts with one workspace, called **`default`**, which is the one you've used all along. You can make more, such as `dev`, and each has its own state in the same backend: here, its own row in the state database.
+
+The same code runs in every workspace, so if `cafe-menu` were a fixed name, the `dev` copy would try to make a second container called `cafe-menu`, and fail because the name is taken. So the code reads **`terraform.workspace`**, the name of the workspace it's running in, and uses it in names and ports:
+
+```hcl caption="The locals in main.tf at lesson-9-done"
+locals {
+  workspace = terraform.workspace
+  prefix    = local.workspace == "default" ? "cafe" : "cafe-${local.workspace}"
+  port      = var.menu_port + lookup({ dev = 100, prod = 200 }, local.workspace, 0)
+}
+```
+
+- **`prefix`** uses a **conditional expression**, `condition ? if_true : if_false`. In `default` it's `cafe`, as before. Anywhere else it's `cafe-` and the workspace's name, such as `cafe-dev`.
+- **`port`** uses **`lookup`**, which finds a key in a map and gives a default if it isn't there. `dev` adds 100, so its menu is on 8180, `prod` adds 200, and anything else, including `default`, adds 0.
+
+Start the Lesson, look at the change, and make the café in the default workspace:
+
+<TerminalLab id="workspace-aware-code" />
+
+<TryIt>
+
+```bash caption="Start Lesson 9, start the state database, then make the café in the default workspace"
+git switch --create lesson-9 lesson-9-start
+docker compose --file state-db/compose.yaml up --detach --wait
+terraform init
+git switch --detach lesson-9-done
+terraform apply -auto-approve
+```
+
+</TryIt>
+
+`-auto-approve` skips the "Enter a value:" question so the Lab doesn't need a second answer. In real work, read the plan and type `yes`, and read it extra carefully when there's more than one environment.
+</Step>
+
+<Step id="a-dev-workspace" title="Make a dev copy with a workspace">
+Workspaces have their own commands:
+
+| Command                             | What it does                                     |
+| ----------------------------------- | ------------------------------------------------ |
+| `terraform workspace list`          | Lists the workspaces, with `*` by the current one |
+| `terraform workspace new dev`       | Makes a workspace called `dev` and switches to it |
+| `terraform workspace select default` | Switches to a workspace that already exists       |
+| `terraform workspace show`          | Prints the name of the current workspace          |
+| `terraform workspace delete dev`    | Deletes a workspace (not the one you're in)       |
+
+Make a `dev` workspace and apply the same code in it:
+
+<TerminalLab id="a-dev-workspace" />
+
+<TryIt>
+
+```bash caption="Make a dev workspace, make a second café in it, and see both running"
+terraform workspace new dev
+terraform apply -auto-approve
+docker ps --format '{{.Names}}\t{{.Ports}}' --filter name=cafe-
+terraform workspace select default
+```
+
+</TryIt>
+
+That's the appeal of workspaces: one command made a whole second café from the **same code**, with the **same backend**, and nothing to copy. It's also their danger. Nothing in your prompt or your files shows which workspace you're in, and `terraform apply` looks exactly the same in each. Run it in the wrong one and you change the wrong environment. `terraform workspace show` tells you, and many people add it to their terminal prompt.
+
+<PreferenceBlock for="hands-on" title="Visit both cafés">
+
+With both running, open http://localhost:8080 and http://localhost:8180 in your browser. They serve the same menu page, because the same code made them. Only the names and ports differ.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="separate-folders" title="Make prod in a folder of its own">
+The other way is a **separate folder for each environment**. `lesson-9-done` has two: `envs/dev` and `envs/prod`. Each is a complete configuration of its own, with:
+
+- **its own code**, so `prod` can differ from `dev` as much as it needs to, and the differences are written plainly in its files;
+- **its own backend settings**, here a separate `schema_name` in the state database, so its state is kept apart. In a real team each could use a different bucket, or even a different cloud account, with **its own permissions**: everyone can change `dev`, but only a few people, or only CI/CD, can change `prod`;
+- **shared modules**, so there's very little to copy. Both folders call `../../modules/cafe-site`, the café's module from the Modules Lesson.
+
+You choose the environment by **choosing the folder**, so it's in your prompt, in every file path and in every pull request: a change to `envs/prod/main.tf` is clearly a change to `prod`. The cost is some repetition: each folder has its own `terraform` block, provider and module calls, and a change you want everywhere has to be made in each folder.
+
+<TerminalLab id="a-prod-folder" />
+
+<TryIt>
+
+```bash caption="Make the prod café from its own folder, visit it, then remove it"
+cd envs/prod
+terraform init
+terraform apply -auto-approve
+curl -s http://localhost:8480
+terraform destroy -auto-approve
+```
+
+</TryIt>
+</Step>
+
+<Step id="tidy-up" title="Tidy up, and delete a workspace">
+Each environment is destroyed separately, because each has its own state: `terraform destroy` only ever touches the state you're using. So to tidy up you go to each workspace in turn. That's also the moment it's easiest to make the classic mistake, so check where you are each time.
+
+A workspace can be deleted once you've left it and destroyed what's in it. Terraform refuses to delete a workspace whose state still has resources in it, because they'd be left running with nothing to manage them. (`-force` overrides that, but then you'd have to delete them by hand.) The `default` workspace can never be deleted.
+
+<TerminalLab id="tidy-up-workspaces" />
+
+<TryIt>
+
+```bash caption="Destroy the dev café, delete the dev workspace, then destroy the default café"
+cd ../..
+terraform workspace select dev
+terraform destroy -auto-approve
+terraform workspace select default
+terraform workspace delete dev
+terraform destroy -auto-approve
+```
+
+</TryIt>
+</Step>
+
+<Step id="which-to-choose" title="Workspaces or folders: which to choose">
+Both give each environment its own state. They differ in everything else:
+
+|                         | Workspaces                                              | Separate folders                                                  |
+| ----------------------- | ------------------------------------------------------- | ----------------------------------------------------------------- |
+| Code                    | The same code for every environment                      | Each folder has its own code, sharing modules                     |
+| Differences             | Small ones, worked out from `terraform.workspace`        | As big as needed, written plainly in each folder                  |
+| Backend and permissions | One backend, so the same access to every environment     | Each can have its own backend, account and permissions            |
+| Which one am I changing? | Hidden: `terraform workspace show`                       | Obvious: the folder, in your prompt and in every pull request     |
+| Main risk               | Applying to the wrong workspace                          | Folders drifting apart, and copying changes to each               |
+
+**Workspaces fit** when the copies really are the same, with light differences, and the same people look after all of them. Good examples: a short-lived copy for testing one pull request, a copy per developer, or the same small set of resources in several regions.
+
+**Separate folders fit** when environments need different settings, different permissions or a different backend, and above all for **`prod`**. Reviewers see exactly which environment a change touches, `prod` can be locked down to a few people or to CI/CD, and a slip in `dev` can't reach `prod`'s state. Keep each folder small by putting the real work in modules, as the café's `envs` folders do.
+
+Many teams use **both**: a folder for each long-lived environment, and workspaces inside `dev` for short-lived copies. HCP Terraform, HashiCorp's hosted service, also has "workspaces", but they're a different thing: each is closer to one of the folders here, with its own settings and permissions.
+
+<PreferenceBlock for="reading-writing" title="Choose for a situation">
+
+For each, write down workspaces or folders, and why, in **Take notes**: a copy of the café for every pull request, deleted when it merges; `prod`, which only CI/CD may change; a `staging` copy that needs a bigger database than `dev`.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Each environment, such as `dev` and `prod`, needs its own state, so changing one can never change another.
+- A workspace is a named state for the same code: `terraform workspace new`, `select`, `list` and `show`, with `terraform.workspace` making names and ports differ.
+- Separate folders give each environment its own code, backend and permissions, share modules to avoid copying, and make it obvious in reviews which environment a change touches.
+- Use workspaces for copies that are the same with light differences; use folders when environments differ, need their own permissions or backend, and for `prod`. Workspaces' main risk is applying to the wrong one.
+</KeyPoints>

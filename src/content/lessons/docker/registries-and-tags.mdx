@@ -1,0 +1,201 @@
+---
+title: Registries & Tags
+description: Name, tag, push and pull images. Run your own private registry, see why latest doesn't mean newest, and pin an exact image by its digest.
+estimatedMinutes: 18
+recommendedLessons:
+  - docker/images-and-layers
+relatedCheatsheets:
+  - docker-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+---
+
+<Overview>
+So far, every image you've built has lived only on your own computer. That's fine for practice, but real apps run somewhere else: on a server, in a cloud, or on a colleague's laptop. To get an image there, you need a place to share it. That place is a **registry**, and how you name images in it, with **tags**, decides which version everyone gets.
+
+Registries sit in the middle of almost every real Docker workflow. A build server builds the app's image and pushes it to a registry. Servers and Kubernetes clusters pull it from there to run it. Docker Hub supplies the base images, such as `python`, that your own images start from. Get the names wrong, or trust the `latest` tag, and two computers can quietly run two different versions of "the same" app.
+
+In Docker Compose you started the café and a database by naming their images in `compose.yaml`; `postgres:19.0-alpine` came from Docker Hub, a registry. This Lesson shows what those names mean and how your own images get into a registry. In the next Lesson, Multi-stage Builds & Image Size, you'll make the café's image smaller, so it's quicker to push and pull.
+
+There are two Terminal Labs. In the first, you run a private registry in a container, give the café a name that points at it, and push it. In the second, you pull it back, push a version 1.1, find out what `latest` really points to, and pull an exact image by its digest.
+</Overview>
+
+<Step id="where-images-live" title="Where images live">
+The images you build live only on your computer. To run them anywhere else, such as on a server or a colleague's laptop, you need somewhere to share them. That place is a **registry**: a service that stores images.
+
+- **Docker Hub** is the best-known public registry. It's where `python` and `hello-world` come from.
+- Cloud providers run their own **cloud registries**. The Kubernetes in the Cloud Course uses them to get the Learn Café onto real clusters.
+- You can also run a **private registry** of your own, which you'll do in this Lesson.
+
+Copying an image up to a registry is called **pushing**. Copying one down is **pulling**. Inside a registry, all the versions of one image are kept together in a **repository**, such as `python` or `learn-cafe`.
+
+You've already been pulling without noticing. Every time `docker run` or `docker build` needed an image you didn't have, such as `python:3.15.2-slim`, Docker pulled it from Docker Hub first. Pushing works the same way in reverse: Docker sends only the layers the registry doesn't already have, so pushing a small change to a big image is quick.
+
+```text caption="Images travel through a registry between computers"
+ your laptop                    registry                     a server
++-------------+   docker push  +-------------+  docker pull  +-------------+
+| learn-cafe  | -------------> | learn-cafe  | ------------> | learn-cafe  |
+|   :1.0      |                |  1.0, 1.1   |               |   :1.0      |
++-------------+                +-------------+               +-------------+
+```
+</Step>
+
+<Step id="read-an-image-name" title="Read an image name">
+A full image name has up to four parts. Here they are for `docker.io/library/python:3.15.2-slim`, the Python image the Sample App is built on:
+
+| Part | Example | What it says |
+| --- | --- | --- |
+| **Registry host** | `docker.io` | Which registry holds the image (here, Docker Hub) |
+| **Namespace** | `library` | The person or team that owns it (`library` is for official images) |
+| **Repository** | `python` | The image's own name |
+| **Tag** | `3.15.2-slim` | Which version, after the colon |
+
+You rarely type all of that, because Docker fills in what you leave out. Pull an image with the shortest name you can:
+
+<TryIt>
+
+```bash caption="Pull hello-world without a registry, namespace or tag"
+docker pull hello-world
+```
+
+</TryIt>
+
+```text caption="Docker fills in the missing parts of the name"
+Using default tag: latest
+latest: Pulling from library/hello-world
+Digest: sha256:1e4c05b897a751332ce85c7e9449da2d93514ea2dea6dbb0e2753c9e949b2bfa
+Status: Image is up to date for hello-world:latest
+docker.io/library/hello-world:latest
+```
+
+The last line is the full name: Docker added `docker.io`, `library` and `latest` for you. (If you didn't have the image yet, you'll see `Downloaded newer image` instead of `up to date`.)
+</Step>
+
+<Step id="run-a-registry" title="Run your own registry">
+A registry is just a program, and there's an official image for it called `registry`. You can run one as a container, which is a safe way to practise pushing and pulling without an account anywhere. Companies run the same kind of private registry to keep their images to themselves.
+
+```bash caption="Start a private registry in the background on host port 5001"
+docker run --detach --name registry --publish 5001:5000 registry:3.1.2
+```
+
+The registry listens on port 5000 inside its container. We publish it on port **5001** on your computer, because on many Macs the AirPlay Receiver is already using port 5000. Its address is now `localhost:5001`.
+
+A registry answers ordinary web requests, using an **API** (a set of web addresses a program answers). `/v2/_catalog` lists its repositories, and `/v2/<repository>/tags/list` lists one repository's tags. A new registry answers `{"repositories":[]}`: it's running, and it's empty.
+</Step>
+
+<Step id="tag-and-push" title="Tag an image and push it">
+How does `docker push` know where to send an image? From its name. The registry host is the first part, so an image must be named after the registry before you can push it. Here that's `localhost:5001`. You don't rebuild the image to rename it. Instead, you give it an extra name with `docker tag`:
+
+```bash caption="Give the café two more names, one with no tag, and list them"
+docker tag learn-cafe:1.0 localhost:5001/learn-cafe:1.0
+docker tag learn-cafe:1.0 localhost:5001/learn-cafe
+docker image ls localhost:5001/learn-cafe
+```
+
+```text caption="Both new names point at the same image ID"
+IMAGE                              ID             DISK USAGE   CONTENT SIZE   EXTRA
+localhost:5001/learn-cafe:1.0      048fd1ff0394        237MB         50.9MB
+localhost:5001/learn-cafe:latest   048fd1ff0394        237MB         50.9MB
+```
+
+A tag is a **movable label**, not a copy. Both names show the same ID as `learn-cafe:1.0`, so it's still one image. The second name got the tag `latest` because you left the tag out. `latest` is only the default name, and it doesn't mean "newest".
+
+Then `docker push --all-tags localhost:5001/learn-cafe` uploads every tag. Docker uploads each layer once, then prints one line per tag ending in a **digest** (more on digests soon). A common mistake is to push `learn-cafe:1.0` without the registry in its name: Docker then tries Docker Hub, and fails with `denied: requested access to the resource is denied`.
+
+<TerminalLab id="push-to-your-registry" />
+</Step>
+
+<Step id="pull-it-back" title="Pull it back">
+Pulling is how every other computer gets your image. To see it, pretend you're on another computer that doesn't have the image yet: remove the two registry names, then pull one back.
+
+```bash caption="Remove the registry names, then pull version 1.0 back from the registry"
+docker image rm localhost:5001/learn-cafe:1.0 localhost:5001/learn-cafe:latest
+docker pull localhost:5001/learn-cafe:1.0
+```
+
+`docker image rm` prints `Untagged` for each name. It only removes the names, because `learn-cafe:1.0` still points at the same image. Then `docker pull` fetches it from your registry:
+
+```text caption="Pulling version 1.0 from your own registry"
+1.0: Pulling from learn-cafe
+Digest: sha256:048fd1ff039481d54894c57024c5ff49bba8bab01811e4b10dfb55860d149be7
+Status: Downloaded newer image for localhost:5001/learn-cafe:1.0
+localhost:5001/learn-cafe:1.0
+```
+
+On a real second computer you'd also see one `Pull complete` line per layer. Here there are none, because every layer was still on your computer.
+
+Removing an image from your computer never touches the registry. The registry keeps its copy until someone deletes it there.
+</Step>
+
+<Step id="versions-and-digests" title="New versions, latest and digests">
+Now suppose you make a version 1.1 of the café. A new **label** (a note stored inside the image) is enough to make it a different image. You build it straight under its registry name and push it:
+
+```bash caption="Build version 1.1 and push it"
+docker build --label org.opencontainers.image.version=1.1 --tag localhost:5001/learn-cafe:1.1 .
+docker push localhost:5001/learn-cafe:1.1
+```
+
+The registry's tags are now `1.0`, `1.1` and `latest`. So which version do you get if you leave the tag out? `docker image ls --digests` shows the answer:
+
+```text caption="latest has the same digest as 1.0, not 1.1"
+REPOSITORY                  TAG       DIGEST                                                                    IMAGE ID       CREATED         SIZE
+localhost:5001/learn-cafe   1.1       sha256:2b0886fc658c5b04705dc2b8c36e6ecbae4cb9a97e9afd7e920b053eabff4473   2b0886fc658c   2 minutes ago   237MB
+localhost:5001/learn-cafe   1.0       sha256:048fd1ff039481d54894c57024c5ff49bba8bab01811e4b10dfb55860d149be7   048fd1ff0394   2 hours ago     237MB
+localhost:5001/learn-cafe   latest    sha256:048fd1ff039481d54894c57024c5ff49bba8bab01811e4b10dfb55860d149be7   048fd1ff0394   2 hours ago     237MB
+```
+
+You get version 1.0! Nothing moves `latest` for you, so it still points where it was last pushed. That's why careful teams always use **versioned tags** such as `1.1`.
+
+Even a versioned tag can be moved, though: anyone can push a different image as `1.1`. A **digest** can't be. It's a fingerprint (`sha256:` followed by 64 characters) worked out from the image's exact contents, so it changes if a single byte changes. Pull by digest with `@` instead of `:`. On your own computer the digests will be different from these, because they depend on exactly when and how the image was built.
+
+```bash caption="Pull version 1.1 by its digest"
+docker pull localhost:5001/learn-cafe@sha256:2b0886fc658c5b04705dc2b8c36e6ecbae4cb9a97e9afd7e920b053eabff4473
+```
+
+The Lab walks through the whole story, from pulling 1.0 back to pinning 1.1 by its digest.
+
+<TerminalLab id="versions-and-digests" />
+
+<PreferenceBlock for="reading-writing" title="Tags and digests side by side">
+
+| | Tag, e.g. `:1.1` | Digest, e.g. `@sha256:2b0886fc…` |
+| --- | --- | --- |
+| Who chooses it | You | Worked out from the contents |
+| Can it move? | Yes, to any image | Never |
+| Easy to read? | Yes | No |
+| Best for | Everyday use | Making sure you run exactly one image |
+
+</PreferenceBlock>
+</Step>
+
+<Step id="tidy-up" title="Real registries, then tidy up">
+Real registries, such as Docker Hub or a cloud registry, want to know who you are before they let you push. You sign in once with `docker login`, and sign out with `docker logout`. You don't need an account for this Lesson, so there's nothing to run here:
+
+```bash caption="How you would sign in to Docker Hub, and sign out again"
+docker login
+docker logout
+```
+
+If you followed along on your own computer, tidy up when you're done. Remove the registry container. The registry keeps its images in a **volume**, so add `--volumes` to delete that too. Then remove the extra names and the registry image, but keep `learn-cafe:1.0` for the next Lessons:
+
+<TryIt>
+
+```bash caption="Remove the registry and its volume, the extra café names and the registry image"
+docker rm --force --volumes registry
+docker image rm localhost:5001/learn-cafe:1.0 localhost:5001/learn-cafe:1.1 localhost:5001/learn-cafe:latest
+docker image rm registry:3.1.2
+```
+
+</TryIt>
+
+`docker image ls learn-cafe` still lists `learn-cafe:1.0`, just as it was before the Lesson.
+</Step>
+
+<KeyPoints>
+- A registry stores images: you push images up to it and pull them down from it.
+- A full image name is registry host, namespace, repository and tag; Docker fills in `docker.io`, `library` and `latest` when you leave them out.
+- A tag is a movable label, and `latest` is only the default tag, not the newest version.
+- A digest (`@sha256:…`) is a fingerprint of the image's exact contents, so it always means the same image.
+</KeyPoints>

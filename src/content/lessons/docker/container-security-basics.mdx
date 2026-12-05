@@ -1,0 +1,233 @@
+---
+title: Container Security Basics
+description: Run containers as a non-root user with fewer powers and a read-only filesystem, start from a small base image, keep secrets out of images, and scan an image's layers for known weaknesses.
+estimatedMinutes: 20
+recommendedLessons:
+  - docker/writing-a-dockerfile
+  - docker/multi-stage-builds-and-image-size
+  - docker/running-containers
+relatedCheatsheets:
+  - docker-cli-essentials
+  - dockerfile-reference
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    Trivy: '0.76'
+---
+
+<Overview>
+Containers keep apps apart, but they are not a locked safe. A container shares your computer's Linux kernel, and out of the box it often runs as the all-powerful root user, with files it can change and tools an attacker would love. If someone breaks into the app inside, what they can do next depends on choices you make when you build and run the image. **Container security** is about making those choices well, so a break-in stays small.
+
+None of this is exotic. Running as a user that isn't root, dropping powers the app doesn't need, starting from a small base image, keeping passwords out of images and scanning for known bugs are everyday habits in real teams. Many companies won't let an image reach production without them, and Kubernetes can refuse to run containers that break these rules.
+
+This is the last Lesson in the Docker Course, and it pulls the others together. The non-root user comes from Writing a Dockerfile, read-only files and volumes from Running Containers and Volumes & Bind Mounts, and the small base image from Multi-stage Builds & Image Size. You'll see why each of those choices was also a safety choice.
+
+There are two Terminal Labs. In the first, you find out which user an image runs as and what that user is allowed to do. In the second, you take powers away from a container, then run the café locked down and check it still works while an attacker's tricks fail. After that, you'll see how a secret leaks into an image and how to scan an image for known weaknesses.
+</Overview>
+
+<Step id="who-runs-it" title="Who is inside the container?">
+Every process in a container runs as a **user**, just like on your computer. Linux gives each user a number, the **user ID** (uid). User 0 is **root**: the admin user who is allowed to do anything.
+
+The `id` command prints who you are. Here it is in a plain Python image, then in the Learn Café image you built in the Images & Layers Lesson:
+
+```bash caption="Show which user each image runs as"
+docker run --rm python:3.15.2-slim id
+docker run --rm learn-cafe:1.0 id
+```
+
+```text caption="Output: the Python image runs as root, the café as user 10001"
+uid=0(root) gid=0(root) groups=0(root)
+uid=10001(cafe) gid=10001(cafe) groups=10001(cafe)
+```
+
+Most images run as root unless they say otherwise. The café doesn't, because its Dockerfile ends with `USER 10001`. Here is why that matters. `touch` creates a file, and `/etc` is the folder that holds the system's settings:
+
+```bash caption="Try to change a system folder as root, then as the café's user"
+docker run --rm python:3.15.2-slim touch /etc/hacked
+docker run --rm learn-cafe:1.0 touch /etc/hacked
+```
+
+The first command quietly works. The second fails with `touch: cannot touch '/etc/hacked': Permission denied`. If an attacker ever broke into your app, they would get the same rights as the user it runs as. As root, they could change anything inside the container, and root is also the easiest place to start an escape onto your computer.
+
+A common belief is that "root in a container isn't real root". By default it is the same user 0 as on the computer running Docker, just fenced in. If the fence has a hole, such as a bug in the kernel or a folder from your computer mounted into the container, root inside can become root outside.
+</Step>
+
+<Step id="choose-the-user" title="Choose a user that isn't root">
+There are two ways to stop running as root:
+
+- In the Dockerfile, create a user and switch to it with the **`USER`** instruction, as the café does. This is the best way, because the image is safe by default.
+- When you run a container, pass **`--user`** with a user ID and group ID. This helps with images you didn't build yourself.
+
+```bash caption="Run the Python image as user 10001 in group 10001"
+docker run --rm --user 10001:10001 python:3.15.2-slim id
+```
+
+```text caption="Output: the same image, now without root"
+uid=10001 gid=10001 groups=10001
+```
+
+There's no name after the numbers because this image has no user called 10001. That's fine: Linux only cares about the number. If you give only the user (`--user 10001`), the group stays as root, so give both.
+
+One thing to watch: a user that isn't root can only write where it's allowed to. That's why the café's Dockerfile gives its user the `/data` folder with `chown`. If an app fails with `Permission denied` after you switch user, find the folder it writes to and give the user that folder, rather than going back to root.
+
+<TerminalLab id="who-runs-it" />
+
+<PreferenceBlock for="reading-writing" title="The two lines in the café's Dockerfile">
+
+The Sample App's `Dockerfile` makes the user with `RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin cafe`, then gives it the orders folder with `chown cafe /data`. Near the end, `USER 10001` switches to it, so everything after that line, including the app itself, runs without root. `--shell /usr/sbin/nologin` means nobody can log in as this user.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="fewer-powers" title="Take away powers and lock the files">
+Even root in a container doesn't get every power. Linux splits root's powers into about 40 pieces called **capabilities**, such as "change who owns a file" or "change the clock". Docker gives containers a short list of them. Your app probably needs none, so drop them all with **`--cap-drop ALL`**:
+
+```bash caption="Try to change who owns a folder, as root, with every capability dropped"
+docker run --rm --cap-drop ALL python:3.15.2-slim chown nobody /tmp
+```
+
+It fails with `chown: changing ownership of '/tmp': Operation not permitted`. The user is still root, but without the capability, root can't do it.
+
+Now run the café with three more safety options:
+
+- **`--read-only`** makes the container's own files read-only, so nobody can change the app or add tools to it.
+- **`--tmpfs /tmp`** gives it a small scratch folder in memory, called a **tmpfs**, for temporary files. The orders still go in a volume at `/data`.
+- **`--security-opt no-new-privileges`** stops any program inside from gaining more rights than it started with.
+
+```bash caption="Run the café with no capabilities, read-only files and no new privileges"
+docker run --detach --name cafe --publish 8000:8000 --read-only --tmpfs /tmp --volume cafe-data:/data --cap-drop ALL --security-opt no-new-privileges learn-cafe:1.0
+```
+
+The café still answers its health check and saves orders, because it only ever writes to `/data`. But `docker exec cafe touch /app/hacked` fails with `Read-only file system`. The app works normally, and an attacker has much less room to move.
+
+If an app you lock down this way stops working, its error message usually names the folder it wanted to write to. Give it a tmpfs or a volume for just that folder. If it needs one capability, add only that one back with `--cap-add`, rather than removing `--cap-drop ALL`.
+
+<TerminalLab id="lock-down-the-cafe" />
+</Step>
+
+<Step id="small-base-image" title="Start from a small base image">
+Every program in an image is something that could have a security bug. The fewer programs you ship, the fewer bugs an attacker can use. Security people call this a smaller **attack surface**.
+
+The base image you choose in `FROM` makes the biggest difference. The full `python` image comes with compilers and hundreds of tools for building software. The `slim` one has just enough to run Python. Here is what we measured on the day this Lesson was checked:
+
+```text caption="The full and slim Python 3.15.2 images compared"
+IMAGE                ID             DISK USAGE   CONTENT SIZE
+python:3.15.2        9a432b7f5e2d       1.65GB          426MB
+python:3.15.2-slim   08a4c22c92b7        210MB         46.7MB
+
+Debian packages: 468 in python:3.15.2, 88 in python:3.15.2-slim
+```
+
+Slim is about a ninth of the download (the content size), with about a fifth of the packages. The café is built on slim, and its multi-stage Dockerfile leaves pip's build tools behind too. Some images go further still: **distroless** images have no shell or package manager at all.
+
+Two more habits keep a base image safe:
+
+- **Pin a version**, such as `python:3.15.2-slim`, never `latest`. Then every build starts from the same image, and nothing changes behind your back.
+- **Keep it up to date.** Fixes for security bugs arrive in new versions of the base image. Move to newer versions regularly, and rebuild with `docker build --pull`, which checks for a newer copy of the base image first.
+
+<PreferenceBlock for="hands-on" title="Measure the difference yourself">
+
+This downloads the full Python image, about 426 MB.
+
+```bash caption="Pull the full Python image, then count the packages in each image"
+docker pull python:3.15.2
+docker image ls python
+docker run --rm python:3.15.2 dpkg-query --show | wc -l
+docker run --rm python:3.15.2-slim dpkg-query --show | wc -l
+```
+
+`dpkg-query --show` lists one installed package per line, and `wc -l` counts the lines. Remove the big image afterwards with `docker image rm python:3.15.2`.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="no-secrets-in-images" title="Keep secrets out of images">
+A **secret** is anything that unlocks something: a password, a token or a key. Never put one in a Dockerfile. Every layer and setting is saved inside the image, and anyone who has the image can read them.
+
+See for yourself. This builds a "leaky" café with an admin token baked in. The `-` tells `docker build` to read the Dockerfile from the lines that follow:
+
+<TryIt>
+
+```bash caption="Build an image with a secret in an ENV instruction"
+docker build --tag leaky-cafe - <<'EOF'
+FROM learn-cafe:1.0
+ENV ADMIN_TOKEN=s3cret-t0ken
+EOF
+```
+
+```bash caption="Find the secret in the image's history and settings"
+docker image history leaky-cafe
+docker inspect --format '{{.Config.Env}}' leaky-cafe
+```
+
+</TryIt>
+
+Docker even warns you during the build: `SecretsUsedInArgOrEnv: Do not use ARG or ENV instructions for sensitive data`. Then the secret is there for anyone to read:
+
+```text caption="Part of the output of docker image history leaky-cafe"
+IMAGE          CREATED       CREATED BY                                      SIZE      COMMENT
+fb44ad21560f   2 hours ago   ENV ADMIN_TOKEN=s3cret-t0ken                    0B        buildkit.dockerfile.v0
+```
+
+`docker inspect` shows it too, at the end of the list of settings. The same goes for `ARG`, and for a secret file you `COPY` in and delete in a later layer: the earlier layer still holds it.
+
+Instead, give secrets to the container when it runs, for example with `--env` or `--env-file`, or as a mounted file, as Kubernetes Secrets do. If a build truly needs a secret, such as a token to download private libraries, use a **build secret** (`docker build --secret`), which is never saved in a layer.
+
+<TryIt>
+
+```bash caption="Remove the leaky image"
+docker image rm leaky-cafe
+```
+
+</TryIt>
+</Step>
+
+<Step id="scan-the-layers" title="Scan the layers for known weaknesses">
+Security bugs in public software are listed in a shared catalogue. Each gets an ID like `CVE-2026-12345`, where **CVE** stands for "Common Vulnerabilities and Exposures". An **image scanner** looks through every layer of an image, lists the packages it finds and checks them against that catalogue.
+
+Docker's own scanner is **Docker Scout** (`docker scout quickview learn-cafe:1.0`), but it needs you to sign in with a free Docker account first. **Trivy** is a free, open-source scanner that needs no account. It runs as a container. `--volume` lends it Docker's socket so it can read your local images, and `--severity` shows only the most serious findings:
+
+<TryIt>
+
+```bash caption="Scan learn-cafe:1.0 with Trivy for high and critical vulnerabilities"
+docker run --rm --volume /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.76.2 image --severity HIGH,CRITICAL learn-cafe:1.0
+```
+
+</TryIt>
+
+Trivy first downloads its catalogue (about 140 MB), then prints a summary table and one table per target: the Debian packages from the base image, then the Python libraries. New bugs are found every day, so your list and numbers will differ from anyone else's. Each row looks like this:
+
+```text caption="Part of a Trivy report; your rows and totals will differ"
+learn-cafe:1.0 (debian 13.8)
+============================
+┌──────────┬─────────────────┬──────────┬──────────┬────────────────────┬──────────────────────┐
+│ Library  │ Vulnerability   │ Severity │ Status   │ Installed Version  │ Fixed Version        │
+├──────────┼─────────────────┼──────────┼──────────┼────────────────────┼──────────────────────┤
+│ libzstd1 │ CVE-2026-124851 │ HIGH     │ fixed    │ 1.5.7+dfsg-1       │ 1.5.7+dfsg-1+deb13u1 │
+│ bsdutils │ CVE-2026-76642  │ HIGH     │ affected │ 1:2.41.5-0+deb13u1 │                      │
+└──────────┴─────────────────┴──────────┴──────────┴────────────────────┴──────────────────────┘
+```
+
+Read **Status** first. `fixed` means a newer version of the package has the fix, shown under Fixed Version: rebuild on an updated base image to pick it up. `affected` means nobody has a fix yet, so keep watching. Almost every image has some findings. The aim is not zero, but to know what you ship and update often. Teams usually run a scan on every build.
+
+A word of care: lending a container Docker's socket gives it full control of Docker. Only do it with tools you trust, pinned to a version, like this one.
+
+To tidy up, remove the scanner image if you won't use it again. Your `learn-cafe:1.0` image stays for other Lessons.
+
+<TryIt>
+
+```bash caption="Remove the Trivy image"
+docker image rm aquasec/trivy:0.76.2
+```
+
+</TryIt>
+</Step>
+
+<KeyPoints>
+- Most images run as root; create a user and switch to it with `USER` in the Dockerfile, or pass `--user` when you run.
+- Drop powers you don't need with `--cap-drop ALL`, `--read-only` and `--security-opt no-new-privileges`.
+- A small, pinned base image such as `python:3.15.2-slim` ships fewer programs to attack; update it and rebuild often.
+- Never put secrets in a Dockerfile: anyone with the image can read every `ENV`, `ARG` and layer.
+- Scan images for known vulnerabilities (CVEs) with a scanner such as Trivy or Docker Scout, and fix what has a fix.
+</KeyPoints>

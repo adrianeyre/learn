@@ -1,0 +1,370 @@
+---
+title: Loops
+description: Make the café's scripts repeat. Loop over lists, files and numbers with for, keep going with while and until, read a file line by line with while IFS= read -r, and see why for line in $(cat file) is a trap.
+estimatedMinutes: 30
+recommendedLessons:
+  - command-line/your-first-shell-script
+  - bash-scripting/conditions-case
+  - command-line/text-tools
+relatedCheatsheets:
+  - bash-syntax-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    bash: '5.2.37'
+    GNU coreutils: '9.7'
+    GNU grep: '3.11'
+    mawk: '1.3.4'
+    Git: '2.47'
+---
+
+<Overview>
+A **loop** runs the same lines again and again: once for each file, each number or each line of a file. Loops are where scripts really start to save time. Checking one stockroom item by hand is fine. Checking all of them every evening, or adding up every day of the week, is a job for a loop.
+
+The café's stock check can only look at one item at a time, and nobody has a view of the whole week. In this Lesson you'll fix both. You'll meet the **`for`** loop over a list of words, over files that match a **glob** such as `till/*.csv`, and over a **range** of numbers. You'll meet **`while`** and **`until`**, which keep going for as long as a test says so, and **`break`** and **`continue`**, which stop a loop early or skip to the next turn.
+
+The most important part of the Lesson is reading a file **line by line**. There's a tempting way that looks right but quietly breaks: `for line in $(cat file)`. The café's stock list has items such as "oat milk (l)", with spaces in their names, and you'll see that trap chop them into pieces. Then you'll learn the safe way, `while IFS= read -r line`, which every careful script uses.
+
+You'll write a new `week.sh` that draws a bar for each day's orders, give the sales report its best sellers and how people paid, and rewrite the stock check so it reads every line of the stock list. There are three Terminal Labs: loop over the till's exports, read the stock list the wrong way and the right way, and check all the stock. To start from a fresh copy of the café's scripts, from the folder above, run `bash learn/src/practice/bash-practice/setup.sh --force --lesson 4`.
+</Overview>
+
+<Step id="for-over-a-list" title="for: once for each item in a list">
+You met the **`for`** loop in The Command Line's [Your First Shell Script](/courses/command-line/your-first-shell-script/) Lesson. It runs the lines between **`do`** and **`done`** once for each word in a list. Each time round, the **loop variable** holds the next word.
+
+```text caption="A for loop over two ways to pay"
+$ for method in card cash; do echo "Paid by $method"; done
+Paid by card
+Paid by cash
+```
+
+Each time round the loop is called an **iteration**. This loop has two: one with `$method` set to `card`, then one with `cash`. In a script, you'd usually spread it over several lines:
+
+```bash caption="The same loop, written out in a script"
+for method in card cash; do
+  echo "Paid by $method"
+done
+```
+
+The list is split into words at spaces, so an item with a space in it needs quotes, just as an argument does:
+
+```text caption="Quotes keep Flat white as one item"
+$ for item in Latte "Flat white" Scone; do echo "- $item"; done
+- Latte
+- Flat white
+- Scone
+$ for item in Latte Flat white Scone; do echo "- $item"; done
+- Latte
+- Flat
+- white
+- Scone
+```
+
+Without the quotes, "Flat" and "white" became two items. Remember this splitting: it's the cause of the trap later in this Lesson.
+</Step>
+
+<Step id="globs-and-ranges" title="Loop over files and numbers">
+**Files.** A **glob** such as `till/*.csv` turns into the names of every file that matches, in alphabetical order. So it makes a perfect list for a loop:
+
+```text caption="Loop over the till's exports"
+$ for file in till/*.csv; do echo "$file"; done
+till/2026-11-30.csv
+till/2026-12-01.csv
+till/2026-12-02.csv
+till/2026-12-03.csv
+till/2026-12-04.csv
+till/2026-12-05.csv
+```
+
+A file name from a glob stays one piece, even if it has spaces in it, as long as you write `"$file"` in double quotes when you use it. Watch out for one thing: if nothing matches, the glob stays as it is. `for file in till/*.txt` runs once, with `$file` set to the text `till/*.txt`.
+
+To get the day from a file name, the café's new script trims bits off the variable. **`${file#till/}`** is `$file` with `till/` cut off the **start**, and **`${day%.csv}`** is `$day` with `.csv` cut off the **end**. So `till/2026-12-05.csv` becomes `2026-12-05`.
+
+**Numbers.** **Brace expansion** writes out a range of numbers for you: `{1..5}` becomes `1 2 3 4 5`. You can count down, `{5..1}`, or count in steps, `{0..10..2}`:
+
+```text caption="Ranges with brace expansion"
+$ echo {1..5}
+1 2 3 4 5
+$ echo {0..10..2}
+0 2 4 6 8 10
+$ for n in {1..3}; do echo "Table $n"; done
+Table 1
+Table 2
+Table 3
+```
+
+Brace expansion happens before variables are filled in, so `{1..$n}` doesn't work: it stays as `{1..3}`. When the end of the range is in a variable, use the **arithmetic `for` loop**, which has three parts inside double brackets: a start, a test, and a step that runs after each turn. `i++` means "add 1 to `i`".
+
+```text caption="An arithmetic for loop"
+$ for ((i = 0; i < 3; i++)); do echo "Cup $i"; done
+Cup 0
+Cup 1
+Cup 2
+```
+
+**On a Mac:** Bash 3.2 does `{1..5}` and the arithmetic loop, but counting in steps, `{0..10..2}`, needs Bash 4 or newer.
+
+Here's the café's new `week.sh`. It loops over the exports, counts each day's orders, and uses an arithmetic loop to build a bar with one `#` for every two orders. **`bar+="#"`** adds a `#` to the end of `$bar`. Save it and make it executable:
+
+<TryIt>
+
+```bash caption="Write scripts/week.sh and make it executable"
+cat > scripts/week.sh <<'EOF'
+#!/usr/bin/env bash
+# Orders on each day the till has an export, with a bar of # marks (one for every 2 orders).
+# Usage: scripts/week.sh
+
+total=0
+for file in till/*.csv; do
+  day="${file#till/}"
+  day="${day%.csv}"
+  orders=$(($(wc -l <"$file") - 1))
+  bar=""
+  for ((i = 0; i < orders / 2; i++)); do
+    bar+="#"
+  done
+  printf '%s %3d %s\n' "$day" "$orders" "$bar"
+  total=$((total + orders))
+done
+echo "Total: $total orders"
+EOF
+chmod +x scripts/week.sh
+```
+
+</TryIt>
+
+There's a loop inside a loop: for each file, the inner loop runs once for every two orders. `printf '%s %3d %s\n'` prints the day, the number of orders lined up in three spaces, and the bar.
+
+<TerminalLab id="loop-over-the-till" />
+</Step>
+
+<Step id="while-and-until" title="while and until">
+A `for` loop runs once for each item in a list. A **`while`** loop has no list. It runs a test before every turn, and keeps going **while** the test passes. The test is the same kind of check you use with `if`, usually `[[ ]]`:
+
+```text caption="A while loop, counting cups down in twos"
+$ cups=5; while [[ $cups -gt 0 ]]; do echo "$cups cups left"; cups=$((cups - 2)); done
+5 cups left
+3 cups left
+1 cups left
+```
+
+Each turn takes 2 cups away. After the third turn `$cups` is -1, the test fails, and the loop stops.
+
+**`until`** is the opposite: it keeps going **until** the test passes, which means while it fails.
+
+```text caption="An until loop, counting orders up"
+$ n=1; until [[ $n -gt 3 ]]; do echo "Order $n"; n=$((n + 1)); done
+Order 1
+Order 2
+Order 3
+```
+
+Use whichever reads more naturally. "Until the export arrives" sounds better than "while the export hasn't arrived", but they do the same job.
+
+Something inside the loop must change what the test looks at, like `cups=$((cups - 2))` here. If nothing does, the test gives the same answer forever and the loop never stops. If that happens, press **Ctrl+C** to stop it.
+</Step>
+
+<Step id="the-cat-trap" title="The trap: for line in $(cat file)">
+The stock list, `stock/levels.csv`, has a comment, a header and one line per item:
+
+```text caption="cat stock/levels.csv"
+# Counted by Rosa at closing on Saturday 5 December
+item,on_hand,minimum
+coffee beans (kg),6,4
+whole milk (l),12,10
+oat milk (l),3,6
+croissants,14,12
+scones,5,8
+paper cups,220,100
+```
+
+To check every item, you need to go through it line by line. This looks like it should work: `$(cat stock/levels.csv)` is the file's contents, and `for` loops over them. The square brackets in the `echo` show exactly where each value starts and ends:
+
+```text caption="for line in $(cat …) splits the lines into words"
+$ for line in $(cat stock/levels.csv); do echo "[$line]"; done
+[#]
+[Counted]
+[by]
+[Rosa]
+[at]
+[closing]
+[on]
+[Saturday]
+[5]
+[December]
+[item,on_hand,minimum]
+[coffee]
+[beans]
+[(kg),6,4]
+[whole]
+[milk]
+[(l),12,10]
+[oat]
+[milk]
+[(l),3,6]
+[croissants,14,12]
+[scones,5,8]
+[paper]
+[cups,220,100]
+```
+
+Eight lines went in and 24 pieces came out. "oat milk (l),3,6" became `oat`, `milk` and `(l),3,6`. That's the same **word splitting** you saw with `Flat white`. When `$( )` isn't in double quotes, Bash splits its output into words at every space, tab and new line, so the loop gets words, not lines. A line with a `*` in it would be worse still: Bash would turn it into file names, as a glob.
+
+The lines without spaces, such as `croissants,14,12`, came through fine. That's what makes this trap dangerous: it works on simple test data and breaks the day a real name has a space in it. Never loop over `$(cat file)` to read lines.
+</Step>
+
+<Step id="while-read" title="Read a file line by line with while read">
+The safe way to read a file line by line is a `while` loop with **`read`**. `read` reads one line and stores it in a variable. It succeeds while there are lines left, so the loop stops at the end of the file. The file goes in with **`<`** after `done`:
+
+```bash caption="The safe way to read every line of a file"
+while IFS= read -r line; do
+  echo "[$line]"
+done < stock/levels.csv
+```
+
+Each piece is there for a reason:
+
+- **`read -r`** keeps backslashes (`\`) as they are. Without `-r`, `read` treats a backslash as special and removes it.
+- **`IFS=`** keeps spaces at the start and end of the line. **`IFS`** (the Internal Field Separator) is the list of characters Bash splits on. Setting it to nothing just for this `read` stops the trimming.
+- **`< file`** after `done` feeds the file into the whole loop, so each `read` gets the next line.
+
+Rosa's end-of-day notes show why `IFS=` and `-r` matter. The commands in them are indented with two spaces, and one has a `\n` in it:
+
+```text caption="Plain read loses the indent and the backslash; IFS= read -r keeps both"
+$ while read line; do echo "[$line]"; done < notes/end-of-day.txt
+…
+[awk -F, 'NR > 1 { total += $3 * $4 } END { printf "%.2fn", total }' till/2026-12-05.csv]
+…
+$ while IFS= read -r line; do echo "[$line]"; done < notes/end-of-day.txt
+…
+[  awk -F, 'NR > 1 { total += $3 * $4 } END { printf "%.2f\n", total }' till/2026-12-05.csv]
+…
+```
+
+(The `…` marks lines left out to save space.) Plain `read` dropped the two spaces and turned `\n` into `n`, which would break the command. `IFS= read -r` gave back the line exactly.
+
+**Splitting into fields.** `read` can also split a line for you. Give it a comma as `IFS` and several variable names, and it puts one field in each. The **last** variable gets whatever is left over:
+
+```text caption="IFS=, splits each stock line at its commas"
+$ while IFS=, read -r item on_hand minimum; do echo "[$item] [$on_hand]"; done < stock/levels.csv
+[# Counted by Rosa at closing on Saturday 5 December] []
+[item] [on_hand]
+[coffee beans (kg)] [6]
+[whole milk (l)] [12]
+[oat milk (l)] [3]
+[croissants] [14]
+[scones] [5]
+[paper cups] [220]
+```
+
+"oat milk (l)" stays whole, because `read` only splits at commas now. The comment and the header come through too; the next Step skips them.
+
+**Reading from a pipe.** You can also pipe into a `while read` loop. The café's sales report gets a best-sellers list this way: the pipe from The Command Line's [Text Tools](/courses/command-line/text-tools/) Lesson counts the items, and `read -r count name` splits each line at spaces. The count goes in `$count`, and the rest of the line, such as "Flat white", goes in `$name`, because it's the last variable. It also gets a `for` loop over the two ways to pay. Add both to the end of the report with **`cat >>`**, where `>>` adds to the end of a file instead of replacing it:
+
+<TryIt>
+
+```bash caption="Add best sellers and payments to the end of scripts/sales-report.sh"
+cat >> scripts/sales-report.sh <<'EOF'
+
+echo "Best sellers:"
+tail -n +2 "$file" | cut -d, -f2 | sort | uniq -c | sort -rn | head -n 3 |
+  while read -r count name; do
+    echo "  $name ($count)"
+  done
+
+echo "Paid by:"
+for method in card cash; do
+  paid=$(grep -c ",$method\$" "$file")
+  echo "  $method: $paid"
+done
+EOF
+```
+
+</TryIt>
+
+`grep -c` counts the matching lines, and `\$` is a `$` that `grep` sees as "end of the line". There's one catch with pipes: the loop after a `|` runs in a separate copy of the shell, so any variable it changes is lost when the loop ends. Use `< file` instead when the loop needs to count things, as the stock check does in the next Step.
+
+<TerminalLab id="read-the-stock-safely" />
+</Step>
+
+<Step id="break-and-continue" title="Skip and stop with continue and break">
+Two words change what a loop does next:
+
+- **`continue`** skips the rest of this turn and starts the next one.
+- **`break`** stops the whole loop, and the script carries on after `done`.
+
+```text caption="continue skips table 4; break stops at table 4"
+$ for n in {1..6}; do [[ $n -eq 4 ]] && continue; echo "Table $n"; done
+Table 1
+Table 2
+Table 3
+Table 5
+Table 6
+$ for n in {1..6}; do [[ $n -eq 4 ]] && break; echo "Table $n"; done
+Table 1
+Table 2
+Table 3
+```
+
+The new stock check uses both. It reads `stock/levels.csv` with `while IFS=, read -r`, and uses `continue` to skip the comment line (anything starting with `#`) and the header. With no argument it checks every item, and counts how many are low. Given an item, it uses `continue` to skip the others and `break` to stop reading as soon as it's found the one it wants. Replace it with this version:
+
+<TryIt>
+
+```bash caption="Replace scripts/stock-check.sh with a version that reads every line"
+cat > scripts/stock-check.sh <<'EOF'
+#!/usr/bin/env bash
+# Checks the stockroom against the minimum the café likes to keep of each item.
+# Usage: scripts/stock-check.sh [ITEM]   every item, or just ITEM, e.g. scripts/stock-check.sh "oat milk (l)"
+
+wanted="${1:-}"
+low=0
+found=0
+
+while IFS=, read -r item on_hand minimum; do
+  # Skip the comment line at the top, and the header.
+  if [[ $item == "#"* || $item == item ]]; then
+    continue
+  fi
+  if [[ -n $wanted && $item != "$wanted" ]]; then
+    continue
+  fi
+  found=$((found + 1))
+  if [[ $on_hand -lt $minimum ]]; then
+    echo "LOW: $item ($on_hand left, minimum $minimum)"
+    low=$((low + 1))
+  else
+    echo "OK:  $item ($on_hand left)"
+  fi
+  # Looking for one item, and found it: no need to read the rest of the file.
+  if [[ -n $wanted ]]; then
+    break
+  fi
+done <stock/levels.csv
+
+if [[ $found -eq 0 ]]; then
+  echo "Unknown item: $wanted" >&2
+  exit 1
+fi
+echo "$low of $found low"
+EOF
+```
+
+</TryIt>
+
+`"#"*` is a pattern: a `#` (quoted, so Bash doesn't read it as a comment) followed by anything. `$item != "$wanted"` is quoted on the right so it's compared as plain text, not as a pattern. Because the loop reads from `< stock/levels.csv` and not from a pipe, `low` and `found` still hold their counts after `done`.
+
+<TerminalLab id="check-all-the-stock" />
+
+<PreferenceBlock for="hands-on" title="Loop over the whole week">
+
+Put two loops together: `for file in till/*.csv; do scripts/sales-report.sh "$(basename "$file" .csv)"; done` prints a report for every day. Can you add a `continue` so it skips Monday 30 November?
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- `for` runs once for each word in a list, each file matched by a glob such as `till/*.csv`, or each number in a range such as `{1..5}` or `for ((i = 0; i < n; i++))`.
+- `while` keeps going while its test passes, and `until` until it passes; something in the loop must change, or it never stops.
+- Read a file line by line with `while IFS= read -r line; do …; done < file`; `IFS=,` and several names split each line into fields.
+- `for line in $(cat file)` splits the file at every space, tab and new line, so "oat milk (l)" becomes three pieces.
+- `continue` skips to the next turn of a loop, and `break` stops the loop.
+</KeyPoints>

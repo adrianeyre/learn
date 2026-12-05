@@ -1,0 +1,425 @@
+# Terminal Labs for Networking for Developers › Proxies & Reverse Proxies.
+# Every output was captured from a real run of the learn-networking-practice café at lesson-7-start (nginx 1.30.8,
+# curl 8.23.0 in the toolbox, GNU sed 4.9, Docker 29.10.1, Docker Compose 5.8.0) on 3 December 2026. Dates in the
+# headers and logs, and which menu copy answers first, will differ on a Learner's computer.
+labs:
+  - id: meet-the-front-door
+    title: Meet the café's front door
+    intro: You're on your laptop, in a fresh copy of the café at Lesson 7's starting point, with the café running. You'll ask the proxy for the menu, check which parts of the café your computer can reach, and read the proxy's settings.
+    prompt: 'sam@laptop:~/learn-networking-practice$'
+    points: 30
+    steps:
+      - guide: "`curl` sends an HTTP request and prints the answer. `localhost:8080` is port 8080 on your own computer, which Docker passes to port 80 of the café's proxy."
+        task: Type `curl http://localhost:8080/` and press Enter.
+        hint: Two slashes after `http:`, and a colon before the port.
+        accept:
+          - curl http://localhost:8080/
+          - curl http://localhost:8080
+          - curl localhost:8080
+          - curl localhost:8080/
+        output: |
+          Welcome to the Learn Café. Try /menu/
+        explain: nginx answered this itself, from the `location = /` block in its settings. No service was involved.
+
+      - guide: '`-i` (include) makes curl print the response headers before the body, so you can see who answered.'
+        task: Type `curl -i http://localhost:8080/menu/` and press Enter.
+        hint: '`-i` goes between `curl` and the address.'
+        accept:
+          - curl -i http://localhost:8080/menu/
+          - curl -i localhost:8080/menu/
+          - curl --include http://localhost:8080/menu/
+        output: |
+          HTTP/1.1 200 OK
+          Server: nginx/1.30.8
+          Date: Thu, 03 Dec 2026 17:43:12 GMT
+          Content-Type: text/plain; charset=utf-8
+          Content-Length: 141
+          Connection: keep-alive
+          X-Served-By: menu-1
+
+          Learn Café menu (from menu-1)
+            Latte        £3.20
+            Flat white   £3.10
+            Tea          £2.00
+            Croissant    £2.60
+            Scone        £2.40
+        explain: 'Two things answered. `Server: nginx/1.30.8` is the proxy, which you talked to. `X-Served-By: menu-1` is the menu service behind it, which made the menu. You never connected to `menu-1` yourself. (Yours may say `menu-2`: there are two copies.)'
+
+      - guide: "`docker compose port` shows which port on your computer is published for a container's port. Ask about the proxy's port 80."
+        task: Type `docker compose port proxy 80` and press Enter.
+        hint: The service name, `proxy`, then the port inside the container, `80`.
+        accept:
+          - docker compose port proxy 80
+        output: |
+          0.0.0.0:8080
+        explain: Port 80 in the proxy is published on port 8080 of your computer (`0.0.0.0` means on every network address it has). That's the café's front door.
+
+      - guide: Now ask the same about the first menu service, which listens on port 8001.
+        task: Type `docker compose port menu-1 8001` and press Enter.
+        hint: '`menu-1`, a space, then `8001`.'
+        accept:
+          - docker compose port menu-1 8001
+        output: |
+          no port 8001/tcp for container learn-cafe-menu-1-1:
+        explain: The menu service's port isn't published, so your computer has no way to reach it directly. The only way in is through the proxy.
+
+      - guide: Inside the café's network it's different. `docker compose exec toolbox` runs a command in the toolbox, a container on the café's network. There, `menu-1` is a name that leads straight to the menu service.
+        task: Type `docker compose exec toolbox curl http://menu-1:8001/` and press Enter.
+        hint: 'The address is `http://menu-1:8001/`: the service name, a colon, then its port.'
+        accept:
+          - docker compose exec toolbox curl http://menu-1:8001/
+          - docker compose exec toolbox curl menu-1:8001
+          - docker compose exec toolbox curl http://menu-1:8001
+          - docker compose exec toolbox curl menu-1:8001/
+        output: |
+          Learn Café menu (from menu-1)
+            Latte        £3.20
+            Flat white   £3.10
+            Tea          £2.00
+            Croissant    £2.60
+            Scone        £2.40
+        explain: The same menu, with no proxy in between. The proxy does exactly this for you on every request, from its own place on the café's network.
+
+      - guide: "`cat` prints a file. The proxy's settings are in `proxy/conf.d/cafe.conf`, which the `proxy` container reads."
+        task: Type `cat proxy/conf.d/cafe.conf` and press Enter.
+        hint: '`proxy`, `conf.d`, then `cafe.conf`, with slashes between.'
+        accept:
+          - cat proxy/conf.d/cafe.conf
+          - cat ./proxy/conf.d/cafe.conf
+        output: |
+          # The Learn Café's reverse proxy. After changing this file, check it and reload nginx:
+          #   docker compose exec proxy nginx -t
+          #   docker compose exec proxy nginx -s reload
+
+          # The menu service runs twice. nginx shares requests between the two (round robin, the default).
+          upstream menu {
+              zone menu 64k;  # every nginx worker shares the same view of the servers
+              server menu-1:8001;
+              server menu-2:8001;
+          }
+
+          server {
+              listen 80;
+              listen 443 ssl;
+              http2 on;
+              server_name learn-cafe.test www.learn-cafe.test localhost;
+
+              # Made by certs/make-certs.sh: the café's certificate, then the café's own CA that signed it.
+              ssl_certificate     /etc/nginx/certs/learn-cafe.test-chain.crt;
+              ssl_certificate_key /etc/nginx/certs/learn-cafe.test.key;
+
+              # Tell the services who really asked: the original Host, the client's address and http or https.
+              proxy_set_header Host              $host;
+              proxy_set_header X-Real-IP         $remote_addr;
+              proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+              proxy_set_header X-Forwarded-Proto $scheme;
+              # Give up on a service that doesn't answer within 2 seconds (nginx would wait 60).
+              proxy_connect_timeout 2s;
+
+              location = / {
+                  default_type text/plain;
+                  return 200 "Welcome to the Learn Café. Try /menu/\n";
+              }
+
+              location /menu/ {
+                  proxy_pass http://menu/;
+              }
+          }
+        explain: "The `upstream menu` group, then one `server` block with two `location`s: `= /` for the welcome message and `/menu/` for the menu. There's no `location /orders/`, so the orders service can't be reached through the proxy. The `proxy_set_header` lines are for later in this Lesson."
+
+    extras:
+      - accept: [ls]
+        output: |
+          README.md  certs  compose.yaml  dns  proxy  services
+      - accept: [ls -F]
+        output: |
+          README.md  certs/  compose.yaml  dns/  proxy/  services/
+      - accept: [ls proxy/conf.d]
+        output: |
+          cafe.conf
+
+  - id: route-the-orders
+    title: Route /orders/ through the proxy
+    intro: You're carrying on from the last Lab. The orders service is running, but the proxy doesn't send anything to it yet. You'll prove that, add the missing route with a one-line `sed` command (this terminal has no editor), then test and reload nginx.
+    prompt: 'sam@laptop:~/learn-networking-practice$'
+    points: 40
+    steps:
+      - guide: First see the problem. Ask the proxy for `/orders/`, with `-i` to see the headers.
+        task: Type `curl -i http://localhost:8080/orders/` and press Enter.
+        hint: The same as the menu request, with `orders` instead of `menu`.
+        accept:
+          - curl -i http://localhost:8080/orders/
+          - curl -i localhost:8080/orders/
+          - curl --include http://localhost:8080/orders/
+        output: |
+          HTTP/1.1 404 Not Found
+          Server: nginx/1.30.8
+          Date: Thu, 03 Dec 2026 17:43:22 GMT
+          Content-Type: text/html
+          Content-Length: 153
+          Connection: keep-alive
+
+          <html>
+          <head><title>404 Not Found</title></head>
+          <body>
+          <center><h1>404 Not Found</h1></center>
+          <hr><center>nginx/1.30.8</center>
+          </body>
+          </html>
+        explain: 'A `404 Not Found`, but look who sent it: an HTML page signed `nginx/1.30.8`, and no `X-Served-By` header. nginx had no `location` for `/orders/`, so it said no itself. The orders service never saw the request.'
+
+      - guide: Check the orders service itself is fine, from inside the café. It listens on port 8002.
+        task: Type `docker compose exec toolbox curl http://orders:8002/` and press Enter.
+        hint: 'The address is `http://orders:8002/`.'
+        accept:
+          - docker compose exec toolbox curl http://orders:8002/
+          - docker compose exec toolbox curl http://orders:8002
+          - docker compose exec toolbox curl orders:8002
+          - docker compose exec toolbox curl orders:8002/
+        output: |
+          Orders (orders):
+            1 latte
+            2 croissant
+        explain: The service works. Only the proxy's route is missing, which is what you'll add now.
+
+      - guide: "`sed -i` edits a file in place. `$` means the last line, and `i\\` means insert before it. The last line of `cafe.conf` is the `}` that closes the `server` block, so this puts a new `location` just inside it. The four spaces after `i\\` indent it like the rest."
+        task: "Type `sed -i '$i\\    location /orders/ { proxy_pass http://orders:8002/; }' proxy/conf.d/cafe.conf` and press Enter."
+        hint: 'Keep the single quotes around everything from `$i` to the last `}`. Use "Show me" if it''s fiddly to type.'
+        accept:
+          - "sed -i '$i\\    location /orders/ { proxy_pass http://orders:8002/; }' proxy/conf.d/cafe.conf"
+        output: ''
+        explain: No news is good news. The file has changed, but nginx doesn't know yet; it still has the old settings loaded.
+
+      - guide: '`tail -n 5` prints the last five lines of a file, so you can check the new block landed in the right place.'
+        task: Type `tail -n 5 proxy/conf.d/cafe.conf` and press Enter.
+        hint: '`tail`, `-n 5`, then the file.'
+        accept:
+          - tail -n 5 proxy/conf.d/cafe.conf
+          - tail -5 proxy/conf.d/cafe.conf
+          - tail -n5 proxy/conf.d/cafe.conf
+        output: |2
+              location /menu/ {
+                  proxy_pass http://menu/;
+              }
+              location /orders/ { proxy_pass http://orders:8002/; }
+          }
+        explain: The `/orders/` block sits after `/menu/` and before the final `}`, so it's inside the `server` block. The `/` at the end of `http://orders:8002/` means `/orders/anything` reaches the service as `/anything`.
+
+      - guide: '`nginx -t` tests the settings without changing anything. `docker compose exec proxy` runs it inside the proxy container, where nginx is.'
+        task: Type `docker compose exec proxy nginx -t` and press Enter.
+        hint: '`exec`, the service name `proxy`, then `nginx -t`.'
+        accept:
+          - docker compose exec proxy nginx -t
+        output: |
+          nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+          nginx: configuration file /etc/nginx/nginx.conf test is successful
+        explain: The settings are valid. `/etc/nginx/nginx.conf` is nginx's main file, which reads every file in `conf.d`, including `cafe.conf`.
+
+      - guide: "`nginx -s reload` sends nginx a signal to reload its settings. New workers start with the new settings, and the old ones finish what they're doing first, so no request is dropped."
+        task: Type `docker compose exec proxy nginx -s reload` and press Enter.
+        hint: '`-s reload`: a hyphen, `s`, a space, then `reload`.'
+        accept:
+          - docker compose exec proxy nginx -s reload
+        output: |
+          2026/12/03 17:43:32 [notice] 44#44: signal process started
+        explain: A short note that the signal was sent. Your date, time and process number will differ.
+
+      - guide: Ask for the orders through the proxy again.
+        task: Type `curl http://localhost:8080/orders/` and press Enter.
+        hint: Press the up arrow to find your earlier `/orders/` request, then remove the `-i`.
+        accept:
+          - curl http://localhost:8080/orders/
+          - curl localhost:8080/orders/
+          - curl -i http://localhost:8080/orders/
+        output: |
+          Orders (orders):
+            1 latte
+            2 croissant
+        explain: The proxy now sends `/orders/` to the orders service, and its answer comes back to you.
+
+      - guide: '`-d` (data) sends a POST request with a body. The orders service takes an order from `item=…`.'
+        task: Type `curl -d item=latte http://localhost:8080/orders/` and press Enter.
+        hint: '`-d item=latte` goes before the address.'
+        accept:
+          - curl -d item=latte http://localhost:8080/orders/
+          - curl -d item=latte localhost:8080/orders/
+          - curl --data item=latte http://localhost:8080/orders/
+          - curl -d "item=latte" http://localhost:8080/orders/
+        output: |
+          Order 3: latte
+        explain: The order went through the proxy to the orders service, which checked with the stock room and took it. The route works for every method, not just GET.
+
+      - guide: The café is a Git repository, so `git diff` shows exactly what you've changed. (If it opens in a pager, press `q` to leave.)
+        task: Type `git diff` and press Enter.
+        hint: Just `git diff`.
+        accept:
+          - git diff
+          - git diff proxy/conf.d/cafe.conf
+          - git --no-pager diff
+        output: |
+          diff --git a/proxy/conf.d/cafe.conf b/proxy/conf.d/cafe.conf
+          index 67fd49b..7ddc327 100644
+          --- a/proxy/conf.d/cafe.conf
+          +++ b/proxy/conf.d/cafe.conf
+          @@ -35,4 +35,5 @@ server {
+               location /menu/ {
+                   proxy_pass http://menu/;
+               }
+          +    location /orders/ { proxy_pass http://orders:8002/; }
+           }
+        explain: One added line, marked `+`. That one line is the whole difference between a `404` and a working orders service.
+
+    extras:
+      - accept: ['curl -d item=scone http://localhost:8080/orders/', 'curl -d item=scone localhost:8080/orders/']
+        output: |
+          Sorry, we're out of scone
+      - accept: [docker compose exec proxy nginx -v]
+        output: |
+          nginx version: nginx/1.30.8
+
+  - id: what-the-services-see
+    title: See what the services see
+    intro: You're carrying on from the last Lab, with the `/orders/` route in place. You'll go inside the café's network in the toolbox and compare a request that goes straight to a service with one that goes through the proxy, then fake a header and use HTTPS.
+    prompt: 'sam@laptop:~/learn-networking-practice$'
+    points: 40
+    steps:
+      - guide: "`docker compose exec toolbox bash` opens a shell in the toolbox, a computer on the café's network with `curl`, `dig` and other tools. Its address there is `172.30.80.100`."
+        task: Type `docker compose exec toolbox bash` and press Enter.
+        hint: '`exec`, the service `toolbox`, then the program `bash`.'
+        accept:
+          - docker compose exec toolbox bash
+          - docker compose exec -it toolbox bash
+        output: ''
+        explain: The prompt has changed to `toolbox:~#`. Commands you type now run inside the café's network.
+        prompt: 'toolbox:~#'
+
+      - guide: The menu service's `/request` page prints the request exactly as the service received it. First go straight to `menu-1`, with no proxy.
+        task: Type `curl http://menu-1:8001/request` and press Enter.
+        hint: 'The address is `http://menu-1:8001/request`.'
+        accept:
+          - curl http://menu-1:8001/request
+          - curl menu-1:8001/request
+        output: |
+          menu-1 received this request from 172.30.80.100:
+
+          GET /request HTTP/1.1
+          Host: menu-1:8001
+          User-Agent: curl/8.23.0
+          Accept: */*
+        explain: "The service saw the toolbox's own address, `172.30.80.100`, and the `Host` you typed. Just three headers, all from curl."
+
+      - guide: Now ask for the same page through the proxy. In the toolbox, `learn-cafe.test` is the café's DNS name for the proxy, `172.30.80.10`, and the proxy's `/menu/` route turns `/menu/request` into `/request`.
+        task: Type `curl http://learn-cafe.test/menu/request` and press Enter.
+        hint: 'The address is `http://learn-cafe.test/menu/request`.'
+        accept:
+          - curl http://learn-cafe.test/menu/request
+          - curl learn-cafe.test/menu/request
+        output: |
+          menu-1 received this request from 172.30.80.10:
+
+          GET /request HTTP/1.1
+          Host: learn-cafe.test
+          X-Real-IP: 172.30.80.100
+          X-Forwarded-For: 172.30.80.100
+          X-Forwarded-Proto: http
+          User-Agent: curl/8.23.0
+          Accept: */*
+        explain: 'Now the connection came from the proxy, `172.30.80.10`. But the proxy added headers: `X-Forwarded-For` and `X-Real-IP` say the toolbox really asked, `X-Forwarded-Proto` says it used `http`, and `Host` is the name you typed, passed on by `proxy_set_header Host $host`.'
+
+      - guide: Anyone can send their own `X-Forwarded-For`. `-H` adds a header to your request. Pretend to be `203.0.113.7`, an address kept for examples.
+        task: 'Type `curl -H "X-Forwarded-For: 203.0.113.7" http://learn-cafe.test/menu/request` and press Enter.'
+        hint: 'Put the whole header, `X-Forwarded-For: 203.0.113.7`, in double quotes after `-H`.'
+        accept:
+          - 'curl -H "X-Forwarded-For: 203.0.113.7" http://learn-cafe.test/menu/request'
+          - 'curl -H "X-Forwarded-For: 203.0.113.7" learn-cafe.test/menu/request'
+          - 'curl --header "X-Forwarded-For: 203.0.113.7" http://learn-cafe.test/menu/request'
+        output: |
+          menu-2 received this request from 172.30.80.10:
+
+          GET /request HTTP/1.1
+          Host: learn-cafe.test
+          X-Real-IP: 172.30.80.100
+          X-Forwarded-For: 203.0.113.7, 172.30.80.100
+          X-Forwarded-Proto: http
+          User-Agent: curl/8.23.0
+          Accept: */*
+        explain: "The proxy kept your fake address and added the real one at the end: `203.0.113.7, 172.30.80.100`. An app that trusts the first address would be fooled. The last one, added by your own proxy, is the one to believe, and `X-Real-IP` wasn't fooled at all. (This time `menu-2` answered: the proxy takes turns.)"
+
+      - guide: Ask using the café's other name, `www.learn-cafe.test`, and watch the `Host` header.
+        task: Type `curl http://www.learn-cafe.test/menu/request` and press Enter.
+        hint: Add `www.` before `learn-cafe.test`.
+        accept:
+          - curl http://www.learn-cafe.test/menu/request
+          - curl www.learn-cafe.test/menu/request
+        output: |
+          menu-1 received this request from 172.30.80.10:
+
+          GET /request HTTP/1.1
+          Host: www.learn-cafe.test
+          X-Real-IP: 172.30.80.100
+          X-Forwarded-For: 172.30.80.100
+          X-Forwarded-Proto: http
+          User-Agent: curl/8.23.0
+          Accept: */*
+        explain: "Same proxy, same address, but the service knows you asked for `www.learn-cafe.test`. That's how one proxy can serve many websites, and how an app can build links with the right name."
+
+      - guide: Now use HTTPS. The café's certificate is signed by its own CA, which is in the toolbox at `/certs/learn-cafe-ca.crt`; `--cacert` tells curl to trust it.
+        task: Type `curl --cacert /certs/learn-cafe-ca.crt https://learn-cafe.test/menu/request` and press Enter.
+        hint: '`--cacert` and the file go before the address, and the address starts with `https`.'
+        accept:
+          - curl --cacert /certs/learn-cafe-ca.crt https://learn-cafe.test/menu/request
+          - curl --cacert /certs/learn-cafe-ca.crt https://learn-cafe.test/menu/request/
+        output: |
+          menu-2 received this request from 172.30.80.10:
+
+          GET /request HTTP/1.1
+          Host: learn-cafe.test
+          X-Real-IP: 172.30.80.100
+          X-Forwarded-For: 172.30.80.100
+          X-Forwarded-Proto: https
+          user-agent: curl/8.23.0
+          accept: */*
+        explain: "You used HTTPS (and HTTP/2, which is why curl's own header names are in lower case), but the service got plain `HTTP/1.1`: the proxy did the TLS work. `X-Forwarded-Proto: https` is the only way the service knows the request was encrypted on its way to the proxy."
+
+      - guide: Check your new orders route the same way. The orders service has a `/request` page too.
+        task: Type `curl http://learn-cafe.test/orders/request` and press Enter.
+        hint: Change `menu` to `orders` in the address.
+        accept:
+          - curl http://learn-cafe.test/orders/request
+          - curl learn-cafe.test/orders/request
+        output: |
+          orders received this request from 172.30.80.10:
+
+          GET /request HTTP/1.1
+          Host: learn-cafe.test
+          X-Real-IP: 172.30.80.100
+          X-Forwarded-For: 172.30.80.100
+          X-Forwarded-Proto: http
+          User-Agent: curl/8.23.0
+          Accept: */*
+        explain: 'The orders service got `GET /request`, not `/orders/request`: the `/` at the end of your `proxy_pass` swapped the `/orders/` prefix for `/`. And it gets the same forwarded headers as the menu, because the `proxy_set_header` lines apply to the whole `server` block.'
+
+      - guide: '`exit` closes the toolbox shell and takes you back to your laptop. The toolbox keeps running.'
+        task: Type `exit` and press Enter.
+        hint: Just the one word.
+        accept:
+          - exit
+        output: ''
+        explain: You're back on your laptop, in the café's folder.
+        prompt: 'sam@laptop:~/learn-networking-practice$'
+
+    extras:
+      - accept: [dig +short learn-cafe.test]
+        output: |
+          172.30.80.10
+      - accept: ['curl http://172.30.80.10/menu/request']
+        output: |
+          menu-1 received this request from 172.30.80.10:
+
+          GET /request HTTP/1.1
+          Host: 172.30.80.10
+          X-Real-IP: 172.30.80.100
+          X-Forwarded-For: 172.30.80.100
+          X-Forwarded-Proto: http
+          User-Agent: curl/8.23.0
+          Accept: */*

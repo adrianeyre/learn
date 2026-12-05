@@ -1,0 +1,218 @@
+---
+title: From Principles to a Stack
+description: Map logs, metrics and traces onto the tools that store them, Loki, Prometheus and Tempo, see where Grafana and the OpenTelemetry Collector fit, and start the whole stack next to the Learn Café with one Docker Compose command.
+estimatedMinutes: 25
+recommendedLessons:
+  - observability/why-observability
+  - observability/opentelemetry
+  - observability/following-a-request-across-services
+  - docker/docker-compose
+  - monitoring-with-prometheus-and-grafana/the-opentelemetry-collector
+  - monitoring-with-prometheus-and-grafana/traces-with-tempo
+relatedCheatsheets:
+  - grafana-stack-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    Docker Compose: '5.8'
+    Prometheus: '3.16.0'
+    Loki: '3.7.11'
+    Tempo: '3.1.1'
+    Grafana: '13.3.2'
+    OpenTelemetry Collector Contrib: '0.166.0'
+    curl: '8.23.0'
+    jq: '1.8.2'
+cloud: false
+hrCallout: false
+---
+
+<Overview>
+Knowing that you _should_ collect logs, metrics and traces is one thing. Running the tools that collect, store and show them is another. This Course is about those tools: the open-source **Grafana stack** that many teams use to watch their software in production. This first Lesson is the map you'll use for the rest of the Course.
+
+You'll take the three kinds of telemetry from the Observability Course and give each one a home. **Loki** stores logs, **Prometheus** stores metrics and **Tempo** stores traces. **Grafana** sits on top and shows all three in one place. The **OpenTelemetry Collector** sits in the middle, taking telemetry from the café and sending each kind to the right store. **Alertmanager** decides who hears about a problem. Once you know what each part does and how they connect, the later Lessons make sense: each one zooms in on one part of this picture.
+
+It matters because, in real work, "the dashboard is empty" or "the logs are missing" is usually a question about this map: which part should have the data, and which arrow between parts is broken? Knowing the map turns a mystery into a short list of places to look.
+
+In the Terminal Labs you'll start the Learn Café's monitoring stack with one Docker Compose command: the café, a second **kitchen** service it calls, steady pretend customers, and all six monitoring tools. Then you'll open a shell on the stack's network and follow the café's orders into each store: a counter in Prometheus, log streams in Loki, and a trace in Tempo that crosses from the café into the kitchen.
+</Overview>
+
+<Step id="three-signals" title="Three signals, three questions">
+When something goes wrong at the Learn Café, you ask three different kinds of question. Each kind of **telemetry** (data a program records about itself) answers one of them:
+
+- **Logs** answer "what happened?": one line for each event, such as "order 26 placed: toast".
+- **Metrics** answer "how much, and how often?": numbers counted over time, such as "2 requests a second, 1% of them failing".
+- **Traces** answer "where did the time go?": one request's journey, step by step, across every service it touched.
+
+The Observability Course explains why you need all three and how to make each one useful. This Course puts them into practice. You'll keep coming back to one example: a customer orders toast, the café asks the kitchen to make it, and the kitchen is slow.
+
+- The **metric** shows that orders got slower at 10:15.
+- The **trace** of one slow order shows the time went in the kitchen.
+- The kitchen's **logs** for that trace show what it was doing.
+
+Each answer leads to the next question. That's why the tools in this Course link to each other, as you'll see.
+</Step>
+
+<Step id="one-store-per-signal" title="One store for each signal">
+Logs, metrics and traces have very different shapes, so each one gets its own database, built for that shape:
+
+| Signal  | Stored in      | What it keeps                                                                    | Asked with |
+| ------- | -------------- | -------------------------------------------------------------------------------- | ---------- |
+| Metrics | **Prometheus** | Numbers over time (**time series**), each named and labelled, e.g. `job="cafe"` | PromQL     |
+| Logs    | **Loki**       | Lines of text, grouped into **streams** by a few labels                          | LogQL      |
+| Traces  | **Tempo**      | **Spans** (one step each), grouped by trace id                                   | TraceQL    |
+
+They get their data in different ways, too:
+
+- **Prometheus pulls.** Every 10 seconds it **scrapes** (fetches) a web page called `/metrics` from each service it knows about. The café doesn't send its numbers anywhere; it just keeps them ready.
+- **Loki and Tempo are pushed to.** Something has to send them each log line and each span as it happens.
+
+All three are made to stay cheap at a large scale. Prometheus stores numbers, not events. Loki doesn't index the text of each line, only its few labels. Tempo finds a trace by its id rather than searching every span. You'll see what that means for how you query each one in the next Lessons.
+</Step>
+
+<Step id="grafana-and-alertmanager" title="Grafana shows, Alertmanager tells">
+Three stores, three query languages: you don't want three separate websites. **Grafana** is one website on top of them all. It stores very little itself. Instead, it has a **data source** for each store, and sends your questions to the right one. On a single dashboard, one panel can draw a Prometheus graph and the next can list Loki log lines. In Grafana's **Explore** view you can jump from a slow request in a graph, to its trace in Tempo, to the logs written during that trace.
+
+Nobody watches dashboards all day, so the stack also has to tell you when something's wrong. That's split into two jobs:
+
+- **Prometheus** checks **alerting rules** every few seconds, for example "more than 5% of café requests failed in the last 2 minutes". When a rule is true for long enough, the alert **fires**.
+- **Alertmanager** receives fired alerts and decides who hears about them, and how: it groups related alerts into one message, sends kitchen alerts to the kitchen team, and stays quiet during a planned fix.
+
+```text caption="Who reads from whom: Grafana reads every store; Prometheus sends alerts to Alertmanager"
+Grafana ──reads──► Prometheus, Loki, Tempo, Alertmanager
+Prometheus ──fired alerts──► Alertmanager ──notifications──► the team's pager
+```
+
+At the café, the "pager" is a tiny service that prints each notification, so you can see exactly who was told what.
+
+<PreferenceBlock for="visual" title="Picture it as a café's back office">
+
+Think of the stores as three filing cabinets in the café's back office: one for the till's totals (Prometheus), one for the order book (Loki) and one for the kitchen's timings (Tempo). Grafana is the manager's desk, where any drawer can be opened and laid side by side. Alertmanager is the phone on the wall that rings the right person.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="the-collector" title="The OpenTelemetry Collector sits in the middle">
+Something has to push logs and spans to Loki and Tempo. You could point every service straight at them. But then every service needs to know every store's address, format and password, and changing a store means changing every service.
+
+The **OpenTelemetry Collector** removes that problem. Every service sends its telemetry to the Collector, in one standard format called **OTLP** (the OpenTelemetry Protocol). The Collector then sends each kind of data on to the right store. It's made of three kinds of parts:
+
+- **Receivers** take data in: spans over OTLP from the café and the kitchen, and their log files.
+- **Processors** change data on the way: batching it, adding labels, or dropping some.
+- **Exporters** send data out: spans to Tempo, logs to Loki, metrics to Prometheus.
+
+A **pipeline** joins receivers to exporters through processors, one pipeline for each signal. You'll build pipelines yourself in Lesson 8.
+
+```text caption="How the café's telemetry reaches each store"
+café, kitchen ──spans (OTLP)────► Collector ──► Tempo
+café, kitchen ──JSON log files──► Collector ──► Loki
+café, kitchen ◄──scrapes /metrics── Prometheus
+```
+
+Notice that metrics take a different road. Prometheus scrapes the café's `/metrics` page itself, as Prometheus usually does. The Collector can carry metrics too, and in this stack it turns spans into request metrics for Prometheus, but scraping is the most common way and the one Lesson 3 teaches.
+
+Because the services only know about the Collector, you could swap Tempo for another trace store tomorrow and change one file, not every service. That's the point of OpenTelemetry: it's **vendor-neutral**, so the way your code records telemetry doesn't tie you to one tool.
+</Step>
+
+<Step id="meet-the-stack" title="The café's stack in one Compose file">
+The Sample App's `compose.monitoring.yaml` runs the whole picture on your computer with Docker Compose. It has ten services:
+
+| Service          | What it is                                                                                    |
+| ---------------- | --------------------------------------------------------------------------------------------- |
+| `cafe`           | The Learn Café. `POST /orders` asks the kitchen to make the order first                       |
+| `kitchen`        | A second, smaller service. `POST /tickets` makes one item                                     |
+| `traffic`        | Pretend customers: about 2 requests a second, forever                                         |
+| `pager`          | Prints each alert Alertmanager sends                                                          |
+| `otel-collector` | The OpenTelemetry Collector                                                                   |
+| `prometheus`     | Metrics and alerting rules. On your computer at `http://localhost:9090`                       |
+| `alertmanager`   | Routes alerts. At `http://localhost:9093`                                                     |
+| `loki`, `tempo`  | Logs and traces. Only on the stack's own network                                              |
+| `grafana`        | Dashboards and Explore. At `http://localhost:3000`, with no sign-in (fine on your own laptop) |
+
+The café is the same app as in the Docker and Kubernetes Courses. This file just turns on its monitoring settings, so other Courses see it exactly as before:
+
+```yaml caption="The café's monitoring settings, from compose.monitoring.yaml"
+cafe:
+  environment:
+    LOG_FORMAT: json # one JSON line per request
+    LOG_FILE: /data/cafe.log # ...also written to a file, for the Collector to read
+    OTEL_SERVICE_NAME: cafe
+    OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318 # send spans to the Collector
+    KITCHEN_URL: http://kitchen:8000 # ask the kitchen to make every order
+    FAULTS_ENABLED: 'true' # a switch to make it slow or fail
+```
+
+The last line is the **fault switch**. Later Lessons flip it to make the kitchen slow, or make orders fail, so there's always something real to find.
+
+Only Grafana, Prometheus and Alertmanager are published to your computer, and only on `127.0.0.1`, so nobody else on your network can reach them. To reach anything else, you open a shell in a small **tools** container on the stack's own network, where every service answers to its name, such as `http://cafe:8000`.
+</Step>
+
+<Step id="start-the-stack" title="Start the stack">
+Every command in this Course runs from the Sample App's `sample-app` folder. To save typing `-f compose.monitoring.yaml` every time, set Compose's `COMPOSE_FILE` variable once; every `docker compose` command then uses that file. Then one command builds the café's image and starts everything:
+
+<TryIt>
+
+```bash caption="Use compose.monitoring.yaml for every docker compose command, then start the café and the whole stack"
+export COMPOSE_FILE=compose.monitoring.yaml
+docker compose up --detach --build --wait
+```
+
+</TryIt>
+
+`--detach` gives you your terminal back, `--build` builds the café's image first, and `--wait` waits until every service with a health check says it's healthy. The first run downloads a few gigabytes of images, so it takes a few minutes; after that it starts in under a minute. (On Windows PowerShell, set the variable with `$env:COMPOSE_FILE = "compose.monitoring.yaml"`.)
+
+Try it in the Lab: start the stack, see what's running and on which ports, and check that the pretend customers and the café's JSON logs are flowing.
+
+<TerminalLab id="start-the-stack" />
+
+Everything's up. If a port is already taken on your computer, Compose stops with "port is already allocated": choose another one, for example `GRAFANA_PORT=3300 docker compose up --detach --wait`.
+</Step>
+
+<Step id="follow-the-orders" title="Follow the orders into each store">
+Now check that each signal really reaches its store. You'll do it from the **tools** container, which has `curl` and `jq` (a tool that picks fields out of JSON), on the stack's network. Each store has a small web API:
+
+- the café's own `/metrics` page, and Prometheus's `/api/v1/query`, which answers a PromQL query;
+- Loki's `/loki/api/v1/label/…/values`, which lists the values of a label;
+- Tempo's `/api/search` and `/api/traces/<id>`, which find traces and fetch one by its id;
+- Grafana's `/api/datasources`, which lists where it reads from.
+
+You'll use proper tools for each later: PromQL in Lesson 4, `logcli` in Lesson 2, Grafana's Explore in Lessons 5 and 7. For now, the point is to see the map working.
+
+<TerminalLab id="follow-the-orders" />
+
+Every arrow on the map works: the café counts orders on `/metrics` and Prometheus scrapes them, the Collector ships both services' logs to Loki, and one order's spans from two services sit together in one trace in Tempo. Grafana can read all of it.
+
+<PreferenceBlock for="hands-on" title="Open Grafana and look around">
+
+Open [http://localhost:3000](http://localhost:3000). Under **Dashboards › Learn Café**, open **Café overview**: request rate, errors and duration for the café, with its error logs below. Then open **Explore**, pick the **Tempo** data source, choose **Search**, and open any `POST /orders` trace. You'll see the café's span with the kitchen's spans inside it.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="start-afresh" title="Stop, and start a Lesson afresh">
+When you've finished, stop everything and delete its stored data with `down --volumes`:
+
+<TryIt>
+
+```bash caption="Stop the stack and delete its data"
+docker compose down --volumes
+```
+
+</TryIt>
+
+Each later Lesson starts from its own **starting point**: for example, Lesson 3 starts with Prometheus not yet scraping the café, and Lesson 7 starts with a slow kitchen. One script resets the stack and starts any Lesson from where it begins:
+
+```bash caption="Reset the stack and start Lesson 2 from its starting point"
+scripts/monitoring-lesson.sh 2
+```
+
+It runs `docker compose down --volumes`, then starts the stack again with that Lesson's settings from `monitoring/lessons/`. Lesson 9, which runs the stack on Kubernetes, uses the same script to make a `kind` cluster instead. The [Sample App instructions](https://github.com/adrianeyre/learn/tree/main/sample-app#monitoring-with-prometheus--grafana) list every starting point.
+</Step>
+
+<KeyPoints>
+- Each signal has its own store: **Prometheus** for metrics (it scrapes `/metrics`), **Loki** for logs and **Tempo** for traces (both are pushed to).
+- **Grafana** stores almost nothing: it reads every store through a data source, and links metrics, logs and traces together.
+- **Prometheus** decides an alert is firing; **Alertmanager** decides who hears about it.
+- The **OpenTelemetry Collector** sits between the services and the stores: receivers, processors and exporters, joined into one pipeline per signal.
+- `docker compose up --detach --build --wait` with `compose.monitoring.yaml` starts it all; `scripts/monitoring-lesson.sh <n>` starts any Lesson afresh.
+</KeyPoints>

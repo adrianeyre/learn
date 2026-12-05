@@ -1,0 +1,150 @@
+---
+title: Bash Syntax at a Glance
+description: Variables, quoting, parameter expansion, [[ ]] tests, if and case, loops, functions, arrays, here-docs and the special variables, each with the common mistakes beside it, using the Learn Café's scripts.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    bash: '5.2.37'
+    GNU coreutils: '9.7'
+---
+
+This sheet is for **Bash 5**. The parts marked **(4+)** are missing from the Bash 3.2 that comes with macOS: on a Mac, run `brew install bash`.
+
+## Variables and quoting
+
+| Example                    | What it does                                         |
+| -------------------------- | ---------------------------------------------------- |
+| `day="2026-12-04"`         | Set a variable: no spaces round `=`                  |
+| `"$day"`, `'$day'`         | Double quotes fill in the value; single quotes don't |
+| `"${day}_report"`          | Braces show where the name ends                      |
+| `orders=$(wc -l <"$file")` | **Command substitution**: keep the output            |
+| `$((pence / 100))`         | Arithmetic, whole numbers only                       |
+
+```bash caption="Without quotes, a value with spaces becomes several words"
+item="oat milk (l)"
+printf '[%s]\n' $item   # [oat] [milk] [(l)]
+printf '[%s]\n' "$item" # [oat milk (l)]
+```
+
+**Common mistakes:** `day = 2026-12-04` gives `day: command not found`. `"$day_report"` reads `day_report`, not `day`. Unquoted, `$file` splits at spaces and expands `*`.
+
+## Special variables
+
+| Variable             | What it holds                          |
+| -------------------- | -------------------------------------- |
+| `$0`                 | The script's name, as it was typed     |
+| `$1` … `$9`, `${10}` | The arguments, by position             |
+| `$#`                 | How many arguments there are           |
+| `"$@"`               | Every argument, each kept whole        |
+| `"$*"`               | Every argument, joined into one string |
+| `$?`                 | The last exit code: 0 is success       |
+| `$$`                 | The script's process ID                |
+
+**Common mistakes:** `$10` is `$1` then a `0`: use `${10}`. Unquoted, `$@` splits `"flat white"` in two. Every command, even `echo`, resets `$?`: save it first with `status=$?`.
+
+## Parameter expansion
+
+With `file="till/2026-12-04.csv"`, `row="07:49,Latte,1,3.20,card"`, `price="3.20"` and `item="oat milk (l)"`:
+
+| Expansion          | Gives, and what it does                                     |
+| ------------------ | ----------------------------------------------------------- |
+| `${1:-2026-12-05}` | `2026-12-05` if `$1` is unset or empty: a default           |
+| `${file#till/}`    | `2026-12-04.csv`: cut the shortest match from the **start** |
+| `${file%.csv}`     | `till/2026-12-04`: cut the shortest match from the **end**  |
+| `${row%%,*}`       | `07:49`: `%%` and `##` cut the **longest** match            |
+| `${price/./}`      | `320` from `3.20`: replace the first match                  |
+| `${item// /-}`     | `oat-milk-(l)`: replace every match                         |
+| `${item,,}`        | Lower case; `${item^^}` upper case **(4+)**                 |
+| `${#item}`         | `12`: how many characters                                   |
+
+**Common mistakes:** the patterns are wildcards (`*`, `?`, `[…]`), not regular expressions; `#` cuts the start and `%` the end.
+
+## Tests with [[ ]]
+
+| Test                       | True when…                                           |
+| -------------------------- | ---------------------------------------------------- |
+| `[[ $item == "$wanted" ]]` | The texts are the same (`!=` different)              |
+| `[[ $item == "#"* ]]`      | It starts with `#`: unquoted, the right is a pattern |
+| `[[ -n $wanted ]]`         | Not empty (`-z`: empty)                              |
+| `[[ $orders -ge 30 ]]`     | Numbers: `-eq` `-ne` `-lt` `-le` `-gt` `-ge`         |
+| `[[ -f $file ]]`           | A file (`-d` folder, `-e` anything, `-x` runnable)   |
+| `[[ -n $a && $b != x ]]`   | Both (`\|\|` either, `!` not)                        |
+
+**Common mistakes:** `[[ 10 > 9 ]]` is false (`>` compares text): use `-gt`. Unquoted, a `$wanted` of `s*` matches `scones`. With `item=latte`, `[[$item == latte]]` (no space) gives `[[latte: command not found`.
+
+## if and case
+
+```bash caption="if runs a command and checks its exit code: 0 means yes"
+if [[ $orders -ge 30 ]]; then echo "busy"
+elif [[ $orders -ge 20 ]]; then echo "steady"
+else echo "quiet"; fi
+if ! has_export "$day"; then exit 1; fi # ! means not
+```
+
+```bash caption="scripts/price.sh: case runs the first pattern that matches"
+case "${item,,}" in
+  latte | "iced latte") price=3.20 ;;
+  scone*) price=2.20 ;;
+  *) echo "Not on the menu: $item" >&2; exit 1 ;;
+esac
+```
+
+**Common mistakes:** leaving out `;;`; putting `*)` anywhere but last (it matches everything); quoting a wildcard (`"scone*"` only matches the text `scone*`).
+
+## Loops
+
+| Loop, then `; do …; done`              | Runs once for each…               |
+| -------------------------------------- | --------------------------------- |
+| `for file in till/*.csv`               | File the pattern matches          |
+| `for method in card cash`              | Word in the list                  |
+| `for day in {1..7}`                    | Number from 1 to 7                |
+| `for ((i = 0; i < 5; i++))`            | Count, C-style                    |
+| `while IFS=, read -r item on_hand min` | Line of the file after `done <`   |
+| `until [[ -f $file ]]`                 | Time round, until the test passes |
+
+`continue` skips to the next time round; `break` leaves the loop. `IFS=,` splits that one `read` at commas, and `-r` keeps backslashes.
+
+**Common mistakes:** `for line in $(cat file)` goes word by word. `cat file | while read` runs in a subshell, so its counts are lost: use `done <file` or `done < <(cmd)`. `{1..$n}` stays as the text `{1..3}`.
+
+## Functions
+
+```bash caption="Functions like those in scripts/sales-report.sh: echo gives back text; an exit code, yes or no"
+money() {
+  local pence="$1" # only money sees pence
+  printf '%d.%02d\n' $((pence / 100)) $((pence % 100))
+}
+has_export() { [[ -f "till/$1.csv" ]]; }
+echo "Takings: $(money 13500)" # Takings: 135.00
+main "$@" # run main with all the arguments
+```
+
+Inside a function, `$1`, `$#` and `"$@"` are the **function's** arguments. Define it before the line that calls it.
+
+**Common mistakes:** without `local`, a function changes the script's variable of that name. `return` is only for exit codes (0 to 255: `return 300` gives 44): `echo` data instead.
+
+## Arrays
+
+| Example                                   | What it does                                                       |
+| ----------------------------------------- | ------------------------------------------------------------------ |
+| `exports=(till/*.csv)`                    | An indexed array, counted from 0                                   |
+| `"${exports[0]}"`, `"${exports[-1]}"`     | The first; the last **(4.2+)**                                     |
+| `"${exports[@]}"`                         | Every item, each kept whole                                        |
+| `${#exports[@]}`, `${!exports[@]}`        | How many (`6`); the indexes or keys                                |
+| `exports+=("extra.csv")`                  | Add one to the end                                                 |
+| `mapfile -t rows < <(tail -n +2 "$file")` | One item per line **(4+)**                                         |
+| `local -A by_item=()`                     | An **associative array** **(4+)**; `declare -A` outside a function |
+| `by_item[latte]=9`                        | Set a value by its key; `"${!by_item[@]}"` lists the keys          |
+
+**Common mistakes:** `$exports` is only the first item. Without `-A`, every text key becomes `0`. `cmd | mapfile -t rows` fills `rows` in a subshell, so it's empty after: use `< <(cmd)`.
+
+## Here-docs and here-strings
+
+```bash caption="A here-doc feeds a command lines; a here-string (<<<) feeds it one string"
+cat <<EOF
+Sales report for $label ($(busyness "$orders"))
+EOF
+IFS=, read -r time item qty price payment <<<"$row"
+echo "$item paid by $payment" # Latte paid by card
+```
+
+**Common mistakes:** with a space before the closing `EOF`, or anything after it, the here-doc never ends. `<<EOF` fills in every `$`: for a usage text that must keep them, use `<<'EOF'`.

@@ -1,0 +1,283 @@
+---
+title: Changing Data
+description: Add rows with INSERT, change them with UPDATE and remove them with DELETE, get the changed rows back with RETURNING, write an upsert with ON CONFLICT for the café's stock deliveries, and use BEGIN, COMMIT and ROLLBACK as a safety net for every change.
+estimatedMinutes: 30
+recommendedLessons:
+  - sql-and-postgresql/tables-rows-types
+  - sql-and-postgresql/querying-with-select
+  - sql-and-postgresql/filtering-sorting-limiting
+  - sql-and-postgresql/users-roles-permissions
+  - sql-and-postgresql/backup-restore
+  - databases-and-data-modelling/transactions-and-acid
+  - secure-coding/injection
+relatedCheatsheets:
+  - sql-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    PostgreSQL: '19.0'
+    psql: '19.0'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+So far you've asked the café's database questions. Every `SELECT` read the data and left it exactly as it was. This Lesson is about the other half of SQL: the statements that **change** data. **`INSERT`** adds new rows, **`UPDATE`** changes rows that are already there, and **`DELETE`** removes them. A café's database changes all day long: every order is an `INSERT`, every delivery and every latte poured changes the stock with an `UPDATE`, and an old menu item is taken off with a `DELETE`.
+
+Changing data is where SQL can hurt you. A `SELECT` with the wrong `WHERE` shows you the wrong rows, and you try again. An `UPDATE` or `DELETE` with the wrong `WHERE`, or none at all, changes the wrong rows, and there's no undo button. So as well as the statements themselves, you'll learn the habits that make them safe: look at the rows with `SELECT` before you change them, let the database's rules stop bad changes, and wrap risky work in a **transaction** with `BEGIN`, so you can check the result and either keep it with `COMMIT` or throw it all away with `ROLLBACK`.
+
+You'll also meet two features that save a lot of work. **`RETURNING`** hands back the rows you just changed, so you can see the new order's number or the new stock level without a second query. And an **upsert**, written with `INSERT … ON CONFLICT`, says "add this row, or if it's already there, update it instead": exactly what the café needs when a delivery of oat milk arrives and it may or may not stock it already.
+
+In four Terminal Labs you'll add a new ingredient and a new order, update the oat milk and the coffee prices and delete a menu item, record a delivery with an upsert, and then delete every row in the stock room, on purpose, and get them all back with `ROLLBACK`.
+</Overview>
+
+<Step id="insert" title="INSERT adds new rows">
+**`INSERT`** adds rows to a table. You name the table, list the columns you're filling in, then give the values in the same order after **`VALUES`**:
+
+```sql caption="Add matcha powder to the café's stock room"
+INSERT INTO stock (ingredient, quantity, unit, reorder_level, supplier_id, updated_at)
+VALUES ('matcha powder', 0.5, 'kg', 0.25, 5, '2026-07-01 09:00+00');
+```
+
+psql answers **`INSERT 0 1`**. The `1` is the number of rows added. (The `0` is left over from old versions of PostgreSQL and is always 0 now.)
+
+Notice the column you **didn't** fill in: `stock_id`. It's an **identity column** (`GENERATED ALWAYS AS IDENTITY`), so the database picks the next number for you. Look the new row up and you'll see it got number 17:
+
+```text caption="The new row, with the stock_id the database chose"
+cafe=# SELECT * FROM stock WHERE ingredient = 'matcha powder';
+ stock_id |  ingredient   | quantity | unit | reorder_level | supplier_id |       updated_at
+----------+---------------+----------+------+---------------+-------------+------------------------
+       17 | matcha powder |     0.50 | kg   |          0.25 |           5 | 2026-07-01 09:00:00+00
+(1 row)
+```
+
+A few rules make `INSERT` reliable:
+
+| Rule                                    | Why                                                                                         |
+| --------------------------------------- | ------------------------------------------------------------------------------------------- |
+| Always list the columns                 | `INSERT INTO stock VALUES (…)` depends on the column order, which can change one day       |
+| Leave out identity columns              | The database numbers rows itself; it refuses a number you choose (`GENERATED ALWAYS`)       |
+| Leave out columns with a good default   | `options` on an order line defaults to `{}`; `available` on a menu item defaults to `true` |
+| Fill in every `NOT NULL` column with no default | Otherwise the row breaks the table's promise and is refused                         |
+| Add many rows at once with commas       | `VALUES (…), (…), (…)` is one statement, and much faster than one `INSERT` per row          |
+
+The table's rules from Tables, Rows & Types still apply. An `INSERT` that leaves out `ordered_at`, which is `NOT NULL` with no default, is refused with `null value in column "ordered_at" … violates not-null constraint`, and nothing is added.
+
+<PreferenceBlock for="reading-writing" title="Write the INSERT for a new supplier">
+
+The café has found a new syrup company: Syrup Street, in Bath, at `hello@syrupstreet.example`, with no phone number. Write the `INSERT` for the `suppliers` table (`supplier_id`, `name`, `email`, `phone`, `city`). Which column do you leave out, and which do you either leave out or set to `NULL`? (Answer: `INSERT INTO suppliers (name, email, city) VALUES ('Syrup Street', 'hello@syrupstreet.example', 'Bath');` leaves out `supplier_id`, which the database numbers, and `phone`, which becomes `NULL`.)
+
+</PreferenceBlock>
+</Step>
+
+<Step id="returning" title="RETURNING hands back what you changed">
+When Sam orders on the app, the café's app adds a row to `orders`, then adds a row to `order_lines` for each thing Sam ordered. But each order line needs the **order's number**, and the database picks that number. How does the app find out what it was?
+
+**`RETURNING`**. Put it at the end of an `INSERT`, `UPDATE` or `DELETE`, followed by a list of columns, just like the list after `SELECT`. The statement does its change, then hands back those columns from every row it changed:
+
+```text caption="Add Sam's order and get its new order_id back"
+cafe=# INSERT INTO orders (customer_id, ordered_at, channel, status) VALUES (42, '2026-07-01 08:00+00', 'app', 'placed') RETURNING order_id;
+ order_id
+----------
+    99978
+(1 row)
+
+INSERT 0 1
+```
+
+One statement, one trip to the database, and the app knows Sam's order is number 99978. Without `RETURNING` it would have to ask again with a `SELECT`, and on a busy morning it might find someone else's order instead.
+
+`RETURNING *` hands back every column. It's a good way to see exactly what was stored, including the defaults the database filled in for you:
+
+| You write                            | You get back                                                |
+| ------------------------------------ | ----------------------------------------------------------- |
+| `RETURNING order_id`                 | The new order's number                                      |
+| `RETURNING *`                        | Every column of every row the statement changed             |
+| `RETURNING ingredient, quantity`     | The stock level after an `UPDATE`                           |
+| `RETURNING menu_item_id, name`       | Which rows a `DELETE` took away                             |
+
+In this Terminal Lab you'll start from a fresh café, add the matcha powder and Sam's order, give the order two lines with one `INSERT`, and see two `INSERT`s the database turns away.
+
+<TerminalLab id="insert-and-return" />
+</Step>
+
+<Step id="update" title="UPDATE changes rows that are already there">
+**`UPDATE`** changes the values in rows that already exist. You name the table, say what to change with **`SET`**, and say **which rows** with `WHERE`:
+
+```sql caption="A barista used 1 litre of oat milk"
+UPDATE stock
+SET quantity = quantity - 1, updated_at = '2026-07-01 10:00+00'
+WHERE ingredient = 'oat milk';
+```
+
+`SET` can change several columns at once, separated by commas. The value on the right can be worked out from the row's own values: `quantity - 1` means "whatever it is now, take away 1". psql answers **`UPDATE 1`**: one row changed.
+
+**The `WHERE` is the most important part.** It works exactly like the `WHERE` you used with `SELECT`, and an `UPDATE` changes every row it matches. Leave it out and you change **every row in the table**: `UPDATE stock SET quantity = 0` empties the whole stock room. PostgreSQL won't ask "are you sure?".
+
+So build the habit: **`SELECT` first, then `UPDATE`.** Run a `SELECT` with the same `WHERE` and check you see the rows you expect, and only those. Then swap the `SELECT … FROM` for `UPDATE … SET`:
+
+| First, look                                              | Then, change                                                       |
+| -------------------------------------------------------- | ------------------------------------------------------------------ |
+| `SELECT name, price FROM menu_items`                     | `UPDATE menu_items SET price = price + 0.10`                       |
+| `WHERE category = 'coffee' AND available;` (7 rows)      | `WHERE category = 'coffee' AND available RETURNING name, price;`   |
+
+Check the number psql prints after an `UPDATE` too. If you meant to raise 7 coffee prices and it says `UPDATE 8`, your `WHERE` let in a row you didn't mean, such as the Pumpkin spice latte that isn't on sale.
+</Step>
+
+<Step id="delete" title="DELETE removes rows">
+**`DELETE`** removes whole rows. It has no column list, because it always takes away the entire row:
+
+```sql caption="Take the Pumpkin spice latte off the menu for good"
+DELETE FROM menu_items WHERE name = 'Pumpkin spice latte';
+```
+
+Everything said about `WHERE` for `UPDATE` goes double here. `DELETE FROM menu_items;` with no `WHERE` deletes the whole menu.
+
+The café's database has rules that protect you, though. **Foreign keys** link rows in one table to rows in another: every order line points at the menu item that was sold. Try to delete the Latte, which has been ordered thousands of times, and the database says no, because those order lines would point at nothing:
+
+```text caption="A foreign key stops the Latte being deleted"
+cafe=# DELETE FROM menu_items WHERE name = 'Latte';
+ERROR:  update or delete on table "menu_items" violates foreign key constraint "order_lines_menu_item_id_fkey" on table "order_lines"
+DETAIL:  Key (menu_item_id)=(2) is still referenced from table "order_lines".
+```
+
+The Pumpkin spice latte has never been ordered, so nothing points at it, and it can go. A foreign key can also be set up the other way round, with **`ON DELETE CASCADE`**: then deleting the row deletes the rows that point at it too. The café's `order_lines` work like that. Delete an order and its lines go with it, because an order line makes no sense without its order.
+
+| What you want                          | What to do                                                                  |
+| -------------------------------------- | --------------------------------------------------------------------------- |
+| Take an item off sale, keep its history | `UPDATE menu_items SET available = false WHERE …` (a "soft delete")       |
+| Remove a row nothing depends on        | `DELETE FROM … WHERE …`                                                     |
+| Remove an order and all its lines      | `DELETE FROM orders WHERE order_id = …` (the lines follow by `CASCADE`)     |
+
+Often the safest "delete" is an `UPDATE`: the café's Pumpkin spice latte is a seasonal drink, and it was already switched off with `available = false`. Deleting it for good only makes sense because it was never sold.
+
+In this Terminal Lab you'll check the oat milk, use some, raise the coffee prices, and try to delete two menu items and an order.
+
+<TerminalLab id="update-and-delete" />
+</Step>
+
+<Step id="upsert" title="Upsert: insert, or update if it's already there">
+A delivery arrives from Oat & About: 24 litres of oat milk. The café already has an `oat milk` row, so it should **add** 24 to that row. But a new ingredient, such as coconut milk, needs a **new** row. The delivery note doesn't say which is which.
+
+A plain `INSERT` fails for the oat milk, because `ingredient` is `UNIQUE`:
+
+```text caption="Oat milk is already in stock, so a second row is refused"
+cafe=# INSERT INTO stock (ingredient, quantity, unit, reorder_level, supplier_id, updated_at) VALUES ('oat milk', 24, 'l', 12, 3, '2026-07-01 11:00+00');
+ERROR:  duplicate key value violates unique constraint "stock_ingredient_key"
+DETAIL:  Key (ingredient)=(oat milk) already exists.
+```
+
+An **upsert** (update + insert) handles both cases in one statement. Add **`ON CONFLICT`** to the `INSERT`, name the unique column in brackets, and say what to do when the row is already there:
+
+```sql caption="Record a delivery: add a new row, or add to the one that's there"
+INSERT INTO stock (ingredient, quantity, unit, reorder_level, supplier_id, updated_at)
+VALUES ('oat milk', 24, 'l', 12, 3, '2026-07-01 11:00+00')
+ON CONFLICT (ingredient) DO UPDATE
+SET quantity = stock.quantity + EXCLUDED.quantity,
+    updated_at = EXCLUDED.updated_at;
+```
+
+Read it as: "Insert this row. If another row already has this `ingredient`, update that row instead." Inside `DO UPDATE`, two names matter:
+
+| Name               | Means                                                        | In the oat milk delivery |
+| ------------------ | ------------------------------------------------------------ | ------------------------ |
+| `stock.quantity`   | The row already in the table                                 | 8 litres                 |
+| `EXCLUDED.quantity` | The row you tried to insert, which was **excluded** (kept out) | 24 litres              |
+
+So the oat milk becomes 8 + 24 = 32 litres. There are two kinds of `ON CONFLICT`:
+
+| You write                         | When the row is already there                               |
+| --------------------------------- | ----------------------------------------------------------- |
+| `ON CONFLICT (ingredient) DO NOTHING` | Skip it quietly: psql says `INSERT 0 0`                 |
+| `ON CONFLICT (ingredient) DO UPDATE SET …` | Change the row that's there, as you say            |
+
+The column in brackets must have a `UNIQUE` rule or be the primary key: that's how PostgreSQL knows what counts as "already there". `DO UPDATE` won't run without it. In PostgreSQL 18 and newer, `RETURNING` can also show each row **before** and **after** with `old.` and `new.`, which shows which rows were updated and which were brand new.
+
+<TerminalLab id="upsert-a-delivery" />
+
+<PreferenceBlock for="visual" title="Picture the delivery note">
+
+Picture the delivery note as a list of crates and the stock room as a row of shelves, one labelled shelf per ingredient. For each crate, the upsert looks for a shelf with the same label. Found one? The crate is emptied onto it (`DO UPDATE`, adding `EXCLUDED.quantity`). No shelf yet? A new labelled shelf is put up (the `INSERT`). With `DO NOTHING`, a crate for a shelf that already exists is left by the door.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="transactions" title="Transactions: a safety net with BEGIN and ROLLBACK">
+Normally each statement you type is saved the moment it finishes. PostgreSQL calls this **autocommit**. A **transaction** changes that. Type **`BEGIN`** and from then on nothing you change is saved for good until you say so:
+
+| Command    | What it does                                                                |
+| ---------- | --------------------------------------------------------------------------- |
+| `BEGIN`    | Start a transaction                                                         |
+| `COMMIT`   | Keep every change since `BEGIN`, all together                               |
+| `ROLLBACK` | Throw away every change since `BEGIN`, as if they never happened            |
+
+Inside a transaction you see your own changes, so you can check them with a `SELECT` before you decide. Other people connected to the database don't see them until you `COMMIT`. psql shows you're in a transaction by adding a `*` to the prompt: `cafe=*#`.
+
+That makes `BEGIN` a safety net. Here's the worst mistake in this Lesson, made on purpose:
+
+```text caption="Delete the whole stock room inside a transaction, then take it back"
+cafe=# BEGIN;
+BEGIN
+cafe=*# DELETE FROM stock;
+DELETE 18
+cafe=*# SELECT count(*) FROM stock;
+ count
+-------
+     0
+(1 row)
+
+cafe=*# ROLLBACK;
+ROLLBACK
+cafe=# SELECT count(*) FROM stock;
+ count
+-------
+    18
+(1 row)
+```
+
+All 18 rows are back, because the `DELETE` was never committed.
+
+A transaction is also **all or nothing**. The café's app adds an order and its lines inside one transaction, so the database never holds an order with no lines, even if the app crashes halfway. If any statement inside a transaction fails, PostgreSQL won't run any more until you end it, and psql shows a `!` in the prompt: `cafe=!#`. Then `ROLLBACK` is the only way out, and nothing from that transaction is kept.
+
+Remember that `COMMIT` is final. Once you've committed, `ROLLBACK` can't bring anything back: only a backup can, which is what the Backup & Restore Lesson is about.
+
+In this Terminal Lab you'll delete every row in the stock room and roll it back, commit a real change to the croissants, then watch a failed change abort its transaction.
+
+<TerminalLab id="safety-net" />
+</Step>
+
+<Step id="change-safely" title="A checklist for changing data safely">
+Put the Lesson together and you get a routine the café's developers follow whenever they change live data by hand:
+
+1. **Look first.** Run a `SELECT` with the exact `WHERE` you'll use, and count the rows.
+2. **`BEGIN`.** Start a transaction, so a mistake costs nothing.
+3. **Change, with `RETURNING`.** Run the `UPDATE` or `DELETE` and read the rows it hands back.
+4. **Check the count.** Does `UPDATE 7` match the 7 rows you saw in step 1?
+5. **`COMMIT` or `ROLLBACK`.** Keep it if it's right; throw it away if anything looks wrong, and try again.
+
+Some more habits that help:
+
+| Habit                                                    | Why                                                                                 |
+| -------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Match on the primary key where you can (`WHERE order_id = 99978`) | Exactly one row, never a surprise match                                    |
+| Type the `;` last, after you've checked the `WHERE`      | psql runs nothing until it sees the `;`, so pressing Enter early only starts a new line |
+| Prefer `available = false` to deleting                   | History stays, and it's easy to switch back                                         |
+| Let the database's rules work for you                    | `NOT NULL`, `UNIQUE`, `CHECK` and foreign keys stopped five bad changes in this Lesson |
+| Don't hold a transaction open for long                   | Rows you've changed stay locked, so the café's app has to wait for them            |
+
+The app does the same in code: it sends values separately from the SQL, never by gluing text into a statement, which the Secure Coding Course's Injection Lesson explains. And the database itself can stop people making changes they shouldn't make at all, by giving each user only the permissions they need, which is the next Lesson.
+
+<PreferenceBlock for="hands-on" title="Practise the routine on your own copy">
+
+In your own `learn-sql-practice`, use the five steps to mark every `placed` order as `cancelled`. There should be 5. Did your `SELECT` find 5, did the `UPDATE` say `UPDATE 5`, and did `RETURNING order_id, status` show the five you expected? Then `ROLLBACK`, and run `./reset.sh --lesson 7` when you want a fresh café.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- `INSERT INTO table (columns) VALUES (…)` adds rows, `UPDATE table SET … WHERE …` changes them and `DELETE FROM table WHERE …` removes them; psql's `INSERT 0 1`, `UPDATE 7` or `DELETE 1` says how many rows changed.
+- `UPDATE` and `DELETE` change every row their `WHERE` matches, and every row when there's no `WHERE`, so run a `SELECT` with the same `WHERE` first and check the count.
+- `RETURNING` hands back columns from the rows a statement changed, such as a new order's `order_id`, without a second query.
+- An upsert, `INSERT … ON CONFLICT (unique column) DO UPDATE SET …`, inserts a new row or updates the one that's there; `EXCLUDED` is the row you tried to insert, and `DO NOTHING` skips it instead.
+- `BEGIN` starts a transaction: check your changes, then `COMMIT` to keep them all or `ROLLBACK` to throw them all away; once committed, only a backup can undo them.
+</KeyPoints>

@@ -1,0 +1,216 @@
+---
+title: Storage (Volumes, PVCs)
+description: See why files inside a container vanish, keep scratch files for a Pod's lifetime with an emptyDir, and give the café a PersistentVolumeClaim so its orders survive every Pod being deleted.
+estimatedMinutes: 20
+recommendedLessons:
+  - kubernetes-fundamentals/configmaps-and-secrets
+  - kubernetes-fundamentals/deployments-and-replicasets
+  - docker/volumes-and-bind-mounts
+relatedCheatsheets:
+  - core-objects
+  - troubleshooting
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    kind: '0.33'
+    Kubernetes: '1.37'
+    kubectl: '1.36'
+    curl: '8.23.0'
+---
+
+<Overview>
+Kubernetes replaces containers and Pods all the time: when one crashes, when you roll out a new version, when a Node is drained for maintenance. That's what keeps apps running, but it's bad news for anything an app writes to disk. Files written inside a container vanish with it, so a café that saves its orders there would lose them every time a Pod is replaced.
+
+This Lesson is about where data can live so that it outlasts the Pods that use it. You'll meet three kinds of storage, each lasting longer than the one before: the container's own files, an **emptyDir** volume that lasts as long as its Pod, and a **PersistentVolumeClaim** that lasts until you delete it. In real work, every database, file upload and message queue you run on Kubernetes depends on that last kind, and choosing the wrong one is a classic way to lose data.
+
+In the Docker Course you kept data in a volume; this is the Kubernetes version of the same idea. The last Lesson gave the café its settings. This one gives it the storage claim from `k8s/pvc.yaml`, so its Deployment finally has everything it needs, and the Ingress and Scaling Lessons that follow run the café exactly this way.
+
+In the first Terminal Lab you write an order in two places, crash the container with `kill 1`, then replace the whole Pod, and see which copy survives each time. In the second you claim storage with `kubectl apply`, watch a volume appear for it, place an order with `curl`, and delete every café Pod to prove the order is still there.
+</Overview>
+
+<Step id="files-vanish" title="Files in a container don't last">
+Every container has its own files, made fresh from its image when it starts. Anything the program writes there sits in the container's **writable layer**, which you met in the Docker Course. When the container goes, so do those files.
+
+In Kubernetes containers go a lot. If the café's program crashes, the **kubelet** (the Kubernetes agent on each Node) starts a new container in the same Pod, built fresh from the image. If a Pod is deleted or its Node fails, a Deployment makes a whole new Pod. Either way, the new container never sees what the old one wrote.
+
+This Lesson uses the `learn` cluster you made in Lesson 2. If you've deleted it, run `kind create cluster --name learn --config kind-cluster.yaml` and then `kind load docker-image learn-cafe:1.0 --name learn` from `learn/sample-app` first.
+
+To see it happen, save this as `scratch.yaml` in `learn/sample-app`. It's a single Pod running the café image. The `volumes` part gives it a folder called `/data`, which the next Step explains:
+
+```yaml caption="scratch.yaml: a Pod with an emptyDir volume mounted at /data"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: scratch
+spec:
+  containers:
+    - name: cafe
+      image: learn-cafe:1.0
+      volumeMounts:
+        - name: scratch-space
+          mountPath: /data
+  volumes:
+    - name: scratch-space
+      emptyDir: {}
+```
+
+In the Lab in the next Step you write the same order to `/tmp`, which is part of the container's own files, and to `/data`. Then you stop the café's main program with `kill 1`. Process number 1 is always a container's main program, so this looks to Kubernetes exactly like a crash. The kubelet starts a new container, and `kubectl get pod scratch` shows `RESTARTS` as `1`: the same Pod, but a brand-new container. The order in `/tmp` has gone with the old one.
+</Step>
+
+<Step id="empty-dir" title="An emptyDir lasts as long as its Pod">
+`/data` in the scratch Pod is a **volume**: storage that belongs to the Pod rather than to one container. This one is an **`emptyDir`**. Kubernetes makes it as an empty folder on the Node when the Pod starts, and every container in the Pod can share it.
+
+An `emptyDir` outlives a container restart, so the copy in `/data` survives the crash. But it's deleted **with the Pod**. Delete the Pod and make it again from the same file, and the new Pod gets a new, empty folder.
+
+That makes an `emptyDir` good for scratch space and caches that can be rebuilt, and for sharing files between two containers in one Pod. The café's real Deployment uses one for `/tmp`, because its root filesystem is read-only. But orders need something that lasts longer than any Pod.
+
+<PreferenceBlock for="reading-writing" title="How long does each kind of storage last?">
+
+| Where the file is written               | Survives a container restart? | Survives the Pod being deleted? |
+| --------------------------------------- | ----------------------------- | ------------------------------- |
+| The container's own files (e.g. `/tmp`) | No                            | No                              |
+| An `emptyDir` volume                    | Yes                           | No                              |
+| A PersistentVolumeClaim                 | Yes                           | Yes                             |
+
+</PreferenceBlock>
+
+Try the first two rows of that table in the Lab. When you've finished, remove the Pod and its file with `kubectl delete -f scratch.yaml` and `rm scratch.yaml`.
+
+<TerminalLab id="scratch-space" />
+</Step>
+
+<Step id="claim-storage" title="Ask for storage with a PersistentVolumeClaim">
+Storage that outlives Pods comes in three parts:
+
+- a **PersistentVolume** (PV) is a piece of real storage in the cluster, such as a disk;
+- a **PersistentVolumeClaim** (PVC) is a request for storage: "I need 1 GiB that one Node can write to". A Pod uses the claim, not the disk itself;
+- a **StorageClass** describes one kind of storage, and names a **provisioner**: a program that makes a new PersistentVolume whenever a claim asks for one. This is called **dynamic provisioning**.
+
+So you never make the disk by hand. You write a claim, and the StorageClass makes a volume to match. Every kind cluster comes with one StorageClass, called `standard`:
+
+```text caption="Output of kubectl get storageclass"
+NAME                 PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+standard (default)   rancher.io/local-path   Delete          WaitForFirstConsumer   false                  45m
+```
+
+`(default)` means a claim that doesn't name a StorageClass gets this one. Its provisioner, the **local-path provisioner**, makes each volume as a folder on one Node's disk. Cloud clusters have their own default StorageClass that makes real cloud disks instead, so the same claim works on GKE, EKS and AKS. The café's claim, `k8s/pvc.yaml`, asks for 1 GiB:
+
+```yaml caption="The spec of k8s/pvc.yaml"
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+```
+
+When you apply it, `kubectl get pvc` shows it as `Pending`, with no volume yet. That's on purpose. The StorageClass's binding mode is **`WaitForFirstConsumer`**: it waits until a Pod uses the claim, so it can make the volume on the same Node as that Pod.
+</Step>
+
+<Step id="mount-the-claim" title="Mount the claim in the café">
+The café's Deployment, `k8s/deployment.yaml`, already uses the claim. Under `volumes` it names the claim, and under `volumeMounts` it puts that volume at `/data`, where the café saves `orders.json`:
+
+```yaml caption="How k8s/deployment.yaml mounts the claim (other parts left out)"
+volumeMounts:
+  - name: data
+    mountPath: /data
+volumes:
+  - name: data
+    persistentVolumeClaim:
+      claimName: cafe-data
+```
+
+As soon as a café Pod needs the claim, the provisioner makes a PersistentVolume and the claim becomes **`Bound`** to it. The volume's name starts `pvc-` because it was made for a claim. Then look at where the Pods run:
+
+```text caption="Output of kubectl get pods -o wide (some columns left out)"
+NAME                    READY   STATUS    RESTARTS   AGE   IP            NODE
+cafe-68b959678f-5mmzd   1/1     Running   0          10s   10.244.2.12   learn-worker2
+cafe-68b959678f-ctqzd   1/1     Running   0          10s   10.244.2.13   learn-worker2
+```
+
+Both café Pods are on the **same** Node. That's because of the claim's **access mode**, `ReadWriteOnce`, shown as **RWO**: only one Node at a time may mount the volume to read and write. A local-path volume is also a folder on one Node's disk, so any Pod that uses it must run on that Node. The scheduler puts both replicas there for you. The other access modes are:
+
+- **ReadOnlyMany** (ROX): Pods on many Nodes may read, but not write;
+- **ReadWriteMany** (RWX): Pods on many Nodes may read and write. This needs shared storage, such as a network file system;
+- **ReadWriteOncePod** (RWOP): only one Pod in the whole cluster may use the volume.
+
+So to spread the café's Pods over both Nodes, it would need RWX storage, or to keep its orders in a database instead of a file. Real apps usually do the second.
+</Step>
+
+<Step id="survive-restarts" title="Prove an order survives">
+Time for the real test: place an order, delete **every** café Pod, and see whether the order is still there. The Deployment makes new Pods straight away. They have new names and new containers, but they mount the **same claim**, so they should find the same volume and the same `orders.json`.
+
+That's the whole point of a PersistentVolumeClaim. Pods are meant to be thrown away and replaced without a second thought; the claim is the one thing that stays. In the Lab, start from an empty cluster: apply the claim, start the café, place an order from a client Pod, then delete both café Pods and read the orders file in their replacements.
+
+<TerminalLab id="orders-that-last" />
+</Step>
+
+<Step id="where-it-lives" title="Where the data lives, and when it's deleted">
+Where is that file really? A kind Node is a Docker container, so on your own machine you can look inside it. The local-path provisioner keeps its volumes in `/var/local-path-provisioner` on the Node. Use the Node from the `NODE` column of `kubectl get pods -o wide`: here it's `learn-worker2`.
+
+<TryIt>
+
+```bash caption="List the volumes on the Node, then read the orders file straight from the Node's disk"
+docker exec learn-worker2 ls /var/local-path-provisioner
+docker exec learn-worker2 sh -c 'cat /var/local-path-provisioner/*/orders.json'
+```
+
+</TryIt>
+
+The first command prints one folder, named after the volume and the claim: `pvc-755705c5-b473-4647-92f5-a91d924af130_default_cafe-data`. The second prints Alex's order. The data lives on the Node, outside every Pod.
+
+So what happens to it when you no longer need it? The `RECLAIM POLICY` column of `kubectl get pv` says `Delete`. The **reclaim policy** decides what happens to a PersistentVolume when its claim is deleted:
+
+- **`Delete`**: the volume and all its data are deleted too. This is the default for volumes a StorageClass makes;
+- **`Retain`**: the volume and its data are kept, for a person to look at, back up or clean up by hand.
+
+Deleting a Pod never deletes a claim. But deleting the **claim** can delete your data. For data you can't lose, such as real customers' orders, use a StorageClass with `Retain` and take backups.
+
+<PreferenceBlock for="hands-on" title="See which Node the volume belongs to">
+
+`kubectl describe pv` shows the details of every PersistentVolume, including the folder it uses and the Node it's tied to:
+
+```text caption="Part of the output of kubectl describe pv"
+Reclaim Policy:    Delete
+Access Modes:      RWO
+VolumeMode:        Filesystem
+Capacity:          1Gi
+Node Affinity:
+  Required Terms:
+    Term 0:        kubernetes.io/hostname in [learn-worker2]
+Message:
+Source:
+    Type:          HostPath (bare host directory volume)
+    Path:          /var/local-path-provisioner/pvc-755705c5-b473-4647-92f5-a91d924af130_default_cafe-data
+```
+
+**Node Affinity** ties the volume to one Node, which is why the scheduler puts every café Pod there.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="tidy-up" title="Tidy up">
+Delete the café's Service, Deployment, claim, Secret and ConfigMap. Because the reclaim policy is `Delete`, the PersistentVolume and its folder go too. `kubectl wait --for=delete` waits until the volume has gone. Then check the Node's folder is empty:
+
+<TryIt>
+
+```bash caption="Delete the café's objects, wait for the volume to go, then check it has gone"
+kubectl delete -f k8s/service.yaml -f k8s/deployment.yaml -f k8s/pvc.yaml -f k8s/secret.yaml -f k8s/configmap.yaml
+kubectl wait --for=delete pv --all --timeout=60s
+kubectl get pv
+docker exec learn-worker2 ls /var/local-path-provisioner
+```
+
+</TryIt>
+
+`kubectl get pv` prints `No resources found`, and the `ls` prints nothing at all: Alex's order has gone for good. The cluster itself stays for the next Lesson.
+</Step>
+
+<KeyPoints>
+- Files in a container's own filesystem vanish when the container restarts, and an `emptyDir` volume vanishes when its Pod is deleted.
+- A PersistentVolumeClaim asks for storage, and a StorageClass's provisioner makes a matching PersistentVolume for it (dynamic provisioning).
+- Pods mount the claim, so new Pods find the same data: the café's orders survive every Pod being deleted.
+- ReadWriteOnce lets only one Node mount a volume at a time, so all the café's replicas run on one Node.
+- The reclaim policy decides what happens when the claim is deleted: `Delete` removes the volume and its data, while `Retain` keeps them.
+</KeyPoints>

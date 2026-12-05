@@ -1,0 +1,244 @@
+---
+title: Rate Limiting & Counters
+description: Count safely with INCR, see why it beats GET and SET when two tills count at once, then limit how often each client may call the café's API with a fixed-window limiter built from INCR and EXPIRE and a sliding-window limiter built from a sorted set.
+estimatedMinutes: 30
+recommendedLessons:
+  - redis-and-caching/redis-basics
+  - api-design/errors-that-help
+  - http-and-curl/methods-status-codes
+  - http-and-curl/headers-content-types
+  - redis-and-caching/data-types
+  - redis-and-caching/expiry-eviction
+relatedCheatsheets:
+  - redis-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Redis: '8.12.0'
+    redis-cli: '8.12.0'
+    Python: '3.15.2'
+    redis-py: '8.2.0'
+    curl: '8.7.1'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+Redis is very good at counting. How many people looked at the menu today, how many flat whites were sold, how many times one customer has called the café's API in the last ten seconds: each is just a number that goes up. Redis has commands made for exactly that, starting with **`INCR`**, and they stay right even when a hundred programs count at the same moment.
+
+The first half of this Lesson is about counters. You'll learn `INCR` and its relatives, why they're safe when reading a number and writing it back isn't, and how to keep a separate counter for each day that tidies itself away.
+
+The second half uses counters to build something every public API needs: a **rate limiter**. A rate limiter says "each client may make 5 requests every 10 seconds", and turns away the sixth with `429 Too Many Requests`. It protects the café's kitchen from a buggy app that calls in a loop, and stops one customer hogging the service. You'll build two kinds. A **fixed window** counts requests in blocks of time with `INCR` and `EXPIRE`: simple and tiny, but it lets a burst through at the edge of a block. A **sliding window** keeps a record of each request in a sorted set, so it always counts exactly the last 10 seconds.
+
+In three Terminal Labs you'll count menu visits with `INCR`, switch the café to `lesson-8-done` and watch its fixed-window limiter turn requests away, then run a sliding window by hand in redis-cli, inside a `MULTI` transaction.
+</Overview>
+
+<Step id="count-with-incr" title="Count with INCR">
+**`INCR key`** adds 1 to the number stored in a key, and answers with the **new** value. If the key doesn't exist, Redis starts it at 0 first, so the first `INCR` answers 1. You never have to create a counter before you use it.
+
+```text caption="Count visits to the menu"
+127.0.0.1:6379> INCR visits:menu
+(integer) 1
+127.0.0.1:6379> INCR visits:menu
+(integer) 2
+127.0.0.1:6379> INCR visits:menu
+(integer) 3
+127.0.0.1:6379> GET visits:menu
+"3"
+```
+
+A counter is just a **string** that holds a whole number. `GET` reads it like any other string, in quotes. There are a few relatives:
+
+| Command                       | Does                                               | Café example                              |
+| ----------------------------- | -------------------------------------------------- | ----------------------------------------- |
+| `INCR key`                    | Adds 1                                             | One more visit to the menu                |
+| `INCRBY key 10`               | Adds any whole number                              | A coach party of 10 walks in              |
+| `DECR key` / `DECRBY key 3`   | Takes away 1, or any whole number                  | A croissant sold from the stock count     |
+| `INCRBYFLOAT key 3.20`        | Adds a number with a decimal point                 | The till's takings for the day            |
+
+`INCR` only works on whole numbers. Try it on a key that holds `Flat white`, and Redis answers `(error) ERR value is not an integer or out of range`, and changes nothing.
+
+In this Terminal Lab you'll count menu visits, add and take away, see the error, and make a counter for one day that deletes itself.
+
+<TerminalLab id="count-with-incr" />
+</Step>
+
+<Step id="why-incr-is-safe" title="Why INCR is safe">
+You could count without `INCR`: `GET` the number, add one in your code, then `SET` it back. With one till, that works. With two, it goes wrong.
+
+```text caption="Two tills count a sale at the same time, with GET and SET"
+till 1: GET sales:flat-white   → "7"
+till 2: GET sales:flat-white   → "7"
+till 1: SET sales:flat-white 8
+till 2: SET sales:flat-white 8   ← two sales, but the count only went up by one
+```
+
+Both tills read 7 before either wrote, so both wrote 8. One sale vanished. This is called a **race condition**, and it's a lost update: the result depends on who gets there first.
+
+`INCR` doesn't have this problem, because the read, the add and the write all happen **inside Redis, in one command**. Redis runs commands one at a time, so two `INCR`s can never interleave: one goes 7 → 8, and the other 8 → 9. A single command that can't be split up like this is called **atomic**.
+
+That's why counters in Redis use `INCR`, not `GET` and `SET`. It's also what makes rate limiting possible: thousands of requests can count themselves at once, and the count stays exact.
+</Step>
+
+<Step id="counters-that-expire" title="Counters that tidy themselves away">
+Often you want a count **for a period**: visits today, sales this hour. Put the period in the key name, and each period gets its own counter:
+
+```text caption="One counter per day, which deletes itself after two days"
+127.0.0.1:6379> INCR visits:menu:2026-12-03
+(integer) 1
+127.0.0.1:6379> EXPIRE visits:menu:2026-12-03 172800
+(integer) 1
+127.0.0.1:6379> TTL visits:menu:2026-12-03
+(integer) 172800
+```
+
+- Tomorrow, the code counts into `visits:menu:2026-12-04` instead, which starts again at 1. Yesterday's count stays readable under its own key.
+- `EXPIRE` gives the counter a TTL, here 172,800 seconds (two days), so old counters delete themselves. Without it, Redis would fill up with a key for every day forever.
+- Set the TTL once, when the counter is first made: that's when `INCR` answers `1`. (Setting it on every `INCR` would push the expiry further away each time.)
+
+This pattern, **a key per period, with a TTL**, is exactly what the simplest rate limiter is made of.
+</Step>
+
+<Step id="why-rate-limit" title="Why rate-limit an API?">
+The café's menu API is open to anyone with the address. Most callers are well-behaved: a till, the customer app. But one buggy app stuck in a loop can send hundreds of requests a second. Every miss goes to the slow kitchen, so one bad client can make the café slow for everyone.
+
+A **rate limiter** caps how often each client may call. The café's rule, from `lesson-8-done`, is **5 requests every 10 seconds per client**:
+
+- The client is named by its `X-Api-Key` header, such as `till-1`. A request without one counts as `anonymous`.
+- Every answer has an `X-RateLimit-Remaining` header: how many more requests the client may make in this window.
+- The sixth request gets **`429 Too Many Requests`**, the HTTP status code for exactly this, and doesn't touch the kitchen.
+
+Redis is a good home for the counts because every copy of the menu service shares the same Redis. If the café ran three copies behind a load balancer, each counting in its own memory, a client could make 5 requests to **each** one. Counting in Redis means 5 in total.
+
+In the menu service, the check happens in `allowed()`, which runs before every request:
+
+```python caption="allowed() at lesson-8-done (menu/app.py)"
+def allowed(client):
+    """May this client make another request? Returns (yes or no, how many requests it has left, or None)."""
+    return ratelimit.fixed_window(cache, client)  # or ratelimit.sliding_window(cache, client)
+```
+</Step>
+
+<Step id="fixed-window" title="A fixed-window rate limiter">
+A **fixed window** splits time into blocks of 10 seconds: 12:00:00 to 12:00:09, then 12:00:10 to 12:00:19, and so on. Each client gets one counter per block, and may make 5 requests in it.
+
+```python caption="fixed_window in menu/ratelimit.py at lesson-8-done"
+LIMIT = 5  # requests…
+WINDOW = 10  # …every 10 seconds
+
+
+def fixed_window(r, client):
+    window = int(time.time()) // WINDOW
+    key = f"ratelimit:fixed:{client}:{window}"
+    count = r.incr(key)
+    if count == 1:
+        r.expire(key, WINDOW)
+    return count <= LIMIT, max(LIMIT - count, 0)
+```
+
+1. **Which window is it?** `int(time.time()) // WINDOW` divides the time in seconds by 10 and drops the remainder, so every second from …040 to …049 gives the same window number, `179633104`.
+2. **One key per client per window**, such as `ratelimit:fixed:till-1:179633104`.
+3. **`INCR` counts this request** and answers the new count, safely, however many requests arrive at once.
+4. **The first request in a window sets a TTL** of 10 seconds, so the counter deletes itself once its window is over.
+5. **Allowed if the count is 5 or less.** The count keeps going up for refused requests, which doesn't matter: anything over 5 is refused.
+
+Done by hand in redis-cli, the first two requests in a window look like this:
+
+```text caption="The fixed window by hand: count, set the TTL, count again"
+127.0.0.1:6379> INCR ratelimit:fixed:till-3:179633110
+(integer) 1
+127.0.0.1:6379> EXPIRE ratelimit:fixed:till-3:179633110 10
+(integer) 1
+127.0.0.1:6379> INCR ratelimit:fixed:till-3:179633110
+(integer) 2
+```
+
+It's tiny: one key and one small number per client, whatever the traffic. In this Terminal Lab you'll switch the café to `lesson-8-done` and run into the limit.
+
+<TerminalLab id="fixed-window" />
+</Step>
+
+<Step id="edge-burst" title="The burst at the edge">
+Fixed windows have one weak spot. The limit is "5 per block", not "5 in any 10 seconds". Watch what a client can do at the edge between two blocks:
+
+```text caption="Ten requests in two seconds, all allowed by a fixed window"
+12:00:08  5 requests  → window 12:00:00–12:00:09, counts 1–5, all allowed
+12:00:10  5 requests  → window 12:00:10–12:00:19, counts 1–5, all allowed
+```
+
+Ten requests in about two seconds, twice the limit, and the fixed window allowed every one, because they fell in two different windows. For the café that's harmless. For an API where the limit really matters, such as a login page that should slow down password guessing, it can be a problem.
+
+A bigger window doesn't fix it: a limit of 100 per minute still allows 200 in a couple of seconds around the minute. To always count "the last 10 seconds, from right now", you need a sliding window.
+</Step>
+
+<Step id="sliding-window" title="A sliding-window rate limiter">
+A **sliding window** remembers **when** each request came in, and counts only those in the last 10 seconds, whenever you ask. It uses a **sorted set**: each member is one request, and its score is the time it came in.
+
+```python caption="sliding_window in menu/ratelimit.py at lesson-8-done"
+def sliding_window(r, client):
+    key = f"ratelimit:sliding:{client}"
+    now = time.time()
+    pipe = r.pipeline()  # MULTI … EXEC: the four commands run together, with nothing in between
+    pipe.zremrangebyscore(key, 0, now - WINDOW)  # forget requests older than the window
+    pipe.zadd(key, {str(uuid.uuid4()): now})  # remember this one
+    pipe.zcard(key)  # count what's left
+    pipe.expire(key, WINDOW)  # tidy up once the client goes quiet
+    _, _, count, _ = pipe.execute()
+    return count <= LIMIT, max(LIMIT - count, 0)
+```
+
+For each request, four commands:
+
+| Command                                  | What it does                                                              |
+| ---------------------------------------- | ------------------------------------------------------------------------- |
+| `ZREMRANGEBYSCORE key 0 <now − 10>`      | Removes every request older than 10 seconds                               |
+| `ZADD key <now> <unique id>`             | Adds this request, scored by the time; a unique id so none overwrite      |
+| `ZCARD key`                              | Counts the members left: the requests in the last 10 seconds              |
+| `EXPIRE key 10`                          | Deletes the whole set once the client has been quiet for 10 seconds       |
+
+There's no edge to burst through: at 12:00:10, the five requests from 12:00:08 are still inside the last 10 seconds, so the sixth is refused.
+
+The price is **memory**: one member per request in the window, rather than one number. With a limit of 5 that's nothing; with a limit of 10,000 per hour, it adds up.
+
+**All four together: `MULTI` and `EXEC`.** Each command is atomic on its own, but this needs all **four** to run with nothing from another client in between. Otherwise two requests could both remove, both add, and both count at the same moment. **`MULTI`** starts a **transaction**: Redis queues each command (answering `QUEUED`) until **`EXEC`**, then runs them all in one go and answers with every reply in a list. In Python, `r.pipeline()` does the same.
+
+In this Terminal Lab you'll be the rate limiter: run a sliding window by hand for `till-1`, inside `MULTI` and `EXEC`.
+
+<TerminalLab id="sliding-window-by-hand" />
+</Step>
+
+<Step id="choose-a-limiter" title="Fixed or sliding?">
+| Question                           | Fixed window                                   | Sliding window                                       |
+| ---------------------------------- | ---------------------------------------------- | ---------------------------------------------------- |
+| Redis data per client              | One counter (a string), per window             | One sorted set, with a member per recent request     |
+| Commands per request               | `INCR`, plus `EXPIRE` on the first             | Four, in `MULTI … EXEC`                              |
+| Bursts at a window's edge          | Up to twice the limit                          | Never more than the limit                            |
+| Good for                           | Most APIs: simple, cheap, good enough          | Limits that must be exact, such as login attempts    |
+
+Start with the fixed window: it's what most APIs use, and the edge burst rarely matters. Move to the sliding window when "never more than N in any 10 seconds" really has to hold.
+
+Whichever you choose, be kind to the client:
+
+- Answer **`429 Too Many Requests`**, so the client knows to slow down, not that something broke.
+- Send headers such as **`X-RateLimit-Remaining`** on every answer, and ideally **`Retry-After`**, saying how many seconds to wait.
+- Limit **per client**, by API key or user, not for everyone at once, so one noisy client doesn't block the others.
+
+<TryIt>
+
+Switch the café to the sliding window: in `menu/app.py`, change `allowed()` to `return ratelimit.sliding_window(cache, client)`, then restart the menu service and send seven requests. The sixth and seventh still get 429 (`200 200 200 200 200 429 429`), and `ZCARD` answers `7`: the sorted set remembers every request, refused ones too, so a client that keeps trying stays blocked.
+
+```bash caption="Use the sliding window, then look at its sorted set"
+docker compose restart menu
+for i in 1 2 3 4 5 6 7; do curl -s -o /dev/null -w "%{http_code} " -H "X-Api-Key: till-1" http://localhost:8090/menu/1; done; echo
+docker compose exec redis redis-cli ZCARD ratelimit:sliding:till-1
+```
+
+</TryIt>
+</Step>
+
+<KeyPoints>
+- `INCR key` adds 1 and answers the new value, starting from 0 if the key doesn't exist; `INCRBY`, `DECR` and `INCRBYFLOAT` are its relatives. It's atomic, so counters stay right when many clients count at once, unlike `GET` then `SET`.
+- Put the period in a counter's key (`visits:menu:2026-12-03`, `ratelimit:fixed:till-1:179633104`) and give it a TTL with `EXPIRE` when `INCR` answers 1, so old counters delete themselves.
+- A **fixed-window** rate limiter does `INCR` on a key per client per window and refuses requests once the count passes the limit (5 in 10 seconds for the café, answered with 429). It's tiny, but lets up to twice the limit through at a window's edge.
+- A **sliding-window** rate limiter keeps a sorted set of request times per client and, in one `MULTI … EXEC`, removes old ones with `ZREMRANGEBYSCORE`, adds this one with `ZADD`, counts with `ZCARD` and sets `EXPIRE`, so it never allows more than the limit in any 10 seconds.
+</KeyPoints>

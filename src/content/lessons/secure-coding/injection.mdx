@@ -1,0 +1,205 @@
+---
+title: Injection
+description: See how text pasted into a command becomes part of the command. Use the café's menu search to read every account's password hash with SQL injection, then fix it with a parameterised query, prove it with a test, and run other programs safely with subprocess.
+estimatedMinutes: 30
+recommendedLessons:
+  - secure-coding/never-trust-input
+  - secure-coding/passwords-and-authentication
+  - secure-coding/cross-site-scripting-and-output-encoding
+  - api-design/pagination-filtering-and-sorting
+relatedCheatsheets:
+  - owasp-top-10-at-a-glance
+  - secure-code-review-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    FastAPI: '0.165.1'
+    pytest: '9.2.0'
+    Git: '2.54'
+    curl: '8.7'
+---
+
+<Overview>
+Your code often hands a job to another program by writing it a little command: a **SQL** query for the database (SQL is the language databases understand), a command line for the shell, a pattern for a search. If you build that command by pasting in text a client sent, the client can write part of your command. That's **injection**, and for twenty years it has been one of the most common and most damaging mistakes in web software.
+
+The café's menu search is a good example. You type `latte`, and the café pastes it into a SQL query that finds every menu item with "latte" in its name. But what if the search words aren't really search words? In the last Lesson an item id with a quote in it was turned away because it wasn't on the menu. The search has no such luck: its words go straight into the SQL.
+
+In this Lesson you'll see why the database can't tell your SQL from the client's, then do it yourself: break the search with a single quote, show a menu item that isn't for sale yet, and then read every account's email and password hash through the menu search. You'll fix it the right way, with a **parameterised query**, which keeps the client's words as data that can never become code, and bring in a test that proves the attack no longer works.
+
+Finally you'll meet injection's cousin, **shell command injection**, in a small Python script that runs another program, and learn to use `subprocess` safely. As always: only ever attack your own local copy.
+</Overview>
+
+<Step id="code-and-data" title="When data becomes code">
+A database doesn't receive Python. It receives a string of SQL, such as:
+
+```sql caption="The SQL the café runs for a search for latte"
+SELECT id, name, price_pence FROM menu WHERE available = 1 AND name LIKE '%latte%'
+```
+
+Most of that string is **code**: instructions the café's developer wrote. Only `latte` is **data**: the thing to look for. The quote marks around `%latte%` are where the data starts and stops. (`%` means "any characters here", so `'%latte%'` means "has latte somewhere in it".)
+
+Here is how the café builds that string at `lesson-3-start`:
+
+```python caption="The menu search in cafe/app.py at lesson-3-start"
+@app.get("/menu/search", response_model=Menu)
+def search_menu(q: str):
+    """Menu items whose name has q in it, such as ?q=latte."""
+    rows = db.query(f"SELECT id, name, price_pence FROM menu WHERE available = 1 AND name LIKE '%{q}%'")
+    return Menu(items=[menu_item(row) for row in rows])
+```
+
+The `f"..."` is an **f-string**: Python pastes the value of `q` in where `{q}` is. The database then gets one string, and it has no way to know which parts came from the developer and which from the client. If `q` has a quote mark in it, the data ends early, and **whatever comes after the quote is read as SQL**. The client is now writing code.
+
+That's the whole idea of injection: **data crossing into code**. It happens whenever a program builds a command for another program by gluing strings together: SQL for a database, a command line for the shell, a query for a directory server, a template for a web page. The fix is always the same shape too: keep the data in a separate box that the other program will never run.
+</Step>
+
+<Step id="exploit-the-search" title="Break into the search">
+Let's see what the search can be made to do. You'll send three search words, each a little worse than the last:
+
+- `'` on its own. The quote ends the data early, the SQL no longer makes sense, and the database gives up.
+- `' OR 1=1 --`. The quote ends the data, `OR 1=1` adds a test that's always true, and `--` starts a SQL **comment**, so the database ignores the rest of the line, including the café's own closing quote. Every item matches, even the secret one that isn't on sale yet.
+- `zzz' UNION SELECT email, password_hash, 0 FROM accounts --`. `UNION` joins the results of a second query onto the first. The search for `zzz` finds nothing, and the second query, which the attacker wrote, reads the **accounts** table instead.
+
+Search words go in the **query string**, the part of the URL after `?`. Spaces, quotes and `=` signs can't go into a URL as they are, so you'll ask curl to **URL-encode** them (turn each one into a safe code such as `%27` for a quote) with `--data-urlencode`. `-G` tells curl to put that data in the URL of a GET request, not in a body.
+
+Remember the rule: you're attacking **your own local copy** of the café, and nothing else. Doing this to someone else's website is a crime.
+
+<TerminalLab id="exploit-the-search" />
+</Step>
+
+<Step id="parameterised-queries" title="Parameterised queries keep data in its box">
+You might think the fix is to take the quote marks out, or to "escape" them by putting a backslash in front. Don't. That's sanitisation, a deny-list, and Lesson 2 showed why those lose: every database has its own odd rules about quotes, and attackers know them all.
+
+The real fix is a **parameterised query** (also called a **prepared statement**). You write the SQL with a **placeholder**, a `?`, where the data goes, and you send the data **separately**:
+
+```python caption="The menu search in cafe/app.py at lesson-3-done"
+rows = db.query("SELECT id, name, price_pence FROM menu WHERE available = 1 AND name LIKE ?", (f"%{q}%",))
+```
+
+The SQL string is now fixed: it's exactly the same whatever anyone searches for. The search words travel in their own box, the **parameter** `(f"%{q}%",)`. The database reads and understands the SQL first, and only then puts the parameter in where the `?` is, as a value. By then it's too late for the value to change what the query does. A search for `' OR 1=1 --` now really looks for menu items with the characters `' OR 1=1 --` in their name, and finds none.
+
+A few things to know:
+
+- **Every database library has parameters.** Python's `sqlite3` uses `?`; others use `%s` or `:name`. Look up the right one, and never use Python's own `%` or `f"..."` to build SQL.
+- **Placeholders are for values only.** You can't use one for a table name, a column name or `ASC`/`DESC`. When those come from a client, such as a "sort by" field, check them against an **allow-list** of the few you accept, and paste in only your own text.
+- **ORMs help, mostly.** An **ORM** (a library that writes the SQL for you, such as SQLAlchemy) uses parameters for you. But most ORMs also let you write raw SQL, and the same rules apply there.
+- **Validation still helps, but it isn't the fix.** Limiting search words to, say, 50 characters is good input checking. But a menu item can honestly be called "Pain au chocolat (O'Brien's recipe)", so you can't ban quotes. Parameters make the quote harmless instead.
+
+<PreferenceBlock for="visual" title="Picture the two boxes">
+
+Draw the query as a form with a blank box in it: `... WHERE name LIKE [ ]`. Before the fix, the café wrote the search words straight onto the form, so they could write outside the box. With a parameter, the search words are written on a separate slip of paper and slotted into the box after the form is printed. Whatever is on the slip, the form around it can't change.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="test-then-fix" title="Prove it with a test, then fix it">
+As in Lesson 2, the fix comes with a test that fails first. `tests/test_injection.py` at `lesson-3-done` sends the three attacks you just tried, and checks that each is **only ever searched for**: the answer is `200 OK` with no items. It also checks the secret pumpkin spice latte never appears, and that an ordinary search for `latte` still finds the latte, so "turn every search away" can't pass.
+
+```python caption="The main test in tests/test_injection.py"
+@pytest.mark.parametrize(
+    "attack",
+    [
+        "'",
+        "' OR 1=1 --",
+        "zzz' UNION SELECT email, password_hash, 0 FROM accounts --",
+    ],
+)
+def test_sql_in_a_search_is_only_ever_searched_for(attack):
+    response = search(attack)
+    assert response.status_code == 200
+    assert response.json() == {"items": []}
+```
+
+`@pytest.mark.parametrize` runs the same test once for each attack in the list, so one test function checks all three. Keep tests like this: they're the reason the hole stays closed when someone "tidies up" the search next year.
+
+<TerminalLab id="test-then-fix" />
+</Step>
+
+<Step id="replay-the-attack" title="Replay the attack">
+The tests are green, so try the attacks again by hand against the fixed café. The search words are now only ever data: they reach the database, but only as the thing to look for.
+
+<TerminalLab id="replay-the-attack" />
+
+<PreferenceBlock for="hands-on" title="Try your own payloads">
+
+With the fixed café running, try your own search words with `curl -s -G http://127.0.0.1:8000/menu/search --data-urlencode "q=..."`: `latte'--`, `%`, `" OR ""="`, or `zzz' UNION SELECT name, type, 0 FROM sqlite_master --`. That last one, at `lesson-3-start`, lists the database's own tables, `accounts` and `menu`: it's how an attacker finds out what there is to steal. Each should come back as an ordinary search. Why does `%` show every item that's on sale? Because it's a `LIKE` wildcard: it's still data, but data that means "anything". It can't show the secret item, because `available = 1` is in the fixed SQL.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="shell-command-injection" title="Shell command injection and subprocess">
+SQL isn't the only place this happens. Python code sometimes runs another program, and the risky way to do that is through the **shell**, the program that reads command lines in a terminal. To a shell, `;` means "and then run this next command", `|` joins programs together, `$( )` runs a command inside another, and `#` starts a comment. If a client's text reaches a shell, the client can use all of those.
+
+Say the café has a small script that counts how many orders in its log mention a word. It's written the risky way:
+
+```python caption="count_unsafe.py: a word pasted into a shell command"
+import subprocess
+import sys
+
+word = sys.argv[1]
+# Unsafe: the word is pasted into a command line, and a shell reads it.
+subprocess.run(f"grep -c {word} orders.log", shell=True)
+```
+
+`subprocess.run` runs another program, here `grep -c`, which counts the lines that contain a word. `shell=True` hands the whole string to the shell. Next to it in the folder is a file the script should never show, `till-float.txt`. Watch what happens when the "word" has a `;` in it:
+
+```console caption="Counting lattes, then an injection, with count_unsafe.py"
+$ python count_unsafe.py latte
+2
+$ python count_unsafe.py 'latte orders.log; cat till-float.txt #'
+2
+Till float: £150. Safe code: 4721
+```
+
+The shell ran `grep -c latte orders.log`, then, because of the `;`, a second command, `cat till-float.txt`, and treated the café's own `orders.log` at the end as a comment. The attacker can run **any command** with the script's permissions. (`os.system(...)` works the same way, and is just as risky.)
+
+The safe way is to give `subprocess.run` a **list** of arguments and no shell at all:
+
+```python caption="count_safe.py: a list of arguments, and no shell"
+import subprocess
+import sys
+
+word = sys.argv[1]
+# Safe: a list of arguments and no shell. "--" means "no more options", so the word can't pretend to be one.
+subprocess.run(["grep", "-c", "--", word, "orders.log"])
+```
+
+```console caption="The same two words with count_safe.py"
+$ python count_safe.py latte
+2
+$ python count_safe.py 'latte orders.log; cat till-float.txt #'
+0
+```
+
+With a list, there's no shell to read `;` or `#`. `grep` gets the whole of the attacker's text as one argument, the word to look for, and finds it in no lines: `0`. It's the parameterised query idea again: the program's name and options are code, and the word is data in its own box.
+
+Two more rules make it complete:
+
+- **Put `--` before the client's text.** Most commands read anything starting with `-` as an **option**. Without `--`, a "word" of `-v` would be taken as one of `grep`'s options (the one that turns its search upside down), not as a word to look for. `--` means "no more options after this", so `-v` is searched for, not obeyed.
+- **Don't run another program if Python can do the job.** Counting lines in a file needs no `grep` at all: `sum(word in line for line in open("orders.log"))` gives the same `2`, and there's no command line to inject into. The same goes for copying files (`shutil`), making folders (`pathlib`) and fetching URLs.
+
+If you truly need a shell, for example to use a pipe, pass the client's text through `shlex.quote()` first, which wraps it so the shell sees it as one plain word. But a list and no shell is simpler and safer.
+</Step>
+
+<Step id="injection-everywhere" title="One idea, many places">
+SQL and the shell are the best known, but injection turns up wherever code is built by gluing strings together. They all have the same fix: **send the data separately, in a form the other program will only ever treat as data.**
+
+| Where                           | The risky way                                     | The safe way                                                  |
+| ------------------------------- | ------------------------------------------------- | ------------------------------------------------------------- |
+| A SQL database                  | an f-string with the client's words in it        | a parameterised query with `?` placeholders                   |
+| The shell                       | `subprocess.run(f"...", shell=True)`, `os.system` | `subprocess.run([...])` with a list, `--`, or no program at all |
+| A web page                      | the client's text pasted into the HTML            | escaping the text for HTML (Lesson 7)                         |
+| A document database such as MongoDB | the client's JSON used as the query          | building the query yourself, with the client's text as values |
+| A log file                      | the client's text written as it is, new lines and all | taking out new lines, or logging structured JSON          |
+
+When you review code, look for the warning signs: an f-string, `+` or `%` building SQL; `shell=True` or `os.system`; `eval()` or `exec()` (which run text as Python, and are injection waiting to happen); and any template built from a client's text. Wherever you see one, ask: "could the client's text get out of its quotes?"
+</Step>
+
+<KeyPoints>
+- Injection happens when a program builds a command for another program by pasting in a client's text, so the client can write part of the command: data crosses into code.
+- At `lesson-3-start` the café's menu search pasted `q` into its SQL, so `' OR 1=1 --` showed a secret menu item and a `UNION` read every account's email and password hash.
+- The fix is a parameterised query: fixed SQL with a `?` placeholder, and the client's text sent separately as a parameter, so it can only ever be data. Don't try to strip or escape quotes yourself.
+- Run other programs with `subprocess.run([...])` and a list of arguments, never `shell=True` or `os.system` with a client's text; put `--` before it, or better, do the job in Python.
+- Prove the fix with a test that sends the attacks and expects them to be only searched for, and keep the test so the hole stays closed.
+</KeyPoints>

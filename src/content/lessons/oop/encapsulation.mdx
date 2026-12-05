@@ -1,0 +1,239 @@
+---
+title: Encapsulation
+description: Give the café's objects a protective shell. Learn Python's _private convention and name-mangling, and why Python trusts the caller; use @property and a setter so a price can never be negative; make Order.add refuse a quantity under 1; and change how an order stores its lines without breaking the code that uses it.
+estimatedMinutes: 30
+recommendedLessons:
+  - oop/methods-and-behaviour
+  - oop/inheritance
+  - clean-code/handling-errors-cleanly
+  - ddd/aggregates-and-invariants
+  - ddd/entities-and-value-objects
+  - tdd/test-driving-a-bug-fix
+relatedCheatsheets:
+  - oop-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+After the last Lesson, the café's `Order` adds its own items and works out its own total. But it still has no way to say "no". Type `python -m cafe latte=0` and the till prints a receipt for no lattes. Set a latte's price to `-50` and Python accepts it. And `order.lines` is a plain list that any code can change, or empty, from outside.
+
+**Encapsulation** is the fix. It means keeping an object's data inside it, like a nut in its shell, and letting other code reach that data only through methods that check the rules. Requests come in through the front door, `order.add(latte, 2)`, and a bad one, such as a negative price, bounces off with a clear error instead of quietly getting in.
+
+This Lesson shows how Python does it. You'll learn the **one-underscore** convention for private names, such as `_price`, and the **two-underscore** names that Python renames for you, and why Python never truly locks anything: it trusts the caller. You'll use **`@property`** and a **setter** so a price is checked every time it's set, and make `Order.add` refuse a quantity under 1. Then you'll see the real reward: because callers only use the order's methods, you can change how it stores its lines, from a list to a dictionary, and none of them notice.
+
+In three Terminal Labs you'll prove the holes are real, add the rules with tests that show bad values are refused, and see the inside of the order change while its callers carry on as before.
+</Overview>
+
+<Step id="holes-in-the-shell" title="Nothing stops a bad value getting in">
+At `lesson-4-start`, a `MenuItem` sets its price with a plain assignment, and `Order.add` appends whatever it's given:
+
+```python caption="MenuItem.__init__ in cafe/menu.py and Order.add in cafe/orders.py at lesson-4-start"
+    def __init__(self, name: str, kind: str, price: int) -> None:
+        self.name = name
+        self.kind = kind
+        self.price = price
+
+    def add(self, item: MenuItem, quantity: int = 1) -> None:
+        """Add some of a menu item to the order."""
+        self.lines.append((item, quantity))
+```
+
+So any value gets in. A quantity of `0` makes a receipt line for nothing. A quantity of `-2` makes a negative bill, and even the maths goes wrong, because `format_price` was never written for negative numbers: minus 640 pence prints as `£-7.60`. A price of `-50` is accepted without a murmur. And because `order.lines` is a public list, code anywhere can call `order.lines.clear()` and wipe out an order.
+
+These are the holes the café's `NOTES.md`, from Lesson 1, warned about: "Any code can set a quantity to -2 or a price to -50, and the till carries on." The tests pass, because none of them tries a bad value. In this Terminal Lab you'll start Lesson 4 and see each hole for real.
+
+<TerminalLab id="see-the-holes" />
+</Step>
+
+<Step id="invariants" title="Invariants: rules that must always be true">
+An **invariant** is a rule about an object that must always be true, from the moment it's made until it's gone. The café has two:
+
+- **A menu item's price is never negative.** Zero is fine (a free glass of water), but `-50` is never a price.
+- **An order has at least 1 of each item in it.** There's no such thing as a line for 0 lattes, or -2.
+
+An invariant is only worth anything if it holds **every** time. If you check the price in one place but not another, sooner or later a bad price slips in through the place you forgot.
+
+That's what encapsulation gives you: **one door** for each change. If the only way to set a price is through code that checks it, and the only way to add to an order is `add`, then you need to write each check once, and it can't be skipped.
+
+| Compared | At `lesson-4-start` | At `lesson-4-done` |
+| --- | --- | --- |
+| Setting a price | `item.price = -50` stores `-50` | Raises `ValueError: a price can't be negative: -50` |
+| Adding 0 lattes | A `Latte x0 £0.00` line | Raises `ValueError: latte=0: order at least 1` |
+| The order's lines | A public list anyone can change | Private, read through `lines()`, which hands out a copy |
+
+Checking the rule **inside the object** is better than checking it in every caller, such as in `__main__.py` before calling `add`. A test, another program or a future web page might call `add` too, and none of them would get the check. Domain-Driven Design takes this idea much further, in its Lesson on aggregates and invariants.
+</Step>
+
+<Step id="properties-guard-the-price" title="A property checks every new price">
+You want `item.price` to keep working everywhere it's used, and also to check every new value. Python's **`@property`** does both. It turns a method into something that looks like a plain attribute from outside:
+
+```python caption="The price property in cafe/menu.py at lesson-4-done"
+    def __init__(self, name: str, kind: str, price: int) -> None:
+        self.name = name
+        self.kind = kind
+        self.price = price  # goes through the setter below, so it is checked too
+
+    @property
+    def price(self) -> int:
+        """The price in pence."""
+        return self._price
+
+    @price.setter
+    def price(self, pence: int) -> None:
+        if pence < 0:
+            raise ValueError(f"a price can't be negative: {pence}")
+        self._price = pence
+```
+
+There are two methods, both called `price`:
+
+- The **getter**, marked `@property`, runs when code **reads** `item.price`. It returns the real value, kept in `self._price`.
+- The **setter**, marked `@price.setter`, runs when code **assigns** `item.price = ...`. It checks the new value, and only stores it if it's allowed. Otherwise it **raises** a `ValueError`, which stops the program unless something catches it.
+
+Look at `__init__`: `self.price = price` goes through the setter too, so even a brand-new `MenuItem("latte", "drink", -50)` is refused. The rule holds from the moment the object is made.
+
+Nothing outside the class had to change. The receipt still reads `item.price`, and the tests still write `MenuItem("scone", "food", 250)`. That's the big advantage of a property: you can add a check later, without changing a single caller. In languages such as Java, people write `getPrice()` and `setPrice()` methods from day one, just in case. In Python you don't need to: start with a plain attribute, and turn it into a property when it needs a rule.
+
+A property with a getter and no setter is **read-only**: assigning to it raises an `AttributeError`. That's a simple way to make something that can't change after the object is made.
+</Step>
+
+<Step id="guard-the-quantity" title="Make add refuse a quantity under 1">
+The order's rule lives in its one door for adding items, `add`:
+
+```python caption="Order.add in cafe/orders.py at lesson-4-done"
+    def add(self, item: MenuItem, quantity: int = 1) -> None:
+        """Add some of a menu item to the order. Adding more of the same item adds to its line."""
+        if quantity < 1:
+            raise ValueError(f"{item.name}={quantity}: order at least 1")
+        self._quantities[item] = self._quantities.get(item, 0) + quantity
+```
+
+The check comes first, before anything changes, so a refused item leaves the order exactly as it was. The till turns the error into a friendly message, and the error's text, `latte=0: order at least 1`, uses the same words the person typed:
+
+```python caption="main() in cafe/__main__.py at lesson-4-done"
+    try:
+        order = Order.from_words(args.items)
+    except (KeyError, ValueError) as error:
+        parser.error(str(error.args[0]))
+```
+
+`parser.error` prints the usage and the message, and stops the program. It also catches the `KeyError` that `find_item` raises for something that isn't on the menu.
+
+How do you know the rules work? With **tests that prove bad values are refused**. `pytest.raises` passes only if the code inside it raises the error you name:
+
+```python caption="Two of the new tests in tests/test_menu.py and tests/test_orders.py at lesson-4-done"
+def test_a_price_cannot_be_changed_to_a_negative_one():
+    scone = MenuItem("scone", "food", 250)
+    with pytest.raises(ValueError):
+        scone.price = -50
+    assert scone.price == 250
+
+
+def test_an_order_needs_at_least_one_of_an_item():
+    order = Order()
+    with pytest.raises(ValueError, match="order at least 1"):
+        order.add(find_item("latte"), 0)
+    assert order.lines() == []
+```
+
+Each test checks two things: that the bad value is refused, and that the object is **unchanged** afterwards. In this Terminal Lab you'll take the new tests first and watch them fail, then take the code that makes them pass, and try the bad values again.
+
+<TerminalLab id="guard-the-invariants" />
+
+<PreferenceBlock for="hands-on" title="Write the guards yourself first">
+
+After you take the tests with `git restore --source lesson-4-done tests`, try to make them pass yourself before you take the code. Turn `price` into a property in `cafe/menu.py`, add the check to `Order.add`, and catch the error in `cafe/__main__.py`. Four of the seven failures are about `lines()`, from the next two Steps, so aim to get the price and quantity tests passing first: `python -m pytest -q tests/test_menu.py`.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="private-names" title="Private names: a convention, and a little renaming">
+Many languages have a `private` keyword that stops code outside a class from touching a field at all. Python doesn't. Instead it has two conventions, both about underscores:
+
+- **One underscore**, such as `_price` or `_quantities`, means "private: this is the class's own business, please don't use it from outside". Python doesn't enforce it, but editors and linters take the hint, and people reading the code see it at once.
+- **Two underscores**, such as `__pin`, makes Python **rename** the attribute inside the class, to `_Till__pin`. This is called **name-mangling**. Code outside that writes `till.__pin` gets an `AttributeError`, but `till._Till__pin` still works.
+
+Name-mangling isn't really a lock. It exists so a subclass can't overwrite its parent's attribute by accident, by using the same name:
+
+```python caption="Name-mangling keeps two __pin attributes apart"
+class Till:
+    def __init__(self) -> None:
+        self.__pin = "1234"
+
+
+class BigTill(Till):
+    def __init__(self) -> None:
+        super().__init__()
+        self.__pin = "9999"  # doesn't overwrite Till's pin
+
+
+print(vars(BigTill()))
+```
+
+```text caption="What it prints: each class's __pin is stored under its own name"
+{'_Till__pin': '1234', '_BigTill__pin': '9999'}
+```
+
+`vars()` shows an object's attributes. Each class got its own `__pin`. You'll meet subclasses and `super()` properly in the next Lesson, Inheritance. Most Python code uses one underscore, and keeps two for this rare case.
+
+**Why does Python trust the caller?** Python's view is that the people using a class are adults who can read the underscore and decide. Sometimes a test or a debugging session really does need to look inside, and Python lets it. So even after this Lesson, the shell can be broken on purpose:
+
+```python caption="One underscore is a request, not a lock (run at lesson-4-done)"
+from cafe.menu import find_item
+
+latte = find_item("latte")
+latte._price = -50  # skips the setter, so nothing checks it
+print(latte.price)
+```
+
+```text caption="What it prints"
+-50
+```
+
+Encapsulation in Python protects against **mistakes**, not against someone determined to get round it. Writing `._price` from outside the class is a choice, in plain sight, that a reviewer will question. Typing `latte=0` at the till is an honest slip, and that's the one the setter and `add` now catch.
+</Step>
+
+<Step id="change-the-inside" title="Change the inside without breaking the callers">
+Encapsulation's real reward is freedom to change. At `lesson-3-done`, the order kept a public list, `self.lines`, and the receipt read it. At `lesson-4-done`, it keeps a private dictionary from each item to how many, and hands out a list through a method:
+
+```python caption="Order's private data and its lines method in cafe/orders.py at lesson-4-done"
+    def __init__(self) -> None:
+        # Private: only the Order's own methods use it. Each item, and how many of it.
+        self._quantities: dict[MenuItem, int] = {}
+
+    def lines(self) -> list[tuple[MenuItem, int]]:
+        """Return each item in the order and how many of it, as a new list the caller can't use to change the order."""
+        return list(self._quantities.items())
+```
+
+Three things changed inside, and callers only had to add `()`, from `order.lines` to `order.lines()`:
+
+- **Two lattes merge.** `latte latte` used to make two `Latte x1` lines. Now `add` adds to the latte's count in the dictionary, so the receipt shows one `Latte x2` line. The receipt's code didn't change at all; it just loops over `order.lines()`.
+- **The lines can't be changed from outside.** `lines()` builds a **new** list each time, so `order.lines().clear()` empties that copy, and the order is untouched.
+- **The storage could change again.** If the café later keeps lines in a database, only `Order` changes, as long as `lines()`, `add`, `total` and `vat` still do what they say.
+
+The receipt also now follows "tell, don't ask" a little better: it asks the order for a list of lines through a method, rather than reading the order's own data. What a class offers to the outside, its public methods and properties, is called its **interface**. Keep the interface small and steady, and the inside is yours to change. That idea grows into whole principles in the SOLID Principles Course, and Python's `@dataclass(frozen=True)`, in Lesson 9, makes objects that can't be changed at all.
+
+In this Terminal Lab you'll see the inside change while the callers carry on, run the private-names example from the last Step, and commit your work.
+
+<TerminalLab id="change-the-inside" />
+
+<PreferenceBlock for="listening" title="Say the order's interface out loud">
+
+Read the order's public methods aloud, as if explaining them to a new colleague: "You make an order with `Order()` or `Order.from_words`. You add to it with `add`, which refuses anything under 1. You ask it for `lines`, its `total` and its `vat`." If you can explain everything a caller needs without mentioning `_quantities` or dictionaries, the inside is properly hidden.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Encapsulation keeps an object's data inside it and lets other code change it only through methods that check the rules, so an invariant such as "a price is never negative" holds every time.
+- One underscore, such as `_price`, means "private, please don't touch"; two, such as `__pin`, makes Python rename it to `_Till__pin` so subclasses can't clash. Neither is a lock: Python trusts the caller, and protects against mistakes, not determined misuse.
+- `@property` and a setter let `item.price` look like a plain attribute while every new value is checked; a `ValueError` refuses a bad one, and `__init__` goes through the setter too.
+- Tests with `pytest.raises` prove bad values are refused and the object is unchanged afterwards.
+- Because callers only use `add` and `lines()`, the order could swap a public list for a private dictionary, and `latte latte` now merges into `Latte x2`, without breaking them.
+</KeyPoints>

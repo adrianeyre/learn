@@ -1,0 +1,111 @@
+"""python -m cafe: the "Ask the Café" assistant, its agent and the tools around it. See README.md."""
+
+import argparse
+import sys
+from pathlib import Path
+
+import practice_model as model
+
+from . import tools, workflow
+from . import responses  # noqa: F401  (the Practice Model's authored replies for this café)
+from .agent import Agent
+from .shop import changes
+
+ASK_SYSTEM = (
+    'You are "Ask the Café", the Learn Café\'s assistant. Answer briefly and kindly from what you know about the '
+    "café."
+)
+
+
+def ask(args) -> int:
+    """One model call, no tools: the assistant as it was before it became an agent."""
+    messages = [{"role": "system", "content": ASK_SYSTEM}, {"role": "user", "content": args.question}]
+    print(f"Ask the Café: {model.chat(messages)['choices'][0]['message']['content']}")
+    return 0
+
+
+def note(args) -> int:
+    print(workflow.stock_note(args.item))
+    return 0
+
+
+def agent(args) -> int:
+    options = dict(max_steps=args.max_steps, temperature=args.temperature, seed=args.seed, flaky=set(args.flaky))
+    runner = Agent(**options)
+    try:
+        result = runner.run(args.goal)
+    except model.ContextWindowExceeded as full:
+        print(f"Error: {full}")
+        return 1
+    if result.stopped == "answered":
+        print(f"Ask the Café: {result.answer}")
+    else:
+        print(f"Stopped: reached the {result.stopped} before an answer.")
+    for change in changes(runner.shop):
+        print(f"  changed: {change}")
+    return 0
+
+
+def list_tools(args) -> int:
+    for name in tools.NAMES:
+        tool = tools.BY_NAME[name]
+        inputs = ", ".join(tool.parameters["properties"])
+        print(f"{name}({inputs}){'  [changes things]' if tool.changes_things else ''}\n    {tool.description}")
+    return 0
+
+
+def chat(args) -> int:
+    """Replays a conversation from a file, one customer message per line, sending the whole history every turn."""
+    agent = Agent(show=lambda _: None)
+    history: list[dict] = []
+    for line in Path(args.file).read_text().splitlines():
+        if not line.strip():
+            continue
+        print(f"{args.customer}: {line}")
+        try:
+            result = agent.run(line, history)
+        except model.ContextWindowExceeded as full:
+            print(f"Error: {full}")
+            return 1
+        print(f"Ask the Café: {result.answer}")
+        history = result.messages[1:]  # everything but the system prompt, sent again next turn
+        print(f"    history: {model.tokens.count_messages(history):,} tokens")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m cafe", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    p = commands.add_parser("ask", help="ask the assistant one question: one model call, no tools")
+    p.add_argument("question")
+    p.set_defaults(run=ask)
+
+    p = commands.add_parser("note", help="a fixed workflow: check an item's stock, then write a counter note")
+    p.add_argument("item")
+    p.set_defaults(run=note)
+
+    p = commands.add_parser("agent", help="give the agent a goal")
+    p.add_argument("goal")
+    p.add_argument("--max-steps", type=int, default=6)
+    p.add_argument("--temperature", type=float, default=0.0)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--flaky", action="append", default=[], metavar="TOOL", help="make TOOL's first call time out")
+    p.set_defaults(run=agent)
+
+    commands.add_parser("tools", help="list the agent's tools").set_defaults(run=list_tools)
+
+    p = commands.add_parser("chat", help="replay a conversation, one customer message per line")
+    p.add_argument("customer")
+    p.add_argument("file")
+    p.set_defaults(run=chat)
+
+
+
+
+    args = parser.parse_args(argv)
+    return args.run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

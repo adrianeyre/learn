@@ -1,0 +1,534 @@
+# Terminal Labs for Helm & GitOps › Promoting Between Environments. See docs/templates/labs.yaml.
+# Output captured from real runs on a kind cluster prepared with `bash learn/sample-app/helm/start.sh 9`, using the
+# practice Git server; its URLs are shown as GitHub's (https://github.com/your-user/cafe-gitops). The pull requests
+# were opened and merged on the practice Git server; the `gh` output shows what GitHub CLI 2.103.3 prints for them.
+labs:
+  - id: two-environments
+    title: Two environments in one repository
+    intro: "You've run start.sh 9, and Argo CD is deploying dev and prod from your cafe-gitops repository. Argo CD's port is open in a second terminal. Look at how the repository holds both environments, then ask Argo CD and the cluster what each one runs."
+    prompt: 'you@laptop:~/cafe-gitops$'
+    points: 30
+    steps:
+      - guide: "The chart lives in `charts/learn-cafe`. List what's in it."
+        task: 'Type `ls charts/learn-cafe` and press Enter.'
+        hint: ls, then charts/learn-cafe.
+        accept:
+          - ls charts/learn-cafe
+          - ls charts/learn-cafe/
+        output: |
+          Chart.lock
+          Chart.yaml
+          templates
+          values-dev.yaml
+          values-prod.yaml
+          values.yaml
+        explain: 'One chart, with one values.yaml shared by every environment, and a small values file for each environment: values-dev.yaml and values-prod.yaml.'
+
+      - guide: Read dev's values file. It holds only what dev changes.
+        task: 'Type `cat charts/learn-cafe/values-dev.yaml` and press Enter.'
+        hint: cat, then charts/learn-cafe/values-dev.yaml.
+        accept:
+          - cat charts/learn-cafe/values-dev.yaml
+        output: |
+          # The dev environment: only what's different from values.yaml. Small, so it's cheap to run.
+          replicaCount: 1
+
+          cafe:
+            greeting: Welcome to the Learn Café (dev)!
+
+          persistence:
+            size: 256Mi
+        explain: One Pod, its own greeting and a small volume. There's no image setting, so dev uses the chart's appVersion, 1.0.
+
+      - guide: Because both environments are files side by side, `diff` shows exactly how they differ. Lines starting `<` are dev's; lines starting `>` are prod's.
+        task: 'Type `diff charts/learn-cafe/values-dev.yaml charts/learn-cafe/values-prod.yaml` and press Enter.'
+        hint: diff, then the dev file, then the prod file.
+        accept:
+          - diff charts/learn-cafe/values-dev.yaml charts/learn-cafe/values-prod.yaml
+        output: |
+          1,2c1,2
+          < # The dev environment: only what's different from values.yaml. Small, so it's cheap to run.
+          < replicaCount: 1
+          ---
+          > # The prod environment: only what's different from values.yaml. More Pods, more memory, and a Redis cache.
+          > replicaCount: 3
+          5c5
+          <   greeting: Welcome to the Learn Café (dev)!
+          ---
+          >   greeting: Welcome to the Learn Café!
+          7,8c7,15
+          < persistence:
+          <   size: 256Mi
+          ---
+          > resources:
+          >   requests:
+          >     cpu: 100m
+          >     memory: 128Mi
+          >   limits:
+          >     memory: 512Mi
+          >
+          > redis:
+          >   enabled: true
+        explain: "Prod runs 3 Pods with more memory and a Redis cache; dev runs 1 Pod with a smaller volume. With a branch per environment, you couldn't compare them this easily."
+
+      - guide: To use the `argocd` command, log in to Argo CD first. Its first password for the user `admin` is kept in the cluster.
+        task: 'Type `argocd admin initial-password -n argocd` and press Enter.'
+        hint: argocd admin initial-password, then -n argocd.
+        accept:
+          - argocd admin initial-password -n argocd
+          - argocd admin initial-password --namespace argocd
+        output: |
+          a6MVc9887fOSg71f
+
+           This password must be only used for first time login. We strongly recommend you update the password using `argocd account update-password`.
+        explain: Your password is different. Copy it for the next step. On a real team, you'd change it, or log in through your company's single sign-on.
+
+      - guide: Log in through the port you opened in the second terminal. `--insecure` accepts the practice certificate Argo CD made for itself. Paste the password when it asks.
+        task: 'Type `argocd login localhost:8443 --username admin --insecure` and press Enter.'
+        hint: argocd login localhost:8443, then --username admin and --insecure.
+        accept:
+          - argocd login localhost:8443 --username admin --insecure
+          - argocd login localhost:8443 --insecure --username admin
+        output: |
+          Password:
+          'admin:login' logged in successfully
+          Context 'localhost:8443' updated
+        explain: You're logged in. The argocd command remembers it, so you won't need to do this again until the login expires.
+
+      - guide: '`argocd app list` shows every Application, with its sync and health.'
+        task: 'Type `argocd app list` and press Enter.'
+        hint: argocd app list.
+        accept:
+          - argocd app list
+          - argocd app ls
+        output: |
+          NAME              CLUSTER                         NAMESPACE  PROJECT  STATUS  HEALTH   SYNCPOLICY  CONDITIONS  REPO                                           PATH               TARGET
+          argocd/cafe-dev   https://kubernetes.default.svc  cafe-dev   default  Synced  Healthy  Auto-Prune  <none>      https://github.com/your-user/cafe-gitops.git  charts/learn-cafe  main
+          argocd/cafe-prod  https://kubernetes.default.svc  cafe-prod  default  Synced  Healthy  Auto-Prune  <none>      https://github.com/your-user/cafe-gitops.git  charts/learn-cafe  main
+        explain: "Two Applications, one per environment. They read the same repository, the same PATH and the same TARGET branch, main; only their NAMESPACE differs (and the values file, which this list doesn't show). Both are Synced and Healthy."
+
+      - guide: Ask the cluster which image dev runs. `-o wide` adds the IMAGES column.
+        task: 'Type `kubectl get deployments -n cafe-dev -o wide` and press Enter.'
+        hint: kubectl get deployments -n cafe-dev, then -o wide.
+        accept:
+          - kubectl get deployments -n cafe-dev -o wide
+          - kubectl get deploy -n cafe-dev -o wide
+          - kubectl get deployments --namespace cafe-dev -o wide
+        output: |
+          NAME   READY   UP-TO-DATE   AVAILABLE   AGE   CONTAINERS   IMAGES           SELECTOR
+          cafe   1/1     1            1           30s   cafe         learn-cafe:1.0   app.kubernetes.io/instance=cafe,app.kubernetes.io/name=learn-cafe
+        explain: One Pod, running learn-cafe:1.0.
+
+      - guide: Now prod.
+        task: 'Type `kubectl get deployments -n cafe-prod -o wide` and press Enter.'
+        hint: The same command, with -n cafe-prod.
+        accept:
+          - kubectl get deployments -n cafe-prod -o wide
+          - kubectl get deploy -n cafe-prod -o wide
+          - kubectl get deployments --namespace cafe-prod -o wide
+        output: |
+          NAME   READY   UP-TO-DATE   AVAILABLE   AGE   CONTAINERS   IMAGES           SELECTOR
+          cafe   3/3     3            3           30s   cafe         learn-cafe:1.0   app.kubernetes.io/instance=cafe,app.kubernetes.io/name=learn-cafe
+        explain: Three Pods, also on 1.0. Next, you'll promote 1.1, starting with dev.
+
+  - id: promote-to-dev
+    title: Promote 1.1 to dev with a pull request
+    intro: Both environments run 1.0, and CI has built learn-cafe:1.1. Make a branch, change dev's image tag, and open a pull request. When it's merged, watch Argo CD deploy it.
+    prompt: 'you@laptop:~/cafe-gitops$'
+    points: 40
+    steps:
+      - guide: Make a short-lived branch for the change, named after what it does.
+        task: 'Type `git switch -c dev-cafe-1.1` and press Enter.'
+        hint: git switch -c, then dev-cafe-1.1.
+        accept:
+          - git switch -c dev-cafe-1.1
+          - git switch --create dev-cafe-1.1
+          - git checkout -b dev-cafe-1.1
+        output: |
+          Switched to a new branch 'dev-cafe-1.1'
+        explain: "You're on the new branch. main, which Argo CD follows, hasn't changed."
+
+      - guide: "In your editor, open `charts/learn-cafe/values-dev.yaml` and add `image:` with `tag: '1.1'` under it, after `replicaCount: 1`, with a blank line either side, as in this Step. Save it. Then check your change with `git diff`."
+        task: 'Type `git diff` and press Enter.'
+        hint: git diff, two words.
+        accept:
+          - git diff
+        output: |
+          diff --git a/charts/learn-cafe/values-dev.yaml b/charts/learn-cafe/values-dev.yaml
+          index 9ebdfbc..9e2d749 100644
+          --- a/charts/learn-cafe/values-dev.yaml
+          +++ b/charts/learn-cafe/values-dev.yaml
+          @@ -1,6 +1,9 @@
+           # The dev environment: only what's different from values.yaml. Small, so it's cheap to run.
+           replicaCount: 1
+
+          +image:
+          +  tag: '1.1'
+          +
+           cafe:
+             greeting: Welcome to the Learn Café (dev)!
+
+        explain: "Three lines added, in dev's file only. That's the whole promotion: easy to review."
+
+      - guide: Commit it, with a message that says which environment and what changed. `-a` includes every changed file Git already tracks.
+        task: 'Type `git commit -am "dev: learn-cafe 1.1"` and press Enter.'
+        hint: 'git commit -am, then the message in quotes: "dev: learn-cafe 1.1".'
+        accept:
+          - 'git commit -am "dev: learn-cafe 1.1"'
+          - 'git commit -a -m "dev: learn-cafe 1.1"'
+        output: |
+          [dev-cafe-1.1 6f5177a] dev: learn-cafe 1.1
+           1 file changed, 3 insertions(+)
+        explain: One commit on your branch. Your commit ID will be different.
+
+      - guide: Push the branch to your repository. `-u` remembers where it goes, for later pushes.
+        task: 'Type `git push -u origin dev-cafe-1.1` and press Enter.'
+        hint: git push -u origin, then the branch name.
+        accept:
+          - git push -u origin dev-cafe-1.1
+          - git push --set-upstream origin dev-cafe-1.1
+        output: |
+          remote:
+          remote: Create a pull request for 'dev-cafe-1.1' on GitHub by visiting:
+          remote:      https://github.com/your-user/cafe-gitops/pull/new/dev-cafe-1.1
+          remote:
+          To https://github.com/your-user/cafe-gitops.git
+           * [new branch]      dev-cafe-1.1 -> dev-cafe-1.1
+          branch 'dev-cafe-1.1' set up to track 'origin/dev-cafe-1.1'.
+        explain: "The branch is on your Git host, but Argo CD doesn't deploy it: it follows main."
+
+      - guide: Open a pull request with the GitHub CLI. `--title` and `--body` say what it is and why. (On the practice Git server, open it in its web page instead.)
+        task: 'Type `gh pr create --title "dev: learn-cafe 1.1" --body "Promote café image 1.1 to dev."` and press Enter.'
+        hint: 'gh pr create, then --title "dev: learn-cafe 1.1" and --body "Promote café image 1.1 to dev."'
+        accept:
+          - 'gh pr create --title "dev: learn-cafe 1.1" --body "Promote café image 1.1 to dev."'
+          - 'gh pr create -t "dev: learn-cafe 1.1" -b "Promote café image 1.1 to dev."'
+        output: |
+          Creating pull request for dev-cafe-1.1 into main in your-user/cafe-gitops
+
+          https://github.com/your-user/cafe-gitops/pull/1
+        explain: "Pull request #1. On a team, a teammate would review it now, and you'd fix anything they ask for with more commits on the same branch."
+
+      - guide: Once it's approved, merge it. `--merge` makes a merge commit, which keeps your commit as it is.
+        task: 'Type `gh pr merge 1 --merge` and press Enter.'
+        hint: gh pr merge 1, then --merge.
+        accept:
+          - gh pr merge 1 --merge
+          - gh pr merge 1 -m
+          - gh pr merge --merge 1
+        output: |
+          ✓ Merged pull request your-user/cafe-gitops#1 (dev: learn-cafe 1.1)
+        explain: The change is on main now. That merge is the deploy.
+
+      - guide: Go back to main on your computer, and pull the merge.
+        task: 'Type `git switch main` and press Enter.'
+        hint: git switch main.
+        accept:
+          - git switch main
+          - git checkout main
+        output: |
+          Switched to branch 'main'
+        explain: Your main doesn't have the merge yet. Pull it.
+
+      - guide: '`git pull origin main` fetches main from your Git host and brings your copy up to date.'
+        task: 'Type `git pull origin main` and press Enter.'
+        hint: git pull origin main.
+        accept:
+          - git pull origin main
+        output: |
+          From https://github.com/your-user/cafe-gitops
+           * branch            main       -> FETCH_HEAD
+          Updating 3fed2b3..6ea1e95
+          Fast-forward
+           charts/learn-cafe/values-dev.yaml | 3 +++
+           1 file changed, 3 insertions(+)
+        explain: Your main matches your Git host's again, with the merge commit on top.
+
+      - guide: Argo CD checks Git every three minutes. `--refresh` asks it to look now.
+        task: 'Type `argocd app get cafe-dev --refresh` and press Enter.'
+        hint: argocd app get cafe-dev, then --refresh.
+        accept:
+          - argocd app get cafe-dev --refresh
+        output: |
+          Name:               argocd/cafe-dev
+          Project:            default
+          Server:             https://kubernetes.default.svc
+          Namespace:          cafe-dev
+          URL:                https://localhost:8443/applications/cafe-dev
+          Source:
+          - Repo:             https://github.com/your-user/cafe-gitops.git
+            Target:           main
+            Path:             charts/learn-cafe
+            Helm Values:      values-dev.yaml
+          SyncWindow:         Sync Allowed
+          Sync Policy:        Automated (Prune)
+          Sync Status:        OutOfSync from main (6ea1e95)
+          Health Status:      Healthy
+
+          GROUP  KIND                   NAMESPACE  NAME         STATUS     HEALTH   HOOK  MESSAGE
+                 ConfigMap              cafe-dev   cafe-config  Synced
+                 PersistentVolumeClaim  cafe-dev   cafe-data    Synced     Healthy
+                 Secret                 cafe-dev   cafe-secret  Synced
+                 Service                cafe-dev   cafe         Synced     Healthy
+          apps   Deployment             cafe-dev   cafe         OutOfSync  Healthy
+        explain: Argo CD has found your merge, 6ea1e95. Only the Deployment is OutOfSync, because only its image changed. Automated sync starts straight away.
+
+      - guide: Wait half a minute for the rolling update and the smoke test, then look again, without `--refresh`.
+        task: 'Type `argocd app get cafe-dev` and press Enter.'
+        hint: argocd app get cafe-dev.
+        accept:
+          - argocd app get cafe-dev
+        output: |
+          Name:               argocd/cafe-dev
+          Project:            default
+          Server:             https://kubernetes.default.svc
+          Namespace:          cafe-dev
+          URL:                https://localhost:8443/applications/cafe-dev
+          Source:
+          - Repo:             https://github.com/your-user/cafe-gitops.git
+            Target:           main
+            Path:             charts/learn-cafe
+            Helm Values:      values-dev.yaml
+          SyncWindow:         Sync Allowed
+          Sync Policy:        Automated (Prune)
+          Sync Status:        Synced to main (6ea1e95)
+          Health Status:      Healthy
+
+          GROUP  KIND                   NAMESPACE  NAME             STATUS     HEALTH   HOOK      MESSAGE
+                 Secret                 cafe-dev   cafe-secret      Synced                        secret/cafe-secret configured
+                 ConfigMap              cafe-dev   cafe-config      Synced                        configmap/cafe-config unchanged
+                 PersistentVolumeClaim  cafe-dev   cafe-data        Synced     Healthy            persistentvolumeclaim/cafe-data unchanged
+                 Service                cafe-dev   cafe             Synced     Healthy            service/cafe unchanged
+          apps   Deployment             cafe-dev   cafe             Synced     Healthy            deployment.apps/cafe configured
+          batch  Job                    cafe-dev   cafe-smoke-test  Succeeded  Synced   PostSync  Reached expected number of succeeded pods
+        explain: 'Synced to your merge, and Healthy. The Deployment was configured (changed), and the PostSync smoke-test Job Succeeded: the new Pod answers.'
+
+      - guide: Check the image dev's Pods run now.
+        task: 'Type `kubectl get deployments -n cafe-dev -o wide` and press Enter.'
+        hint: kubectl get deployments -n cafe-dev -o wide.
+        accept:
+          - kubectl get deployments -n cafe-dev -o wide
+          - kubectl get deploy -n cafe-dev -o wide
+          - kubectl get deployments --namespace cafe-dev -o wide
+        output: |
+          NAME   READY   UP-TO-DATE   AVAILABLE   AGE   CONTAINERS   IMAGES           SELECTOR
+          cafe   1/1     1            1           92s   cafe         learn-cafe:1.1   app.kubernetes.io/instance=cafe,app.kubernetes.io/name=learn-cafe
+        explain: learn-cafe:1.1, without anybody running helm or kubectl to deploy it.
+
+      - guide: '`argocd app history` lists each sync and the Git commit it deployed.'
+        task: 'Type `argocd app history cafe-dev` and press Enter.'
+        hint: argocd app history cafe-dev.
+        accept:
+          - argocd app history cafe-dev
+        output: |
+          SOURCE  https://github.com/your-user/cafe-gitops.git
+          ID      DATE                           REVISION
+          0       2026-12-03 22:09:24 +0000 GMT  main (3fed2b3)
+          1       2026-12-03 22:10:07 +0000 GMT  main (6ea1e95)
+        explain: Sync 0 deployed the commit from the last Lesson; sync 1 deployed your merge. Prod hasn't changed.
+
+  - id: promote-to-prod
+    title: Promote the same image to prod
+    intro: Dev is Synced and Healthy on learn-cafe:1.1. Promote the same image to prod with a second pull request, then read the story in Git's history.
+    prompt: 'you@laptop:~/cafe-gitops$'
+    points: 40
+    steps:
+      - guide: A new branch for the prod change.
+        task: 'Type `git switch -c promote-1.1-prod` and press Enter.'
+        hint: git switch -c promote-1.1-prod.
+        accept:
+          - git switch -c promote-1.1-prod
+          - git switch --create promote-1.1-prod
+          - git checkout -b promote-1.1-prod
+        output: |
+          Switched to a new branch 'promote-1.1-prod'
+        explain: Your branch starts from main, which already has dev's change.
+
+      - guide: "In your editor, make the same change in `charts/learn-cafe/values-prod.yaml`: add `image:` with `tag: '1.1'` under it, after `replicaCount: 3`. Leave everything else alone. Save, then check it."
+        task: 'Type `git diff` and press Enter.'
+        hint: git diff.
+        accept:
+          - git diff
+        output: |
+          diff --git a/charts/learn-cafe/values-prod.yaml b/charts/learn-cafe/values-prod.yaml
+          index 23f560a..7351d4d 100644
+          --- a/charts/learn-cafe/values-prod.yaml
+          +++ b/charts/learn-cafe/values-prod.yaml
+          @@ -1,6 +1,9 @@
+           # The prod environment: only what's different from values.yaml. More Pods, more memory, and a Redis cache.
+           replicaCount: 3
+
+          +image:
+          +  tag: '1.1'
+          +
+           cafe:
+             greeting: Welcome to the Learn Café!
+
+        explain: The same three lines, in prod's file. Prod keeps its 3 replicas, its memory and its Redis cache.
+
+      - guide: Commit it.
+        task: 'Type `git commit -am "prod: learn-cafe 1.1"` and press Enter.'
+        hint: 'git commit -am "prod: learn-cafe 1.1".'
+        accept:
+          - 'git commit -am "prod: learn-cafe 1.1"'
+          - 'git commit -a -m "prod: learn-cafe 1.1"'
+        output: |
+          [promote-1.1-prod fc23169] prod: learn-cafe 1.1
+           1 file changed, 3 insertions(+)
+        explain: One commit, changing prod only.
+
+      - guide: Push the branch.
+        task: 'Type `git push -u origin promote-1.1-prod` and press Enter.'
+        hint: git push -u origin promote-1.1-prod.
+        accept:
+          - git push -u origin promote-1.1-prod
+          - git push --set-upstream origin promote-1.1-prod
+        output: |
+          remote:
+          remote: Create a pull request for 'promote-1.1-prod' on GitHub by visiting:
+          remote:      https://github.com/your-user/cafe-gitops/pull/new/promote-1.1-prod
+          remote:
+          To https://github.com/your-user/cafe-gitops.git
+           * [new branch]      promote-1.1-prod -> promote-1.1-prod
+          branch 'promote-1.1-prod' set up to track 'origin/promote-1.1-prod'.
+        explain: Ready for a pull request.
+
+      - guide: Open the pull request. Say in the body that this image has already run in dev, so the reviewer knows it was checked.
+        task: 'Type `gh pr create --title "prod: learn-cafe 1.1" --body "Promote café image 1.1 to prod. It has run in dev since PR 1."` and press Enter.'
+        hint: 'gh pr create, then --title "prod: learn-cafe 1.1" and the --body in quotes.'
+        accept:
+          - 'gh pr create --title "prod: learn-cafe 1.1" --body "Promote café image 1.1 to prod. It has run in dev since PR 1."'
+          - 'gh pr create -t "prod: learn-cafe 1.1" -b "Promote café image 1.1 to prod. It has run in dev since PR 1."'
+        output: |
+          Creating pull request for promote-1.1-prod into main in your-user/cafe-gitops
+
+          https://github.com/your-user/cafe-gitops/pull/2
+        explain: Pull request #2.
+
+      - guide: Merge it once it's approved.
+        task: 'Type `gh pr merge 2 --merge` and press Enter.'
+        hint: gh pr merge 2 --merge.
+        accept:
+          - gh pr merge 2 --merge
+          - gh pr merge 2 -m
+          - gh pr merge --merge 2
+        output: |
+          ✓ Merged pull request your-user/cafe-gitops#2 (prod: learn-cafe 1.1)
+        explain: Prod's change is on main.
+
+      - guide: Back to main.
+        task: 'Type `git switch main` and press Enter.'
+        hint: git switch main.
+        accept:
+          - git switch main
+          - git checkout main
+        output: |
+          Switched to branch 'main'
+        explain: Now pull the merge.
+
+      - guide: Pull it.
+        task: 'Type `git pull origin main` and press Enter.'
+        hint: git pull origin main.
+        accept:
+          - git pull origin main
+        output: |
+          From https://github.com/your-user/cafe-gitops
+           * branch            main       -> FETCH_HEAD
+             6ea1e95..98cefcc  main       -> origin/main
+          Updating 6ea1e95..98cefcc
+          Fast-forward
+           charts/learn-cafe/values-prod.yaml | 3 +++
+           1 file changed, 3 insertions(+)
+        explain: Your main is up to date.
+
+      - guide: Ask Argo CD to look at Git now.
+        task: 'Type `argocd app get cafe-prod --refresh` and press Enter.'
+        hint: argocd app get cafe-prod --refresh.
+        accept:
+          - argocd app get cafe-prod --refresh
+        output: |
+          Name:               argocd/cafe-prod
+          Project:            default
+          Server:             https://kubernetes.default.svc
+          Namespace:          cafe-prod
+          URL:                https://localhost:8443/applications/cafe-prod
+          Source:
+          - Repo:             https://github.com/your-user/cafe-gitops.git
+            Target:           main
+            Path:             charts/learn-cafe
+            Helm Values:      values-prod.yaml
+          SyncWindow:         Sync Allowed
+          Sync Policy:        Automated (Prune)
+          Sync Status:        OutOfSync from main (98cefcc)
+          Health Status:      Healthy
+
+          GROUP  KIND                   NAMESPACE  NAME                 STATUS     HEALTH   HOOK  MESSAGE
+                 ConfigMap              cafe-prod  cafe-config          Synced
+                 ConfigMap              cafe-prod  cafe-redis-config    Synced
+                 PersistentVolumeClaim  cafe-prod  cafe-data            Synced     Healthy
+                 Secret                 cafe-prod  cafe-redis           Synced
+                 Secret                 cafe-prod  cafe-secret          Synced
+                 Service                cafe-prod  cafe                 Synced     Healthy
+                 Service                cafe-prod  cafe-redis           Synced     Healthy
+                 Service                cafe-prod  cafe-redis-headless  Synced     Healthy
+          apps   Deployment             cafe-prod  cafe                 OutOfSync  Healthy
+          apps   StatefulSet            cafe-prod  cafe-redis           Synced     Healthy
+        explain: Prod has more objects than dev, including the Redis cache, but again only the Deployment is OutOfSync. Its sync starts now.
+
+      - guide: Watch the rolling update replace prod's Pods.
+        task: 'Type `kubectl get pods -n cafe-prod` and press Enter.'
+        hint: kubectl get pods -n cafe-prod.
+        accept:
+          - kubectl get pods -n cafe-prod
+          - kubectl get pod -n cafe-prod
+          - kubectl get pods --namespace cafe-prod
+        output: |
+          NAME                    READY   STATUS    RESTARTS   AGE
+          cafe-864679b874-5l5tx   1/1     Running   0          20s
+          cafe-864679b874-v457t   1/1     Running   0          14s
+          cafe-864679b874-xcggg   1/1     Running   0          13s
+          cafe-redis-0            1/1     Running   0          2m10s
+        explain: Three new café Pods, a few seconds apart, from a new ReplicaSet (864679b874). The Redis Pod didn't change, so it wasn't restarted.
+
+      - guide: Check the Deployment's image.
+        task: 'Type `kubectl get deployments -n cafe-prod -o wide` and press Enter.'
+        hint: kubectl get deployments -n cafe-prod -o wide.
+        accept:
+          - kubectl get deployments -n cafe-prod -o wide
+          - kubectl get deploy -n cafe-prod -o wide
+          - kubectl get deployments --namespace cafe-prod -o wide
+        output: |
+          NAME   READY   UP-TO-DATE   AVAILABLE   AGE   CONTAINERS   IMAGES           SELECTOR
+          cafe   3/3     3            3           3m    cafe         learn-cafe:1.1   app.kubernetes.io/instance=cafe,app.kubernetes.io/name=learn-cafe
+        explain: Prod runs learn-cafe:1.1, the same image dev tested.
+
+      - guide: Git's history tells the whole story. `--graph` draws the merges.
+        task: 'Type `git log --oneline --graph -6` and press Enter.'
+        hint: git log --oneline --graph -6.
+        accept:
+          - git log --oneline --graph -6
+          - git log --graph --oneline -6
+          - git log --oneline --graph -n 6
+        output: |
+          *   98cefcc Merge pull request #2 from your-user/promote-1.1-prod
+          |\
+          | * fc23169 prod: learn-cafe 1.1
+          |/
+          *   6ea1e95 Merge pull request #1 from your-user/dev-cafe-1.1
+          |\
+          | * 6f5177a dev: learn-cafe 1.1
+          |/
+          * 3fed2b3 Deploy dev and prod with Argo CD
+          * d9f990b Add a Redis dependency for prod, a smoke-test hook and a helm test
+        explain: Two pull requests, each changing one environment. Anyone can see when 1.1 reached dev, when it reached prod, and who merged each.
+
+      - guide: The feature branches are merged, so delete them on your computer.
+        task: 'Type `git branch -d dev-cafe-1.1 promote-1.1-prod` and press Enter.'
+        hint: git branch -d, then both branch names.
+        accept:
+          - git branch -d dev-cafe-1.1 promote-1.1-prod
+          - git branch --delete dev-cafe-1.1 promote-1.1-prod
+        output: |
+          Deleted branch dev-cafe-1.1 (was 6f5177a).
+          Deleted branch promote-1.1-prod (was fc23169).
+        explain: Short-lived branches, gone once merged. Only main is left, holding every environment.

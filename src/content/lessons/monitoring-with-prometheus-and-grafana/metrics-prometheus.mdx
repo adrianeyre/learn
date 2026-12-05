@@ -1,0 +1,216 @@
+---
+title: Metrics & Prometheus
+description: Point Prometheus at the café and its kitchen with a scrape config, read the counters, gauges and histograms they expose, see how labels multiply into time series, and explore it all in the Prometheus UI.
+estimatedMinutes: 30
+recommendedLessons:
+  - monitoring-with-prometheus-and-grafana/from-principles-to-a-stack
+  - observability/metrics
+  - observability/what-to-measure
+  - http-and-curl/calling-apis-from-the-shell
+  - monitoring-with-prometheus-and-grafana/the-stack-on-kubernetes
+relatedCheatsheets:
+  - promql-essentials
+  - grafana-stack-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    Docker Compose: '5.8'
+    Prometheus: '3.16.0'
+    promtool: '3.16.0'
+    prometheus-client (Python): '0.26.0'
+    curl: '8.23.0'
+cloud: false
+hrCallout: false
+---
+
+<Overview>
+Logs tell you what happened, one event at a time. To know **how much** and **how often** (how many orders a second, how many failed, how long they took) you need **metrics**: numbers measured again and again over time. In this stack, metrics live in **Prometheus**, and this Lesson is about getting them there and knowing what you've got.
+
+Prometheus works the other way round from Loki. Nothing sends it data. Every 10 seconds it visits each service it knows about, reads a plain-text page called `/metrics`, and stores every number on it with the time it read it. That visit is a **scrape**, and the list of services to visit is the **scrape config**. If a service isn't in the scrape config, Prometheus knows nothing about it, however many numbers it keeps.
+
+It matters because the numbers are only useful if you read them correctly. A **counter** of orders only ever goes up, so its raw value means little; a **gauge** of requests in progress goes up and down; a **histogram** of how long requests took is a set of buckets, not one number. And every **label** on a metric, such as the route or the status code, multiplies how many separate time series Prometheus has to store. Choose labels badly and Prometheus gets slow and expensive, just as Loki did in Lesson 2.
+
+In the Terminal Labs you'll start this Lesson's stack, where Prometheus watches only itself and the other tools, and read the café's `/metrics` page. You'll add the café and the kitchen to the scrape config, check it with `promtool` and reload Prometheus. Then you'll query a counter, a gauge and a histogram while you make the kitchen slow, count how many time series the café's labels make, and finish in the Prometheus UI.
+</Overview>
+
+<Step id="time-series" title="What Prometheus stores">
+The Observability Course showed you counters, gauges and histograms in the app's code. Here's what happens to them in Prometheus.
+
+Prometheus stores **time series**. A time series is one stream of numbers, each with the time it was measured. It's named by a **metric name** and a set of **labels**:
+
+```text caption="One time series: a metric name, its labels, then a value at each scrape"
+cafe_orders_total{instance="cafe:8000", job="cafe", item="tea"}
+  20:41:22  32
+  20:41:32  34
+  20:41:42  36
+```
+
+Each pair of a time and a number is a **sample**. Change any label, such as `item="toast"`, and it's a different time series with its own samples. So "the café's orders" isn't one series, it's one per menu item.
+
+Prometheus keeps the newest samples in memory and writes older ones to disk in compressed blocks. In this stack it keeps them for 30 days (`--storage.tsdb.retention.time=30d` in `compose.monitoring.yaml`). Samples are small, about one or two bytes each once compressed, which is why Prometheus can keep millions of them cheaply. It doesn't store events, only numbers, so you can't ask it which order was slow. That's what logs and traces are for.
+</Step>
+
+<Step id="metrics-page" title="The /metrics page">
+Prometheus **pulls**. The café doesn't send its numbers anywhere: it keeps them in memory and shows them on a web page, `GET /metrics`, in the Prometheus **text format**. The Python library `prometheus-client` makes that page; the café only has to create its metrics and update them.
+
+```text caption="Part of the café's /metrics page"
+# HELP http_requests_total HTTP requests answered, by method, route pattern and status code.
+# TYPE http_requests_total counter
+http_requests_total{method="POST",route="/orders",status="201"} 11.0
+http_requests_total{method="GET",route="/api/menu",status="200"} 9.0
+http_requests_total{method="GET",route="unmatched",status="404"} 1.0
+```
+
+Every metric has two comment lines, then one line per time series:
+
+- `# HELP` says what it measures, in words.
+- `# TYPE` says what kind of metric it is: `counter`, `gauge` or `histogram`.
+- Each line after that is a name, its labels in curly brackets, and the value right now.
+
+Notice there's no time on these lines, and no `job` or `instance` label. Prometheus adds the time when it scrapes, and adds `job` and `instance` to say where the numbers came from.
+
+Pulling has some useful side effects. Prometheus decides how often to scrape, so a busy service can't flood it. And if a scrape fails, Prometheus knows straight away: it records `up = 0` for that target. With push, silence could mean "all quiet" or "dead".
+
+In the Lab you'll start this Lesson's stack and read the café's page for yourself. In this Lesson's starting point, Prometheus doesn't scrape the café or the kitchen yet, so you'll also see that it doesn't know about them.
+
+<TerminalLab id="read-the-metrics-page" />
+
+The café's numbers are all there on its page, but Prometheus has never read them: `up` lists five targets, and none of them is the café.
+</Step>
+
+<Step id="scrape-config" title="Tell Prometheus what to scrape">
+The list of things to scrape lives in `prometheus.yml`, under `scrape_configs`. Each entry is a **scrape job**: a name, and the **targets** (host and port) to scrape. This Lesson's file is `monitoring/lessons/03-metrics-prometheus/prometheus/prometheus.yml`. Open it in your editor and add two jobs at the top of `scrape_configs`:
+
+```yaml caption="Add the café and the kitchen to scrape_configs"
+scrape_configs:
+  # The café and its kitchen: GET /metrics on port 8000.
+  - job_name: cafe
+    static_configs:
+      - targets: ['cafe:8000']
+  - job_name: kitchen
+    static_configs:
+      - targets: ['kitchen:8000']
+```
+
+- `job_name` becomes the **`job`** label on every series from these targets, so you can ask for `{job="cafe"}`.
+- `static_configs` is a fixed list of targets. Each target becomes the **`instance`** label, such as `instance="cafe:8000"`. If you ran three copies of the café, you'd list three targets in one job, and get three instances.
+- `/metrics` is the default path, and the `global` section at the top sets `scrape_interval: 10s`, so you don't need to say either.
+
+Static lists are fine for a Compose stack where names never change. On Kubernetes, Pods come and go, so Prometheus uses **service discovery** to find targets for itself. You'll see that in Lesson 9.
+
+Before you reload, check the file. `promtool` is Prometheus's own tool, and `promtool check config` catches typos and bad YAML before they reach the running server. Then a `POST` to `/-/reload` makes Prometheus read the file again, without a restart. That works because `compose.monitoring.yaml` starts Prometheus with `--web.enable-lifecycle`.
+
+<TerminalLab id="add-a-scrape-target" />
+
+Two new targets, both `up`. Prometheus now scrapes the café and the kitchen every 10 seconds, and every number on their pages becomes a time series.
+</Step>
+
+<Step id="counters" title="Counters only go up">
+A **counter** counts things that happen: requests answered, orders placed, tickets made. It starts at 0 when the process starts and only ever goes **up**. By habit its name ends in `_total`, like `cafe_orders_total`.
+
+The raw value of a counter isn't very interesting. `cafe_orders_total{item="tea"} 36` only says 36 teas were ordered since the café last started, which could be a minute or a month ago. What you want is how fast it's going up: "teas per second, over the last 5 minutes". PromQL's `rate()` function works that out, and you'll learn it in Lesson 4.
+
+There's one catch. When the café restarts, its counters go back to 0. Prometheus's `rate()` spots the drop and treats it as a **reset**, so the rate stays right. That's why you must never make a counter go down yourself: if it can go down, it isn't a counter.
+
+```python caption="The café's order counter, in app/main.py: create it once, add 1 for each order"
+from prometheus_client import Counter
+
+ORDERS = Counter("cafe_orders_total", "Orders placed at the café, by menu item.", ["item"])
+
+ORDERS.labels(item=item).inc()
+```
+</Step>
+
+<Step id="gauges" title="Gauges go up and down">
+A **gauge** is a number that can go **up and down**: how many requests are being answered right now, how full a queue is, the temperature of the coffee machine. Its value right now _is_ the answer, so you read it as it is.
+
+The café has three gauges:
+
+| Gauge                       | What it measures                                     |
+| --------------------------- | ---------------------------------------------------- |
+| `http_requests_in_progress` | Requests being answered at this moment               |
+| `fault_delay_seconds`       | The extra delay the fault switch adds to each request |
+| `fault_error_rate`          | The share of requests the fault switch makes fail    |
+
+Because Prometheus only reads a gauge every 10 seconds, it sees snapshots. A gauge that jumps up and back down between two scrapes is never seen. `http_requests_in_progress` is usually 0 at the café, because each request takes a few milliseconds and a scrape rarely lands in the middle of one. For "how busy were we?", a counter of requests is more reliable than a gauge of requests in progress.
+
+Use a gauge when the number can fall on its own. Use a counter when you're counting events. If you're unsure, ask: "would `rate()` of this make sense?" If yes, it's a counter.
+</Step>
+
+<Step id="histograms" title="Histograms count into buckets">
+How long do requests take? One number can't say. The average hides the slow ones, and storing every duration is far too much. A **histogram** counts durations into **buckets** instead.
+
+The café's `http_request_duration_seconds` has buckets at 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5 and 5 seconds. Each bucket is a counter with an **`le`** label, meaning "less than or equal to". The buckets are **cumulative**: the `le="0.1"` bucket counts every request that took 0.1 seconds or less, including the ones already counted in `le="0.05"`. One histogram makes three kinds of series:
+
+```text caption="The kitchen's duration histogram for POST /tickets, as Prometheus stores it (some buckets left out)"
+http_request_duration_seconds_bucket{le="0.05", route="/tickets"} 57
+http_request_duration_seconds_bucket{le="0.1",  route="/tickets"} 72
+http_request_duration_seconds_bucket{le="0.25", route="/tickets"} 74
+http_request_duration_seconds_bucket{le="+Inf", route="/tickets"} 74
+http_request_duration_seconds_count{route="/tickets"} 74
+http_request_duration_seconds_sum{route="/tickets"} 2.717
+```
+
+- `_bucket{le="…"}`: how many requests took that long or less. `le="+Inf"` counts every request.
+- `_count`: how many requests in total (the same as the `+Inf` bucket).
+- `_sum`: all their durations added up, in seconds. `_sum` ÷ `_count` is the average: 2.717 ÷ 74 is about 37 ms.
+
+Read it from the top: 57 of 74 tickets took 50 ms or less, 72 took 100 ms or less, and all 74 took 250 ms or less. Lesson 4 turns buckets like these into a **percentile**, such as "95% of tickets took under 90 ms".
+
+Buckets are set in the code, and they matter. A percentile can only be as precise as the bucket edges around it. The café's edges include 0.25 and 0.5 seconds on purpose: those are the limits its service level objective uses in Lesson 10.
+
+In the Lab you'll watch all three kinds of metric. You'll query a counter twice, then make the kitchen slow with its fault switch and see a gauge change and the slow tickets land in a higher bucket.
+
+<TerminalLab id="counters-gauges-histograms" />
+
+The counter climbed, the gauge showed the switch's new setting straight away, and the 17 slow tickets jumped from the `0.25` bucket into the `0.5` one. The histogram can't tell you which tickets were slow, but it tells you exactly how many.
+</Step>
+
+<Step id="labels-and-cardinality" title="Labels and cardinality">
+Labels let you slice a metric: requests by route, by status, by method. Each **different combination** of label values is its own time series. That number of series is the metric's **cardinality**, and it's what Prometheus pays for in memory and disk.
+
+Labels multiply. Look at the café's request counter:
+
+- `method` × `route` × `status`: 5 routes, 2 methods and a few statuses make about 5 series.
+- The duration histogram has the same labels (without `status`) **times 10 buckets**, so about 50 series for one metric.
+- Add an `instance` label for each copy of the café, and multiply again.
+
+That's fine. Now imagine a label with the customer's id, or the full path such as `/api/menu/3`. Every new customer or menu item makes a new series, **for every bucket**. A million customers would mean tens of millions of series, and Prometheus would run out of memory. Each series also has to be indexed, so queries get slower too.
+
+That's why the café labels requests by **route**, the pattern `/api/menu/<item_id>`, not the path. Every item shares one route, and any path that matches nothing becomes `route="unmatched"`, so a scanner trying a thousand random URLs can't make a thousand series.
+
+Good labels have a small, fixed set of values: route, method, status, menu item, service. Ids, emails, full URLs and timestamps belong in logs and traces. It's the same rule as Loki's labels in Lesson 2, for the same reason.
+
+`count()` in PromQL counts series, so you can measure cardinality yourself:
+
+<TerminalLab id="count-the-series" />
+
+The café makes about 90 series, and more than half of them come from one histogram. Multiply by every service and every copy of each, and you can see why the first question for any new label is "how many values could it have?".
+</Step>
+
+<Step id="prometheus-ui" title="Explore in the Prometheus UI">
+`promtool` is handy for a quick check, but Prometheus also has its own web page. Open [http://localhost:9090](http://localhost:9090). It's not a dashboard tool (that's Grafana, in Lesson 5), but it's the quickest way to look around:
+
+- **Query** is the home page. Type an expression, such as `cafe_orders_total`, and press **Execute**. The **Table** tab shows each series and its value now; the **Graph** tab draws them over time. **Explain** breaks a query into its parts. As you type, it suggests metric and label names.
+- **Explore metrics** (the button beside the query box) lists every metric name with its `HELP` text and type, so you can find what a service exposes without reading its `/metrics` page.
+- **Status › Target health** lists every target, whether it's up, when it was last scraped and how long it took. When a target is down, the error is shown here first.
+- **Status › TSDB status** shows how many series there are, and which metric names and labels have the most. It's the first place to look when Prometheus is using too much memory.
+- **Status › Configuration** shows the config Prometheus is using right now, so you can check a reload worked.
+
+<PreferenceBlock for="hands-on" title="Find the café in the UI">
+
+Open **Status › Target health** and check `cafe` and `kitchen` are green. Then go to **Query**, run `http_requests_total{job="cafe"}`, and switch to **Graph**: every line climbs, because they're counters. Try `fault_delay_seconds` next, and flip the kitchen's fault switch from a tools shell to see the line jump. Finally, open **Status › TSDB status** and find the metric name with the most series.
+
+</PreferenceBlock>
+
+When you're done, stop the stack with `docker compose down --volumes`, or start the next Lesson with `scripts/monitoring-lesson.sh 4`. The script resets this Lesson's changes in Prometheus's data, but not in your files: to start Lesson 3 afresh, undo your edit with `git restore monitoring/lessons/03-metrics-prometheus`.
+</Step>
+
+<KeyPoints>
+- Prometheus **pulls**: every `scrape_interval` it reads each target's `/metrics` page and stores every number as a **time series** of samples. A failed scrape sets `up` to 0.
+- A **scrape job** in `scrape_configs` names its targets; `job_name` becomes the `job` label and each target the `instance` label. Check with `promtool check config`, then reload.
+- A **counter** only goes up (use `rate()`), a **gauge** goes up and down (read it as it is), and a **histogram** counts into cumulative `le` buckets with a `_count` and a `_sum`.
+- Every combination of label values is a new series. Keep labels to a small, fixed set (route, not path; never ids), because **cardinality** is what Prometheus pays for.
+- The Prometheus UI's **Query**, **Explore metrics**, **Target health** and **TSDB status** pages are the quickest way to look around.
+</KeyPoints>

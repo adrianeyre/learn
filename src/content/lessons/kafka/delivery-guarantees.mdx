@@ -1,0 +1,258 @@
+---
+title: Delivery Guarantees
+description: Find out when an event can be lost, delivered twice or delivered exactly once. Stop Kafka under a busy till, read committed offsets, and hide a cancelled order with a transaction.
+estimatedMinutes: 20
+recommendedLessons:
+  - kafka/producers
+  - kafka/consumers-and-consumer-groups
+  - kafka/replication-and-fault-tolerance
+relatedCheatsheets:
+  - producer-and-consumer-settings
+  - kafka-concepts-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    Docker Compose: '5.8'
+    Apache Kafka: '4.4'
+    Python: '3.15'
+    confluent-kafka: '2.16'
+---
+
+<Overview>
+Every order at the Learn Café makes a journey: from the till, through Kafka, to the kitchen. Most of the time that journey just works. But computers restart, networks drop and programs crash, and when something breaks halfway an order can go missing, or turn up twice. This Lesson is about the promises Kafka can make about that journey, called **delivery guarantees**, and the settings that choose which promise you get.
+
+This matters in real work because the wrong choice costs money or trust. A lost payment, a doubled bank transfer or a customer who gets the same email five times are all delivery-guarantee bugs. Almost every team that uses Kafka has to decide, topic by topic, whether a lost event or a repeated event is worse, and set up their producers and consumers to match.
+
+You've already met the pieces. In Producers you saw `acks` and retries, in Consumers & Consumer Groups you saw committed offsets, and in Replication & Fault Tolerance you saw in-sync replicas. Here they come together. After this Lesson, Schemas & Serialisation looks inside the events themselves, and Stream Processing shows Kafka Streams using the exactly-once ideas from here with a single setting.
+
+You'll break things on purpose, in two Terminal Labs. In the first, you'll stop Kafka while the till is busy, then show that no order was lost and that the till's producer numbers its messages so Kafka can throw away duplicates. In the second, you'll read orders with and without committing, and watch a consumer group's committed offsets move. Then you'll run a small transaction for real and see a cancelled order hidden from careful readers.
+</Overview>
+
+<Step id="what-can-go-wrong" title="Lost, twice, or exactly once">
+Every order at the Learn Café travels from the **till** (the producer) through Kafka to the **kitchen** (the consumer). Most of the time that just works. But networks drop, computers restart and programs crash. When something breaks halfway, one of three things can happen to an order:
+
+- it's **lost**: the kitchen never makes it, and a customer goes hungry;
+- it's **duplicated**: the kitchen makes it twice, and the café wastes food;
+- it arrives **exactly once**, which is what everyone wants.
+
+A **delivery guarantee** is the promise a system makes about this. Kafka can give three:
+
+- **At most once**: an order is never repeated, but it might be lost.
+- **At least once**: an order is never lost, but it might arrive twice.
+- **Exactly once**: never lost and never repeated.
+
+You choose which one you get, with settings on the producer and the consumer. This Lesson shows you those settings and breaks things on purpose to see them work. The Labs are a practice terminal, but the last Steps use the real thing too, so start the café's Kafka stack from the `sample-app` folder:
+
+<TryIt>
+
+```bash caption="Go into the Sample App folder and start Kafka, the café, the till and the kitchen"
+cd learn/sample-app
+docker compose up --detach --build --wait
+```
+
+</TryIt>
+
+The till now places a random order every 2 seconds, and the kitchen reads each one.
+</Step>
+
+<Step id="acks-and-retries" title="Wait for an ack, and try again">
+When the till sends an order, Kafka answers with an **acknowledgement**, or **ack**: "got it". The producer setting **`acks`** says how much Kafka must do before it sends that ack:
+
+| `acks` | Kafka answers "got it" when…                                              | If the broker fails straight after…   |
+| ------ | ------------------------------------------------------------------------- | ------------------------------------- |
+| `0`    | never: the producer doesn't wait for an answer at all                     | the order may be lost, and nobody knows |
+| `1`    | the partition's leader has written it                                     | lost, if no follower had copied it yet |
+| `all`  | the leader and every **in-sync replica** (follower that's caught up) has it | safe on the other copies              |
+
+With no ack, a producer can't tell whether its order arrived, so it **retries**: it sends the order again. Retries are what stop orders being lost. With `acks=0` there's never an answer to wait for, so it can't retry, and that gives you at most once.
+
+The till asks for the safest setting. Here's how `events/producer.py` sets up its producer:
+
+```python caption="The till's producer settings in events/producer.py"
+"acks": "all",
+"enable.idempotence": True,
+```
+
+See what that buys you. Here is part of the till's log after Kafka was stopped for about 15 seconds while the till kept taking orders. You'll do this yourself in the Lab at the end of the next Step:
+
+```text caption="Part of the output of docker compose logs till (some lines left out)"
+till-1  | ✓ order placed → orders-placed partition 2 offset 4
+till-1  | %6|1796233182.578|FAIL|cafe-till#producer-1| [thrd:kafka:9092/1]: kafka:9092/1: Disconnected: connection closed by peer: receive 0 after POLLIN (after 23443ms in state UP)
+till-1  | %3|1796233183.134|FAIL|cafe-till#producer-1| [thrd:kafka:9092/bootstrap]: kafka:9092/bootstrap: Failed to resolve 'kafka:9092': Name or service not known (after 42ms in state CONNECT)
+till-1  | %3|1796233199.114|FAIL|cafe-till#producer-1| [thrd:kafka:9092/bootstrap]: kafka:9092/bootstrap: Connect to ipv4#172.23.0.3:9092 failed: Connection refused (after 0ms in state CONNECT)
+till-1  | ✓ order placed → orders-placed partition 2 offset 5
+till-1  | ✓ order placed → orders-placed partition 2 offset 6
+till-1  | ✓ order placed → orders-placed partition 2 offset 7
+till-1  | ✓ order placed → orders-placed partition 2 offset 8
+till-1  | ✓ order placed → orders-placed partition 0 offset 7
+till-1  | ✓ order placed → orders-placed partition 0 offset 8
+```
+
+While Kafka was stopped, the till couldn't even find it (`Failed to resolve`), then found it starting up (`Connection refused`). It didn't give up. It kept every new order in its memory, and as soon as Kafka was back, it delivered them all. Look at the offsets: `4`, then `5`, `6`, `7`, `8`, with no gaps, so not one order was lost. Your numbers will differ.
+
+A producer only keeps trying for so long. After a time limit (5 minutes for the till's library, 2 minutes for Kafka's Java producer) it reports the order as failed, so the program can deal with it.
+
+<PreferenceBlock for="listening" title="acks in a sentence each">
+
+acks zero: "I've posted it, I hope it gets there." acks one: "The shop manager has signed for it." acks all: "The manager and every assistant who's keeping up has a copy." Only the last one survives the manager going home sick.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="idempotence" title="Stop retries making duplicates">
+Retries have a catch. Imagine Kafka writes an order, but the ack gets lost on the way back. The till hears nothing, so it sends the order again. Now Kafka has it twice. Retrying gives you at least once, not exactly once.
+
+The fix is an **idempotent producer**. **Idempotent** means "doing it twice has the same effect as doing it once". With `enable.idempotence` turned on, Kafka gives the producer a **producer id**, and the producer numbers every message it sends to each partition: 0, 1, 2 and so on. This is its **sequence number**. If a message arrives with a sequence number Kafka has already written, Kafka throws the copy away, and still sends the ack.
+
+For example, say the ack for order 16 is lost on the way back to the till. The till sends order 16 again. Kafka sees "producer 0, sequence 16" has already been written, drops the copy, and acks it. The kitchen sees order 16 once.
+
+```text caption="A retry with an idempotent producer"
+till ──► order seq 16 ──► Kafka writes it        ack lost on the way back
+till ──► order seq 16 ──► Kafka: "already have 16", drops the copy, acks
+till ──► order seq 17 ──► Kafka writes it
+```
+
+Idempotence only works when every copy is safe, so it needs `acks=all`. Kafka's Java producer has used `acks=all` and idempotence by default since Kafka 3.0. Other libraries may not: the till's Python library leaves idempotence off unless you turn it on, which is why `producer.py` sets it. A common mistake is to copy settings from an old blog post that sets `acks=1` "for speed", which quietly turns idempotence off or, in Java, stops the producer starting at all.
+
+Now try it all. In this Lab you'll check the till's settings, take Kafka away while the till is busy, and read the till's producer id and sequence number. The café's stack is running from Step 1:
+
+<TerminalLab id="survive-an-outage" />
+</Step>
+
+<Step id="consumer-commits" title="Commit before or after the work">
+The producer is only half the story. The kitchen has to remember how far it has read. It does this by **committing** an offset: saving "I've read up to here" in Kafka, for its consumer group. If the kitchen restarts, it carries on from its last committed offset.
+
+When it commits decides the guarantee:
+
+- **Commit before the work**, then make the order. If the kitchen crashes in between, the restarted kitchen skips that order. It's lost: **at most once**.
+- **Make the order, then commit**. If it crashes in between, the restarted kitchen reads that order again and makes it twice: **at least once**.
+
+```text caption="Where the kitchen crashes decides what happens to order 7"
+commit "next is 8" ──► crash! ──► restart at 8   order 7 never made   (at most once)
+make order 7       ──► crash! ──► restart at 7   order 7 made twice   (at least once)
+```
+
+Most real apps choose **at least once**, and then make sure doing an order twice does no harm (you'll see how in the last Step). Losing an order quietly is usually much worse than spotting a repeat.
+
+By default, Kafka's consumers commit **automatically**, every 5 seconds, for everything they've been given so far. That's easy, but it's a mix of both: a crash can lose work that was handed over but not finished, or repeat work done since the last commit. Apps that care turn automatic commits off and commit themselves, straight after the work is done.
+
+You can play the crashing kitchen with Kafka's console consumer and a new consumer group called `practice`. Turning committing off makes it behave like a kitchen that always crashes before it commits. In the Lab you'll read the same orders twice, then let it commit and see the group carry on where it stopped:
+
+<TerminalLab id="commit-or-not" />
+
+**CURRENT-OFFSET** is the committed offset: the next order the group will read. **LOG-END-OFFSET** is where the newest order is, and **LAG** is how far behind the group is. The kitchen group commits for itself every few seconds, so if you describe `--group kitchen`, its LAG stays at or near 0.
+</Step>
+
+<Step id="transactions" title="All or nothing with transactions">
+Sometimes one action means several messages, such as "take the payment" and "send the order to the kitchen". If the till crashes between them, you get half a job. A **transaction** groups messages so that either all of them count, or none do. The producer starts a transaction, sends its messages, then **commits** the transaction, or **aborts** (cancels) it.
+
+A transactional producer needs a **transactional id**, a name that stays the same when it restarts. Make a topic for paid orders, then run a short Python program in the till's container. It sends Ali's coffee and aborts, because the card was declined, then sends Bea's tea and commits:
+
+<TryIt>
+
+```bash caption="Create the paid-orders topic"
+docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic paid-orders --partitions 1
+```
+
+```bash caption="Run a transactional producer in the till's container: one aborted order, one committed"
+docker compose run --rm -T till python - <<'EOF'
+from confluent_kafka import Producer
+
+till = Producer({"bootstrap.servers": "kafka:9092", "transactional.id": "cafe-till"})
+till.init_transactions()
+
+till.begin_transaction()
+till.produce("paid-orders", key="Ali", value="coffee (card declined)")
+till.flush()  # the order really reaches Kafka...
+till.abort_transaction()
+print("✗ aborted: Ali's coffee")
+
+till.begin_transaction()
+till.produce("paid-orders", key="Bea", value="tea (paid)")
+till.commit_transaction()
+print("✓ committed: Bea's tea")
+EOF
+```
+
+</TryIt>
+
+```text caption="The program's output"
+✗ aborted: Ali's coffee
+✓ committed: Bea's tea
+```
+
+You may also see a line about `Coordinator load in progress: retrying`. That's Kafka getting its transaction records ready the first time; the program waits for it.
+
+`till.flush()` made sure Ali's coffee really reached Kafka before the abort. So is it in the topic? That depends on the consumer's **isolation level**. Read the topic both ways:
+
+<TryIt>
+
+```bash caption="Read paid-orders as read_uncommitted, the default"
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic paid-orders --from-beginning --isolation-level read_uncommitted --timeout-ms 5000 --formatter-property print.offset=true --formatter-property print.key=true
+```
+
+```bash caption="Read paid-orders as read_committed"
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic paid-orders --from-beginning --isolation-level read_committed --timeout-ms 5000 --formatter-property print.offset=true --formatter-property print.key=true
+```
+
+</TryIt>
+
+```text caption="Output with read_uncommitted (some lines left out)"
+Offset:0	Ali	coffee (card declined)
+Offset:2	Bea	tea (paid)
+Processed a total of 2 messages
+```
+
+```text caption="Output with read_committed (some lines left out)"
+Offset:2	Bea	tea (paid)
+Processed a total of 1 messages
+```
+
+The aborted coffee is still written in the log at offset `0`, but a **`read_committed`** consumer skips it. Offset `1` is missing in both: Kafka used it for a hidden **marker** that says "this transaction was aborted". Each consumer stops with a `TimeoutException` after 5 seconds with nothing new. That's `--timeout-ms` working, not a fault.
+</Step>
+
+<Step id="exactly-once" title="What exactly once really means">
+Put the pieces together and you get Kafka's **exactly once**. Picture a kitchen that reads `orders-placed` and writes "order ready" events to another topic. In one transaction it can:
+
+1. write its "order ready" events, and
+2. commit its consumer offsets for the orders it read.
+
+Both happen, or neither does. If it crashes, the transaction is aborted. A `read_committed` reader never sees the half-done work, and the kitchen starts again from its last committed offset. Every order makes exactly one "order ready" event. Kafka Streams, in the Stream Processing Lesson, does all this for you with one setting.
+
+But notice where that promise stops: **inside Kafka**. If the kitchen also emails the customer, or charges a card, Kafka can't take that back when a transaction aborts. The customer might get two emails. For anything outside Kafka, make the consumer itself idempotent: every order has an `order_id`, so the kitchen can keep a list of the ids it has made and skip any it has seen before.
+
+<PreferenceBlock for="reading-writing" title="Which guarantee should I pick?">
+
+| Guarantee     | Producer                                     | Consumer                                    | Good for                                      |
+| ------------- | -------------------------------------------- | ------------------------------------------- | --------------------------------------------- |
+| At most once  | `acks=0`, or no retries                       | commit before the work                       | readings where one gap doesn't matter, like a temperature every second |
+| At least once | `acks=all`, retries, ideally idempotence      | commit after the work                        | most apps, with a consumer that skips repeats  |
+| Exactly once  | idempotence and a transactional id            | `isolation.level=read_committed`, offsets in the transaction | read from Kafka, write to Kafka, such as Kafka Streams |
+
+Each step down the table is safer, but a little slower, because there's more waiting and checking.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="tidy-up" title="Tidy up">
+Stop everything and delete Kafka's data, including the `practice` group and the `paid-orders` topic:
+
+<TryIt>
+
+```bash caption="Stop the café's Kafka stack and delete its data"
+docker compose down --volumes
+```
+
+</TryIt>
+
+You've seen an order survive Kafka going away, a duplicate blocked by sequence numbers, a group's committed offsets and a cancelled order hidden by a transaction. In the next Lesson, Schemas & Serialisation, you'll look inside the orders themselves, at the bytes Kafka stores.
+</Step>
+
+<KeyPoints>
+- At most once can lose events but never repeats them; at least once never loses them but can repeat them; exactly once does neither.
+- `acks=all` makes Kafka wait until every in-sync replica has an event, and retries resend it when no ack arrives, so nothing is lost.
+- An idempotent producer numbers its messages so Kafka throws away the copies that retries make; it needs `acks=all`.
+- A consumer that commits before the work gives at most once, and one that commits after gives at least once.
+- Transactions and `read_committed` give exactly once inside Kafka; anything outside Kafka, like an email, needs an idempotent consumer.
+</KeyPoints>

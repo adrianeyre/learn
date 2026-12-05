@@ -1,0 +1,81 @@
+# Terraform in CI/CD (Lesson 10): check every pull request, and apply the café's AWS resources on merge.
+#   Pull request: fmt, validate and plan, so reviewers can read the plan before they approve.
+#   Merge to main: plan again and apply exactly that plan.
+# It needs two repository variables: AWS_ROLE_ARN (a role GitHub may use, through OpenID Connect) and
+# STATE_BUCKET (the S3 bucket holding the state). No AWS keys are stored in GitHub.
+name: Terraform
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  id-token: write # lets the job log in to AWS with OpenID Connect
+
+# One run at a time, and never cancel one halfway through an apply.
+concurrency:
+  group: terraform
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Format and validate (${{ matrix.dir }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        dir: [., envs/dev, envs/prod, aws]
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.3
+      - run: terraform fmt -check -recursive
+      - run: terraform init -backend=false -input=false
+      - run: terraform validate
+
+  plan:
+    name: Plan (aws)
+    if: github.event_name == 'pull_request'
+    needs: check
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: aws
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.3
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: eu-west-2
+      - run: terraform init -input=false -backend-config="bucket=${{ vars.STATE_BUCKET }}"
+      - run: terraform plan -input=false -lock-timeout=5m
+
+  apply:
+    name: Apply (aws)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: check
+    runs-on: ubuntu-latest
+    environment: production # someone must approve before this job runs
+    defaults:
+      run:
+        working-directory: aws
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.3
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: eu-west-2
+      - run: terraform init -input=false -backend-config="bucket=${{ vars.STATE_BUCKET }}"
+      - run: terraform plan -input=false -lock-timeout=5m -out=tfplan
+      - run: terraform apply -input=false tfplan

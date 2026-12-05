@@ -1,0 +1,42 @@
+"""Ask the Café from the command line.
+
+    python -m cafe menu                         the menu, with prices and allergens
+    python -m cafe ask "What time do you open?" ask a question
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+
+from .assistant import ask
+from .menu import MENU, pounds
+from .prompts import question_prompt
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m cafe", description="Ask the Café, the Learn Café's assistant.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("menu", help="show the menu")
+    p = commands.add_parser("ask", help="ask a question")
+    p.add_argument("question")
+    p.add_argument("--show-prompt", action="store_true", help="print the prompt sent to the model first")
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command == "menu":
+            for item in MENU.values():
+                allergens = ", ".join(item.allergens) or "none"
+                print(f"{item.name:<18}{pounds(item.price):>6}   allergens: {allergens}{'   (vegan)' if item.vegan else ''}")
+        elif args.command == "ask":
+            if args.show_prompt:
+                print(question_prompt(args.question))
+                print("---")
+            print(ask(args.question))
+    except Exception as error:  # a command-line tool: say what went wrong in one line
+        print(f"error: {type(error).__name__}: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+sys.exit(main())

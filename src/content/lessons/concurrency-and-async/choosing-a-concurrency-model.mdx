@@ -1,0 +1,239 @@
+---
+title: Choosing a Model
+description: Choose between threads, processes and asyncio, or none of them. Use a decision guide built on four questions (waiting or working, how many tasks, which libraries, and whether one at a time is fast enough), run every model in the Course side by side on the café kitchen, and see which concurrency bugs each model brings and how each one helps.
+estimatedMinutes: 30
+recommendedLessons:
+  - concurrency-and-async/why-concurrency
+  - concurrency-and-async/threads
+  - concurrency-and-async/async-in-practice
+  - software-architecture-styles/quality-attributes-and-trade-offs
+  - debugging-and-troubleshooting/bugs-that-hide
+  - concurrency-and-async/race-conditions
+  - concurrency-and-async/locks-and-deadlocks
+  - concurrency-and-async/processes-and-the-gil
+  - concurrency-and-async/async-and-await
+relatedCheatsheets:
+  - threads-vs-processes-vs-async
+  - concurrency-bugs-and-their-fixes
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+You've now made the café's kitchen faster in three different ways: with **threads**, with **processes** and with **`asyncio`**. Each one worked well on some jobs and did nothing at all for others, and each one brought its own kinds of bug. This last Lesson puts them side by side, so that next time you meet a slow program you know which one to reach for, or whether to reach for any of them.
+
+The choice matters because the wrong model is worse than none. Threads won't speed up a CPU-bound calculation in standard Python. Processes cost a whole copy of Python each, which is wasted on a job that only waits. `asyncio` handles thousands of waits on one thread, but one blocking call freezes every task, and it needs libraries written for it. Picking well is mostly about asking the right questions in the right order.
+
+In this Lesson you'll learn a short decision guide: is one at a time fast enough; is the job waiting or working; how many tasks are there; and which libraries does it use. You'll run every model in the Course on the same jobs and compare the numbers, and you'll go back over the bugs from Lessons 2 to 9, race conditions, deadlocks, lost work, a frozen event loop, and see which models make each one more likely, and how each is fixed.
+
+In three Terminal Labs you'll bring in the kitchen's decision guide, `CHOOSING.md`, run `kitchen.compare` to see the café's numbers for every model, and run each fixed bug one last time. Then a Challenge asks you to pick a model for a series of café jobs.
+</Overview>
+
+<Step id="do-you-need-it" title="First: do you need concurrency at all?">
+Every model in this Course makes code harder to read, harder to test and harder to debug. One-after-another code has none of the bugs from Lessons 3 to 9: no race conditions, no deadlocks, no frozen event loop. So the first question is always the same:
+
+> **Is one at a time fast enough?**
+
+A script that runs once a night and takes 30 seconds is fine. A web page that takes 30 seconds isn't. Before adding concurrency, **measure**: time the slow part, as you did with the kitchen's stopwatch in Lesson 1, and find out whether it's waiting or working. Very often the fix is simpler than concurrency: ask the database one question instead of a hundred, cache an answer (the Redis & Caching Course), or use a faster algorithm.
+
+| Before you reach for concurrency, try          | Because                                                        |
+| ---------------------------------------------- | -------------------------------------------------------------- |
+| Measuring with a stopwatch or a profiler       | The slow part is often not where you think                     |
+| Doing less: one query instead of a hundred     | No work is faster than any amount of parallel work             |
+| Caching an answer that rarely changes          | A cache hit takes microseconds                                 |
+| A better algorithm                             | Going from O(n²) to O(n) beats adding a few cores              |
+
+If it's still too slow, the next three Steps help you choose.
+</Step>
+
+<Step id="the-decision-guide" title="The decision guide">
+Four questions decide which model to use. Ask them in order, and stop at the first answer that fits:
+
+1. **Is one at a time fast enough?** Then don't add concurrency.
+2. **Is the job mostly working (CPU-bound)?** Adding up the tills, resizing photos, crunching numbers. Then use **processes**: each has its own Python and its own GIL, so they really run in parallel on separate cores (Lesson 6). `ProcessPoolExecutor` is the easiest way (Lesson 7).
+3. **Is it mostly waiting (I/O-bound), with libraries that support `async`?** Talking to web servers, databases, other services. Then use **`asyncio`**: thousands of waits on one thread, and a switch only at `await`, so it's easy to see where things can interleave (Lessons 8 and 9).
+4. **Is it waiting, but with only blocking libraries, or just a few dozen tasks?** Then use **threads**: `ThreadPoolExecutor` (Lesson 7), with a lock or a queue for anything shared (Lessons 4 and 5).
+
+```text caption="The decision guide as a path: follow the first answer that fits"
+Is one at a time fast enough?
+├── yes → don't add concurrency
+└── no → is it mostly working (CPU-bound)?
+         ├── yes → processes: ProcessPoolExecutor
+         └── no, it's waiting → do your libraries support async?
+                  ├── yes → asyncio: a TaskGroup, with timeouts
+                  └── no, or only a few dozen tasks → threads: ThreadPoolExecutor, plus a Lock or a Queue
+```
+
+The practice repository keeps this guide in `CHOOSING.md`, next to the code, where the team will find it when they need it.
+
+In this Terminal Lab you'll start Lesson 10, bring in `CHOOSING.md` and `compare.py`, and read the guide.
+
+<TerminalLab id="read-the-guide" />
+</Step>
+
+<Step id="compare-the-models" title="Every model, side by side">
+`kitchen/compare.py` runs two jobs with every model in the Course and times each one with both clocks from Lesson 1: the wall clock ("on the clock") and the CPU time this process spent working.
+
+```text caption="python -m kitchen.compare (the tills' CPU times depend on your computer)"
+6 orders (waiting)            on the clock  working
+  one after another               1.8s     0.0s
+  a thread for each order         0.8s     0.0s
+  a pool of 3 threads             0.8s     0.0s
+  asyncio, on one thread          0.3s     0.0s
+4 tills (working)
+  one after another               1.1s     1.1s
+  a thread for each till          1.1s     1.1s
+  a process for each till         0.5s     0.0s
+(Work done in other processes isn't counted as this one working.)
+```
+
+Read it in two halves.
+
+**The orders are waiting.** Every model beats one after another, and none of them does any real work. Why are the threads 0.8 seconds, when the threaded kitchen took 0.3 seconds in Lesson 2? Because Lesson 4 fixed the race: `Stock.take` now holds a lock while it pours, so the six 0.1-second pours happen one at a time. 0.2 seconds of brewing plus 6 × 0.1 seconds of pouring is 0.8 seconds. That's correct, and it's the price of the lock. `asyncio` needs no lock at all, because nothing awaits between reading the count and writing it, so its six pours overlap: 0.3 seconds.
+
+**The tills are working.** Threads are no faster than one after another, because the GIL lets only one thread run Python code at a time (Lesson 6). Only processes help, because each has its own Python and its own GIL. The "working" column shows 0.0s for processes only because their work happened in other processes, which this one doesn't count.
+
+The CPU-bound times change from run to run and from computer to computer (on a busy computer the process line can even be slower, because starting processes has a cost), so treat them as an illustration. The waiting times are the same every run.
+
+In this Terminal Lab you'll run the comparison, find the lock that costs the threads half a second, and check which Python you have.
+
+<TerminalLab id="compare-the-models" />
+</Step>
+
+<Step id="how-many-tasks" title="How many tasks? What each worker costs">
+The third question is about scale. Each model's workers cost something different:
+
+| Model     | One worker is                         | Roughly how many is sensible                           |
+| --------- | ------------------------------------- | ------------------------------------------------------ |
+| Processes | A whole copy of Python, with its own memory | About one per CPU core; more just take turns      |
+| Threads   | A thread from the operating system, with its own stack | Dozens, maybe a few hundred, often in a pool |
+| asyncio   | A coroutine: a small Python object     | Thousands, or tens of thousands, on one thread         |
+
+That's not just theory. Here are 10,000 waits of one second each, first as `asyncio` tasks, then as threads:
+
+```python caption="10,000 one-second waits, as tasks and then as threads"
+async def all_async() -> None:
+    async with asyncio.TaskGroup() as group:
+        for _ in range(N):
+            group.create_task(wait_async())  # await asyncio.sleep(1)
+
+...
+threads = [threading.Thread(target=time.sleep, args=(1,)) for _ in range(N)]
+for thread in threads:
+    thread.start()
+```
+
+```text caption="What it printed on a Mac (the thread limit depends on your operating system)"
+10,000 asyncio tasks: 1.0s
+Traceback (most recent call last):
+  ...
+RuntimeError: can't start new thread
+```
+
+The 10,000 tasks all waited together and finished in one second. The operating system refused to start 10,000 threads at all. Even where it allows them, each thread reserves memory for its stack and adds work for the scheduler. That's why thread code uses a **pool** of a few workers and gives them jobs (Lesson 7), and why a server with thousands of slow connections is usually written with `asyncio`.
+
+So: a handful of waiting jobs, threads or `asyncio` both work. Thousands of waiting jobs, `asyncio`. Heavy calculation, as many processes as you have cores.
+</Step>
+
+<Step id="what-libraries-exist" title="Which libraries does it use?">
+`asyncio` only helps if everything you wait on can be **awaited**. One blocking call, such as `time.sleep`, the classic `requests` library, or a database driver without async support, freezes every task on the loop (Lesson 8). So the fourth question is about the libraries your code depends on:
+
+| Your code waits on                         | Async library                    | Blocking library                  |
+| ------------------------------------------ | -------------------------------- | --------------------------------- |
+| Web servers and APIs, over HTTP             | `httpx` (`AsyncClient`), `aiohttp` | `requests`, `urllib`            |
+| PostgreSQL                                  | `asyncpg`, `psycopg` (async mode)  | `psycopg` (normal mode)         |
+| Files on disk                               | `asyncio.to_thread` around normal file code | `open`, `pathlib`     |
+| Just waiting                                | `asyncio.sleep`                  | `time.sleep`                      |
+
+If the libraries you need are all blocking, use threads; that's exactly what they're good at. If you need one blocking library inside otherwise async code, wrap it in `asyncio.to_thread` (Lesson 9), which runs it on a thread and gives you something to await.
+
+Libraries can matter for CPU-bound work too. Some, such as NumPy, do their heavy work in C and **release the GIL** while they do it, so threads can speed them up after all. And **free-threaded Python** (the `3.13t` and later builds, Lesson 6) has no GIL, so threads can run Python code on several cores at once. It isn't the default yet; for now, CPU-bound Python means processes.
+
+<PreferenceBlock for="reading-writing" title="Audit a project">
+
+Pick a Python project you know, and list everything it waits on: the database, web APIs, files, other services. Next to each, write the library it uses and whether that library supports `async`. If even one important library is blocking, write down what you'd do: threads, or `asyncio.to_thread` around that one call.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="bugs-by-model" title="The bugs, and how each model helps or hurts">
+Every model is a trade. Here is every kind of bug from this Course, and how likely each model makes it:
+
+| Bug                                      | Threads                                      | Processes                               | asyncio                                           |
+| ---------------------------------------- | -------------------------------------------- | --------------------------------------- | ------------------------------------------------- |
+| **Race condition** (Lesson 3)            | Anywhere, between any two lines: use a `Lock` or a `Queue` | Only in what you share on purpose | Only across an `await`                       |
+| **Deadlock** (Lesson 4)                  | Yes, with two locks: take them in one order, or use timeouts | Rare                    | Rare, but a task can wait for ever: use timeouts  |
+| **Lost work at shutdown** (Lesson 5)     | Yes: use a `Queue`, a sentinel per worker, and `join` | Yes: use a pool and wait for it | Yes: use a `TaskGroup`                    |
+| **Lost exceptions** (Lessons 2 and 7)    | A thread's error never reaches `join`: use futures | Use futures                      | Use a `TaskGroup`, or `return_exceptions`         |
+| **Something blocks** (Lesson 8)          | Only that thread                              | Only that process                       | **Everything**: never call `time.sleep`           |
+| **No speed-up** (Lesson 6)               | On CPU-bound work, because of the GIL        | On tiny jobs, because starting processes costs time | On CPU-bound work: it's one thread |
+
+The pattern is worth remembering:
+
+- **Threads** share everything, all the time, and can switch between **any** two lines. That makes them the easiest to start and the easiest to get wrong.
+- **Processes** share **nothing** unless you send it, so races are rare. They pay for that safety in start-up time and memory.
+- **`asyncio`** only switches at `await`, so a reader can see every place that can interleave. But one blocking call stops everything.
+
+In this Terminal Lab you'll run every fixed bug in the kitchen one last time, and the whole test suite.
+
+<TerminalLab id="the-bugs-fixed" />
+
+<PreferenceBlock for="listening" title="Explain the trade">
+
+Explain to someone, out loud, why the async kitchen doesn't need a lock on the milk count but the threaded kitchen does. Use the words "switch" and "await". If you can, you understand the biggest difference between the two models.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="mixing-models" title="Mixing models, and choosing for the café">
+Real programs often combine models, each where it fits. The pattern is usually **`asyncio` on the outside**, handling the waiting, with a pool for anything that doesn't fit:
+
+```python caption="Async code handing the kitchen's blocking make_drink to a thread, and a till's sums to a process"
+async def main() -> None:
+    stock = Stock({"milk": 20})
+    loop = asyncio.get_running_loop()
+    with ProcessPoolExecutor() as pool:
+        drink, total = await asyncio.gather(
+            asyncio.to_thread(make_drink, Order(1, "latte"), stock),  # blocking code: on a thread
+            loop.run_in_executor(pool, till_total, 1),  # CPU-bound work: in another process
+        )
+    print(drink, pounds(total))
+```
+
+```text caption="What it printed"
+order 1: latte £10,482,034.40
+```
+
+`run_in_executor` hands a function to any `concurrent.futures` executor, such as a `ProcessPoolExecutor`, and gives the event loop something to await. So the loop could keep serving every other customer while the sums run on another core and the latte waits on a thread.
+
+Here's the guide applied to some café jobs:
+
+| Café job                                                        | Waiting or working? | Choice                                    |
+| --------------------------------------------------------------- | ------------------- | ----------------------------------------- |
+| A nightly script that emails one report                         | Neither matters     | One at a time: it's fast enough           |
+| Checking 5,000 loyalty cards against a card service's HTTP API  | Waiting, thousands  | `asyncio` with `httpx`, and a `Semaphore` |
+| Resizing 2,000 photos of cakes                                  | Working             | Processes: `ProcessPoolExecutor`          |
+| Uploading 20 files with an old, blocking library                | Waiting, a few      | Threads: `ThreadPoolExecutor`             |
+| A web server that streams order updates to 3,000 screens        | Waiting, thousands  | `asyncio`                                 |
+| Adding up the year's sales on four tills                        | Working             | Processes, one per till                   |
+
+The Challenge for this Lesson asks you to make choices like these yourself.
+
+<PreferenceBlock for="hands-on" title="Write your own CHOOSING.md">
+
+On your `lesson-10` branch, add a row to the first table in `CHOOSING.md` for a job from your own work, and commit it with a message that says why. Then run `python -m kitchen.compare` again and check that the waiting times haven't changed, while the tills' times have moved a little.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- First ask whether one at a time is fast enough. Measure before adding concurrency, and try doing less work, caching or a better algorithm.
+- Mostly working (CPU-bound): processes, such as `ProcessPoolExecutor`, about one per core. Threads won't help in standard Python, because of the GIL.
+- Mostly waiting (I/O-bound) with async libraries, or thousands of tasks: `asyncio`. Waiting with blocking libraries, or a few dozen tasks: threads, in a pool.
+- Threads can switch between any two lines, so anything shared needs a lock or a queue. Processes share nothing by default. `asyncio` switches only at `await`, but one blocking call freezes every task.
+- Models combine well: `asyncio` on the outside, with `asyncio.to_thread` for blocking libraries and a process pool for heavy calculation.
+</KeyPoints>

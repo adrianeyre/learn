@@ -1,0 +1,296 @@
+labs:
+  - id: read-the-metrics-page
+    title: Read the café's /metrics page
+    intro: You're in the Sample App's `sample-app` folder. You'll start this Lesson's stack, read the numbers the café keeps on its `/metrics` page, and check whether Prometheus is scraping them.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 30
+    steps:
+      - guide: "`scripts/monitoring-lesson.sh 3` resets the monitoring stack and starts it from Lesson 3's starting point. Its settings file, `monitoring/lessons/03-metrics-prometheus.env`, points Prometheus at this Lesson's own `prometheus.yml`, which scrapes the monitoring tools but not the café or the kitchen."
+        task: Type `scripts/monitoring-lesson.sh 3` and press Enter.
+        hint: The script is in the `scripts` folder. Put a space before the 3.
+        accept:
+          - scripts/monitoring-lesson.sh 3
+          - ./scripts/monitoring-lesson.sh 3
+        output: |
+          › docker compose -f compose.monitoring.yaml down --volumes
+          › docker compose -f compose.monitoring.yaml --env-file monitoring/lessons/03-metrics-prometheus.env up --detach --build --wait
+           Network learn-cafe-monitoring_default Created
+           Container learn-cafe-monitoring-cafe-1 Healthy
+           Container learn-cafe-monitoring-kitchen-1 Healthy
+           Container learn-cafe-monitoring-tempo-1 Healthy
+           Container learn-cafe-monitoring-otel-collector-1 Healthy
+           Container learn-cafe-monitoring-loki-1 Healthy
+           Container learn-cafe-monitoring-traffic-1 Healthy
+           Container learn-cafe-monitoring-pager-1 Healthy
+           Container learn-cafe-monitoring-alertmanager-1 Healthy
+           Container learn-cafe-monitoring-grafana-1 Healthy
+           Container learn-cafe-monitoring-prometheus-1 Healthy
+          ✓ Lesson 3 is ready: Grafana http://localhost:3000, Prometheus http://localhost:9090
+        explain: The whole stack is up again, fresh. The pretend customers are already ordering, so the café's numbers are growing.
+
+      - guide: Set `COMPOSE_FILE` so the next `docker compose` commands use the monitoring stack's file.
+        task: Type `export COMPOSE_FILE=compose.monitoring.yaml`.
+        hint: No spaces around the `=`.
+        accept:
+          - export COMPOSE_FILE=compose.monitoring.yaml
+        output: ''
+        explain: Set. Every `docker compose` command in this terminal now means the monitoring stack.
+
+      - guide: The café's `/metrics` page is only on the stack's network, so fetch it with `curl` from the `tools` container. The page is long, so pipe it through `grep` on your computer to keep only the lines about one metric, the request counter.
+        task: Type `docker compose run --rm tools curl -s http://cafe:8000/metrics | grep http_requests_total`.
+        hint: Everything after `|` runs on your computer, not in the container.
+        accept:
+          - docker compose run --rm tools curl -s http://cafe:8000/metrics | grep http_requests_total
+          - docker compose run --rm tools curl --silent http://cafe:8000/metrics | grep http_requests_total
+        output: |2
+           Container learn-cafe-monitoring-tools-run-502094c219e8 Creating
+           Container learn-cafe-monitoring-tools-run-502094c219e8 Created
+          # HELP http_requests_total HTTP requests answered, by method, route pattern and status code.
+          # TYPE http_requests_total counter
+          http_requests_total{method="POST",route="/orders",status="201"} 11.0
+          http_requests_total{method="GET",route="/api/menu",status="200"} 9.0
+          http_requests_total{method="GET",route="/",status="200"} 13.0
+          http_requests_total{method="GET",route="/api/menu/<item_id>",status="200"} 1.0
+          http_requests_total{method="GET",route="unmatched",status="404"} 1.0
+        explain: 'The `HELP` and `TYPE` lines, then one line per time series: the name, its labels, and the count so far. A pretend customer asked for a page that doesn''t exist, and it was counted under `route="unmatched"`, not under its own path.'
+
+      - guide: The `cafe_orders_total` counter counts orders by menu item. `grep -A4` prints the line that matches and the 4 lines after it, so you see its `TYPE` line and its series.
+        task: Type `docker compose run --rm tools curl -s http://cafe:8000/metrics | grep -A4 "TYPE cafe_orders_total"`.
+        hint: Put the text to find in double quotes, because it has a space in it.
+        accept:
+          - docker compose run --rm tools curl -s http://cafe:8000/metrics | grep -A4 "TYPE cafe_orders_total"
+          - "docker compose run --rm tools curl -s http://cafe:8000/metrics | grep -A4 'TYPE cafe_orders_total'"
+          - docker compose run --rm tools curl -s http://cafe:8000/metrics | grep -A 4 "TYPE cafe_orders_total"
+        output: |2
+           Container learn-cafe-monitoring-tools-run-f70591815a93 Creating
+           Container learn-cafe-monitoring-tools-run-f70591815a93 Created
+          # TYPE cafe_orders_total counter
+          cafe_orders_total{item="cake"} 1.0
+          cafe_orders_total{item="tea"} 5.0
+          cafe_orders_total{item="toast"} 2.0
+          cafe_orders_total{item="hot chocolate"} 3.0
+        explain: One series per menu item that's been ordered so far. A new item appears the first time someone orders it.
+
+      - guide: 'Now ask Prometheus what it scrapes. `promtool query instant` runs one PromQL query against a Prometheus server. The query `up` returns one series per target: 1 if the last scrape worked, 0 if it failed.'
+        task: Type `docker compose run --rm promtool query instant http://prometheus:9090 up`.
+        hint: "The server's address comes first, then the query."
+        accept:
+          - docker compose run --rm promtool query instant http://prometheus:9090 up
+          - "docker compose run --rm promtool query instant http://prometheus:9090 'up'"
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-b02520519af7 Creating
+           Container learn-cafe-monitoring-promtool-run-b02520519af7 Created
+          up{instance="loki:3100", job="loki"} => 1 @[1796331239.128]
+          up{instance="otel-collector:8888", job="otel-collector"} => 1 @[1796331239.128]
+          up{instance="alertmanager:9093", job="alertmanager"} => 1 @[1796331239.128]
+          up{instance="localhost:9090", job="prometheus"} => 1 @[1796331239.128]
+          up{instance="tempo:3200", job="tempo"} => 1 @[1796331239.128]
+        explain: Five targets, all up, but no `cafe` or `kitchen`. Prometheus scrapes only what its config lists, so all the café's numbers are invisible to it. Each line ends with the value and, after `@`, the time in seconds since 1970.
+
+  - id: add-a-scrape-target
+    title: Add the café and the kitchen as scrape targets
+    intro: The Lesson 3 stack is running and `COMPOSE_FILE` is set. In your editor you've added the `cafe` and `kitchen` jobs from this Step to `monitoring/lessons/03-metrics-prometheus/prometheus/prometheus.yml`. Check the file, reload Prometheus and see the new targets.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 30
+    steps:
+      - guide: '`promtool check config` reads a Prometheus config file and reports any mistakes, without touching the running server. The `promtool` container starts in the `monitoring` folder, so the path starts at `lessons/`.'
+        task: Type `docker compose run --rm promtool check config lessons/03-metrics-prometheus/prometheus/prometheus.yml`.
+        hint: "`check config`, then the file's path from inside `monitoring/`."
+        accept:
+          - docker compose run --rm promtool check config lessons/03-metrics-prometheus/prometheus/prometheus.yml
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-35263ef0f35a Creating
+           Container learn-cafe-monitoring-promtool-run-35263ef0f35a Created
+          Checking lessons/03-metrics-prometheus/prometheus/prometheus.yml
+           SUCCESS: lessons/03-metrics-prometheus/prometheus/prometheus.yml is valid prometheus config file syntax
+        explain: The file is valid. If you'd made a mistake, such as forgetting the `-` before `targets`, promtool would say which line, and the running Prometheus would be untouched.
+
+      - guide: "A `POST` to Prometheus's `/-/reload` makes it read its config again, without a restart and without losing any data. `-X POST` makes curl send a POST."
+        task: Type `docker compose run --rm tools curl -s -X POST http://prometheus:9090/-/reload`.
+        hint: '`-X POST` goes before the address.'
+        accept:
+          - docker compose run --rm tools curl -s -X POST http://prometheus:9090/-/reload
+          - docker compose run --rm tools curl -X POST http://prometheus:9090/-/reload
+          - docker compose run --rm tools curl -s -XPOST http://prometheus:9090/-/reload
+        output: |2
+           Container learn-cafe-monitoring-tools-run-5e991c4331d8 Creating
+           Container learn-cafe-monitoring-tools-run-5e991c4331d8 Created
+        explain: No news is good news. If the new config were broken, Prometheus would print an error here and keep using the old one.
+
+      - guide: 'Wait 10 seconds for the first scrape, then ask for `up` again, this time only for the two new jobs. `{job=~"cafe|kitchen"}` matches either job. Put the query in single quotes, because it has curly brackets and double quotes in it.'
+        task: 'Type `docker compose run --rm promtool query instant http://prometheus:9090 ''up{job=~"cafe|kitchen"}''`.'
+        hint: '`=~` means "matches this regular expression", and `|` means "or".'
+        accept:
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''up{job=~"cafe|kitchen"}'''
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''up{job=~"kitchen|cafe"}'''
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-8c0864b3cc4a Creating
+           Container learn-cafe-monitoring-promtool-run-8c0864b3cc4a Created
+          up{instance="kitchen:8000", job="kitchen"} => 1 @[1796331258.911]
+          up{instance="cafe:8000", job="cafe"} => 1 @[1796331258.911]
+        explain: Both new targets are up. Each has a `job` label from its `job_name` and an `instance` label from its target, `host:port`. Prometheus adds these two labels to every series it scrapes from them.
+
+      - guide: "Prometheus's `/api/v1/targets` lists every target with its labels, the address it scrapes and its health; `?scrapePool=cafe` keeps only the `cafe` job. `jq` picks out three fields. Both run inside the tools container, so the whole pipeline goes in single quotes after `bash -c`."
+        task: 'Type `docker compose run --rm tools bash -c ''curl -s "http://prometheus:9090/api/v1/targets?scrapePool=cafe" | jq ".data.activeTargets[] | {labels, scrapeUrl, health}"''`.'
+        hint: Single quotes around the whole command after `bash -c`, double quotes inside it.
+        accept:
+          - 'docker compose run --rm tools bash -c ''curl -s "http://prometheus:9090/api/v1/targets?scrapePool=cafe" | jq ".data.activeTargets[] | {labels, scrapeUrl, health}"'''
+        output: |2
+           Container learn-cafe-monitoring-tools-run-1b43e226c00c Creating
+           Container learn-cafe-monitoring-tools-run-1b43e226c00c Created
+          {
+            "labels": {
+              "instance": "cafe:8000",
+              "job": "cafe"
+            },
+            "scrapeUrl": "http://cafe:8000/metrics",
+            "health": "up"
+          }
+        explain: "Prometheus built the address from the target and the default path, `/metrics`. This is the same information the UI's **Status › Target health** page shows, which you'll use at the end of this Lesson."
+
+  - id: counters-gauges-histograms
+    title: Watch a counter, a gauge and a histogram
+    intro: Prometheus now scrapes the café and the kitchen. Query a counter twice, then make the kitchen slow with its fault switch and watch a gauge and a histogram respond.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: "`cafe_orders_total` is a counter. Ask Prometheus for it: the query is just the metric's name."
+        task: Type `docker compose run --rm promtool query instant http://prometheus:9090 cafe_orders_total`.
+        hint: The server's address, then the metric's name.
+        accept:
+          - docker compose run --rm promtool query instant http://prometheus:9090 cafe_orders_total
+          - "docker compose run --rm promtool query instant http://prometheus:9090 'cafe_orders_total'"
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-6a1f3d27e905 Creating
+           Container learn-cafe-monitoring-promtool-run-6a1f3d27e905 Created
+          cafe_orders_total{instance="cafe:8000", item="cake", job="cafe"} => 21 @[1796331322.493]
+          cafe_orders_total{instance="cafe:8000", item="tea", job="cafe"} => 32 @[1796331322.493]
+          cafe_orders_total{instance="cafe:8000", item="toast", job="cafe"} => 23 @[1796331322.493]
+          cafe_orders_total{instance="cafe:8000", item="hot chocolate", job="cafe"} => 23 @[1796331322.493]
+          cafe_orders_total{instance="cafe:8000", item="coffee", job="cafe"} => 26 @[1796331322.493]
+        explain: Five series, one per item, each now carrying the `job` and `instance` labels Prometheus added.
+
+      - guide: Wait about 20 seconds and run the same query again.
+        task: Type `docker compose run --rm promtool query instant http://prometheus:9090 cafe_orders_total` again.
+        hint: Press the up arrow to find it in your history.
+        accept:
+          - docker compose run --rm promtool query instant http://prometheus:9090 cafe_orders_total
+          - "docker compose run --rm promtool query instant http://prometheus:9090 'cafe_orders_total'"
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-d42b8e61c0f7 Creating
+           Container learn-cafe-monitoring-promtool-run-d42b8e61c0f7 Created
+          cafe_orders_total{instance="cafe:8000", item="cake", job="cafe"} => 27 @[1796331343.255]
+          cafe_orders_total{instance="cafe:8000", item="tea", job="cafe"} => 36 @[1796331343.255]
+          cafe_orders_total{instance="cafe:8000", item="toast", job="cafe"} => 26 @[1796331343.255]
+          cafe_orders_total{instance="cafe:8000", item="hot chocolate", job="cafe"} => 27 @[1796331343.255]
+          cafe_orders_total{instance="cafe:8000", item="coffee", job="cafe"} => 31 @[1796331343.255]
+        explain: Every count went up, and none went down. 22 more orders in about 20 seconds is about 1 order a second; working that out for you is what `rate()` does in Lesson 4.
+
+      - guide: 'Now make the kitchen slow. A `PUT` to its `/faults` page sets the fault switch; `--json` sends the JSON body and sets the right headers. `delay_seconds` adds that much time to every ticket.'
+        task: 'Type `docker compose run --rm tools curl -s -X PUT http://kitchen:8000/faults --json ''{"delay_seconds": 0.3}''`.'
+        hint: Put the JSON in single quotes.
+        accept:
+          - 'docker compose run --rm tools curl -s -X PUT http://kitchen:8000/faults --json ''{"delay_seconds": 0.3}'''
+          - 'docker compose run --rm tools curl -s -X PUT http://kitchen:8000/faults --json ''{"delay_seconds":0.3}'''
+        output: |2
+           Container learn-cafe-monitoring-tools-run-0e5b7c9a8d13 Creating
+           Container learn-cafe-monitoring-tools-run-0e5b7c9a8d13 Created
+          {"delay_seconds":0.3,"error_rate":0.0}
+        explain: The kitchen now waits an extra 0.3 seconds before making each ticket.
+
+      - guide: "`fault_delay_seconds` is a gauge: it shows the fault switch's delay right now. Wait 10 seconds for a scrape, then query it."
+        task: Type `docker compose run --rm promtool query instant http://prometheus:9090 fault_delay_seconds`.
+        hint: The gauge's name is `fault_delay_seconds`.
+        accept:
+          - docker compose run --rm promtool query instant http://prometheus:9090 fault_delay_seconds
+          - "docker compose run --rm promtool query instant http://prometheus:9090 'fault_delay_seconds'"
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-7f20c4b91e8a Creating
+           Container learn-cafe-monitoring-promtool-run-7f20c4b91e8a Created
+          fault_delay_seconds{instance="kitchen:8000", job="kitchen"} => 0.3 @[1796331356.039]
+          fault_delay_seconds{instance="cafe:8000", job="cafe"} => 0 @[1796331356.039]
+        explain: The kitchen's gauge jumped to 0.3; the café's is still 0. When you turn the switch off, it'll drop back to 0. A gauge's value now is the answer, so there's nothing to work out.
+
+      - guide: 'The kitchen''s tickets are timed by the `http_request_duration_seconds` histogram. Ask for its buckets for `POST /tickets`. Before the switch, all 74 tickets were in the `le="0.25"` bucket.'
+        task: 'Type `docker compose run --rm promtool query instant http://prometheus:9090 ''http_request_duration_seconds_bucket{job="kitchen", route="/tickets"}''`.'
+        hint: Add `_bucket` to the histogram's name, and pick the kitchen's `/tickets` route with two matchers.
+        accept:
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''http_request_duration_seconds_bucket{job="kitchen", route="/tickets"}'''
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''http_request_duration_seconds_bucket{job="kitchen",route="/tickets"}'''
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''http_request_duration_seconds_bucket{route="/tickets", job="kitchen"}'''
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-3b9e1d0f6c24 Creating
+           Container learn-cafe-monitoring-promtool-run-3b9e1d0f6c24 Created
+          http_request_duration_seconds_bucket{instance="kitchen:8000", job="kitchen", le="0.01", method="POST", route="/tickets"} => 0 @[1796331358.581]
+          http_request_duration_seconds_bucket{instance="kitchen:8000", job="kitchen", le="0.025", method="POST", route="/tickets"} => 35 @[1796331358.581]
+          http_request_duration_seconds_bucket{instance="kitchen:8000", job="kitchen", le="0.05", method="POST", route="/tickets"} => 72 @[1796331358.581]
+          http_request_duration_seconds_bucket{instance="kitchen:8000", job="kitchen", le="0.1", method="POST", route="/tickets"} => 91 @[1796331358.581]
+          http_request_duration_seconds_bucket{instance="kitchen:8000", job="kitchen", le="0.25", method="POST", route="/tickets"} => 93 @[1796331358.581]
+          http_request_duration_seconds_bucket{instance="kitchen:8000", job="kitchen", le="0.5", method="POST", route="/tickets"} => 110 @[1796331358.581]
+          http_request_duration_seconds_bucket{instance="kitchen:8000", job="kitchen", le="1.0", method="POST", route="/tickets"} => 110 @[1796331358.581]
+          http_request_duration_seconds_bucket{instance="kitchen:8000", job="kitchen", le="2.5", method="POST", route="/tickets"} => 110 @[1796331358.581]
+          http_request_duration_seconds_bucket{instance="kitchen:8000", job="kitchen", le="5.0", method="POST", route="/tickets"} => 110 @[1796331358.581]
+          http_request_duration_seconds_bucket{instance="kitchen:8000", job="kitchen", le="+Inf", method="POST", route="/tickets"} => 110 @[1796331358.581]
+        explain: 'Read down the buckets. 93 tickets took 0.25 seconds or less, but 110 took 0.5 seconds or less: the 17 tickets made since the switch went on took between 0.25 and 0.5 seconds. Every bucket from `le="0.5"` up counts all 110, because the buckets are cumulative.'
+
+      - guide: Turn the fault switch off again. A `DELETE` to `/faults` puts it back to normal.
+        task: Type `docker compose run --rm tools curl -s -X DELETE http://kitchen:8000/faults`.
+        hint: "`-X DELETE`, then the kitchen's `/faults` address."
+        accept:
+          - docker compose run --rm tools curl -s -X DELETE http://kitchen:8000/faults
+          - docker compose run --rm tools curl -X DELETE http://kitchen:8000/faults
+        output: |2
+           Container learn-cafe-monitoring-tools-run-a8c63e2f1b05 Creating
+           Container learn-cafe-monitoring-tools-run-a8c63e2f1b05 Created
+          {"delay_seconds":0.0,"error_rate":0.0}
+        explain: The kitchen is back to normal. The gauge will drop to 0 at the next scrape, but the 17 slow tickets stay counted in the histogram for good. Counters never forget.
+
+  - id: count-the-series
+    title: Count the café's time series
+    intro: Prometheus scrapes the café. Use `count` to see how many series its metrics make, and which labels make them.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 30
+    steps:
+      - guide: '`count(…)` counts series instead of adding up their values. `count by (__name__)` gives one count per metric name. `{job="cafe", __name__=~"http_.*"}` picks every café metric whose name starts with `http_`.'
+        task: 'Type `docker compose run --rm promtool query instant http://prometheus:9090 ''count by (__name__) ({job="cafe", __name__=~"http_.*"})''`.'
+        hint: The metric's name is the label `__name__`, with two underscores on each side.
+        accept:
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''count by (__name__) ({job="cafe", __name__=~"http_.*"})'''
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''count by (__name__) ({job="cafe",__name__=~"http_.*"})'''
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-d2c2842f0341 Creating
+           Container learn-cafe-monitoring-promtool-run-d2c2842f0341 Created
+          http_requests_total => 5 @[1796331940.199]
+          http_request_duration_seconds_bucket => 50 @[1796331940.199]
+          http_request_duration_seconds_count => 5 @[1796331940.199]
+          http_request_duration_seconds_sum => 5 @[1796331940.199]
+          http_requests_in_progress => 1 @[1796331940.199]
+        explain: "The request counter has 5 series, one per method, route and status the café has answered. The histogram's buckets have 50: the same 5 combinations times 10 buckets each. One histogram is most of the café's cost."
+
+      - guide: Check where the 50 come from. Count the bucket series for each route.
+        task: 'Type `docker compose run --rm promtool query instant http://prometheus:9090 ''count by (route) (http_request_duration_seconds_bucket{job="cafe"})''`.'
+        hint: '`count by (route)`, then the bucket series in brackets.'
+        accept:
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''count by (route) (http_request_duration_seconds_bucket{job="cafe"})'''
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-e87c5b21b953 Creating
+           Container learn-cafe-monitoring-promtool-run-e87c5b21b953 Created
+          {route="/orders"} => 10 @[1796331940.677]
+          {route="/api/menu"} => 10 @[1796331940.677]
+          {route="/"} => 10 @[1796331940.677]
+          {route="/api/menu/<item_id>"} => 10 @[1796331940.677]
+          {route="unmatched"} => 10 @[1796331940.677]
+        explain: "Ten buckets for each of 5 routes. Every menu item's page shares `/api/menu/<item_id>`, and every unknown page shares `unmatched`. If the label held the full path instead, each new item or typo would add 10 more series."
+
+      - guide: Prometheus records how many samples it read from each target on its last scrape, in `scrape_samples_scraped`. That's how many series each target's page has.
+        task: 'Type `docker compose run --rm promtool query instant http://prometheus:9090 ''scrape_samples_scraped{job=~"cafe|kitchen"}''`.'
+        hint: It's a series Prometheus makes itself for every target.
+        accept:
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''scrape_samples_scraped{job=~"cafe|kitchen"}'''
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''scrape_samples_scraped{job=~"kitchen|cafe"}'''
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-ba00a1ecdaea Creating
+           Container learn-cafe-monitoring-promtool-run-ba00a1ecdaea Created
+          scrape_samples_scraped{instance="cafe:8000", job="cafe"} => 89 @[1796331942.447]
+          scrape_samples_scraped{instance="kitchen:8000", job="kitchen"} => 37 @[1796331942.447]
+        explain: "The café's page has 89 series, including Python's own `process_` and `python_` metrics, and more than half are the duration histogram. The kitchen answers far fewer routes, so it has far fewer. A second copy of the café would add another 89."

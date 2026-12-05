@@ -1,0 +1,142 @@
+---
+title: Evolving an Architecture
+description: Replace part of a working system bit by bit with a strangler fig. Run a new Stock service in shadow, check it agrees with the old code, then route one endpoint to it while everything else stays in the monolith. Learn why big-bang rewrites usually fail.
+estimatedMinutes: 25
+recommendedLessons:
+  - software-architecture-styles/data-ownership-and-splitting-a-database
+  - software-architecture-styles/recording-decisions-adrs-and-c4-diagrams
+  - software-architecture-styles/microservices
+  - event-driven-architecture/event-driven-architecture-explained
+  - event-driven-architecture/idempotency-ordering-and-delivery
+  - ddd/anti-corruption-layers
+relatedCheatsheets:
+  - architecture-styles-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+    curl: '8.7'
+---
+
+<Overview>
+Real systems are never finished. The café's app has already changed shape many times in this Course: one tangled file, then layers, then modules, then Loyalty as a service with a database of its own. Each change happened while the café kept serving coffee. That's what this Lesson is about: how to change an architecture while the system is running and people depend on it.
+
+There are two ways to replace part of a system. A **big-bang rewrite** builds a whole new system on the side, then switches everyone over to it on one day. It sounds clean, and it usually goes badly. The other way is the **strangler fig**: build the new part next to the old one, let it prove itself, move requests over to it one route at a time, and only then delete the old code. At every step the system works, and every step can be undone.
+
+It matters because most developers spend more time changing old systems than building new ones. Knowing how to move one piece safely, rather than starting again, is one of the most useful things an architect can know.
+
+In the Terminal Labs you'll bring in a new **Stock** service that runs in **shadow** next to the old Supplies module. You'll place an order and use `python -m cafe compare` to check that the two agree. Then you'll route `GET /stock` to the new service with one line, while every other route stays in the monolith.
+</Overview>
+
+<Step id="big-bang-rewrites" title="Why big-bang rewrites usually fail">
+Imagine the café's developers are fed up with the old code. "Let's rewrite the whole app properly," someone says. "Six months, then we switch over." This is a **big-bang rewrite**: nothing new is used until everything is new, and then everything changes at once.
+
+It almost always takes longer and goes worse than planned. Here's why:
+
+- **The old system keeps moving.** The café doesn't stop for six months. It adds oat milk, a new loyalty offer and a new till. Every change has to be made twice, in the old app and the new one, or the new one falls behind. It's like painting a moving train.
+- **The old code knows things nobody wrote down.** Years of small fixes are hidden in it: a rounding rule, a customer whose card works differently, a check added after one bad Friday. The rewrite misses them, and you find out on the day you switch.
+- **Nothing reaches users for months.** All that work earns nothing until the end, and nobody learns whether the new design actually works until it's too late to change course cheaply.
+- **The switch-over is one huge, risky day.** Everything changes at once. If something goes wrong, there are a hundred places it could be, and going back means throwing away everything that happened since.
+
+Rewrites do sometimes succeed, usually for small systems or ones nobody is changing any more. But for a system that's busy and still growing, there's a safer way.
+</Step>
+
+<Step id="the-strangler-fig" title="The strangler fig">
+A **strangler fig** is a tree that starts life as a seed high up in another tree. It sends roots down around the old tree, a few at a time, until it can stand on its own. By then the old tree has rotted away inside it. Martin Fowler borrowed the name for a way to replace software gradually.
+
+The pattern has three moves, done one piece at a time:
+
+1. **Shadow.** Build the new part and run it next to the old one. It gets the same inputs, but nobody uses its answers yet. Compare its answers with the old part's until they agree.
+2. **Route.** Send one kind of request to the new part instead of the old one. Everything else stays where it is. If anything goes wrong, send it back.
+3. **Remove.** When the new part has proved itself, delete the old code. Then pick the next piece.
+
+The strangler fig needs one thing to work: a place where requests can be sent one way or the other without clients noticing. The café already has one. Since Lesson 6, Microservices, every till and phone app calls the **router** on port 8000, the café's front door, and the router decides which service answers each request. Moving a route is a change to the router's table, not to any client.
+
+The café's developers want to replace the **Supplies** module, which counts the milk, coffee and croissants in the stockroom. They'll replace it with a new **Stock** service that has a database of its own, and they'll do it with a strangler fig.
+</Step>
+
+<Step id="bring-in-the-shadow" title="Bring in the new service, in shadow">
+The new Stock service lives in `cafe/stock/`. It runs as its own process on port 8003, with its own database, `data/stock.db`, copied from the stockroom's tables when the café starts. Its rules are the same as Supplies': each item on an order takes some ingredients out of stock.
+
+How does Stock hear about orders, when Ordering still calls Supplies directly? Through **events**. After it places an order, Ordering now publishes an `order-placed` event, a short message saying "order 1 was placed, for these items". Stock listens for it and takes the ingredients out of its own stock. It's the same idea Lesson 8 used to keep Loyalty's copy of the menu up to date. The Event-Driven Architecture Course explains events properly, so we won't repeat it here.
+
+Stock remembers which orders it has already counted, so the same event arriving twice doesn't take the milk out twice:
+
+```python caption="Stock's rules in cafe/stock/service.py at lesson-9-shadow"
+def order_placed(self, order_id, item_ids):
+    """Take each item's ingredients out of stock. Safe to receive the same order twice."""
+    if self.store.already_counted(order_id):
+        return
+    self.store.mark_counted(order_id)
+    for item in item_ids:
+        for ingredient, amount in self.store.recipe(item):
+            self.store.take(ingredient, amount)
+```
+
+In this Terminal Lab you'll start a branch for Lesson 9, read what the shadow change adds, bring it in, and check which service answers `GET /stock`.
+
+<TerminalLab id="bring-in-the-shadow" />
+</Step>
+
+<Step id="shadow-and-compare" title="Run in shadow, and compare">
+Stock is now running in **shadow**: it hears about every order and keeps its own stock levels, but the router still sends `GET /stock` to the old Supplies module. If Stock has a bug, no barista ever sees it.
+
+That's the point of shadowing. You get to test the new service with real orders, safely. To find out whether it's right, you compare its answers with the old ones. The practice repository has a command for that, `python -m cafe compare`. It asks both for the stock levels and checks they match:
+
+```python caption="The compare command in cafe/app.py at lesson-9-shadow"
+def compare():
+    """Ask the old Supplies module and the new Stock service for the stock levels, and check they agree."""
+    urls = default_urls()
+    old, new = fetch_json(urls["cafe"] + "/stock"), fetch_json(urls["stock"] + "/stock")
+```
+
+If they ever disagree, that's a bug in the new service (or, sometimes, a hidden rule in the old one that nobody knew about). Either way, you've found it before any user did. In a real café you'd leave the shadow running for days or weeks, comparing all the time, before trusting it.
+
+In this Terminal Lab you'll start the café, check the old and new stock levels agree, place an order and compare them again.
+
+<TerminalLab id="shadow-and-compare" />
+</Step>
+
+<Step id="route-one-endpoint" title="Route one endpoint to the new service">
+The two agree, so it's time for the second move. The router has a table of routes. It reads it from the top and uses the first line that matches the request. Taking over `GET /stock` is one new line:
+
+```python caption="The router's table in cafe/router.py at lesson-9-done"
+ROUTES = [
+    ("GET", "/loyalty/", "loyalty"),
+    ("GET", "/stock", "stock"),  # the new Stock service has taken over GET /stock from the Supplies module
+    ("*", "/", "cafe"),
+]
+```
+
+Notice what doesn't change. The menu, orders and loyalty all work exactly as before, and every till and app still calls the same address. Only one endpoint moves, so if something goes wrong, you know where to look. And **rolling back**, putting things back as they were, is just as small: take the line out again. Compare that with the big-bang switch-over day.
+
+In this Terminal Lab you'll read the one-line change, bring it in, start the café again and see `GET /stock` answered by the new service.
+
+<TerminalLab id="route-get-stock" />
+</Step>
+
+<Step id="finish-the-job" title="Finish the job, then do the next piece">
+The third move is **remove**. While Supplies still exists, the café is paying for two stockrooms: two sets of code and two sets of tables to keep in step. When Stock has proved itself for long enough, the Supplies module and its tables can be deleted, and Ordering can stop calling it.
+
+Then pick the next piece and do it again. A strangler fig is a series of small, safe steps, each one finished before the next begins. Three things to watch for:
+
+- **Finish what you start.** A half-strangled system, where every feature lives in two places forever, is harder to change than the one you started with. Plan the remove step from the start, and write it down (the next Lesson shows how, with an ADR).
+- **Watch the data.** Copying data and keeping it in step with events is the hardest part. Events can be lost or arrive twice. The Event-Driven Architecture Course covers the patterns that make this safe, such as the outbox.
+- **Not everything needs to move.** Only replace a part when there's a real reason, such as a quality attribute it can't meet. The rest of the café stays happily in the monolith.
+
+<PreferenceBlock for="reading-writing" title="Plan the next piece">
+
+Write down a short plan for strangling the next piece of the café, such as moving `GET /menu` out of the `cafe` service. For each of the three moves, write one sentence: what runs in shadow and how you'll compare it, which line of `ROUTES` changes, and what you'll delete at the end. Add one line saying how you'd roll back.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A big-bang rewrite switches everything at once after months of work, so it chases a moving target, misses rules hidden in the old code and makes one huge, risky switch-over day.
+- A strangler fig replaces a system gradually, one piece at a time: shadow the new part, route requests to it, then remove the old code.
+- In shadow, the new part gets real inputs but nobody uses its answers, so you can compare them with the old part's safely before trusting it.
+- A front door such as the café's router lets you move one endpoint at a time without clients noticing, and roll back by changing the same line.
+- Finish each piece, including deleting the old code, before starting the next; a half-strangled system is worse than either end.
+</KeyPoints>

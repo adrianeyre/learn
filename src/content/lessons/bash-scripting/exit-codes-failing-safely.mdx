@@ -1,0 +1,366 @@
+---
+title: Exit Codes & Failing Safely
+description: Fix the Learn Café's hasty menu backup, which says it worked when it didn't. Learn exit codes and $?, what set -e, -u and -o pipefail each catch (and what -e misses), errors on stderr, mktemp and trap.
+estimatedMinutes: 30
+recommendedLessons:
+  - command-line/your-first-shell-script
+  - command-line/pipes-redirection
+  - bash-scripting/functions
+  - bash-scripting/arguments-options
+  - bash-scripting/linting-testing-scripts
+relatedCheatsheets:
+  - writing-safe-scripts
+lastVerified:
+  date: 2026-12-05
+  tools:
+    bash: '5.2.37'
+    GNU coreutils: '9.7'
+    GNU tar: '1.35'
+    GNU sed: '4.9'
+    GNU grep: '3.11'
+    Git: '2.47'
+---
+
+<Overview>
+Every command you run finishes with a number called its **exit code**: 0 if it worked, anything else if it didn't. Scripts have exit codes too, and other programs trust them. A nightly job, a test runner or a deploy pipeline looks at that one number to decide whether to carry on, send an alert or stop. A script that fails but exits with 0 is lying to all of them.
+
+The Learn Café has just such a script. Someone wrote `scripts/backup-menus.sh` in a hurry, to pack the menus into a backup file each night. When you run it, `tar` fails, no backup is made, and then the script prints "Backed up the menus" and exits with 0. It also uses a fixed temporary folder that anyone could be using, and prints its news in the wrong place. Scripts like this are why people get a nasty surprise on the day they need the backup.
+
+In The Command Line's "Your First Shell Script" you met `set -euo pipefail` briefly. This Lesson goes deeper. You'll read and set exit codes with `$?` and `exit`, send errors to **stderr** where they belong, and see exactly what each of `-e`, `-u` and `-o pipefail` catches, and some failures `-e` quietly misses. Then you'll rebuild the backup with **`mktemp`**, which makes a private temporary folder, and **`trap`**, which tidies it away however the script ends. Last, you'll switch on the safety switches in every other café script.
+
+There are three Terminal Labs: catch the backup lying, switch on the safety switches one at a time, and try the safe backup. To follow along on your own computer, get a fresh copy of the café's scripts at the start of this Lesson: from the folder above, run `bash learn/src/practice/bash-practice/setup.sh --force --lesson 7`.
+</Overview>
+
+<Step id="exit-codes" title="Every command answers with a number">
+When a command finishes, it hands back an **exit code** (also called an **exit status**): a whole number from 0 to 255. **0 means it worked.** Anything else means it didn't. The shell keeps the last command's exit code in the special variable **`$?`**.
+
+The café's price lookup shows both kinds:
+
+```text caption="Exit codes from the café's price lookup and a missing command"
+$ scripts/price.sh latte
+latte: 3.20
+$ echo $?
+0
+$ scripts/price.sh mocha
+Not on the menu: mocha
+$ echo $?
+1
+$ nosuch
+bash: nosuch: command not found
+$ echo $?
+127
+```
+
+Some numbers have a usual meaning. You don't need to learn them all, but they help when you read other people's scripts:
+
+| Exit code | Usually means                                                  |
+| --------- | -------------------------------------------------------------- |
+| `0`       | It worked                                                      |
+| `1`       | It failed (the general "something went wrong")                 |
+| `2`       | It was used wrongly, such as a missing argument                |
+| `126`     | The file was found but can't be run (no execute permission)    |
+| `127`     | Command not found                                              |
+| `130`     | Stopped by Ctrl+C (128 + 2, the number of the Ctrl+C signal)   |
+
+`$?` changes after **every** command, even `echo`. So if you want to use it twice, save it in a variable straight away: `status=$?`.
+
+Inside a script, you choose its exit code with **`exit N`**: it stops the script at once and hands back N. Without an `exit`, a script's exit code is the exit code of the **last command it ran**. That last rule is how a broken script can still say 0: if its last line is an `echo` that works, the script "worked".
+
+You also use exit codes every time you write `if`. `if grep -q Latte till/2026-12-05.csv; then` doesn't look at what `grep` prints; it looks at grep's exit code. 0 means "yes", anything else means "no".
+</Step>
+
+<Step id="errors-to-stderr" title="Errors go to stderr">
+Every program has two places to write text. **Standard output** (stdout, stream 1) is for the results: the report, the price. **Standard error** (stderr, stream 2) is for messages about problems. Both show up on your screen, so they look the same until someone redirects one of them. You met them in The Command Line's Pipes & Redirection Lesson.
+
+Why does it matter? Because scripts get run by other scripts, by cron and by pipes. If you save the price lookup's output to a file with `> prices.txt`, you want the prices in the file and any errors still on the screen, not hidden inside the file pretending to be a price.
+
+In a script, **`>&2`** sends one command's output to stderr. The café's price lookup already does it:
+
+```bash caption="From scripts/price.sh: the error goes to stderr"
+echo "Not on the menu: $item" >&2
+exit 1
+```
+
+Many scripts wrap this in a small function, usually called **`die`**, that prints a message to stderr and stops with exit code 1. Putting the script's name at the front of the message tells people which script is complaining:
+
+```bash caption="die: print an error on stderr and stop"
+die() {
+  echo "backup-menus: $*" >&2
+  exit 1
+}
+
+[[ -d menus ]] || die "no menus folder here; run me from the learn-bash-practice folder"
+```
+
+`$*` is all the function's arguments joined into one line of text. `[[ -d menus ]] || die …` reads as "menus is a folder, or else die".
+
+Now meet the hasty backup. In the Lab you'll read it, run it and catch it lying: `tar` fails, but the script prints "Backed up the menus" and exits with 0. You'll also see that its good news goes to stdout and the real errors to stderr, so anyone who saves only stdout sees nothing but the lie.
+
+<TerminalLab id="the-backup-that-lies" />
+</Step>
+
+<Step id="set-e" title="set -e: stop at the first failure">
+The hasty backup has no safety switches, so the shell runs every line whatever happens. **`set -e`** (the `e` stands for "exit on error") changes that: as soon as a command fails, the script stops, and its exit code is that command's exit code.
+
+Here's what happens when `set -euo pipefail` goes into the hasty backup, straight after its comments:
+
+```text caption="The hasty backup with set -euo pipefail, run twice"
+$ scripts/backup-menus.sh
+tar (child): backups/menus-2026-12-04.tar.gz: Cannot open: No such file or directory
+tar (child): Error is not recoverable: exiting now
+tar: Child returned status 2
+tar: Error is not recoverable: exiting now
+$ echo $?
+2
+$ ls /tmp/menus-backup
+ drinks.txt   food.txt  'specials board.txt'
+$ scripts/backup-menus.sh
+mkdir: cannot create directory ‘/tmp/menus-backup’: File exists
+$ echo $?
+1
+```
+
+The lie has gone. The script stopped at `tar`, never reached the `echo`, and exited with tar's code, 2. (The date is the day the script runs, 4 December 2026 when this Lesson was checked, so yours will differ.)
+
+But stopping early has a side effect. The line that tidies up, `rm -rf $WORK`, comes after `tar`, so it never ran. The copies of the menus are still sitting in `/tmp/menus-backup`. And because the script uses that **fixed** folder name, the next run fails at `mkdir`: the folder is already there. A fixed name in `/tmp` causes other trouble too. Two copies of the script running at once would mix up each other's files, and on a shared computer another user could have made that folder first.
+
+So `-e` alone isn't enough. A script that can stop at any line needs a way to tidy up wherever it stops. That's the last Step of this Lesson.
+
+When you **want** a command to be allowed to fail under `-e`, say so out loud: `grep -q Mocha menus/drinks.txt || true` carries on whatever grep says, and `if ! cmd; then …` handles the failure yourself.
+</Step>
+
+<Step id="set-u-and-pipefail" title="set -u and -o pipefail">
+The other two switches catch different mistakes.
+
+**`set -u`** (the `u` is for "unset") stops the script when it uses a variable that was never set. Without it, an unset variable is quietly empty. The café's price lookup shows why that matters. With no argument, `$1` is empty, so it says something strange and exits with 1, as if Sam had asked for an item called nothing:
+
+```text caption="price.sh with no argument, before and after set -u"
+$ scripts/price.sh
+Not on the menu: 
+$ sed -i '3a set -euo pipefail' scripts/price.sh
+$ scripts/price.sh
+scripts/price.sh: line 6: $1: unbound variable
+```
+
+**Unbound** is Bash's word for "never set". `-u` found the real problem: the script was run without the ITEM it needs. The best fix isn't to hide the error but to check first and print a **usage message**, which you'll add after the Lab. To use a variable that is allowed to be empty, give it a default: `"${1:-}"` means "`$1`, or nothing", which `-u` accepts. The stock check already does that: `wanted="${1:-}"`.
+
+**`set -o pipefail`** is about pipes. Normally a pipe's exit code is the **last** command's, so a failure on the left is hidden. Bash also keeps every command's exit code from the last pipe in an array called **`PIPESTATUS`**:
+
+```text caption="A missing export (the café is shut on Sundays) hidden by a pipe"
+$ cat till/2026-12-06.csv | wc -l
+cat: till/2026-12-06.csv: No such file or directory
+0
+$ echo "${PIPESTATUS[@]}"
+1 0
+```
+
+`cat` failed with 1, `wc` happily counted 0 lines, and the pipe as a whole said 0. With `pipefail`, the pipe's exit code is the last **non-zero** one, so the failure counts.
+
+There's a catch. To `grep`, finding nothing is a failure (exit code 1). So with `pipefail`, a search that finds nothing fails the whole pipe, and under `-e` it stops the script:
+
+```text caption="With pipefail, grep finding no Mochas fails the pipe"
+$ set -o pipefail
+$ grep Mocha till/2026-12-05.csv | wc -l
+0
+$ echo $?
+1
+```
+
+If "none" is a fine answer, say so by adding `|| true` after the pipe.
+
+| Switch        | Catches                                     | Café example                                |
+| ------------- | ------------------------------------------- | ------------------------------------------- |
+| `-e`          | A command that fails                        | `tar` can't write the backup                |
+| `-u`          | A variable that was never set               | `price.sh` run with no ITEM, so no `$1`     |
+| `-o pipefail` | A failure anywhere in a pipe, not just last | `cat` of Sunday's missing export into `wc`  |
+
+In the Lab, you'll switch them on in the backup and the price lookup and watch each one catch its own kind of mistake. The Lab has no editor, so it adds lines with `sed -i`: `'4a TEXT'` means "add TEXT after line 4". (On a Mac, `sed -i` needs an empty pair of quotes after it, `sed -i ''`, and `a` works differently, so it's easier to edit in an editor there.)
+
+<TerminalLab id="switch-on-the-safety" />
+
+Now give the price lookup a proper usage check, so a missing ITEM gets a helpful message and exit code 2 (used wrongly) instead of an unbound variable. This replaces the whole file:
+
+<TryIt>
+
+```bash caption="Replace scripts/price.sh with a version that checks its argument"
+cat > scripts/price.sh <<'EOF'
+#!/usr/bin/env bash
+# Looks up the price of something on the menu.
+# Usage: scripts/price.sh ITEM   e.g. scripts/price.sh "flat white" (upper or lower case)
+set -euo pipefail
+
+if [[ $# -ne 1 ]]; then
+  echo "Usage: scripts/price.sh ITEM" >&2
+  exit 2
+fi
+item="$1"
+
+case "${item,,}" in
+  latte | "iced latte") price=3.20 ;;
+  "flat white") price=2.90 ;;
+  cappuccino) price=3.10 ;;
+  americano) price=2.60 ;;
+  tea | "green tea" | "mint tea") price=2.00 ;;
+  "hot chocolate") price=2.80 ;;
+  croissant) price=2.40 ;;
+  scone*) price=2.20 ;;
+  "bacon roll") price=3.80 ;;
+  "cheese toastie") price=4.20 ;;
+  *)
+    echo "Not on the menu: $item" >&2
+    exit 1
+    ;;
+esac
+
+echo "$item: $price"
+EOF
+scripts/price.sh
+echo $?
+scripts/price.sh "Flat white"
+```
+
+</TryIt>
+
+```text caption="The price lookup now explains how to use it"
+$ scripts/price.sh
+Usage: scripts/price.sh ITEM
+$ echo $?
+2
+$ scripts/price.sh "Flat white"
+Flat white: 2.90
+```
+</Step>
+
+<Step id="what-e-misses" title="What set -e misses">
+`set -e` is a safety net with holes in it. It deliberately ignores a failure when the command is being **tested**, because then a non-zero exit code means "no", not "broken". Here are three places it lets a failure through. The demo goes in `/tmp`, so it doesn't change the café's files. Run it from the `learn-bash-practice` folder:
+
+<TryIt>
+
+```bash caption="Write and run /tmp/misses.sh: three failures set -e doesn't stop"
+cat > /tmp/misses.sh <<'EOF'
+#!/usr/bin/env bash
+# Three failures that set -e does not stop.
+set -euo pipefail
+
+# 1. A failing command in an if's condition just counts as "no".
+if grep -q Latte till/2026-12-06.csv; then
+  echo "Lattes sold on Sunday"
+else
+  echo "No lattes on Sunday"
+fi
+
+# 2. A failing command before && just skips what comes after it.
+cat till/2026-12-06.csv && echo "Found Sunday's export"
+
+# 3. local hides the exit code of the $( ) it runs.
+count_lines() {
+  local lines=$(wc -l <"till/$1.csv")
+  echo "Lines on $1: $lines"
+}
+count_lines 2026-12-06
+
+echo "Reached the end"
+EOF
+bash /tmp/misses.sh
+echo $?
+```
+
+</TryIt>
+
+```text caption="Three errors, and the script still reaches the end with exit code 0"
+$ bash /tmp/misses.sh
+grep: till/2026-12-06.csv: No such file or directory
+No lattes on Sunday
+cat: till/2026-12-06.csv: No such file or directory
+/tmp/misses.sh: line 17: till/2026-12-06.csv: No such file or directory
+Lines on 2026-12-06: 
+Reached the end
+$ echo $?
+0
+```
+
+1. **In an `if` condition.** `grep` couldn't even open the file (exit code 2, which means "trouble", not "no match"), but `if` treats every non-zero code as "no". The script said "No lattes on Sunday" as if it had looked. The same goes for `while`, `until` and anything after `!`.
+2. **Before `&&` or `||`.** `cat` failed, `&&` skipped the `echo`, and the script carried on. Only the **last** command in an `&&` list can stop the script.
+3. **Inside `local x=$(…)`.** The `$( )` failed, but `local` itself worked, and its exit code is the one `-e` sees. So `lines` is empty and nobody stops. The fix is to split it into two lines, `local lines` and then `lines=$(…)`, so the failure is the line's own exit code. (shellcheck, in Lesson 9, warns about exactly this.)
+
+Failures inside a function that you call from an `if` or `&&` are ignored too, for the same reason. So `set -e` is a good last line of defence, not a reason to stop checking. For anything that matters, check it yourself with `if` or `||`, and `die` with a clear message.
+</Step>
+
+<Step id="mktemp-and-trap" title="Tidy up with mktemp and trap">
+Two tools fix the backup's temporary folder.
+
+**`mktemp`** makes a new, empty temporary file with a random name that no one else is using, and prints its path. **`mktemp -d`** makes a folder instead. Every run gets its own, so two runs can't collide and no one can get there first:
+
+```text caption="Each call makes a new, randomly named temporary folder"
+$ mktemp -d
+/tmp/tmp.uRliwM26xh
+$ mktemp -d
+/tmp/tmp.WKqPoq5TqA
+```
+
+Your names will be different: that's the point. Save the path in a variable, as in `work="$(mktemp -d)"`.
+
+**`trap`** tells Bash to run a command when something happens. `trap 'COMMAND' EXIT` runs COMMAND when the script **exits**, for any reason: reaching the end, `exit 1` from `die`, a failure that `-e` stopped, or Ctrl+C. It's the one place to put clean-up so it always runs:
+
+```bash caption="A private work folder that is always removed"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+```
+
+Notice the quotes. The trap command is in **single** quotes, so `$work` is not filled in now but when the trap runs. Inside, `"$work"` is in double quotes, in case the path has a space. Set the trap straight after `mktemp`, before anything that might fail.
+
+Here's the fixed backup, with every idea from this Lesson: the safety switches, `die` on stderr, a check before it starts, a private work folder that's always tidied away, and `mkdir -p` so the `backups` folder is made if it's missing. Replace the whole script:
+
+<TryIt>
+
+```bash caption="Replace scripts/backup-menus.sh with the safe version"
+cat > scripts/backup-menus.sh <<'EOF'
+#!/usr/bin/env bash
+# Backs up the menus into backups/menus-DATE.tar.gz, ready for the nightly jobs.
+# Usage: scripts/backup-menus.sh
+set -euo pipefail
+
+backup_dir="backups"
+archive="$backup_dir/menus-$(date +%F).tar.gz"
+
+# die MESSAGE: prints MESSAGE on standard error and stops the script with exit code 1
+die() {
+  echo "backup-menus: $*" >&2
+  exit 1
+}
+
+[[ -d menus ]] || die "no menus folder here; run me from the learn-bash-practice folder"
+
+# A fresh, private folder for this run only, removed however the script ends.
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+mkdir -p "$backup_dir"
+cp -- menus/* "$work/"
+tar -czf "$archive" -C "$work" .
+echo "Backed up $(find "$work" -type f | wc -l | tr -d ' ') menu files to $archive"
+EOF
+```
+
+</TryIt>
+
+`cp --` means "no more options after this", so a menu whose name starts with `-` can't be mistaken for one. `date +%F` is the date as year-month-day, on Linux and on a Mac.
+
+The Lab also switches on `set -euo pipefail` in the café's other four scripts with one `sed` command, because `sed -i` edits each file it's given in turn. Afterwards, every script in the folder fails safely, and `git diff lesson-7-done` shows your copy matches the café's own finished version.
+
+<TerminalLab id="the-safe-backup" />
+
+<PreferenceBlock for="hands-on" title="Break it on purpose">
+
+Try pressing Ctrl+C in the middle of a run and check the trap still tidies up. Add `sleep 10` before the `tar` line, run the script, press Ctrl+C, then `ls -d /tmp/tmp.*`. Then try `exit 3` in the middle and check the exit code with `echo $?`. Put the script back with `git checkout lesson-7-done -- scripts/backup-menus.sh` when you've finished.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Every command ends with an exit code: 0 for success, anything else for failure. `$?` holds the last one, `exit N` sets a script's own, and without `exit` a script returns its last command's code.
+- `set -e` stops at a failed command, `-u` at a variable that was never set, and `-o pipefail` makes a failure anywhere in a pipe count.
+- `-e` misses failures in an `if` or `while` condition, before `&&` or `||`, and inside `local x=$(…)`, so still check what matters yourself.
+- `mktemp -d` makes a private temporary folder, and `trap 'rm -rf "$work"' EXIT` removes it however the script ends.
+- Errors belong on stderr: `echo "…" >&2`, often in a `die` function that also exits with 1.
+</KeyPoints>

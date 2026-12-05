@@ -1,0 +1,194 @@
+---
+title: PromQL Basics
+description: Ask Prometheus real questions about the Learn Café with PromQL. Pick series with selectors, turn counters into rates, add them up with sum by, work out percentiles with histogram_quantile, and build the RED queries for the café's API.
+estimatedMinutes: 30
+recommendedLessons:
+  - monitoring-with-prometheus-and-grafana/metrics-prometheus
+  - observability/what-to-measure
+  - observability/metrics
+  - monitoring-with-prometheus-and-grafana/alerting-with-alertmanager
+relatedCheatsheets:
+  - promql-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    Docker Compose: '5.8'
+    Prometheus: '3.16.0'
+    promtool: '3.16.0'
+cloud: false
+hrCallout: false
+---
+
+<Overview>
+Prometheus now has the café's numbers: thousands of samples, from dozens of time series. But "the counter says 83" doesn't answer anything you'd actually ask. How many orders a second are we serving? What share of them fail? How long do the slowest ones take? **PromQL**, the Prometheus Query Language, is how you ask those questions.
+
+This Lesson teaches the handful of PromQL ideas that answer most real questions. **Selectors** pick the series you want by name and label. **Range vectors** look back over a stretch of time. **`rate`** turns an ever-growing counter into a speed. **`sum by`** adds series up into the groups you care about. **`histogram_quantile`** turns a histogram's buckets into a percentile, such as "95% of orders took under 0.4 seconds".
+
+It matters because nearly every dashboard panel and every alert in the rest of this Course is a PromQL query. Grafana draws them, and alerting rules check them. Most wrong graphs come from a few common mistakes, such as adding counters up before taking their rate, and you'll learn to avoid them.
+
+In the Terminal Labs you'll start this Lesson's stack, where the kitchen is a little slow and fails 1 order in 20, and query it with `promtool`. You'll pick series with selectors, work out request rates by route, and then build the three **RED** queries for the café's API: **R**ate, **E**rrors and **D**uration. They'll show you that the kitchen's slowness and failures reach the café's customers.
+</Overview>
+
+<Step id="selectors" title="Selectors pick time series">
+The simplest PromQL query is a metric's name. It returns every series with that name, each with its newest value. That's called an **instant vector**: a set of series, one value each, all at one moment.
+
+Add **label matchers** in curly brackets to narrow it down. There are four:
+
+```promql caption="The four label matchers, on the café's request counter"
+http_requests_total{job="cafe"}                       # equal
+http_requests_total{job="cafe", route!="/orders"}     # not equal
+http_requests_total{job="cafe", status=~"5.."}        # matches a regular expression
+http_requests_total{job="cafe", route!~"/api/.*"}     # doesn't match a regular expression
+```
+
+All the matchers in one selector must match, so `{job="cafe", status=~"5.."}` means "from the café **and** a 5xx status". The regular expression must match the **whole** value: `"5.."` matches `502` but not `1502`. To match one of a few values, use `|`, as in `{job=~"cafe|kitchen"}`.
+
+The metric name is really a label too, called `__name__`. So `{__name__=~"http_.*", job="cafe"}` picks every metric whose name starts with `http_`. That's handy for exploring, as you did in Lesson 3.
+</Step>
+
+<Step id="range-vectors" title="Range vectors look back in time">
+Add a duration in square brackets and a selector returns every sample in that window, not just the newest. That's a **range vector**:
+
+```promql caption="Every sample of the café's successful orders in the last minute"
+http_requests_total{job="cafe", route="/orders", status="201"}[1m]
+```
+
+Prometheus scrapes every 10 seconds, so a 1-minute window holds about 6 samples per series. Durations are written `30s`, `1m`, `5m`, `1h`, `1d` and so on.
+
+You can't draw a range vector on a graph, because each series has many values at once. Its job is to feed a **function** that turns each window back into one number, such as `rate()` in the next Step.
+
+In the Lab you'll start this Lesson's stack and try selectors and a range vector with `promtool query instant`, which runs one PromQL query against Prometheus and prints the answer.
+
+<TerminalLab id="pick-the-series" />
+
+An instant vector gave one number per series; a range vector gave a list of samples, 10 seconds apart, each bigger than the last. Next you'll turn that list into a speed.
+</Step>
+
+<Step id="rate" title="rate turns a counter into a speed">
+A counter's value only says how many since the process started. What you want is **how fast it's going up**. `rate()` takes a range vector of a counter and works out the **average increase per second** across the window:
+
+```promql caption="Successful orders a second, averaged over the last minute"
+rate(http_requests_total{job="cafe", route="/orders", status="201"}[1m])
+```
+
+In the Lab you just saw the counter go from 39 to 83 in 50 seconds: that's 44 ÷ 50 = 0.88 a second, which is exactly what this query returns. `rate()` also handles **resets**: if the café restarts and its counter drops to 0, `rate()` treats the drop as a restart, not as orders going backwards.
+
+Two related functions:
+
+- `increase(…[5m])` is the rate times the window: "how many in the last 5 minutes". It's easier to read in a table, but the same idea.
+- `irate(…[5m])` uses only the last two samples. It's jumpy, so prefer `rate()` for graphs and alerts.
+
+**How long should the window be?** Long enough to hold at least four scrapes, so `[1m]` is the shortest that's safe with a 10-second scrape. Longer windows give smoother lines that react more slowly. `[5m]` is a good default for dashboards and alerts.
+
+Only use `rate()` on **counters**. A gauge such as `http_requests_in_progress` goes up and down, so its "rate" means nothing; for gauges, use functions like `avg_over_time()` or `max_over_time()` instead.
+</Step>
+
+<Step id="sum-by" title="sum by adds series up">
+`rate(http_requests_total{job="cafe"}[1m])` gives one rate for every combination of method, route and status: six series. Often you want fewer, bigger numbers: "requests a second in total", or "per route". An **aggregation** does that:
+
+```promql caption="Requests a second: in total, then one for each route"
+sum(rate(http_requests_total{job="cafe"}[1m]))
+sum by (route) (rate(http_requests_total{job="cafe"}[1m]))
+```
+
+- `sum(…)` adds every series into one.
+- `sum by (route) (…)` adds them up separately for each value of `route`, and keeps only the `route` label. Every other label is dropped.
+- `sum without (instance) (…)` is the opposite: it keeps every label **except** the ones you name.
+
+Other aggregations work the same way: `avg`, `min`, `max`, `count`, and `topk(3, …)` for the three biggest.
+
+There's one rule to remember: **`rate` first, then `sum`**. Always take the rate of each series, then add the rates up. If you add the counters up first, a restart in one copy of the café makes the total drop, and `rate()` thinks every counter reset. The answer jumps for no reason. (PromQL makes `rate(sum(…)[1m])` awkward to write for exactly this reason.)
+
+<TerminalLab id="rates-by-route" />
+
+The café serves 2 requests a second in total, the same as the `traffic` service's setting, and nearly half of them are orders.
+</Step>
+
+<Step id="ratios" title="Divide one query by another">
+Lots of good questions are **ratios**: "what share of requests failed?". In PromQL you can divide one query by another, and it divides the series whose labels match:
+
+```promql caption="The share of each service's requests that failed with a 5xx status, over the last 5 minutes"
+  sum by (job) (rate(http_requests_total{job=~"cafe|kitchen", status=~"5.."}[5m]))
+/
+  sum by (job) (rate(http_requests_total{job=~"cafe|kitchen"}[5m]))
+```
+
+Both sides are `sum by (job)`, so both have just the `job` label, and the café's errors are divided by the café's total, the kitchen's by the kitchen's. If the two sides had different labels, nothing would match and the answer would be empty. That's the most common reason a ratio returns nothing: make both sides `sum by` the same labels.
+
+The answer is a fraction between 0 and 1: `0.05` means 5%. Grafana can show it as a percentage for you in Lesson 5.
+
+One gap to know about: if a service has had **no** errors in the window, the top has no series for it, so that service vanishes from the answer instead of showing 0. Dashboards often add `or vector(0)` to the top to fill the gap.
+</Step>
+
+<Step id="histogram-quantile" title="Percentiles with histogram_quantile">
+In Lesson 3 you saw the duration histogram's buckets: counters, each with an `le` label. To get a **percentile** from them, such as the 95th, which says "95% of requests were faster than this", you do three things:
+
+```promql caption="The kitchen's 95th percentile request duration over the last 5 minutes"
+histogram_quantile(
+  0.95,
+  sum by (le) (rate(http_request_duration_seconds_bucket{job="kitchen"}[5m]))
+)
+```
+
+1. **`rate(…_bucket[5m])`**: how fast each bucket is filling up, so you look at recent requests, not every request since the start.
+2. **`sum by (le)`**: add up the buckets from every route and instance, keeping the **`le`** label. `histogram_quantile` needs `le` to know which bucket is which, so it must always be in the `by`. Add other labels too, such as `by (route, le)`, for one percentile per route.
+3. **`histogram_quantile(0.95, …)`**: find the bucket the 95th percentile falls in, and estimate where inside it.
+
+That last part is an **estimate**. Prometheus only knows how many requests landed in each bucket, so it assumes they're spread evenly inside it. If the 95th percentile falls between the 0.25 and 0.5 buckets, the answer could be anywhere in there, even if every real request took 0.26 seconds. You'll see exactly that in the next Lab. Buckets with edges close to the values you care about give better answers.
+
+Never **average** percentiles. The average of the café's and the kitchen's 95th percentiles is not the 95th percentile of anything. Add up the buckets first, then take the percentile, as above.
+</Step>
+
+<Step id="red-method" title="RED queries for the café's API">
+The Observability Course's **RED method** says to watch three things for every service that answers requests: its **Rate**, its **Errors** and its **Duration**. You now have a PromQL query for each:
+
+```promql caption="RED for the café and the kitchen, over the last 5 minutes"
+# Rate: requests a second
+sum by (job) (rate(http_requests_total{job=~"cafe|kitchen"}[5m]))
+
+# Errors: the share of requests that failed (5xx)
+  sum by (job) (rate(http_requests_total{job=~"cafe|kitchen", status=~"5.."}[5m]))
+/ sum by (job) (rate(http_requests_total{job=~"cafe|kitchen"}[5m]))
+
+# Duration: the 95th percentile, in seconds
+histogram_quantile(0.95, sum by (job, le) (rate(http_request_duration_seconds_bucket{job=~"cafe|kitchen"}[5m])))
+```
+
+Only **5xx** statuses count as errors. A 404 is the customer asking for something that isn't there; that's not the café failing.
+
+In this Lesson's stack the kitchen is slow (an extra 0.2 seconds per ticket) and fails 1 ticket in 20. Run the three queries, then follow the problem from the kitchen to the café's customers.
+
+<TerminalLab id="red-for-the-cafe" />
+
+RED told the whole story in three queries, and two more narrowed it down. The kitchen fails about 5% of its tickets, and every one of those becomes a 502 on the café's `/orders` route. Every order waits for the kitchen, so `/orders` is as slow as the kitchen, while the rest of the café takes under 10 ms. That's how you'd narrow a real problem down: from "the café is slow" to "orders are slow because the kitchen is". The buckets also showed the limits of a percentile: the 0.44-second estimate comes from a wide bucket, not from any ticket that slow.
+</Step>
+
+<Step id="mistakes-and-the-ui" title="Common mistakes, and where to run queries">
+You'll write PromQL in three places: the Prometheus UI's **Query** page (with its **Graph** tab), Grafana's panels and Explore view, and alerting rules. The language is the same everywhere. These are the mistakes that catch most people:
+
+| Mistake                                       | What goes wrong                                       | Instead                                                   |
+| --------------------------------------------- | ----------------------------------------------------- | --------------------------------------------------------- |
+| `http_requests_total` on a graph              | A line that only climbs; it says nothing about now    | `rate(http_requests_total[5m])`                           |
+| `rate(…[15s])` with a 10-second scrape        | Gaps and missing values: too few samples in the window | At least 4 scrapes: `[1m]` or more                        |
+| `sum by (route)` without `le` for percentiles | `histogram_quantile` returns nothing                  | `sum by (route, le)`                                      |
+| Averaging two percentiles                     | A number that isn't the percentile of anything        | Add up the buckets, then `histogram_quantile`             |
+| Ratio sides with different labels             | An empty answer                                       | `sum by` the same labels on both sides                    |
+| `rate()` on a gauge                           | A meaningless number                                  | `avg_over_time()` or `max_over_time()`                    |
+
+<PreferenceBlock for="hands-on" title="Graph RED in the Prometheus UI">
+
+Open [http://localhost:9090](http://localhost:9090), paste the Duration query from the last Step into **Query**, and switch to **Graph**. Then change `job` to `route` in the `by (…)`, run it again, and see which route is slow. Try `[1m]` instead of `[5m]` and watch the line get jumpier. Finally, flip the kitchen's fault switch with `docker compose run --rm tools curl -s -X PUT http://kitchen:8000/faults --json '{"delay_seconds": 0.6}'` and watch the line climb a minute later.
+
+</PreferenceBlock>
+
+When you're done, stop the stack with `docker compose down --volumes`, or start the next Lesson with `scripts/monitoring-lesson.sh 5`, where you'll turn these queries into a Grafana dashboard.
+</Step>
+
+<KeyPoints>
+- A **selector** picks series by name and labels with `=`, `!=`, `=~` and `!~`; add `[5m]` to get a **range vector** of every sample in a window.
+- **`rate(counter[5m])`** gives the average increase per second and handles resets. Use a window of at least 4 scrapes, and only use it on counters.
+- **`sum by (labels)`** adds series up into groups. Always take the `rate` first, then `sum`.
+- **`histogram_quantile(0.95, sum by (le) (rate(…_bucket[5m])))`** estimates a percentile from buckets; keep `le` in the `by`, and never average percentiles.
+- **RED** for the café's API is three queries: rate of requests, the share that were 5xx, and the 95th percentile duration, each `sum by (job)`.
+</KeyPoints>

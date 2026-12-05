@@ -1,0 +1,260 @@
+---
+title: Expiry & Eviction
+description: Make cached copies expire with EXPIRE and SET … EX, check them with TTL, and set a maxmemory limit, then watch noeviction refuse writes while LRU and LFU eviction make room by removing keys.
+estimatedMinutes: 30
+recommendedLessons:
+  - redis-and-caching/data-types
+  - redis-and-caching/why-cache
+  - http-and-curl/caching-conditional-requests
+  - redis-and-caching/caching-patterns
+  - redis-and-caching/cache-invalidation
+  - redis-and-caching/persistence-durability
+relatedCheatsheets:
+  - redis-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Redis: '8.12.0'
+    redis-cli: '8.12.0'
+    redis-benchmark: '8.12.0'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+A cache holds copies, and copies go out of date. The café's flat white goes up from £3.20 to £3.40, but the copy in Redis still says £3.20. One simple way to stop a copy living forever is to give it a use-by time: after 60 seconds, throw it away, and the next request fetches a fresh one. In Redis that's called **expiry**, and you set it with **`EXPIRE`** or the `EX` option of `SET`, and check it with **`TTL`**.
+
+Expiry also helps with a second problem: **memory**. Redis keeps everything in RAM, and RAM runs out. You tell Redis how much it may use with the **`maxmemory`** setting, and what to do when it's full with **`maxmemory-policy`**. It can refuse new writes, or it can **evict** keys, removing some to make room. The two most useful ways to choose which keys go are **LRU** (the least recently used) and **LFU** (the least frequently used).
+
+In this Lesson you'll learn how expiry works, including the surprises, such as `SET` quietly removing a key's expiry. Then you'll learn what `maxmemory` is, the eviction policies, and how LRU and LFU differ.
+
+In three Terminal Labs you'll put a use-by time on the café's daily special and watch it count down, change it and remove it; then shrink Redis to 10 MB and fill it, so it refuses writes; then switch on LRU and LFU eviction and watch Redis make room by evicting thousands of keys.
+</Overview>
+
+<Step id="why-expire" title="Copies that go off">
+Every cached copy has the same risk: the real data changes, and the copy doesn't. The café's menu board says £3.20, but the kitchen now charges £3.40.
+
+There are two ways to deal with it:
+
+- **Delete the copy when the data changes.** It's exact, but you have to catch every change, everywhere. That's Cache Invalidation, two Lessons from now.
+- **Give every copy a use-by time**, called its **time to live** (TTL). After that, Redis throws the copy away by itself, and the next request fetches a fresh one. It's simple, and it puts a limit on how stale a copy can ever be.
+
+Most caches use both: delete on change where you can, and a TTL as a safety net for the changes you missed.
+
+| TTL for the café's menu | What it means                                                                  |
+| ----------------------- | ------------------------------------------------------------------------------ |
+| 5 seconds               | Prices are never more than 5 s out of date, but the kitchen is asked often     |
+| 60 seconds              | At most a minute out of date; the kitchen is asked about once a minute        |
+| 1 day                   | Hardly any trips to the kitchen, but a price change could take a day to show  |
+
+Choosing a TTL is a trade-off between **freshness** and **load**. Short TTLs are fresher; long ones save more work.
+
+A TTL also cleans up. A key nobody asks for any more disappears on its own, instead of using memory for ever.
+</Step>
+
+<Step id="expire-and-ttl" title="EXPIRE and TTL">
+**`EXPIRE key seconds`** gives a key that already exists a time to live. It answers `1` if it set one, and `0` if there's no such key.
+
+**`TTL key`** tells you how many whole seconds a key has left. Two special answers are worth learning by heart:
+
+| `TTL` answers | It means                                       |
+| ------------- | ---------------------------------------------- |
+| A number      | That many seconds left, counting down          |
+| `-1`          | The key exists, but it has **no** expiry       |
+| `-2`          | The key **doesn't exist** (or has expired)     |
+
+```text caption="Give the daily special 30 seconds, and check it 3 seconds later"
+127.0.0.1:6379> SET menu:special "Pumpkin spice latte"
+OK
+127.0.0.1:6379> TTL menu:special
+(integer) -1
+127.0.0.1:6379> EXPIRE menu:special 30
+(integer) 1
+127.0.0.1:6379> TTL menu:special
+(integer) 27
+```
+
+Usually you set the value and the expiry together, with the **`EX`** option of `SET`. It's one command instead of two, so there's never a moment when the key exists with no expiry:
+
+```text caption="Set a value and a 30-second expiry in one command"
+127.0.0.1:6379> SET menu:special "Gingerbread latte" EX 30
+OK
+```
+
+There are millisecond versions too: `PEXPIRE`, `PTTL` and `SET … PX`. And `EXPIREAT` sets an exact time to expire, such as midnight, when the special changes.
+</Step>
+
+<Step id="changing-expiry" title="Changing and removing expiry">
+A key's expiry can change after you set it, sometimes when you didn't mean it to.
+
+| You run                         | The expiry                                                                        |
+| ------------------------------- | --------------------------------------------------------------------------------- |
+| `EXPIRE key 60` again           | Starts again from 60 seconds                                                      |
+| `PERSIST key`                   | Is removed: the key lives for ever (`TTL` answers `-1`)                           |
+| `SET key value`                 | **Is removed too.** A plain `SET` replaces the whole key, expiry and all          |
+| `SET key value KEEPTTL`         | Stays as it was: only the value changes                                           |
+| `SET key value EX 60`           | Starts again from 60 seconds, with the new value                                  |
+| `INCR`, `HSET`, `RPUSH`…        | Stays as it was: changing a value inside a key keeps its expiry                   |
+
+The plain `SET` is the one that catches people out. Code that refreshes a cached value with `SET`, and forgets `EX`, turns a copy that should expire after a minute into one that never expires. Always use `SET … EX` when you write to a cache.
+
+When the time runs out, the key is gone, just as if you'd deleted it: `GET` answers `(nil)`, `EXISTS` answers `0` and `TTL` answers `-2`.
+
+In this Terminal Lab you'll give the café's daily special a TTL, watch it count down, see a plain `SET` remove it, keep it with `KEEPTTL`, remove it with `PERSIST`, and watch the soup of the day expire.
+
+<TerminalLab id="expire-the-special" />
+</Step>
+
+<Step id="how-expiry-works" title="How expired keys disappear">
+Redis doesn't set an alarm clock for every key. With millions of keys, that would be far too much work. It uses two cheap methods together:
+
+1. **When you ask (lazy expiry).** Every time a command touches a key, Redis first checks its expiry. If it has passed, Redis deletes the key there and then, and answers as if it had never been there.
+2. **In the background (active expiry).** About ten times a second, Redis looks at a small random sample of keys that have an expiry and deletes the ones whose time has passed. If lots of them have, it keeps going.
+
+Between them, an expired key is **never shown to anyone**, even if it's still taking up memory for a moment, and expired keys nobody asks for are cleared away soon after. You don't need to do anything.
+
+`INFO stats` counts the keys that have expired, as `expired_keys`, and `INFO keyspace` shows how many keys have an expiry:
+
+```text caption="One key in the database, and none with an expiry"
+127.0.0.1:6379> INFO keyspace
+# Keyspace
+db0:keys=1,expires=0,avg_ttl=0,subexpiry=0
+```
+
+One more thing: TTLs are measured by Redis's own clock, so every client sees the same countdown. And when Redis saves to disk and starts again, each key keeps the time it was due to expire, so a restart doesn't give stale copies more time.
+</Step>
+
+<Step id="maxmemory" title="maxmemory: when Redis is full">
+Redis keeps all its data in memory, and memory runs out. If Redis keeps growing, the computer runs out of RAM, and the operating system may stop Redis to save itself, which loses everything not yet saved.
+
+The **`maxmemory`** setting is the most memory Redis may use for data. The café's `redis/redis.conf` sets it to 64 MB:
+
+```text caption="The memory settings in the café's redis/redis.conf"
+maxmemory 64mb
+maxmemory-policy noeviction
+```
+
+**`maxmemory-policy`** says what happens when Redis is full and a command wants more memory. The café starts with **`noeviction`**, Redis's default: never remove anything, and **refuse** the write with an error:
+
+```text caption="A write when Redis is full and the policy is noeviction"
+127.0.0.1:6379> SET menu:special "Hot cross bun latte"
+(error) OOM command not allowed when used memory > 'maxmemory'.
+127.0.0.1:6379> DBSIZE
+(integer) 7386
+```
+
+OOM means "out of memory". Reads and deletes still work, so the café stays up, but nothing new can be stored until there's room.
+
+You can read and change most settings while Redis runs with **`CONFIG GET`** and **`CONFIG SET`**. A change lasts until Redis restarts; to keep it, put it in `redis.conf`. **`INFO memory`** shows how much Redis is using (`used_memory_human`) next to the limit (`maxmemory_human`).
+
+In this Terminal Lab you'll shrink the café's Redis to 10 MB, then fill it with **`redis-benchmark`**, a load-testing tool that comes with Redis. Here it sends 20,000 `SET` commands, each storing 1,000 bytes under a random key such as `key:000000012345`: about 20 MB, twice what fits.
+
+<TerminalLab id="fill-redis" />
+</Step>
+
+<Step id="eviction-policies" title="Eviction policies">
+For a cache, refusing writes is usually the wrong answer: a cache is only copies, so it's better to throw some away and keep working. Removing keys to make room is called **eviction**, and the policy decides which keys go.
+
+Every policy name has two parts: **which keys** may be evicted, and **how** to choose.
+
+| Policy              | May evict                    | Chooses                                         |
+| ------------------- | ---------------------------- | ----------------------------------------------- |
+| `noeviction`        | Nothing                      | Refuses writes instead (the default)            |
+| `allkeys-lru`       | Any key                      | The **least recently used**                     |
+| `allkeys-lfu`       | Any key                      | The **least frequently used**                   |
+| `allkeys-random`    | Any key                      | At random                                       |
+| `volatile-lru`      | Only keys with an expiry     | The least recently used                         |
+| `volatile-lfu`      | Only keys with an expiry     | The least frequently used                       |
+| `volatile-random`   | Only keys with an expiry     | At random                                       |
+| `volatile-ttl`      | Only keys with an expiry     | The one closest to expiring                     |
+
+**`allkeys-…`** treats every key as a copy that can be thrown away. Use it when Redis is **only a cache**.
+
+**`volatile-…`** only evicts keys that have an expiry, and never touches keys without one. Use it when the same Redis holds both cached copies (with a TTL) and data that mustn't disappear, such as the order queue. But take care: if there are no keys with an expiry left to evict, a `volatile-` policy refuses writes just like `noeviction`. Many teams use two Redis servers instead: one for the cache, one for everything else.
+</Step>
+
+<Step id="lru-and-lfu" title="LRU or LFU?">
+The two policies you'll use most are LRU and LFU. They differ in what they count.
+
+- **LRU, least recently used**, evicts the key that was used **longest ago**. It bets that what you used recently, you'll use again soon. The café's menu, read every second, is always recent and stays. Yesterday's special, untouched since yesterday, goes first.
+- **LFU, least frequently used**, evicts the key that's used **least often**. It counts how many times each key is used, and the counts slowly fade over time. The menu has been read thousands of times, so it's safe even if nobody asked for it in the last minute.
+
+Where they differ is a burst. Suppose a one-off report reads 5,000 old orders once each. Under **LRU**, those orders are now the most recently used keys, so the menu might be evicted to make room for keys nobody will read again. Under **LFU**, each order was used once, so they go first and the menu stays.
+
+```text caption="LRU: OBJECT IDLETIME shows the seconds since a key was last used; menu:all is read again 5 seconds later"
+127.0.0.1:6379> SET menu:special "Hot cross bun latte"
+OK
+127.0.0.1:6379> SET menu:all "the whole menu"
+OK
+127.0.0.1:6379> GET menu:all
+"the whole menu"
+127.0.0.1:6379> OBJECT IDLETIME menu:all
+(integer) 0
+127.0.0.1:6379> OBJECT IDLETIME menu:special
+(integer) 5
+```
+
+```text caption="LFU: OBJECT FREQ shows the use count, after redis-cli -r 100 GET menu:all reads menu:all 100 times"
+127.0.0.1:6379> CONFIG SET maxmemory-policy allkeys-lfu
+OK
+127.0.0.1:6379> SET menu:all "the whole menu"
+OK
+127.0.0.1:6379> SET menu:special Mocha
+OK
+127.0.0.1:6379> OBJECT FREQ menu:all
+(integer) 9
+127.0.0.1:6379> OBJECT FREQ menu:special
+(integer) 5
+```
+
+The count isn't a plain tally: 100 reads gave 9, not 100. LFU's counter grows more slowly the bigger it gets, so it fits in a few bits for every key, and a new key starts at 5 so it isn't evicted the moment it arrives. Both LRU and LFU are also **approximate**: Redis checks a small sample of keys and evicts the best one in the sample, instead of keeping every key in a perfect order. It's nearly as good, and far cheaper.
+
+| Pick            | When                                                                              |
+| --------------- | --------------------------------------------------------------------------------- |
+| `allkeys-lru`   | A good default for a cache, when recent use predicts future use                   |
+| `allkeys-lfu`   | Some keys are popular for a long time, and one-off bursts shouldn't push them out |
+
+In this Terminal Lab you'll switch the café's Redis to `allkeys-lru`, fill it again and watch it evict keys instead of refusing them, including the daily special, then try `allkeys-lfu` and reset everything.
+
+<TerminalLab id="evict-keys" />
+</Step>
+
+<Step id="choosing-ttl-and-policy" title="Choose TTLs and a policy">
+Putting it together for the café:
+
+| Decision                   | The café's choice                       | Why                                                                         |
+| -------------------------- | --------------------------------------- | --------------------------------------------------------------------------- |
+| TTL for the cached menu    | 60 seconds                              | A price can be a minute out of date, and the kitchen is asked once a minute |
+| How to write the cache     | Always `SET … EX`, never a plain `SET`  | A plain `SET` would remove the expiry                                       |
+| `maxmemory`                | Set, with room to spare on the server   | Redis never grows until the computer runs out of RAM                        |
+| `maxmemory-policy`         | `allkeys-lru` for a cache-only Redis    | Old copies make room for new ones, and writes never fail                    |
+
+Three more habits help:
+
+- **Add a little randomness (jitter) to TTLs.** If you cache 1,000 menu items at once, all with exactly 60 seconds, they all expire in the same second and the kitchen gets 1,000 questions at once. A TTL of 60 seconds plus a random 0 to 10 spreads them out. Cache Invalidation looks at this "stampede" more closely.
+- **Watch `evicted_keys`** in `INFO stats`. A few evictions are normal; a steady stream means Redis is too small, and your hit ratio is suffering.
+- **Keep data you can't lose out of a cache that evicts.** The order queue should never be evicted to make room for menu copies.
+
+<PreferenceBlock for="reading-writing" title="Write your own cache rules">
+
+For three pieces of data in an app you know, write down a TTL and one sentence on why: how stale could it be before someone noticed or it cost money? Then write which eviction policy you'd pick for a Redis that holds only those copies.
+
+</PreferenceBlock>
+
+<TryIt>
+
+```bash caption="Set the café's policy to allkeys-lru for this session, check it, then put it back with reset.sh"
+docker compose exec redis redis-cli CONFIG SET maxmemory-policy allkeys-lru
+docker compose exec redis redis-cli CONFIG GET maxmemory-policy
+./reset.sh
+```
+
+</TryIt>
+</Step>
+
+<KeyPoints>
+- A TTL puts a use-by time on a cached copy. Set it with `EXPIRE key seconds`, or better, with the value in one command: `SET key value EX seconds`.
+- `TTL key` shows the seconds left, `-1` for a key with no expiry and `-2` for a key that doesn't exist. `PERSIST` removes an expiry, and so does a plain `SET`, unless you add `KEEPTTL` or `EX`.
+- `maxmemory` is the most memory Redis may use, and `maxmemory-policy` says what happens when it's full: `noeviction` refuses writes with `OOM command not allowed`, and the eviction policies remove keys to make room.
+- LRU evicts the key used longest ago; LFU evicts the key used least often, so a one-off burst can't push out popular keys. `allkeys-` policies may evict any key; `volatile-` ones only keys with an expiry.
+</KeyPoints>

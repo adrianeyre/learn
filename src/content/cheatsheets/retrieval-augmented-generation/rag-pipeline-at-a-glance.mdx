@@ -1,0 +1,107 @@
+---
+title: RAG Pipeline at a Glance
+description: The whole Retrieval-Augmented Generation pipeline on one page, from Lessons 1 to 6. The ingest steps (load, chunk, embed, store) and the query steps (embed, search, prompt, generate, check), with chunking choices, vector search, a grounded prompt and citations, each with what Ask the Café does.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.54.0'
+---
+
+## The idea
+
+A model doesn't know your own documents. **Retrieve first, then generate**: find the pieces of your documents that hold the facts, and give them to the model with the question. The examples are from `main` in the practice repository, `learn-rag-practice`, with the Practice Model.
+
+![The RAG pipeline in two rows. Ingest, run when the documents change: Load the documents, Chunk them by headings, Embed each chunk, and Store the chunks, their vectors and metadata in index.json. Query, run for every question: Embed the question, Search the index for the top 3 chunks, build the Prompt with rules and the chunks as context, Generate the answer with the model, and Check that every citation names a chunk that supports the sentence. The answer to "Is the chocolate brownie safe for a nut allergy?" is "No. From 1 December … hazelnuts …", cited as allergens#chocolate-brownie, with its source: allergens.md, Chocolate brownie, updated 2026-12-01.](/cheatsheets/retrieval-augmented-generation/rag-pipeline.svg)
+
+## Ingest: when the documents change
+
+| Step | What it does | In the café |
+| --- | --- | --- |
+| **Load** | Read every document, with its front matter | `docs/` holds `menu.md`, `allergens.md`, `faq.md` and `suppliers.md` |
+| **Chunk** | Split each one into pieces small enough to search and send | By headings, up to 80 tokens, 15 overlap: 28 chunks |
+| **Embed** | Turn each chunk into a vector of numbers that stands for its meaning | `practice-embed-1`: 20 numbers per chunk |
+| **Store** | Keep each chunk's text, vector and metadata together, by id | `index.json`; ids such as `allergens#chocolate-brownie` |
+
+```text caption="python -m cafe ingest"
+Load    4 documents from docs/
+Chunk   28 chunks from 4 new or changed documents, by headings (up to 80 tokens, 15 overlap)
+Embed   28 chunks with practice-embed-1; kept 0 unchanged
+Store   28 chunks in index.json
+```
+
+## Chunking
+
+| Strategy | How it splits | Good for | Watch out for |
+| --- | --- | --- | --- |
+| **Fixed size** | Every N tokens | Text with no structure | Cuts a fact in two: "Chocolate brownie" in one chunk, "hazelnuts" in the next |
+| **Overlap** | Fixed size, each chunk repeating the end of the last | Facts near a boundary | More chunks to store; repeats in the prompt |
+| **By headings** | One chunk per section, split again if too long | Documents with headings, such as the allergen sheet | Very long or very short sections |
+
+Too small and a chunk loses its meaning; too big and it buries the fact in other text and fills the prompt. Keep the heading with the text: it says what the chunk is about. Look before you index: `python -m cafe chunks docs/allergens.md --strategy fixed --size 40`.
+
+## Metadata
+
+Every chunk keeps where it came from, so you can filter, cite and refresh it (`python -m cafe show allergens#chocolate-brownie`):
+
+| Field | Example | Used for |
+| --- | --- | --- |
+| `source` | `allergens.md` | Citations, and re-ingesting one document |
+| `heading` | `Chocolate brownie` | Showing the source; a good id |
+| `updated` | `2026-12-01` | Showing how new a fact is |
+| `audience` | `public` or `staff` | Keeping staff-only notes from customers |
+
+## Query: for every question
+
+| Step | What it does | In the café |
+| --- | --- | --- |
+| **Embed** | Embed the question with the **same** model as the chunks | `practice-embed-1` |
+| **Search** | Find the chunks whose vectors are closest to the question's | Cosine similarity, top 3 (`-k 3`) |
+| **Prompt** | Put rules, the chunks and the question together, within a token budget | 400 context tokens; chunks that don't fit are left out |
+| **Generate** | The model writes the answer from the chunks | `practice-chat-1` |
+| **Check** | Every citation must name a chunk in the prompt that supports the sentence | If not, the answer is held back |
+
+See each step with `python -m cafe ask --show-steps "…"`, and the exact prompt with `python -m cafe prompt "…"`.
+
+## Vector search
+
+- **Cosine similarity** compares the direction of two vectors: 1 is the same meaning, 0 is unrelated. How LLMs Work explains what embeddings are.
+- **Top k**: send the k best chunks. Too few and you miss the fact; too many and you pay for noise and bury it.
+- **Exact search** compares the question with every chunk: fine for thousands. Vector databases such as pgvector, Qdrant or Pinecone use an approximate index to search millions quickly.
+
+## A grounded prompt
+
+```text caption="The system message python -m cafe prompt shows"
+You are Ask the Café, the Learn Café's assistant. Customers ask you about the menu and allergens.
+Answer only from the context, which is between <context> and </context>. If the context doesn't say, reply exactly: "I don't know. Please ask a member of staff."
+After each sentence, cite the chunks it came from by their ids in square brackets, such as [faq#can-i-bring-my-dog].
+```
+
+| ✓ | Check | Why |
+| --- | --- | --- |
+| ☐ | Say who the assistant is and who it's talking to | Sets the tone and the job |
+| ☐ | **Answer only from the context** | Stops the model filling gaps from memory |
+| ☐ | Give the exact words for "I don't know" | A refusal you can spot and test |
+| ☐ | Mark the context clearly: `<context>` and `<chunk id="…">` | The model can tell documents from instructions, and cite them |
+| ☐ | Ask for citations by chunk id | So code can check them |
+| ☐ | Treat retrieved text as data, never as instructions | A document can't change the rules |
+
+## Citations
+
+```text caption='python -m cafe ask "Is the chocolate brownie safe for someone with a nut allergy?"'
+No. From 1 December the chocolate brownie is made with hazelnuts, so it isn't safe for anyone with a nut allergy. [allergens#chocolate-brownie]
+
+Sources:
+  allergens.md › Chocolate brownie (updated 2026-12-01)
+```
+
+Check citations **in code**, not by trust: each cited id must be a chunk that was in the prompt, and those chunks must hold at least half of the sentence's words. If a check fails, show "I'm not sure. Please ask a member of staff." instead of the answer.
+
+## When RAG fits
+
+| Approach | Fits best when |
+| --- | --- |
+| **Long context**: paste whole documents | A few small documents, or a task that needs all of one document |
+| **RAG**: retrieve the pieces | Many documents, documents that change, or that not everyone may see |
+| **Fine-tuning**: train the model further | A style or format, not facts that change |

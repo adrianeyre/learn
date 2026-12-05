@@ -1,0 +1,313 @@
+# Terminal Labs for Concurrency & Async › Locks & Deadlocks
+labs:
+  - id: first-lock
+    title: Try a lock out
+    intro: You're in the kitchen's practice repository with its virtual environment active, on your `lesson-3` branch. Start Lesson 4, take and release a lock with `python -c`, and check the Saturday rush is still broken before you fix it.
+    prompt: '(.venv) you@laptop:~/learn-concurrency-practice (lesson-3)$'
+    points: 30
+    steps:
+      - guide: "`lesson-4-start` adds the mocha station, but doesn't fix anything yet. Make a `lesson-4` branch there and switch to it."
+        task: Type `git switch --create lesson-4 lesson-4-start` and press Enter.
+        hint: The branch name, `lesson-4`, comes first, then the tag.
+        accept:
+          - git switch --create lesson-4 lesson-4-start
+          - git switch -c lesson-4 lesson-4-start
+          - git checkout -b lesson-4 lesson-4-start
+        output: |
+          Switched to a new branch 'lesson-4'
+        prompt: '(.venv) you@laptop:~/learn-concurrency-practice (lesson-4)$'
+        explain: You're on a new `lesson-4` branch, at the start of this Lesson.
+
+      - guide: "This makes a lock and prints `locked()` four times: when it's new, after `acquire()`, as the answer to a **second** `acquire` with a half-second timeout, and after `release()`."
+        task: "Type `python -c 'import threading; lock = threading.Lock(); print(lock.locked()); lock.acquire(); print(lock.locked()); print(lock.acquire(timeout=0.5)); lock.release(); print(lock.locked())'` and press Enter."
+        hint: Single quotes around the whole Python program; semicolons between the statements.
+        accept:
+          - "python -c 'import threading; lock = threading.Lock(); print(lock.locked()); lock.acquire(); print(lock.locked()); print(lock.acquire(timeout=0.5)); lock.release(); print(lock.locked())'"
+          - "python3 -c 'import threading; lock = threading.Lock(); print(lock.locked()); lock.acquire(); print(lock.locked()); print(lock.acquire(timeout=0.5)); lock.release(); print(lock.locked())'"
+        output: |
+          False
+          True
+          False
+          False
+        explain: "A new lock is free (`False`). After `acquire()` it's taken (`True`). The second `acquire` waited half a second and gave up, returning `False`: the lock was already held, even though it was held by the **same** thread. Without the timeout, this thread would have waited for itself for ever. After `release()` it's free again."
+
+      - guide: Before fixing anything, check the Saturday rush still loses updates at `lesson-4-start`.
+        task: Type `python -m kitchen.rush` and press Enter.
+        hint: '`kitchen.rush`, with a dot.'
+        accept:
+          - python -m kitchen.rush
+          - python3 -m kitchen.rush
+        output: |
+          4 baristas poured 5 lattes each: 20 portions of milk used
+          Milk left: 35 of 40 (it should be 20)
+          Lost updates: 15
+        explain: Still 15 lost. Nothing in `Stock` uses a lock yet, so the four baristas still read the same count during every pour.
+
+  - id: lock-the-count
+    title: Lock the stock count
+    intro: You're on your `lesson-4` branch at `lesson-4-start`, with the virtual environment active. See exactly what the fix changes in `kitchen/stock.py`, bring it in, and run the Saturday rush and the threaded morning rush again.
+    prompt: '(.venv) you@laptop:~/learn-concurrency-practice (lesson-4)$'
+    points: 30
+    steps:
+      - guide: '`git diff` between two tags shows what changed. `-- kitchen/stock.py` limits it to that one file. Lines starting `-` are removed, and lines starting `+` are added.'
+        task: Type `git diff lesson-4-start lesson-4-done -- kitchen/stock.py` and press Enter.
+        hint: The two tags, then two dashes, a space and the file path.
+        accept:
+          - git diff lesson-4-start lesson-4-done -- kitchen/stock.py
+          - git diff lesson-4-start..lesson-4-done -- kitchen/stock.py
+          - git --no-pager diff lesson-4-start lesson-4-done -- kitchen/stock.py
+        output: |
+          diff --git a/kitchen/stock.py b/kitchen/stock.py
+          index 3931861..aae4e6b 100644
+          --- a/kitchen/stock.py
+          +++ b/kitchen/stock.py
+          @@ -1,5 +1,6 @@
+           """The stock count, shared by every barista in the kitchen."""
+
+          +import threading
+           import time
+
+           # How long a barista takes to pour, between reading the count and writing the new one.
+          @@ -10,13 +11,16 @@ class Stock:
+               def __init__(self, counts: dict[str, int], pour_seconds: float = POUR_SECONDS) -> None:
+                   self.counts = dict(counts)
+                   self.pour_seconds = pour_seconds
+          +        self._lock = threading.Lock()  # one barista at a time may read and write the count
+
+               def take(self, item: str, amount: int = 1) -> None:
+                   """Take some of an item: read the count, pour, then write the new count."""
+          -        left = self.counts[item]  # 1. read the count off the board
+          -        if self.pour_seconds:
+          -            time.sleep(self.pour_seconds)  # 2. pour (slow, like any I/O)
+          -        self.counts[item] = left - amount  # 3. write the new count back
+          +        with self._lock:
+          +            left = self.counts[item]  # 1. read the count off the board
+          +            if self.pour_seconds:
+          +                time.sleep(self.pour_seconds)  # 2. pour (slow, like any I/O)
+          +            self.counts[item] = left - amount  # 3. write the new count back
+
+               def left(self, item: str) -> int:
+          -        return self.counts[item]
+          +        with self._lock:
+          +            return self.counts[item]
+        explain: 'One new lock per `Stock`, made in `__init__`. The three steps of `take` move, unchanged, inside `with self._lock:`, and so does the read in `left`. Nothing else about the kitchen changed: the fix is just closing the gap.'
+
+      - guide: Bring in the whole of `lesson-4-done`, which is one commit ahead, with a fast-forward merge.
+        task: Type `git merge lesson-4-done` and press Enter.
+        hint: '`git merge`, then the tag name.'
+        accept:
+          - git merge lesson-4-done
+          - git merge --ff-only lesson-4-done
+        output: |
+          Updating bdea474..ac793e9
+          Fast-forward
+           kitchen/mocha.py    | 43 ++++++++++++++++++++++++++++++++++++++-----
+           kitchen/stock.py    | 14 +++++++++-----
+           tests/test_mocha.py | 16 +++++++++++-----
+           tests/test_race.py  | 12 ++++++++----
+           4 files changed, 66 insertions(+), 19 deletions(-)
+        explain: The stock fix, plus a fixed mocha station and updated tests, which you'll meet later in this Lesson.
+
+      - guide: Run the Saturday rush with the lock in place. Put `time` in front to see how long the whole command takes.
+        task: Type `time python -m kitchen.rush` and press Enter.
+        hint: '`time`, a space, then the usual command.'
+        accept:
+          - time python -m kitchen.rush
+          - time python3 -m kitchen.rush
+        output: |
+          4 baristas poured 5 lattes each: 20 portions of milk used
+          Milk left: 20 of 40 (it should be 20)
+          Lost updates: 0
+
+          real	0m2.121s
+          user	0m0.033s
+          sys	0m0.021s
+        explain: "20 left, 0 lost: every pour counted. But `real` (the wall clock) is about 2 seconds: 20 pours of 0.1 seconds, one at a time, because each barista holds the lock while pouring. `user` and `sys` show almost no CPU work, so it's all waiting. (Your times will differ a little; zsh also prints them on one line.)"
+
+      - guide: The threaded morning rush from Lesson 2 uses the same `Stock`. Run it again.
+        task: Type `python -m kitchen.threaded` and press Enter.
+        hint: '`kitchen.threaded`, with a dot.'
+        accept:
+          - python -m kitchen.threaded
+          - python3 -m kitchen.threaded
+        output: |
+          6 orders: 0.8s on the clock, 0.0s of it working
+          order 1: latte
+          order 2: flat white
+          order 3: cappuccino
+          order 4: tea
+          order 5: mocha
+          order 6: hot chocolate
+          Milk left: 14 (started with 20, 6 drinks made)
+        explain: "14 portions left, which is right at last, in 0.8 seconds instead of 0.3. The six brews still happen together (0.2 seconds), but the six pours take turns with the lock (6 × 0.1 seconds). That's the price of a lock."
+
+  - id: cause-a-deadlock
+    title: Cause a deadlock
+    intro: You're on your `lesson-4` branch at `lesson-4-done`, with the virtual environment active. The mocha station is already fixed here, so go back to `lesson-4-start` to watch the deadlock happen, then come back.
+    prompt: '(.venv) you@laptop:~/learn-concurrency-practice (lesson-4)$'
+    points: 30
+    steps:
+      - guide: '`git switch --detach` moves you to a tag without making a branch: a **detached HEAD**, good for looking around. Go back to the start of the Lesson.'
+        task: Type `git switch --detach lesson-4-start` and press Enter.
+        hint: Two dashes before `detach`, then the tag.
+        accept:
+          - git switch --detach lesson-4-start
+          - git checkout lesson-4-start
+          - git checkout --detach lesson-4-start
+        output: |
+          HEAD is now at bdea474 Add the mocha station: two baristas, a milk jug and a chocolate tin
+        prompt: '(.venv) you@laptop:~/learn-concurrency-practice ((lesson-4-start))$'
+        explain: You're on the commit tagged `lesson-4-start`, with no branch. Your `lesson-4` branch is untouched, and you'll switch back to it at the end.
+
+      - guide: Read how each barista picks up the tools, lines 18 to 26 of `kitchen/mocha.py`.
+        task: Type `sed -n '18,26p' kitchen/mocha.py` and press Enter.
+        hint: The line numbers and the `p` go inside quotes.
+        accept:
+          - sed -n '18,26p' kitchen/mocha.py
+          - sed -n "18,26p" kitchen/mocha.py
+        output: |
+          def barista(name: str, drink: str, first: str, second: str) -> None:
+              with tools[first]:
+                  holding[first] = name
+                  print(f"{name} picks up the {first}")
+                  time.sleep(REACH_SECONDS)
+                  print(f"{name} reaches for the {second}")
+                  with tools[second]:
+                      print(f"{name} picks up the {second} and makes a {drink}")
+                  del holding[first]
+        explain: 'Two `with` blocks, one inside the other: hold the first tool while waiting for the second. Ana is given the milk jug first; Ben is given the chocolate tin first.'
+
+      - guide: Run the mocha station.
+        task: Type `python -m kitchen.mocha` and press Enter.
+        hint: '`kitchen.mocha`, with a dot.'
+        accept:
+          - python -m kitchen.mocha
+          - python3 -m kitchen.mocha
+        output: |
+          Ana picks up the milk jug
+          Ben picks up the chocolate tin
+          Ana reaches for the chocolate tin
+          Ben reaches for the milk jug
+          Deadlock! After 1s Ana holds the milk jug and Ben holds the chocolate tin, and each is waiting for the other's
+        explain: "Each picked up one tool, then reached for the other's. Neither can let go until they've made their drink, so neither ever will. Without the one-second check, this program would sit there for ever, using no CPU and printing nothing."
+
+      - guide: '`$?` holds the exit status of the last command: 0 means it worked, anything else means it failed.'
+        task: Type `echo $?` and press Enter.
+        hint: A dollar sign, then a question mark.
+        accept:
+          - echo $?
+        output: |
+          1
+        explain: Exit status 1, so a script or test can tell the run went wrong. The kitchen exits on purpose when it spots the deadlock; a real deadlocked program would just hang.
+
+      - guide: Go back to your `lesson-4` branch, where the fix is.
+        task: Type `git switch lesson-4` and press Enter.
+        hint: No `--create` this time; the branch already exists.
+        accept:
+          - git switch lesson-4
+          - git checkout lesson-4
+        output: |
+          Previous HEAD position was bdea474 Add the mocha station: two baristas, a milk jug and a chocolate tin
+          Switched to branch 'lesson-4'
+        prompt: '(.venv) you@laptop:~/learn-concurrency-practice (lesson-4)$'
+        explain: You're back on `lesson-4`, at `lesson-4-done`, with the fixed stock count and mocha station.
+
+  - id: untangle-the-deadlock
+    title: Untangle the deadlock
+    intro: You're on your `lesson-4` branch at `lesson-4-done`, with the virtual environment active. Find the lock-ordering fix, run the mocha station with it, and then with timeouts instead.
+    prompt: '(.venv) you@laptop:~/learn-concurrency-practice (lesson-4)$'
+    points: 30
+    steps:
+      - guide: Find the line that puts the tools in the kitchen's order. `-B2` shows 2 lines **before** the match, and `-A1` one line after.
+        task: Type `grep -n -B2 -A1 'sorted' kitchen/mocha.py` and press Enter.
+        hint: '`sorted` in quotes, after the options.'
+        accept:
+          - grep -n -B2 -A1 'sorted' kitchen/mocha.py
+          - grep -n -B2 -A1 "sorted" kitchen/mocha.py
+          - grep -n -B2 -A1 sorted kitchen/mocha.py
+        output: |
+          25-def barista(name: str, drink: str, first: str, second: str) -> None:
+          26-    """Pick up both tools in the kitchen's order, whichever order the recipe lists them in."""
+          27:    first, second = sorted((first, second), key=TOOLS.index)
+          28-    with tools[first]:
+        explain: "Before picking anything up, each barista sorts the two tools into the order they appear in `TOOLS`: milk jug, then chocolate tin. Ben's recipe still lists the tin first, but he now reaches for the jug first."
+
+      - guide: Run the mocha station with the fix.
+        task: Type `python -m kitchen.mocha` and press Enter.
+        hint: The same command as before.
+        accept:
+          - python -m kitchen.mocha
+          - python3 -m kitchen.mocha
+        output: |
+          Ana picks up the milk jug
+          Ana reaches for the chocolate tin
+          Ana picks up the chocolate tin and makes a mocha
+          Ben picks up the milk jug
+          Ben reaches for the chocolate tin
+          Ben picks up the chocolate tin and makes a hot chocolate
+          Both drinks made
+        explain: 'Ana gets the jug first. Ben, arriving a moment later, wants the jug too, so he waits **without holding anything**. Ana can always get the tin, makes her mocha and puts both down, then Ben goes. No circle of waiting, so no deadlock.'
+
+      - guide: "`--timeouts` uses the other fix: the baristas pick up tools in their recipe's order, but wait only 0.3 seconds for the second one, then put the first down and try again."
+        task: Type `python -m kitchen.mocha --timeouts` and press Enter.
+        hint: Two dashes before `timeouts`.
+        accept:
+          - python -m kitchen.mocha --timeouts
+          - python3 -m kitchen.mocha --timeouts
+        output: |
+          Ana picks up the milk jug
+          Ben picks up the chocolate tin
+          Ana reaches for the chocolate tin
+          Ben reaches for the milk jug
+          Ana gives up on the chocolate tin and puts the milk jug down
+          Ben picks up the milk jug and makes a hot chocolate
+          Ana picks up the milk jug
+          Ana reaches for the chocolate tin
+          Ana picks up the chocolate tin and makes a mocha
+          Both drinks made
+        explain: "The first four lines are the deadlock again. But Ana's wait runs out first, because she started first, so she puts the jug down. That frees it for Ben, who makes his hot chocolate. Ana backs off for 0.2 seconds, tries again, and this time gets both tools. It works, but Ana's first try was wasted."
+
+  - id: prove-it
+    title: Prove the fix, many times
+    intro: You're on your `lesson-4` branch at `lesson-4-done`, with the virtual environment active. Run the race tests, which check the fixed rush 50 times, and then the whole suite.
+    prompt: '(.venv) you@laptop:~/learn-concurrency-practice (lesson-4)$'
+    points: 30
+    steps:
+      - guide: Read the new test that repeats the rush, lines 10 to 14 of `tests/test_race.py`.
+        task: Type `sed -n '10,14p' tests/test_race.py` and press Enter.
+        hint: The line numbers and the `p` go inside quotes.
+        accept:
+          - sed -n '10,14p' tests/test_race.py
+          - sed -n "10,14p" tests/test_race.py
+        output: |
+          @pytest.mark.parametrize("run", range(50))
+          def test_the_rush_is_right_every_time(run):
+              # One run passing proves little: a race can hide. So run the fixed code 50 times, with a pour short enough
+              # to be quick but long enough to let other threads in, and expect the right count every time.
+              assert rush(pour_seconds=0.001) == 20
+        explain: '`parametrize` with `range(50)` makes pytest run this test 50 times, once for each value of `run`. Each run uses a 1-millisecond pour: short enough to be quick, long enough to force the race if the lock were missing.'
+
+      - guide: Run only the race tests.
+        task: Type `python -m pytest -q tests/test_race.py` and press Enter.
+        hint: The test file path goes at the end.
+        accept:
+          - python -m pytest -q tests/test_race.py
+          - python -m pytest --quiet tests/test_race.py
+          - pytest -q tests/test_race.py
+        output: |
+          ....................................................                     [100%]
+          52 passed in 3.32s
+        explain: '52 passed and no `x`: the test that was expected to fail is now a normal test, and passes. The other 51 are the rush with a 1-millisecond pour, run 50 times, plus the instant-pour test. Without the lock, every one of the 50 would fail.'
+
+      - guide: Run every test in the kitchen.
+        task: Type `python -m pytest -q` and press Enter.
+        hint: The same command as in earlier Lessons.
+        accept:
+          - python -m pytest -q
+          - python -m pytest --quiet
+          - pytest -q
+          - python -m pytest
+        output: |
+          .................................................................        [100%]
+          65 passed in 9.21s
+        explain: "65 passed: the race tests, six mocha runs with and without `--timeouts`, each in its own Python process, and the kitchen's earlier tests. It takes a few seconds, because each mocha run is a fresh Python and the race test pours 1,000 times. That's a fair price for confidence."

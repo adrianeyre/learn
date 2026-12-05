@@ -1,0 +1,366 @@
+labs:
+  - id: write-and-test-a-rule
+    title: Check, test and load an alerting rule
+    intro: You're in the Sample App's `sample-app` folder. You'll start Lesson 6's stack, check the KitchenSlow rule and its unit tests with promtool, see a test fail, then load the rule into Prometheus.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 30
+    steps:
+      - guide: "`scripts/monitoring-lesson.sh 6` resets the stack and starts it from Lesson 6's starting point, using `monitoring/lessons/06-alerting-with-alertmanager.env`. Prometheus reads rules from the Lesson's empty `rules/` folder, and Alertmanager sends every alert to one receiver."
+        task: Type `scripts/monitoring-lesson.sh 6` and press Enter.
+        hint: The script is in the `scripts` folder. Put a space before the 6.
+        accept:
+          - scripts/monitoring-lesson.sh 6
+          - ./scripts/monitoring-lesson.sh 6
+        output: |
+          › docker compose -f compose.monitoring.yaml down --volumes
+          › docker compose -f compose.monitoring.yaml --env-file monitoring/lessons/06-alerting-with-alertmanager.env up --detach --build --wait
+           Network learn-cafe-monitoring_default Created
+           Container learn-cafe-monitoring-cafe-1 Healthy
+           Container learn-cafe-monitoring-tempo-1 Healthy
+           Container learn-cafe-monitoring-grafana-1 Healthy
+           Container learn-cafe-monitoring-otel-collector-1 Healthy
+           Container learn-cafe-monitoring-traffic-1 Healthy
+           Container learn-cafe-monitoring-kitchen-1 Healthy
+           Container learn-cafe-monitoring-loki-1 Healthy
+           Container learn-cafe-monitoring-alertmanager-1 Healthy
+           Container learn-cafe-monitoring-prometheus-1 Healthy
+           Container learn-cafe-monitoring-pager-1 Healthy
+          ✓ Lesson 6 is ready: Grafana http://localhost:3000, Prometheus http://localhost:9090
+        explain: The whole stack is up again, fresh. Nothing is broken yet, and no alerting rules are loaded.
+
+      - guide: Set `COMPOSE_FILE` so the next `docker compose` commands use the monitoring stack's file.
+        task: Type `export COMPOSE_FILE=compose.monitoring.yaml`.
+        hint: No spaces around the `=`.
+        accept:
+          - export COMPOSE_FILE=compose.monitoring.yaml
+        output: ''
+        explain: Set. Every `docker compose` command in this terminal now means the monitoring stack.
+
+      - guide: "The stack runs **promtool** from the Prometheus image, in the `monitoring` folder, so `docker compose run --rm promtool` works like `promtool`. `check rules` reads a rule file and checks the YAML, every PromQL query and every rule's fields."
+        task: Type `docker compose run --rm promtool check rules lessons/06-alerting-with-alertmanager/examples/kitchen-slow.yml`.
+        hint: The path starts at `lessons/`, because promtool starts inside `monitoring/`.
+        accept:
+          - docker compose run --rm promtool check rules lessons/06-alerting-with-alertmanager/examples/kitchen-slow.yml
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-5884893153c6 Creating
+           Container learn-cafe-monitoring-promtool-run-5884893153c6 Created
+          Checking lessons/06-alerting-with-alertmanager/examples/kitchen-slow.yml
+            SUCCESS: 1 rules found
+        explain: The file is valid and holds one rule, KitchenSlow. A typo in the PromQL or a missing `alert:` would have been reported here, with the line it's on.
+
+      - guide: '`test rules` runs the unit tests in a test file. `kitchen-slow.test.yml` feeds the rule made-up ticket times: in one test every ticket takes 0.5–1 second, and in the other every ticket is fast. It says which alerts it expects, and when.'
+        task: Type `docker compose run --rm promtool test rules lessons/06-alerting-with-alertmanager/examples/kitchen-slow.test.yml`.
+        hint: '`test rules`, then the path to the `.test.yml` file.'
+        accept:
+          - docker compose run --rm promtool test rules lessons/06-alerting-with-alertmanager/examples/kitchen-slow.test.yml
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-da58823759e3 Creating
+           Container learn-cafe-monitoring-promtool-run-da58823759e3 Created
+          Processing test file: lessons/06-alerting-with-alertmanager/examples/kitchen-slow.test.yml
+            SUCCESS
+        explain: Every expectation held. Nothing fired at 2 minutes (the alert was still pending), it fired at 5 minutes with the right labels and a description of 975ms, and nothing fired when the kitchen was fast.
+
+      - guide: '`kitchen-slow-too-soon.test.yml` is wrong on purpose. It expects KitchenSlow to be firing after 2 minutes of slow tickets. Run it and read what promtool says.'
+        task: Type `docker compose run --rm promtool test rules lessons/06-alerting-with-alertmanager/examples/kitchen-slow-too-soon.test.yml`.
+        hint: Same command, with `kitchen-slow-too-soon.test.yml` at the end.
+        accept:
+          - docker compose run --rm promtool test rules lessons/06-alerting-with-alertmanager/examples/kitchen-slow-too-soon.test.yml
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-b29e863395d1 Creating
+           Container learn-cafe-monitoring-promtool-run-b29e863395d1 Created
+          Processing test file: lessons/06-alerting-with-alertmanager/examples/kitchen-slow-too-soon.test.yml
+
+
+            FAILED:
+              alertname: KitchenSlow, time: 2m,
+                  exp:[
+                      0:
+                        Labels:{alertname="KitchenSlow", service="kitchen", severity="ticket", team="kitchen"}
+                        Annotations:{}
+                      ],
+                  got:[]
+        explain: '`exp` is what the test expected and `got` is what the rule really did: nothing yet. At 2 minutes the rule had only just become true, so the alert was pending, not firing, because of `for: 2m`. promtool also exits with an error, so a failing test would stop a CI build.'
+
+      - guide: The rule passed its real tests, so load it. Prometheus reads every `.yml` file in this Lesson's `rules/` folder. `cp` copies the rule file there.
+        task: Type `cp monitoring/lessons/06-alerting-with-alertmanager/examples/kitchen-slow.yml monitoring/lessons/06-alerting-with-alertmanager/rules/`.
+        hint: The first path is the file, the second is the folder to copy it into. Both start at `monitoring/`, because you're in `sample-app`.
+        accept:
+          - cp monitoring/lessons/06-alerting-with-alertmanager/examples/kitchen-slow.yml monitoring/lessons/06-alerting-with-alertmanager/rules/
+          - cp monitoring/lessons/06-alerting-with-alertmanager/examples/kitchen-slow.yml monitoring/lessons/06-alerting-with-alertmanager/rules/kitchen-slow.yml
+        output: ''
+        explain: Copied. Prometheus doesn't notice new rule files by itself, so tell it to reload.
+
+      - guide: Prometheus re-reads its config and rules when it gets `POST /-/reload`. The `tools` container has `curl` and is on the stack's network, so it can reach `http://prometheus:9090`. `-X POST` sends a POST instead of a GET.
+        task: Type `docker compose run --rm tools curl -s -X POST http://prometheus:9090/-/reload`.
+        hint: '`-X POST` goes before the address.'
+        accept:
+          - docker compose run --rm tools curl -s -X POST http://prometheus:9090/-/reload
+          - docker compose run --rm tools curl -X POST http://prometheus:9090/-/reload
+        output: |2
+           Container learn-cafe-monitoring-tools-run-65d4fe4939ca Creating
+           Container learn-cafe-monitoring-tools-run-65d4fe4939ca Created
+        explain: No output means it worked. If a rule file had been broken, Prometheus would have refused it and kept its old rules, and said why here.
+
+      - guide: "`promtool query instant` runs one PromQL query against a running Prometheus. Ask for the rule's question without its `> 0.5`, to see how slow the kitchen is right now."
+        task: 'Type `docker compose run --rm promtool query instant http://prometheus:9090 ''histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{job="kitchen", route="/tickets"}[2m])))''`.'
+        hint: Put the whole query inside single quotes, after Prometheus's address.
+        accept:
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{job="kitchen", route="/tickets"}[2m])))'''
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{job="kitchen",route="/tickets"}[2m])))'''
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-fa411e113b5d Creating
+           Container learn-cafe-monitoring-promtool-run-fa411e113b5d Created
+          {} => 0.09 @[1796331279.912]
+        explain: 95% of tickets take up to 0.09 seconds, far under the rule's 0.5. So the query with `> 0.5` returns nothing, and KitchenSlow is inactive. The number after `@` is the time, in seconds since 1970.
+
+  - id: fire-an-alert
+    title: Watch KitchenSlow go from pending to firing
+    intro: The KitchenSlow rule is loaded and `COMPOSE_FILE` is set. You'll make every ticket 0.8 seconds slower and follow the alert from Prometheus to Alertmanager to the pager.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 30
+    steps:
+      - guide: The kitchen's fault switch is at `/faults`. `PUT` with some JSON changes it; `delay_seconds` adds a wait to every request. `--json` sends the JSON and sets the right headers.
+        task: 'Type `docker compose run --rm tools curl -s -X PUT http://kitchen:8000/faults --json ''{"delay_seconds": 0.8}''`.'
+        hint: Put the JSON in single quotes, with double quotes inside it.
+        accept:
+          - 'docker compose run --rm tools curl -s -X PUT http://kitchen:8000/faults --json ''{"delay_seconds": 0.8}'''
+          - 'docker compose run --rm tools curl -s -X PUT http://kitchen:8000/faults --json ''{"delay_seconds":0.8}'''
+        output: |2
+           Container learn-cafe-monitoring-tools-run-34e479fec275 Creating
+           Container learn-cafe-monitoring-tools-run-34e479fec275 Created
+          {"delay_seconds":0.8,"error_rate":0.0}
+        explain: Every ticket now waits an extra 0.8 seconds. The pretend customers keep ordering, so the kitchen's slow tickets start showing up in its histogram straight away.
+
+      - guide: 'Wait about 30 seconds. `ALERTS` is a series Prometheus keeps for every pending or firing alert, with its state in the `alertstate` label.'
+        task: Type `docker compose run --rm promtool query instant http://prometheus:9090 ALERTS`.
+        hint: '`ALERTS` is all capitals.'
+        accept:
+          - docker compose run --rm promtool query instant http://prometheus:9090 ALERTS
+          - docker compose run --rm promtool query instant http://prometheus:9090 'ALERTS'
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-3c1e92b4a7d0 Creating
+           Container learn-cafe-monitoring-promtool-run-3c1e92b4a7d0 Created
+          ALERTS{alertname="KitchenSlow", alertstate="pending", service="kitchen", severity="ticket", team="kitchen"} => 1 @[1796331367.308]
+        explain: "The rule's query now returns a result, so KitchenSlow is **pending**: true, but not yet for the 2 minutes `for` asks for. Nobody has been told. The alert carries the rule's labels: `severity`, `team` and `service`."
+
+      - guide: Wait about 2 minutes, then ask again.
+        task: Type `docker compose run --rm promtool query instant http://prometheus:9090 ALERTS` again.
+        hint: Press the up arrow to find it in your history.
+        accept:
+          - docker compose run --rm promtool query instant http://prometheus:9090 ALERTS
+          - docker compose run --rm promtool query instant http://prometheus:9090 'ALERTS'
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-1d37c2d36466 Creating
+           Container learn-cafe-monitoring-promtool-run-1d37c2d36466 Created
+          ALERTS{alertname="KitchenSlow", alertstate="firing", service="kitchen", severity="ticket", team="kitchen"} => 1 @[1796331476.148]
+        explain: 'The kitchen stayed slow for 2 minutes, so the alert is **firing**. Prometheus has now sent it to Alertmanager, and keeps resending it every evaluation while it fires.'
+
+      - guide: The stack runs **amtool**, Alertmanager's command-line tool, already pointed at `http://alertmanager:9093`. `alert query` lists the alerts Alertmanager is holding.
+        task: Type `docker compose run --rm amtool alert query`.
+        hint: '`alert query`, two words, after `amtool`.'
+        accept:
+          - docker compose run --rm amtool alert query
+          - docker compose run --rm amtool alert
+        output: |2
+           Container learn-cafe-monitoring-amtool-run-98650c8acccf Creating
+           Container learn-cafe-monitoring-amtool-run-98650c8acccf Created
+          Alertname    Starts At                Summary              State
+          KitchenSlow  2026-12-03 20:57:45 UTC  The kitchen is slow  active
+        explain: Alertmanager has the alert, with the `summary` annotation from the rule. `active` means it's not silenced or muted, so Alertmanager will notify a receiver.
+
+      - guide: The pager prints one line per alert it's sent, starting with the receiver's name in square brackets. `--no-log-prefix` leaves off the `pager-1 |` at the start of each line.
+        task: Type `docker compose logs --no-log-prefix pager`.
+        hint: The option goes before the service name.
+        accept:
+          - docker compose logs --no-log-prefix pager
+        output: |
+          [cafe-pager] FIRING KitchenSlow (service=kitchen, severity=ticket, team=kitchen): The kitchen is slow
+        explain: The whole chain worked. About 10 seconds after the alert started firing (the `group_wait`), Alertmanager posted it to the pager. But it went to `cafe-pager`, because this Lesson's starting config sends every alert there, even one with `team=kitchen`.
+
+  - id: route-group-and-silence
+    title: Route, group and silence the café's alerts
+    intro: KitchenSlow is firing and went to the wrong team. You'll load a routing tree, test it, see two alerts arrive as one group, and silence the kitchen's alert while it's being fixed.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: "`monitoring/alertmanager/alertmanager.yml` is the finished config, with three receivers, a routing tree, grouping and an inhibit rule. Copy it over this Lesson's starting file, which Alertmanager reads."
+        task: Type `cp monitoring/alertmanager/alertmanager.yml monitoring/lessons/06-alerting-with-alertmanager/alertmanager/alertmanager.yml`.
+        hint: The finished file first, then the Lesson's file.
+        accept:
+          - cp monitoring/alertmanager/alertmanager.yml monitoring/lessons/06-alerting-with-alertmanager/alertmanager/alertmanager.yml
+          - cp monitoring/alertmanager/alertmanager.yml monitoring/lessons/06-alerting-with-alertmanager/alertmanager/
+        output: ''
+        explain: Copied. Check it before Alertmanager loads it.
+
+      - guide: '`amtool check-config` reads an Alertmanager config file, checks it, and says what it found.'
+        task: Type `docker compose run --rm amtool check-config lessons/06-alerting-with-alertmanager/alertmanager/alertmanager.yml`.
+        hint: The path starts at `lessons/`, because amtool starts inside `monitoring/`.
+        accept:
+          - docker compose run --rm amtool check-config lessons/06-alerting-with-alertmanager/alertmanager/alertmanager.yml
+        output: |2
+           Container learn-cafe-monitoring-amtool-run-4d655d3c5d91 Creating
+           Container learn-cafe-monitoring-amtool-run-4d655d3c5d91 Created
+          Checking 'lessons/06-alerting-with-alertmanager/alertmanager/alertmanager.yml'  SUCCESS
+          Found:
+           - global config
+           - route
+           - 1 inhibit rules
+           - 3 receivers
+           - 0 templates
+        explain: Valid, with a route, an inhibit rule and three receivers.
+
+      - guide: Like Prometheus, Alertmanager re-reads its config on `POST /-/reload`.
+        task: Type `docker compose run --rm tools curl -s -X POST http://alertmanager:9093/-/reload`.
+        hint: Alertmanager's port is 9093.
+        accept:
+          - docker compose run --rm tools curl -s -X POST http://alertmanager:9093/-/reload
+          - docker compose run --rm tools curl -X POST http://alertmanager:9093/-/reload
+        output: |2
+           Container learn-cafe-monitoring-tools-run-0858cefff34b Creating
+           Container learn-cafe-monitoring-tools-run-0858cefff34b Created
+        explain: Reloaded, with no error.
+
+      - guide: '`amtool config routes show` draws the routing tree of the running Alertmanager.'
+        task: Type `docker compose run --rm amtool config routes show`.
+        hint: '`config routes show`, three words.'
+        accept:
+          - docker compose run --rm amtool config routes show
+          - docker compose run --rm amtool config routes
+        output: |2
+           Container learn-cafe-monitoring-amtool-run-02d57689a4df Creating
+           Container learn-cafe-monitoring-amtool-run-02d57689a4df Created
+          Routing tree:
+          .
+          └── default-route  receiver: cafe-pager
+              ├── {team="kitchen"}  receiver: kitchen-pager
+              └── {severity="ticket"}  receiver: cafe-tickets
+        explain: The top route sends to `cafe-pager` unless one of its two children matches first. They're checked in the order shown.
+
+      - guide: '`amtool config routes test` takes some labels and prints the receiver an alert with those labels would go to, without sending anything.'
+        task: Type `docker compose run --rm amtool config routes test team=kitchen`.
+        hint: The label goes at the end, as `name=value`.
+        accept:
+          - docker compose run --rm amtool config routes test team=kitchen
+        output: |2
+           Container learn-cafe-monitoring-amtool-run-25eb6c7b942a Creating
+           Container learn-cafe-monitoring-amtool-run-25eb6c7b942a Created
+          kitchen-pager
+        explain: Anything with `team=kitchen` now goes to the kitchen team, whatever its severity, because the first matching route wins.
+
+      - guide: Now try an alert that only has `severity=ticket`.
+        task: Type `docker compose run --rm amtool config routes test severity=ticket`.
+        hint: Change the label at the end to `severity=ticket`.
+        accept:
+          - docker compose run --rm amtool config routes test severity=ticket
+        output: |2
+           Container learn-cafe-monitoring-amtool-run-c36611ef3ed0 Creating
+           Container learn-cafe-monitoring-amtool-run-c36611ef3ed0 Created
+          cafe-tickets
+        explain: It doesn't match the first route, so Alertmanager checks the second, which matches. A café ticket goes to `cafe-tickets`.
+
+      - guide: '`amtool alert add` sends Alertmanager a made-up alert, handy for testing routes and grouping. Add one for a café that has two copies, `cafe-1` and `cafe-2`. Labels come after the name; `--annotation` adds the summary.'
+        task: 'Type `docker compose run --rm amtool alert add CafeOrdersFailing service=cafe severity=page team=cafe instance=cafe-1 --annotation=''summary="Orders are failing"''`.'
+        hint: Wrap the annotation in single quotes, with double quotes around its value.
+        accept:
+          - 'docker compose run --rm amtool alert add CafeOrdersFailing service=cafe severity=page team=cafe instance=cafe-1 --annotation=''summary="Orders are failing"'''
+        output: |2
+           Container learn-cafe-monitoring-amtool-run-d02d7f038979 Creating
+           Container learn-cafe-monitoring-amtool-run-d02d7f038979 Created
+        explain: Added. It has the same `alertname` and `service` as any other CafeOrdersFailing for the café, so it starts a group, and Alertmanager waits 10 seconds (`group_wait`) for others to join.
+
+      - guide: Quickly add the same alert for the second copy of the café, `cafe-2`.
+        task: 'Type `docker compose run --rm amtool alert add CafeOrdersFailing service=cafe severity=page team=cafe instance=cafe-2 --annotation=''summary="Orders are failing"''`.'
+        hint: Press the up arrow and change `cafe-1` to `cafe-2`.
+        accept:
+          - 'docker compose run --rm amtool alert add CafeOrdersFailing service=cafe severity=page team=cafe instance=cafe-2 --annotation=''summary="Orders are failing"'''
+        output: |2
+           Container learn-cafe-monitoring-amtool-run-cef2bec0a663 Creating
+           Container learn-cafe-monitoring-amtool-run-cef2bec0a663 Created
+        explain: A different alert (its `instance` differs), but the same group, because the group is chosen by `alertname` and `service` only.
+
+      - guide: Wait 10 seconds, then read the pager again. `--timestamps` adds the time each line was printed.
+        task: Type `docker compose logs --no-log-prefix --timestamps pager`.
+        hint: Both options go before the service name.
+        accept:
+          - docker compose logs --no-log-prefix --timestamps pager
+          - docker compose logs --timestamps --no-log-prefix pager
+          - docker compose logs --no-log-prefix -t pager
+        output: |
+          2026-12-03T20:57:55.145391180Z [cafe-pager] FIRING KitchenSlow (service=kitchen, severity=ticket, team=kitchen): The kitchen is slow
+          2026-12-03T20:58:16.481455717Z [kitchen-pager] FIRING KitchenSlow (service=kitchen, severity=ticket, team=kitchen): The kitchen is slow
+          2026-12-03T20:58:36.210736420Z [cafe-pager] FIRING CafeOrdersFailing (service=cafe, severity=page, team=cafe): Orders are failing
+          2026-12-03T20:58:36.211952337Z [cafe-pager] FIRING CafeOrdersFailing (service=cafe, severity=page, team=cafe): Orders are failing
+        explain: 'Two things to see. After the reload, KitchenSlow went to `kitchen-pager`, the right team. And both CafeOrdersFailing alerts arrived a millisecond apart, 10 seconds after the first was added: they came in **one** notification, for one group. Neither is repeated, even though Alertmanager keeps receiving them, until `repeat_interval` (4 hours) has passed.'
+
+      - guide: "Someone is fixing the kitchen, so silence its alert. `amtool silence add` takes matchers, how long the silence lasts, who made it and why. It prints the new silence's id."
+        task: 'Type `docker compose run --rm amtool silence add alertname=KitchenSlow --duration=1h --author=mei --comment="Replacing the slow oven"`.'
+        hint: Put the comment in double quotes, because it has spaces.
+        accept:
+          - 'docker compose run --rm amtool silence add alertname=KitchenSlow --duration=1h --author=mei --comment="Replacing the slow oven"'
+          - 'docker compose run --rm amtool silence add alertname=KitchenSlow --duration 1h --author mei --comment "Replacing the slow oven"'
+        output: |2
+           Container learn-cafe-monitoring-amtool-run-2f5ba97e5253 Creating
+           Container learn-cafe-monitoring-amtool-run-2f5ba97e5253 Created
+          09a3dc8e-ac28-46c0-a665-48425f99c4c4
+        explain: That long id names the silence. You'll need it to end the silence early.
+
+      - guide: '`amtool silence query` lists the silences that are in force.'
+        task: Type `docker compose run --rm amtool silence query`.
+        hint: '`silence query`, two words.'
+        accept:
+          - docker compose run --rm amtool silence query
+          - docker compose run --rm amtool silence
+        output: |2
+           Container learn-cafe-monitoring-amtool-run-96b523c52e88 Creating
+           Container learn-cafe-monitoring-amtool-run-96b523c52e88 Created
+          ID                                    Matchers                 Ends At                  Created By  Comment
+          09a3dc8e-ac28-46c0-a665-48425f99c4c4  alertname="KitchenSlow"  2026-12-03 21:58:57 UTC  mei         Replacing the slow oven
+        explain: Anyone on the team can see who silenced KitchenSlow, why, and when the silence ends by itself.
+
+      - guide: List the alerts again. Silenced alerts are left out unless you ask for them.
+        task: Type `docker compose run --rm amtool alert query`.
+        hint: The same command as in the last Lab.
+        accept:
+          - docker compose run --rm amtool alert query
+          - docker compose run --rm amtool alert
+        output: |2
+           Container learn-cafe-monitoring-amtool-run-067a507fc6a4 Creating
+           Container learn-cafe-monitoring-amtool-run-067a507fc6a4 Created
+          Alertname          Starts At                Summary             State
+          CafeOrdersFailing  2026-12-03 20:58:26 UTC  Orders are failing  active
+          CafeOrdersFailing  2026-12-03 20:58:26 UTC  Orders are failing  active
+        explain: KitchenSlow is still firing in Prometheus, but Alertmanager marks it **suppressed** (`amtool alert query --silenced` shows it), and sends no notifications for it while the silence lasts.
+
+      - guide: The oven is fixed. Turn the kitchen's fault switch off with `DELETE`.
+        task: Type `docker compose run --rm tools curl -s -X DELETE http://kitchen:8000/faults`.
+        hint: '`-X DELETE`, then the address.'
+        accept:
+          - docker compose run --rm tools curl -s -X DELETE http://kitchen:8000/faults
+        output: |2
+           Container learn-cafe-monitoring-tools-run-532a4b50ee1e Creating
+           Container learn-cafe-monitoring-tools-run-532a4b50ee1e Created
+          {"delay_seconds":0.0,"error_rate":0.0}
+        explain: Tickets are quick again. Within a couple of minutes the rule's query stops returning anything and the alert resolves.
+
+      - guide: Don't leave the silence hanging around. `amtool silence expire` ends a silence now, given its id.
+        task: Type `docker compose run --rm amtool silence expire 09a3dc8e-ac28-46c0-a665-48425f99c4c4`.
+        hint: Use the id `silence add` printed.
+        accept:
+          - docker compose run --rm amtool silence expire 09a3dc8e-ac28-46c0-a665-48425f99c4c4
+        output: |2
+           Container learn-cafe-monitoring-amtool-run-7b89483c777e Creating
+           Container learn-cafe-monitoring-amtool-run-7b89483c777e Created
+        explain: Expired. If the kitchen became slow again, the team would hear about it.
+
+      - guide: Wait about 3 minutes, then read the pager one last time.
+        task: Type `docker compose logs --no-log-prefix pager`.
+        hint: The same command as before, without `--timestamps`.
+        accept:
+          - docker compose logs --no-log-prefix pager
+        output: |
+          [cafe-pager] FIRING KitchenSlow (service=kitchen, severity=ticket, team=kitchen): The kitchen is slow
+          [kitchen-pager] FIRING KitchenSlow (service=kitchen, severity=ticket, team=kitchen): The kitchen is slow
+          [cafe-pager] FIRING CafeOrdersFailing (service=cafe, severity=page, team=cafe): Orders are failing
+          [cafe-pager] FIRING CafeOrdersFailing (service=cafe, severity=page, team=cafe): Orders are failing
+          [kitchen-pager] RESOLVED KitchenSlow (service=kitchen, severity=ticket, team=kitchen): The kitchen is slow
+        explain: 'The kitchen team was told the problem is over (`send_resolved: true` in the receiver). The made-up CafeOrdersFailing alerts will resolve by themselves in a few minutes, because nothing keeps resending them.'

@@ -1,0 +1,166 @@
+---
+title: Common Workflow Recipes
+description: Copy-ready GitHub Actions workflows from the Learn Café's pipeline. Test a Python project on every push, build and push a Docker image tagged with the commit SHA, and deploy it to staging, then to production after approval.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    actionlint: '1.7.12'
+    act: '0.2.99'
+    actions/checkout: 'v7.0.1'
+    actions/setup-python: 'v7.1.0'
+    docker/login-action: 'v4.8.0'
+    GitHub CLI: '2.103.3'
+---
+
+## How to use these
+
+Save each workflow in `.github/workflows/`, change what the next section lists, and merge them through a pull request. Each one passed actionlint and ran with act on the café's Sample App. They use a read-only `GITHUB_TOKEN` unless a job needs more, pass values to scripts through `env`, and time-limit every job. For a real project, also pin each action to a full commit SHA (see the Pipeline Security Checklist).
+
+## Make it your own
+
+- **Python versions:** `matrix.python-version`, in quotes.
+- **Lint and test commands:** the last two `run` steps of `test.yml`.
+- **Releasing branch:** `branches: [main]`, and production's branch rule.
+- **Image name:** the `name` step (`ghcr.io/OWNER/REPO`).
+- **Real deploy:** your host's command with `DEPLOY_TOKEN`; for a cloud, OIDC (`id-token: write`) instead of a stored key.
+- **Run by hand too:** add `workflow_dispatch:` under `on:`.
+
+## Test a Python project on every push
+
+```yaml caption=".github/workflows/test.yml: lint once, test on three Pythons, with pip's cache"
+name: Test
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version-file: .python-version
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check --output-format github .
+  test:
+    name: Test (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.13', '3.14', '3.15']
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest
+```
+
+Then add a ruleset for `main` (**Settings › Rules › Rulesets**) that requires a pull request, with `Lint` and each `Test (Python …)` as **required checks**.
+
+## Build and push a Docker image
+
+```yaml caption=".github/workflows/release.yml, part 1: build, tag with the SHA, push to ghcr.io"
+name: Release
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  image:
+    name: Build and push the image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.name.outputs.image }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: name
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - env:
+          IMAGE: ${{ steps.name.outputs.image }}
+        run: docker build --tag "$IMAGE:$GITHUB_SHA" --tag "$IMAGE:latest" .
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - env:
+          IMAGE: ${{ steps.name.outputs.image }}
+        run: |
+          docker push "$IMAGE:$GITHUB_SHA"
+          docker push "$IMAGE:latest"
+```
+
+`${GITHUB_REPOSITORY,,}` lower-cases the name, as image names must be. The built-in `GITHUB_TOKEN` logs in, so there's no password to store. To build only after the tests pass, put both in one workflow and add `needs: [lint, test]`.
+
+## Deploy with approval
+
+Add these jobs under `jobs:` in `release.yml`. The deploy is pretend: replace the `echo` with your real deploy.
+
+```yaml caption="release.yml, part 2: staging by itself, then production once a reviewer approves"
+  deploy-staging:
+    name: Deploy to staging
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: staging
+      url: ${{ vars.CAFE_URL }}
+    concurrency: staging
+    steps:
+      - env:
+          IMAGE: ${{ needs.image.outputs.image }}
+          DEPLOY_TOKEN: ${{ secrets.DEPLOY_TOKEN }}
+        run: test -n "$DEPLOY_TOKEN" && echo "Deploying $IMAGE:$GITHUB_SHA"
+  deploy-production:
+    name: Deploy to production
+    needs: [image, deploy-staging]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: production
+      url: ${{ vars.CAFE_URL }}
+    concurrency: production
+    steps:
+      - env:
+          IMAGE: ${{ needs.image.outputs.image }}
+          DEPLOY_TOKEN: ${{ secrets.DEPLOY_TOKEN }}
+        run: test -n "$DEPLOY_TOKEN" && echo "Deploying $IMAGE:$GITHUB_SHA"
+```
+
+`test -n` fails the step if the environment has no `DEPLOY_TOKEN`. Run with act, each job printed `Deploying ghcr.io/you/learn-cafe-ci:` and the commit's SHA.
+
+## Set it up once
+
+In **Settings › Environments**, create `staging`, and `production` with you as a **required reviewer** and **deployment branches** set to `main`, **before** the workflow names them: a name GitHub hasn't seen is created with no rules. On the Free plan, that needs a public repository.
+
+```bash caption="Each environment's own secret and URL"
+gh secret set DEPLOY_TOKEN --env staging
+gh secret set DEPLOY_TOKEN --env production
+gh variable set CAFE_URL --env staging --body "https://staging.learn-cafe.example"
+gh variable set CAFE_URL --env production --body "https://learn-cafe.example"
+```
+
+```bash caption="Follow a run; approve production on its page with Review deployments"
+gh run list --workflow release.yml --limit 1
+gh run watch RUN-ID --compact
+gh run view RUN-ID --web
+```

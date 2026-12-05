@@ -1,0 +1,167 @@
+---
+title: How Services Talk
+description: Compare synchronous request and response with asynchronous messaging. Watch one slow or broken service drag the café's other services down with it, then add a timeout, retries with backoff, idempotency and a fallback, so the till keeps working when Loyalty doesn't.
+estimatedMinutes: 28
+recommendedLessons:
+  - software-architecture-styles/microservices
+  - software-architecture-styles/data-ownership-and-splitting-a-database
+  - event-driven-architecture/event-driven-architecture-explained
+  - event-driven-architecture/events-commands-and-messages
+  - event-driven-architecture/idempotency-ordering-and-delivery
+  - api-design/idempotency-and-safe-retries
+relatedCheatsheets:
+  - architecture-styles-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+    curl: '8.7'
+---
+
+<Overview>
+In the last Lesson, Microservices, Loyalty moved into a process of its own. Ordering still calls it in the same way, `add_stamps(...)`, but that call now travels over the network. Inside one process, a function call always arrives and always comes back. Over a network, the other side can be switched off, overloaded or just slow, and your code has to decide what to do about it.
+
+This Lesson is about the two ways services talk to each other. In **synchronous** communication, one service sends a request and waits for the answer before it carries on, like a phone call. In **asynchronous** communication, it sends a message and carries on without waiting, like leaving a voicemail. The café uses the first kind, and you'll see what that costs: when Loyalty breaks, the till breaks too, and when Loyalty is slow, even the menu gets slow. This chain reaction is called a **cascading failure**.
+
+It matters because every system with more than one service meets these failures sooner or later, usually at the busiest time. A few well-known habits stop one bad service from taking the others down with it: a **timeout**, **retries with backoff**, making a call **idempotent** so a retry is safe, and a **fallback** for when the other service just isn't there.
+
+In the Terminal Labs you'll start the café with Loyalty switched off, then with Loyalty slowed down, and watch an order fail and the menu crawl. Then you'll bring in the change that fixes it, and see the order go through with its stamps kept as "pending" and sent later with `python -m cafe send-pending`. Asynchronous messaging gets a short introduction at the end, with a pointer to the Event-Driven Architecture Course, which covers it properly.
+</Overview>
+
+<Step id="two-ways-to-talk" title="Two ways to talk: waiting or not waiting">
+When one service needs another, it can talk in one of two ways.
+
+**Synchronous request and response.** The caller sends a request and waits, doing nothing else, until the answer comes back. HTTP calls usually work like this. In the café, when a till places an order, the request goes to the **router** (the front door on port 8000), which passes it to the `cafe` service, which calls Loyalty to add the stamps. Each one waits for the next:
+
+```text caption="One order, at lesson-7-start: every arrow waits for an answer"
+till ──► router ──► cafe (Ordering) ──► loyalty
+     ◄──        ◄──                 ◄──
+```
+
+It's simple to write and easy to follow: the answer comes back in the same place you asked, and you can use it straight away, such as showing the new stamp count on the receipt.
+
+**Asynchronous messaging.** The caller sends a **message**, a small packet of data that says what happened or what to do, and carries on without waiting for an answer. Usually the message goes to a **message broker** (a program whose job is to hold messages and pass them on, sometimes drawn as a "bus") and the other service picks it up when it's ready. If the other service is down for a minute, the message waits for it.
+
+| What happens | Synchronous (request and response) | Asynchronous (messaging) |
+| --- | --- | --- |
+| The caller | Waits for the answer | Carries on straight away |
+| If the other side is down | The call fails now | The message waits until it's back |
+| If the other side is slow | The caller is slow too | The caller doesn't notice |
+| Getting an answer back | Easy: it's the reply | Harder: it comes later, if at all |
+| Following what happened | One request, start to finish | Spread across several services and times |
+
+Neither is better everywhere. Synchronous calls suit questions that need an answer now, such as "how much is a latte?". Messages suit jobs that can happen a little later, such as "add stamps for this order". The trouble starts when a synchronous call is used for something that didn't need an answer now, and the other service fails.
+</Step>
+
+<Step id="when-loyalty-is-down" title="When a service is down">
+Start with the worst case: Loyalty isn't running at all. `python -m cafe up --down loyalty` starts the router and the `cafe` service, but leaves Loyalty out, the way it would be after a crash.
+
+Every service logs one line per request in the first terminal, such as `cafe     POST /orders 502`. They show you which service answered what, in the order it happened. Reading logs like these is how you find out where a chain of calls went wrong.
+
+In this Terminal Lab you'll start a branch for Lesson 7, start the café without Loyalty, place an order and look for it afterwards.
+
+<TerminalLab id="when-loyalty-is-down" />
+
+The till got an error, but the order was saved. That's the worst of both worlds. Ordering saves the order in its own database, then calls Loyalty, and they're separate processes, so they can't share one **transaction** (a group of changes that are saved together or not at all). The order is real, but the till was told it failed, so a barista might take payment twice.
+
+<PreferenceBlock for="listening" title="Say the chain out loud">
+
+Read the chain out loud, as if each service were a person on the phone: "The till rings the router. The router rings the café. The café rings Loyalty. Nobody answers. The café tells the router 'bad gateway'. The router tells the till 'bad gateway'." Then ask yourself: did the customer's order need Loyalty to answer, there and then?
+
+</PreferenceBlock>
+</Step>
+
+<Step id="when-loyalty-is-slow" title="When a service is slow: a cascading failure">
+A service that's down is at least quick to notice: the connection is refused straight away. A **slow** service is often worse. `python -m cafe up --slow loyalty` makes Loyalty take 3 seconds to answer anything, as if it were overloaded.
+
+Nothing in the café gives up on a slow answer. So every service in the chain waits for as long as Loyalty takes, and while it waits it's busy. The `cafe` service handles one request at a time, so a request for the menu, which never needs Loyalty, has to queue behind an order that's waiting for it. That's a **cascading failure**: a problem in one service spreads, like water down a set of steps, to the services that call it, then to the services that call those.
+
+In a real café the tills would place orders much faster than once every 3 seconds. Each waiting order ties up something on its way, such as a connection or a worker, until there are none left and the whole café stops answering, though only Loyalty was in trouble.
+
+In this Terminal Lab you'll start the café with a slow Loyalty, time an order, then time the menu while another order is waiting.
+
+<TerminalLab id="when-loyalty-is-slow" />
+</Step>
+
+<Step id="timeouts-retries-and-idempotency" title="Timeouts, retries with backoff, and idempotency">
+`lesson-7-done` changes `LoyaltyClient`, the part of Ordering that calls Loyalty, in three ways that work together.
+
+**A timeout.** A **timeout** is the longest you'll wait for an answer before giving up. The client now waits at most 1 second. Whatever Loyalty does, an order can't be held up for ever.
+
+**Retries with backoff.** Many network failures are brief: a service restarting, a busy moment. So when a call fails, the client tries again. It doesn't try again at once: it waits 0.2 seconds, then 0.4 seconds before the next try. That growing pause is called **backoff**. It gives a struggling service room to recover, instead of hitting it again straight away. After three tries in all, the client gives up.
+
+```python caption="The timeout and retries in cafe/loyalty/client.py at lesson-7-done (part)"
+TIMEOUT = 1.0  # seconds to wait for an answer
+RETRY_WAITS = [0.2, 0.4]  # seconds to wait before each retry
+```
+
+**Idempotency.** Retries have a catch. When a call times out, you don't know whether the other side did the work and was just slow to reply, or never got the request. If you try again, it might do the work twice and give the customer two stamps for one latte. An operation is **idempotent** if doing it twice has the same effect as doing it once. Loyalty's `add_stamps` is now idempotent: it remembers the id of every order it has stamped, and ignores an order it has seen before.
+
+```python caption="Loyalty's add_stamps in cafe/loyalty/service.py at lesson-7-done (part)"
+    def add_stamps(self, customer, order_id, item_ids):
+        """Called when an order is placed. Returns the customer's card after the new stamps.
+
+        Safe to call more than once for the same order (it's idempotent): a retry never adds the stamps twice."""
+        if self.cards.already_stamped(order_id):
+            return self.card(customer)
+        self.cards.mark_stamped(order_id)
+```
+
+Only retry calls that are idempotent. The API Design Course's Lesson, Idempotency & Safe Retries, shows the same idea for a public API, where clients send an **idempotency key** with each request.
+
+In this Terminal Lab you'll read the change to the client, bring it into your branch, run the tests, and place an order with a slow Loyalty again.
+
+<TerminalLab id="timeouts-and-retries" />
+
+<PreferenceBlock for="reading-writing" title="Write the retry budget down">
+
+Write down the worst case for one order with these settings: three tries of 1 second each, plus pauses of 0.2 and 0.4 seconds. That's 3.6 seconds, which matches what `curl` measured. Now pick settings you'd be happy with at a busy till, such as a 0.3-second timeout and one retry, and work out their worst case too. A timeout is a promise about how long the caller will ever wait.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="a-fallback" title="A fallback: keep the order, send the stamps later">
+A timeout stops the wait, but then what? The old code turned the whole order into an error. The new code asks what matters most. For the café, the order matters more than its stamps: a customer should get their coffee even if their stamps arrive a little later.
+
+So when Loyalty can't be reached, Ordering uses a **fallback**, a simpler answer that still lets the work carry on. It places the order anyway, keeps the stamps in a `pending_stamps` table, and answers `"stamps": "pending"`. Later, `python -m cafe send-pending` sends them.
+
+```python caption="The fallback in Ordering's place_order, cafe/ordering/service.py at lesson-7-done (part)"
+        # The order matters more than its stamps. If Loyalty can't be reached, keep the stamps to send later
+        # (python -m cafe send-pending), rather than turning the customer away.
+        try:
+            stamps = self.loyalty.add_stamps(customer, order_id, item_ids)["stamps"]
+        except LoyaltyUnavailable:
+            with Transaction(self.db):
+                self.orders.add_pending_stamps(order_id, customer, item_ids)
+            stamps = "pending"
+```
+
+The stamp count is now correct _in the end_ rather than straight away. That's called **eventual consistency**, and it's a trade-off: availability went up, and for a short while a customer's card shows fewer stamps than it should. It's a good trade for loyalty stamps. It wouldn't be for taking payment. Choosing which is which is an architecture decision, not a coding one.
+
+In this Terminal Lab you'll take Loyalty down, place an order, bring Loyalty back, and send the stamps it missed.
+
+<TerminalLab id="send-the-pending-stamps" />
+</Step>
+
+<Step id="going-asynchronous" title="Going asynchronous">
+Look at what `send-pending` does: it keeps the stamps somewhere safe, and delivers them when Loyalty is ready. That's most of what asynchronous messaging gives you, built by hand. With a message broker, Ordering would publish an "order placed" message and carry on. Loyalty would pick it up when it could, and the till would never wait for Loyalty at all.
+
+That brings its own questions. What if a message is delivered twice (idempotency again)? What if two messages arrive in the wrong order? Should a message carry all the data the receiver needs, or just say that something changed? How do you find out where a message got stuck? The [Event-Driven Architecture Course](/courses/event-driven-architecture/) answers each of these, starting with Event-Driven Architecture Explained and Events, Commands & Messages, so this Course won't repeat them.
+
+A good rule of thumb:
+
+- **Call synchronously** when the caller truly needs the answer before it can carry on, such as checking a price or that an item exists. Then give every call a timeout, retry only idempotent calls with backoff, and decide on a fallback.
+- **Send a message** when the work can happen a little later, such as stamps, receipts by email, or updating stock. The sender stays up when the receiver is down.
+
+The next Lesson, Data Ownership & Splitting a Database, uses a simple kind of message to keep a copy of Ordering's data in step inside Loyalty.
+</Step>
+
+<KeyPoints>
+- In synchronous request and response, the caller waits for an answer; in asynchronous messaging, it sends a message and carries on, and the receiver handles it when it's ready.
+- With synchronous calls, a service that is down or slow can drag down every service that calls it: a cascading failure.
+- Give every network call a timeout, and retry with backoff so a struggling service has room to recover.
+- Only retry operations that are idempotent, meaning doing them twice has the same effect as once, such as Loyalty ignoring an order it has already stamped.
+- A fallback, such as keeping stamps as "pending" and sending them later, keeps the important work going; the Event-Driven Architecture Course covers asynchronous messaging properly.
+</KeyPoints>

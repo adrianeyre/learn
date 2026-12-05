@@ -1,0 +1,268 @@
+---
+title: Deploying to GKE (GCP)
+description: Create a GKE Autopilot cluster with gcloud, push the café image to Artifact Registry, deploy the Sample App and open it to the internet with a cloud load balancer, then delete everything you made.
+estimatedMinutes: 25
+recommendedLessons:
+  - kubernetes-fundamentals/services-and-networking
+  - kubernetes-fundamentals/configmaps-and-secrets
+  - docker/registries-and-tags
+  - kubernetes-cloud/container-registries
+  - kubernetes-cloud/managed-kubernetes-explained
+relatedCheatsheets:
+  - gke
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Google Cloud CLI: '594.0'
+    Docker Engine: '29.10'
+    kubectl: '1.36'
+    Kubernetes: '1.37'
+cloud: true
+---
+
+<CostCallout>
+
+This Lesson creates real things in Google Cloud that cost money while they exist: a **GKE Autopilot cluster**, a **load balancer**, a small **disk** and an **Artifact Registry** repository. Expect it to cost **roughly £0.10 an hour** in total. The cluster fee is $0.10 (about 8p) an hour. The load balancer costs about 2p an hour. The café's one small Pod, its disk and the stored image cost well under 1p an hour.
+
+GKE's free tier gives every billing account **$74.40 of credit each month**, which covers the fee for one Autopilot cluster. New Google Cloud customers also get free trial credit. Prices change, so check the [GKE pricing page](https://cloud.google.com/kubernetes-engine/pricing) and the [Cloud Load Balancing pricing page](https://cloud.google.com/load-balancing/pricing). Do the Lesson in one sitting and always finish with the Clean-up Step. The Terminal Labs cost nothing, so you can practise there first.
+
+</CostCallout>
+
+<Overview>
+Until now the café has run on kind, a practice cluster on your own computer. In this Lesson it moves to **GKE** (Google Kubernetes Engine), Google Cloud's managed Kubernetes. Google runs the control plane, and in **Autopilot** mode it runs the Nodes too, so you only look after the café itself. By the end the café has a public IP address that anyone on the internet can visit.
+
+This is what "going to production" looks like for many teams. The image goes into a cloud registry, a managed cluster runs it, and a cloud **load balancer** brings visitors in. You'll also meet two things that don't happen on kind: a real cloud disk that can only plug into one Node at a time, and cloud resources (a load balancer and a disk) that Kubernetes creates for you and that keep costing money if you forget them.
+
+It builds on Managed Kubernetes Explained (what GKE does for you) and Container Registries (how the image gets to Artifact Registry). The same café files from Kubernetes Fundamentals are used almost unchanged. The next Lesson does the same on AWS with EKS, so you can compare the two.
+
+There are two Terminal Labs. In the first you create an Autopilot cluster with `gcloud` and connect `kubectl` to it. In the second you deploy the café, change its Service to a `LoadBalancer` and visit it with `curl`. Each Lab explains every command before you type it. If you have a Google Cloud account, each Step also has the real commands, and the Clean-up Step deletes everything.
+</Overview>
+
+<Step id="get-ready" title="Get ready and push the café image">
+You need the **Google Cloud CLI**, `gcloud`, signed in to a **project**: Google Cloud's box for everything you create and pay for. You set this up in the Container Registries Lesson. Save your project's ID in a variable so later commands can use it, and switch on the two Google Cloud services this Lesson uses: GKE itself (`container.googleapis.com`) and Artifact Registry. Switching on a service can take a minute and costs nothing by itself.
+
+kubectl also needs a small helper to sign in to GKE clusters, the **GKE auth plugin**. You install it once with `gcloud components install`. If you installed `gcloud` with a package manager such as apt or Homebrew, that command tells you the package to install instead.
+
+The cluster will pull the café image from **Artifact Registry**. The Container Registries Lesson cleaned up after itself, so make the `learn` repository again in London, `europe-west2`, sign Docker in, then build for **x86-64** Nodes with `--platform linux/amd64` and push. `docker push` finishes with the image's **digest**, its unique `sha256:` fingerprint.
+
+<TryIt title="Run it in your own Google Cloud project">
+
+```bash caption="Save your project ID, switch on GKE and Artifact Registry, and install the GKE auth plugin"
+export PROJECT_ID=$(gcloud config get-value project)
+echo $PROJECT_ID
+gcloud services enable container.googleapis.com artifactregistry.googleapis.com
+gcloud components install gke-gcloud-auth-plugin
+```
+
+```bash caption="Make the learn repository, sign Docker in, then build and push the café image"
+gcloud artifacts repositories create learn --repository-format=docker --location=europe-west2
+gcloud auth configure-docker europe-west2-docker.pkg.dev
+cd learn/sample-app
+docker build --platform linux/amd64 --tag europe-west2-docker.pkg.dev/$PROJECT_ID/learn/learn-cafe:1.0 .
+docker push europe-west2-docker.pkg.dev/$PROJECT_ID/learn/learn-cafe:1.0
+```
+
+</TryIt>
+
+If `echo` prints nothing, run `gcloud init` and choose a project. If you're only doing the Labs, you can skip this Step's commands: the Labs start with the image already pushed.
+</Step>
+
+<Step id="create-cluster" title="Create an Autopilot cluster and connect kubectl">
+GKE has two modes. In **Standard** mode you choose and pay for the Nodes yourself. In **Autopilot** mode Google looks after the Nodes too: it adds Nodes when your Pods need room and removes them when they don't. You pay for what your Pods **request** (their CPU, memory and disk space), not for whole Nodes. That makes Autopilot a good, cheap fit for one small café.
+
+`gcloud container clusters create-auto learn --region europe-west2` creates an Autopilot cluster called `learn` in London. It takes **several minutes**, often five to ten, so it's a good time for a cup of tea. It's a **regional** cluster: its control plane is copied across the region's zones (separate data centres), so it keeps working if one zone fails. When it's done, `gcloud` prints a table with the cluster's name, location, Kubernetes version and status `RUNNING`.
+
+`gcloud` also saves the cluster's **credentials**, its address and a way to sign in, in your **kubeconfig** file as a new **context**, and makes it the current one. Its name is made from `gke_`, your project ID, the region and the cluster's name, such as `gke_learn-cafe-480312_europe-west2_learn`. On another computer, or if you lose that entry, `gcloud container clusters get-credentials` fetches the credentials again.
+
+`kubectl get nodes` may list a Node or two with names starting `gk3-learn-`, or none at all yet. With Autopilot that's normal: Nodes appear when Pods need them. Walk through it in the Lab:
+
+<TerminalLab id="create-autopilot-cluster" />
+
+<TryIt title="Run it in your own Google Cloud project">
+
+```bash caption="Create a GKE Autopilot cluster called learn in London, then check kubectl is connected"
+gcloud container clusters create-auto learn --region europe-west2
+gcloud container clusters get-credentials learn --region europe-west2
+kubectl config current-context
+kubectl get nodes
+```
+
+</TryIt>
+
+If you still have your kind cluster, `kubectl config use-context kind-learn` switches back to it later.
+
+<PreferenceBlock for="reading-writing" title="What Google looks after, and what you look after">
+
+| Part of the cluster                  | Who looks after it with Autopilot |
+| ------------------------------------ | --------------------------------- |
+| Control plane (API server, etcd…)    | Google                            |
+| Nodes: creating, sizing, updating    | Google                            |
+| Your Deployments, Services and Pods  | You                               |
+| Your image and the settings it reads | You                               |
+
+</PreferenceBlock>
+</Step>
+
+<Step id="deploy-cafe" title="Deploy the café">
+You apply the same Sample App files you used on kind. The Deployment names the image `learn-cafe:1.0`, which only exists on your computer, so you point it at the image in Artifact Registry with `kubectl set image deployment/cafe cafe=…`. The first `cafe` is the Deployment, and `cafe=` names the container inside it.
+
+There's one more thing to change, and it matters. The café keeps its orders on a **PersistentVolumeClaim**, and GKE makes a real **persistent disk** for it. That disk is **ReadWriteOnce**: it can be plugged into **only one Node at a time**. On kind every Pod shared one Node, so two café Pods could share the disk. In the cloud, a second Pod might start on a different Node and get stuck with a **Multi-Attach error**. So you make two changes:
+
+- `kubectl scale` runs **one** café Pod instead of two.
+- `kubectl patch` changes how the Deployment updates its Pods to **Recreate**. Normally it starts each new Pod **before** stopping the old one (a **rolling update**), so the new Pod could land on the other Node and wait for ever for a disk the old Pod still holds. Recreate stops the old Pod first, so it lets go of the disk, and then starts the new one. The cost is a short gap in service during each update.
+
+`kubectl apply` prints a line for each object it creates. Autopilot adds a warning that it adjusted the café's resources: it fills in values it needs, such as the container's disk space. For a moment the first Pods show `ErrImagePull`, because they asked for `learn-cafe:1.0`. That's expected, and they're replaced once you set the image. `kubectl rollout status` waits, perhaps a few minutes while Autopilot adds a Node, and ends with `deployment "cafe" successfully rolled out`.
+
+<TryIt title="Run it in your own Google Cloud project">
+
+```bash caption="Apply the café's files, run one Pod, make it recreate on updates, and use the image from Artifact Registry"
+kubectl apply -f k8s/configmap.yaml -f k8s/secret.yaml -f k8s/pvc.yaml -f k8s/deployment.yaml -f k8s/service.yaml
+kubectl scale deployment/cafe --replicas=1
+kubectl patch deployment cafe --patch '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}'
+kubectl set image deployment/cafe cafe=europe-west2-docker.pkg.dev/$PROJECT_ID/learn/learn-cafe:1.0
+kubectl rollout status deployment/cafe --timeout=10m
+```
+
+</TryIt>
+
+If the Pod is stuck on `ImagePullBackOff` with `403 Forbidden` (see `kubectl describe pod -l app.kubernetes.io/name=learn-cafe`), your Nodes aren't allowed to read the registry. Some newer projects don't give them that permission by default. Allow it, and the Pod starts on its next try. The Cloud Identity & Access Lesson explains this properly.
+
+<TryIt title="Only if the image pull is forbidden">
+
+```bash caption="Let the Nodes' service account read Artifact Registry"
+export PROJECT_NUMBER=$(gcloud projects describe $PROJECT_ID --format='value(projectNumber)')
+gcloud projects add-iam-policy-binding $PROJECT_ID --member=serviceAccount:$PROJECT_NUMBER-compute@developer.gserviceaccount.com --role=roles/artifactregistry.reader
+```
+
+</TryIt>
+
+You'll do all of this in the Lab in the next Step, together with opening the café to the internet.
+</Step>
+
+<Step id="expose-cafe" title="Open the café to the internet">
+The café's Service is type `ClusterIP`: reachable only from inside the cluster. Change it to type **`LoadBalancer`** and Kubernetes asks Google Cloud for a **cloud load balancer**: a public IP address that sends visitors' requests on to your Pods.
+
+At first `kubectl get service cafe` shows `EXTERNAL-IP` as `<pending>`. After a minute or two the public IP address appears. (On kind it stays `<pending>` for ever, because there's no cloud to ask.) Adding `--watch` keeps printing a new line whenever the Service changes, until you press **Ctrl+C**.
+
+Then `curl` the address. The café answers with the same JSON as it did on kind: the welcome message, the menu, and `served_by`, the name of the Pod that answered. JSON writes the `é` in "Café" as `é`, so `curl` shows `Learn Café`; a web browser shows it properly. You can open the same address from any device. The café is on the internet.
+
+Walk through the whole deployment in the Lab, from `kubectl apply` to your first visit:
+
+<TerminalLab id="deploy-and-expose-on-gke" />
+
+<TryIt title="Run it in your own Google Cloud project">
+
+```bash caption="Change the café's Service to type LoadBalancer and watch for its public address"
+kubectl patch service cafe --patch '{"spec":{"type":"LoadBalancer"}}'
+kubectl get service cafe --watch
+```
+
+```bash caption="Save the load balancer's IP address and ask the café for its welcome"
+export CAFE_IP=$(kubectl get service cafe --output jsonpath='{.status.loadBalancer.ingress[0].ip}')
+curl http://$CAFE_IP/
+```
+
+</TryIt>
+
+<PreferenceBlock for="hands-on" title="Place an order through the load balancer">
+
+Orders go through the load balancer too, and the Pod saves them on the persistent disk:
+
+```bash caption="Place an order through the load balancer, then list the orders"
+curl --request POST --header 'Content-Type: application/json' --data '{"item": "tea", "customer": "Sam"}' http://$CAFE_IP/orders
+curl http://$CAFE_IP/orders
+```
+
+Try `kubectl rollout restart deployment/cafe`, wait for `kubectl rollout status deployment/cafe`, then list the orders again. The new Pod reads the same disk, so Sam's tea is still there.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="look-around" title="See what Google made for you">
+One `gcloud` command and two `kubectl` changes made several real Google Cloud resources. Have a look at them:
+
+<TryIt title="Run it in your own Google Cloud project">
+
+```bash caption="List the Nodes, the café's storage claim, the load balancer's forwarding rule and the disk"
+kubectl get nodes
+kubectl get pvc
+gcloud compute forwarding-rules list
+gcloud compute disks list --filter="name~^pvc-"
+```
+
+</TryIt>
+
+- **Nodes.** Their names start with `gk3-learn-`. You never asked for them: Autopilot made them for the café's Pod and GKE's own system Pods.
+- **The storage claim.** `cafe-data` is `Bound`, with the StorageClass `standard-rwo`, GKE's default.
+- **A forwarding rule.** This is the front of the load balancer: its `IP_ADDRESS` is the café's `EXTERNAL-IP`.
+- **A disk.** Its name starts with `pvc-`, and it holds the café's orders.
+
+None of these appear in the cluster's own bill line, so they're easy to forget. That's why the Clean-up Step deletes the Kubernetes objects that own them **before** it deletes the cluster. A common, costly mistake is to delete only the cluster and leave a disk or load balancer behind.
+</Step>
+
+<CleanUpStep id="clean-up" title="Clean up everything">
+If you only did the Labs, there's nothing to clean up. If you ran the commands in your own project, delete everything in the right order. First delete the café's Service, so GKE removes the load balancer. Then delete the Deployment and the storage claim, so GKE deletes the disk. If you deleted the cluster first, the load balancer or the disk could be left behind, still costing money.
+
+<TryIt>
+
+```bash caption="Delete the Service (and its load balancer), the Deployment and the storage claim (and its disk)"
+kubectl delete service cafe
+kubectl delete -f k8s/deployment.yaml -f k8s/pvc.yaml
+```
+
+</TryIt>
+
+Wait a minute, then check that both have gone. Each command should print `Listed 0 items.`; if not, wait and try again:
+
+<TryIt>
+
+```bash caption="Check that the forwarding rule and the disk have gone"
+gcloud compute forwarding-rules list
+gcloud compute disks list --filter="name~^pvc-"
+```
+
+</TryIt>
+
+Now delete the cluster and the repository, with the image inside it. Each command asks you to confirm: type `y`. Deleting the cluster takes several minutes.
+
+<TryIt>
+
+```bash caption="Delete the cluster, then the Artifact Registry repository and its image"
+gcloud container clusters delete learn --region europe-west2
+gcloud artifacts repositories delete learn --location europe-west2
+```
+
+</TryIt>
+
+If you gave the Nodes permission to read the registry in the Deploy Step, take it away again:
+
+<TryIt>
+
+```bash caption="Only if you added it: remove the registry permission from the Nodes' service account"
+gcloud projects remove-iam-policy-binding $PROJECT_ID --member=serviceAccount:$PROJECT_NUMBER-compute@developer.gserviceaccount.com --role=roles/artifactregistry.reader
+```
+
+</TryIt>
+
+Finally, check nothing is left, and point kubectl back at your kind cluster, if you still have it:
+
+<TryIt>
+
+```bash caption="Check that no clusters or repositories are left, then switch kubectl back to kind"
+gcloud container clusters list
+gcloud artifacts repositories list --location europe-west2
+kubectl config use-context kind-learn
+```
+
+</TryIt>
+
+Both lists should be empty. The image is still on your own computer, which costs nothing. Next time you could describe all of this in code with a tool such as **Terraform**, so it's easy to create and delete again.
+</CleanUpStep>
+
+<KeyPoints>
+- GKE is Google Cloud's managed Kubernetes. In Autopilot mode Google runs the control plane and the Nodes, and you pay for what your Pods request.
+- `gcloud container clusters create-auto` makes the cluster and adds it to your kubeconfig; `get-credentials` fetches that entry again whenever you need it.
+- Push the image to Artifact Registry (built with `--platform linux/amd64`), then point the Deployment at it with `kubectl set image`.
+- A ReadWriteOnce disk plugs into one Node at a time, so the café runs one Pod with the Recreate strategy.
+- A `LoadBalancer` Service gets a public IP from Google Cloud. Delete it and the storage claim before the cluster, or the load balancer and disk can be left behind, still costing money.
+</KeyPoints>

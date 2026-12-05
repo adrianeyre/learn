@@ -1,0 +1,118 @@
+# Question Pool for Redis & Caching › Rate Limiting & Counters (PRD §5.6).
+questions:
+  - prompt: The key `visits:menu` doesn't exist. What does `INCR visits:menu` answer?
+    options:
+      - text: '`(integer) 1`'
+        correct: true
+      - text: '`(nil)`'
+      - text: '`(error) ERR no such key`'
+      - text: '`(integer) 0`'
+    explanation: '`INCR` treats a missing key as 0, adds 1 and answers the new value, so a counter never has to be created first. `(nil)` is what `GET` answers for a missing key.'
+
+  - prompt: '`visits:menu` holds 12. What does `GET visits:menu` answer?'
+    options:
+      - text: '`"12"`'
+        correct: true
+      - text: '`(integer) 12`'
+      - text: '`(integer) 13`'
+      - text: '`(error) WRONGTYPE`'
+    explanation: A counter is a string holding a whole number, so `GET` reads it like any string, in quotes. `INCR` answers with `(integer)`, but `GET` never changes the value.
+
+  - prompt: Which command adds a £3.20 sale to `till:takings`?
+    options:
+      - text: '`INCRBYFLOAT till:takings 3.20`'
+        correct: true
+      - text: '`INCR till:takings 3.20`'
+      - text: '`INCRBY till:takings 3.20`'
+      - text: '`SET till:takings +3.20`'
+    explanation: '`INCRBYFLOAT` adds numbers with a decimal point. `INCR` takes no amount, `INCRBY` only takes whole numbers, and `SET` would replace the takings with the text `+3.20`.'
+
+  - prompt: Two tills each record a flat white sale at the same moment with `GET sales:flat-white`, add one in their code, then `SET` it back. It held 7. What can it end up holding?
+    options:
+      - text: 8, because both read 7 before either wrote
+        correct: true
+      - text: Always 9
+      - text: An error, because two clients wrote at once
+      - text: 7, because the second SET cancels the first
+    explanation: Both can read 7, add one and write 8, so one sale is lost. That's a race condition. `INCR` avoids it, because the read, add and write happen in one atomic command inside Redis.
+
+  - prompt: Why is `INCR` safe when many clients count at once?
+    options:
+      - text: Redis runs it as one command, start to finish, before running any other client's command
+        correct: true
+      - text: It locks the key for 5 seconds
+      - text: It keeps a copy of every value it has ever held
+      - text: Each client gets its own copy of the key
+    explanation: Redis runs commands one at a time, so the read, add and write in `INCR` can't be interleaved with another client's. That's what atomic means. There's no lock, history or per-client copy.
+
+  - prompt: Why does the café's fixed window only run `EXPIRE` when `INCR` answers 1?
+    options:
+      - text: Setting it on every request would keep pushing the expiry further away
+        correct: true
+      - text: '`EXPIRE` fails on keys that hold more than 1'
+      - text: Only the first client in a window is allowed to set a TTL
+      - text: '`EXPIRE` resets the counter to 0'
+    explanation: Each `EXPIRE` starts the countdown again, so a busy client would keep its counter alive. Setting it once, when the counter is new, makes it end with its window. `EXPIRE` works on any key and doesn't change the value.
+
+  - prompt: 'At `lesson-8-done`, till 1 sends 7 requests in the same 10-second window. Which status codes does it get?'
+    options:
+      - text: '`200 200 200 200 200 429 429`'
+        correct: true
+      - text: '`200 200 200 200 200 200 200`'
+      - text: '`200 200 200 200 429 429 429`'
+      - text: '`429` for all of them'
+    explanation: The café allows 5 requests every 10 seconds per client. The sixth makes the count 6, which is over the limit, so it and the seventh get `429 Too Many Requests`.
+
+  - prompt: Till 1 has had its 5 requests in this window. Can till 2 still get the menu?
+    options:
+      - text: Yes, because each `X-Api-Key` has its own counter
+        correct: true
+      - text: No, because the limit is for the whole café
+      - text: Only if it waits 10 seconds
+      - text: Only if it has no `X-Api-Key` header
+    explanation: The key includes the client, such as `ratelimit:fixed:till-2:179633104`, so every client counts separately. Without a header, a request counts as `anonymous`, which has its own limit too.
+
+  - prompt: What is the weak spot of a fixed-window rate limiter that allows 5 requests every 10 seconds?
+    options:
+      - text: A client can make 5 at the end of one window and 5 at the start of the next, 10 in about two seconds
+        correct: true
+      - text: It needs one sorted-set member for every request
+      - text: Two clients share one counter
+      - text: A counter never expires
+    explanation: The limit is per block of time, not per any 10 seconds, so a burst either side of the boundary falls into two windows. Each client has its own counter, and each counter expires with its window. Sorted sets belong to the sliding window.
+
+  - prompt: In the sliding-window limiter, what does the **score** of each sorted-set member hold?
+    options:
+      - text: The time the request came in
+        correct: true
+      - text: How many requests the client has left
+      - text: The client's API key
+      - text: The HTTP status code
+    explanation: Each request is a member scored by its time, so `ZREMRANGEBYSCORE key 0 <now − 10>` can remove everything older than the window, and `ZCARD` counts what's left.
+
+  - prompt: Why does the sliding-window limiter run its four commands inside `MULTI` and `EXEC`?
+    options:
+      - text: So they run together, with no other client's command in between
+        correct: true
+      - text: So Redis saves them to disk
+      - text: Because `ZADD` only works inside a transaction
+      - text: To make each command answer `QUEUED` instead of a number
+    explanation: Each command is atomic alone, but two requests mixing their removes, adds and counts could both see a count under the limit. `MULTI … EXEC` runs the whole queue in one go. `QUEUED` is just what Redis answers while queuing; the real replies come from `EXEC`.
+
+  - prompt: 'In the Lab, `EXEC` answered `1) (integer) 2  2) (integer) 1  3) (integer) 3  4) (integer) 1`. Was the request allowed?'
+    options:
+      - text: Yes, because `ZCARD` counted 3 requests in the last 10 seconds, within the limit of 5
+        correct: true
+      - text: No, because 2 old requests were removed
+      - text: Yes, because `EXPIRE` answered 1
+      - text: No, because there are 4 replies
+    explanation: The third reply is `ZCARD`, the count of requests in the window, including this one. 3 is no more than 5, so it's allowed with 2 left. The first reply is how many old requests were removed, and the last only says the TTL was set.
+
+  - prompt: Which limiter would you choose for a login page that must never allow more than 5 password attempts in any minute?
+    options:
+      - text: A sliding window, because it never lets more than the limit through in any minute
+        correct: true
+      - text: A fixed window, because it uses less memory
+      - text: No limiter; a cache stops password guessing
+      - text: A fixed window with a 1-second window
+    explanation: A fixed window could allow 10 attempts across a minute's boundary, which matters for login. A sliding window counts exactly the last minute. A 1-second window would change the rule completely, and a cache has nothing to do with limiting attempts.

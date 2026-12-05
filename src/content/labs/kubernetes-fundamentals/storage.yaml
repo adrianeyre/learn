@@ -1,0 +1,300 @@
+# Terminal Labs for Kubernetes Fundamentals › Storage (Volumes, PVCs). See docs/templates/labs.yaml.
+labs:
+  - id: scratch-space
+    title: 'Where do files survive?'
+    intro: You are in the learn/sample-app folder with the learn cluster running, and scratch.yaml saved from Step 1. Write an order in two places, crash the container, then replace the whole Pod, and see which copy lasts.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 30
+    steps:
+      - guide: '`scratch.yaml` describes one Pod running the café image, with an `emptyDir` volume mounted at `/data`. Apply it like any other file.'
+        task: 'Type `kubectl apply -f scratch.yaml` and press Enter.'
+        hint: The file is in the current folder, so no k8s/ in front of it.
+        accept:
+          - kubectl apply -f scratch.yaml
+          - kubectl apply --filename scratch.yaml
+        output: |
+          pod/scratch created
+        explain: Kubernetes made the Pod, and with it an empty folder on the Node for the scratch-space volume.
+
+      - guide: '`kubectl wait --for=condition=Ready` pauses until the Pod is ready, so the next commands have a running container to talk to.'
+        task: 'Type `kubectl wait --for=condition=Ready pod/scratch` and press Enter.'
+        hint: Ready starts with a capital R.
+        accept:
+          - 'kubectl wait --for=condition=Ready pod/scratch'
+          - 'kubectl wait pod/scratch --for=condition=Ready'
+          - 'kubectl wait --for condition=Ready pod/scratch'
+        output: |
+          pod/scratch condition met
+        explain: The Pod is running and ready.
+
+      - guide: '`kubectl exec scratch -- sh -c ''…''` runs a small shell command inside the container. `echo "tea for Sam"` prints an order, and `tee` writes it into both files named after it while also showing it on screen: one in `/tmp`, part of the container''s own files, and one in `/data`, the volume.'
+        task: 'Type `kubectl exec scratch -- sh -c ''echo "tea for Sam" | tee /tmp/order.txt /data/order.txt''` and press Enter.'
+        hint: The whole shell command goes inside single quotes, and the order inside double quotes.
+        accept:
+          - 'kubectl exec scratch -- sh -c ''echo "tea for Sam" | tee /tmp/order.txt /data/order.txt'''
+          - 'kubectl exec scratch -- sh -c ''echo "tea for Sam" | tee /data/order.txt /tmp/order.txt'''
+          - 'kubectl exec pod/scratch -- sh -c ''echo "tea for Sam" | tee /tmp/order.txt /data/order.txt'''
+        output: |
+          tea for Sam
+        explain: tee printed the order once, after saving it in /tmp/order.txt and /data/order.txt.
+
+      - guide: 'Now pretend the café has crashed. Process number 1 in a container is always its main program, and `kill 1` stops it. The kubelet sees the container stop and starts a new one in the same Pod.'
+        task: "Type `kubectl exec scratch -- sh -c 'kill 1'` and press Enter."
+        hint: 'kill 1 goes inside sh -c and single quotes, because the café image has no separate kill program.'
+        accept:
+          - "kubectl exec scratch -- sh -c 'kill 1'"
+          - "kubectl exec pod/scratch -- sh -c 'kill 1'"
+        output: ''
+        explain: 'No output: the café program got the stop signal and shut down.'
+
+      - guide: '`kubectl get pod scratch` shows just this one Pod. Look at the RESTARTS column.'
+        task: 'Type `kubectl get pod scratch` and press Enter.'
+        hint: pod, then the Pod name, scratch.
+        accept:
+          - kubectl get pod scratch
+          - kubectl get pods scratch
+          - kubectl get pod/scratch
+          - kubectl get po scratch
+        output: |
+          NAME      READY   STATUS    RESTARTS     AGE
+          scratch   1/1     Running   1 (3s ago)   41s
+        explain: 'RESTARTS is 1: it is the same Pod, 41 seconds old, but its container is brand new.'
+
+      - guide: "Read the order that was saved in the container's own `/tmp` folder."
+        task: 'Type `kubectl exec scratch -- cat /tmp/order.txt` and press Enter.'
+        hint: cat, then the full path /tmp/order.txt.
+        accept:
+          - kubectl exec scratch -- cat /tmp/order.txt
+          - kubectl exec pod/scratch -- cat /tmp/order.txt
+        output: |
+          cat: /tmp/order.txt: No such file or directory
+          command terminated with exit code 1
+        explain: Gone. The new container started fresh from the image, so everything the old one wrote in its own files went with it.
+
+      - guide: 'Now read the copy saved in the `/data` volume, the same way.'
+        task: 'Type `kubectl exec scratch -- cat /data/order.txt` and press Enter.'
+        hint: The same command as before, with /data in place of /tmp.
+        accept:
+          - kubectl exec scratch -- cat /data/order.txt
+          - kubectl exec pod/scratch -- cat /data/order.txt
+        output: |
+          tea for Sam
+        explain: It survived. The emptyDir belongs to the Pod, not the container, so the new container found it just as the old one left it.
+
+      - guide: '`kubectl delete pod scratch` removes the whole Pod, not just its container.'
+        task: 'Type `kubectl delete pod scratch` and press Enter.'
+        hint: pod, then the name scratch.
+        accept:
+          - kubectl delete pod scratch
+          - kubectl delete pods scratch
+          - kubectl delete pod/scratch
+          - kubectl delete -f scratch.yaml
+        output: |
+          pod "scratch" deleted from default namespace
+        explain: The Pod, its container and its emptyDir folder have all been deleted.
+
+      - guide: Make a new Pod from the same file, exactly as you did at the start.
+        task: 'Type `kubectl apply -f scratch.yaml` and press Enter.'
+        hint: The same command as the first Step.
+        accept:
+          - kubectl apply -f scratch.yaml
+          - kubectl apply --filename scratch.yaml
+        output: |
+          pod/scratch created
+        explain: A new Pod with the same name, and a new, empty scratch-space volume.
+
+      - guide: 'Once it is running (a few seconds), look for the order in `/data` again.'
+        task: 'Type `kubectl exec scratch -- cat /data/order.txt` and press Enter.'
+        hint: Press the up arrow key to find the earlier cat command.
+        accept:
+          - kubectl exec scratch -- cat /data/order.txt
+          - kubectl exec pod/scratch -- cat /data/order.txt
+        output: |
+          cat: /data/order.txt: No such file or directory
+          command terminated with exit code 1
+        explain: An emptyDir lives exactly as long as its Pod. Good for scratch space and caches, not for orders.
+    extras:
+      - accept:
+          - cat scratch.yaml
+        output: |
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: scratch
+          spec:
+            containers:
+              - name: cafe
+                image: learn-cafe:1.0
+                volumeMounts:
+                  - name: scratch-space
+                    mountPath: /data
+            volumes:
+              - name: scratch-space
+                emptyDir: {}
+
+  - id: orders-that-last
+    title: 'Give the café storage that lasts'
+    intro: 'You are in the learn/sample-app folder; the scratch Pod has gone and the cluster is otherwise empty. Claim some storage, run the café on it, place an order, then delete every café Pod.'
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 30
+    steps:
+      - guide: '`k8s/pvc.yaml` is a **PersistentVolumeClaim** called `cafe-data`: a request for 1 GiB of storage that one Node can write to.'
+        task: 'Type `kubectl apply -f k8s/pvc.yaml` and press Enter.'
+        hint: The file is in the k8s folder.
+        accept:
+          - kubectl apply -f k8s/pvc.yaml
+          - kubectl apply --filename k8s/pvc.yaml
+        output: |
+          persistentvolumeclaim/cafe-data created
+        explain: The claim is stored. Kubernetes now has to find or make a volume to match it.
+
+      - guide: '`kubectl get pvc` lists the claims. PVC is short for PersistentVolumeClaim, and kubectl accepts either.'
+        task: 'Type `kubectl get pvc` and press Enter.'
+        hint: 'Three lower-case letters: pvc.'
+        accept:
+          - kubectl get pvc
+          - kubectl get persistentvolumeclaims
+          - kubectl get persistentvolumeclaim
+        output: |
+          NAME        STATUS    VOLUME   CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+          cafe-data   Pending                                      standard       <unset>                 4s
+        explain: "Pending, with no volume yet, and that is on purpose. kind's standard StorageClass waits for the first Pod that uses the claim, so it can make the volume on that Pod's Node."
+
+      - guide: 'Now start the café. Its Deployment mounts the claim at `/data`. Apply its settings, the Deployment and the Service from the last Lessons in one go.'
+        task: 'Type `kubectl apply -f k8s/configmap.yaml -f k8s/secret.yaml -f k8s/deployment.yaml -f k8s/service.yaml` and press Enter.'
+        hint: Four files, each with its own -f.
+        accept:
+          - kubectl apply -f k8s/configmap.yaml -f k8s/secret.yaml -f k8s/deployment.yaml -f k8s/service.yaml
+          - kubectl apply -f k8s/configmap.yaml,k8s/secret.yaml,k8s/deployment.yaml,k8s/service.yaml
+        output: |
+          configmap/cafe-config created
+          secret/cafe-secret created
+          deployment.apps/cafe created
+          service/cafe created
+        explain: "Four objects created. The Deployment's two Pods both ask for the cafe-data claim."
+
+      - guide: "Wait for the café's Pods, as usual."
+        task: 'Type `kubectl rollout status deployment/cafe` and press Enter.'
+        hint: There is a slash between deployment and cafe.
+        accept:
+          - kubectl rollout status deployment/cafe
+          - kubectl rollout status deployment cafe
+          - kubectl rollout status deploy/cafe
+          - kubectl rollout status deploy cafe
+        output: |
+          Waiting for deployment "cafe" rollout to finish: 0 of 2 updated replicas are available...
+          Waiting for deployment "cafe" rollout to finish: 1 of 2 updated replicas are available...
+          deployment "cafe" successfully rolled out
+        explain: Both Pods are ready, which means the claim was bound to a volume they could mount.
+
+      - guide: 'List the claims and the PersistentVolumes together. `pvc,pv` shows both kinds of object, one table each.'
+        task: 'Type `kubectl get pvc,pv` and press Enter.'
+        hint: No space after the comma.
+        accept:
+          - kubectl get pvc,pv
+          - kubectl get pv,pvc
+          - kubectl get persistentvolumeclaims,persistentvolumes
+        output: |
+          NAME                              STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+          persistentvolumeclaim/cafe-data   Bound    pvc-755705c5-b473-4647-92f5-a91d924af130   1Gi        RWO            standard       <unset>                 38s
+
+          NAME                                                        CAPACITY   ACCESS MODES   RECLAIM POLICY   STATUS   CLAIM               STORAGECLASS   VOLUMEATTRIBUTESCLASS   REASON   AGE
+          persistentvolume/pvc-755705c5-b473-4647-92f5-a91d924af130   1Gi        RWO            Delete           Bound    default/cafe-data   standard       <unset>                          21s
+        explain: The provisioner made a PersistentVolume as soon as a Pod needed the claim, and the claim is now Bound to it. RWO is ReadWriteOnce, and the reclaim policy is Delete.
+
+      - guide: 'To place an order you need to be inside the cluster. Start the throwaway client Pod again: `-it` gives you its shell, and `--rm` deletes it when you leave.'
+        task: 'Type `kubectl run client --rm -it --restart=Never --image=curlimages/curl:8.23.0 -- sh` and press Enter.'
+        hint: Check the two hyphens before sh, with spaces either side.
+        accept:
+          - 'kubectl run client --rm -it --restart=Never --image=curlimages/curl:8.23.0 -- sh'
+          - 'kubectl run client -it --rm --restart=Never --image=curlimages/curl:8.23.0 -- sh'
+          - 'kubectl run client --rm -i -t --restart=Never --image=curlimages/curl:8.23.0 -- sh'
+          - 'kubectl run client --rm --stdin --tty --restart=Never --image=curlimages/curl:8.23.0 -- sh'
+          - 'kubectl run client --image=curlimages/curl:8.23.0 --rm -it --restart=Never -- sh'
+          - 'kubectl run client --image curlimages/curl:8.23.0 --rm -it --restart Never -- sh'
+          - 'kubectl run client --rm -it --restart Never --image=curlimages/curl:8.23.0 -- sh'
+        output: |
+          If you don't see a command prompt, try pressing enter.
+        explain: You have a shell inside the client Pod.
+        prompt: '/ $'
+
+      - guide: '`curl --json` sends a POST request with a JSON body, and sets the right headers for you. The body says what to order and who for.'
+        task: 'Type `curl --json ''{"item": "cake", "customer": "Alex"}'' http://cafe/orders` and press Enter.'
+        hint: The JSON goes inside single quotes, with double quotes inside it.
+        accept:
+          - 'curl --json ''{"item": "cake", "customer": "Alex"}'' http://cafe/orders'
+          - 'curl --json ''{"item":"cake","customer":"Alex"}'' http://cafe/orders'
+          - 'curl --silent --json ''{"item": "cake", "customer": "Alex"}'' http://cafe/orders'
+          - 'curl -s --json ''{"item": "cake", "customer": "Alex"}'' http://cafe/orders'
+          - 'curl --request POST --header ''Content-Type: application/json'' --data ''{"item": "cake", "customer": "Alex"}'' http://cafe/orders'
+          - 'curl -X POST -H ''Content-Type: application/json'' -d ''{"item": "cake", "customer": "Alex"}'' http://cafe/orders'
+        output: |
+          {"customer":"Alex","id":1,"item":"cake","placed_at":"2026-12-02T15:53:07+00:00"}
+        explain: 'The café saved order 1 in /data/orders.json, which is on the claimed volume.'
+
+      - guide: Leave the client Pod.
+        task: 'Type `exit` and press Enter.'
+        hint: Just the word exit.
+        accept:
+          - exit
+        output: |
+          pod "client" deleted from default namespace
+        explain: Back on your laptop.
+        prompt: 'you@laptop:~/learn/sample-app$'
+
+      - guide: "Now the real test: delete **every** café Pod at once. `--selector` (or `-l`) picks every Pod with the café's label, instead of naming them one by one."
+        task: 'Type `kubectl delete pods --selector app.kubernetes.io/name=learn-cafe` and press Enter.'
+        hint: 'The label is app.kubernetes.io/name=learn-cafe, with no spaces.'
+        accept:
+          - 'kubectl delete pods --selector app.kubernetes.io/name=learn-cafe'
+          - 'kubectl delete pods -l app.kubernetes.io/name=learn-cafe'
+          - 'kubectl delete pod --selector app.kubernetes.io/name=learn-cafe'
+          - 'kubectl delete pod -l app.kubernetes.io/name=learn-cafe'
+          - 'kubectl delete pods --selector=app.kubernetes.io/name=learn-cafe'
+        output: |
+          pod "cafe-68b959678f-5mmzd" deleted from default namespace
+          pod "cafe-68b959678f-ctqzd" deleted from default namespace
+        explain: Both Pods are gone. The Deployment is already making two new ones, which mount the same claim.
+
+      - guide: 'After a few seconds, when the new Pods are ready, read the orders file in one of them. `kubectl exec deployment/cafe` picks a Pod for you.'
+        task: 'Type `kubectl exec deployment/cafe -- cat /data/orders.json` and press Enter.'
+        hint: deployment/cafe, two hyphens, then cat and the file path.
+        accept:
+          - kubectl exec deployment/cafe -- cat /data/orders.json
+          - kubectl exec deploy/cafe -- cat /data/orders.json
+        output: |-
+          [
+            {
+              "id": 1,
+              "item": "cake",
+              "customer": "Alex",
+              "placed_at": "2026-12-02T15:53:07+00:00"
+            }
+          ]
+        explain: "Brand-new Pods, yet Alex's cake is still there. They mounted the same claim, so they found the same volume and the same orders.json."
+    extras:
+      - accept:
+          - cat k8s/pvc.yaml
+        output: |
+          # Storage that outlives Pods (Kubernetes Fundamentals › Storage). Uses the cluster's
+          # default StorageClass. kind, GKE and AKS provide one; on EKS, add the EBS CSI driver with a default
+          # StorageClass first (Kubernetes in the Cloud › Deploying to EKS).
+          apiVersion: v1
+          kind: PersistentVolumeClaim
+          metadata:
+            name: cafe-data
+            labels:
+              app.kubernetes.io/name: learn-cafe
+          spec:
+            accessModes:
+              - ReadWriteOnce
+            resources:
+              requests:
+                storage: 1Gi
+      - accept:
+          - kubectl get storageclass
+          - kubectl get sc
+          - kubectl get storageclasses
+        output: |
+          NAME                 PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+          standard (default)   rancher.io/local-path   Delete          WaitForFirstConsumer   false                  45m

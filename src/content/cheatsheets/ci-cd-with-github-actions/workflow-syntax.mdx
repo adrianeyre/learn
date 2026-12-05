@@ -1,0 +1,171 @@
+---
+title: Workflow Syntax
+description: The keys of a GitHub Actions workflow file on one sheet, from triggers, jobs and steps to matrix builds, expressions, outputs and reusable workflows, with examples from the Learn Café's pipeline.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    actionlint: '1.7.12'
+    act: '0.2.99'
+    actions/checkout: 'v7.0.1'
+    actions/setup-python: 'v7.1.0'
+    GitHub CLI: '2.103.3'
+---
+
+## A workflow file
+
+A **workflow** is a YAML file in `.github/workflows/`, and nowhere else. It holds **jobs**; each job runs on its own fresh **runner** and is a list of **steps**, run in order. A step **runs** a shell command (`run`) or **uses** an action (`uses`).
+
+```yaml caption=".github/workflows/ci.yml: the shape of every workflow"
+name: CI
+on: push
+permissions:
+  contents: read
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: python -m pytest
+```
+
+- `name`, `on`: shown in the Actions tab and by `gh`; the events that trigger it.
+- `permissions`, `env`: what every job's `GITHUB_TOKEN` may do; variables for every job.
+- `jobs`: the jobs, by **job ID** (`test`).
+
+YAML: `key: value`, indent with spaces (never tabs), `- ` starts a list item, `#` a comment.
+
+## Steps
+
+- `name`: its name in the log. `id`: lets later steps read its outputs.
+- `uses: owner/repo@ref` (or `./path`), with inputs in `with`.
+- `run`: a shell command (bash on Linux); `run: |` for several lines. One that exits non-zero fails the job.
+- `env`, `if`: variables for this step; run only when true.
+- `shell: bash`: required on `run` steps in a composite action.
+- `continue-on-error: true`: don't fail the job if this step fails.
+
+## Triggers: on
+
+```yaml caption="The Hello workflow's four triggers"
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      greeting:
+        type: string
+        default: Learn Café
+  schedule:
+    - cron: '0 7 * * 1'
+```
+
+- `push`: commits are pushed.
+- `pull_request`: a pull request is opened or updated. From a fork: read-only token, no secrets.
+- `workflow_dispatch`: **Run workflow** in the Actions tab, or `gh workflow run hello.yml -f greeting=Sam`.
+- `schedule`: a timetable in UTC. Cron: minute, hour, day of month, month, day of week.
+- `workflow_call`: another workflow calls it (a reusable workflow).
+- `pull_request_target`: avoid. It runs with your secrets on strangers' pull requests.
+
+Filters: `branches`, `branches-ignore`, `tags`, `paths`, `paths-ignore`. `*` matches within a folder, `**` across folders.
+
+## Jobs
+
+- `name`: the name people read, and that required checks use.
+- `runs-on: ubuntu-latest`: the runner.
+- `needs: [lint, test]`: wait for these jobs to succeed.
+- `if: github.event_name == 'push'`: run only when true.
+- `strategy: matrix:`: run once for each value.
+
+## More job keys
+
+- `environment: production`: its secrets, variables and rules.
+- `permissions: packages: write`: replaces the top-level token's.
+- `concurrency: production`: one at a time in the group.
+- `timeout-minutes: 10`: stop a stuck job (default 360).
+- `outputs`, `env`: values for later jobs; variables for its steps.
+- `uses:` a reusable workflow, with `with:`, instead of `steps`.
+
+## Matrix
+
+```yaml caption="One Test job for each Python version"
+test:
+  name: Test (Python ${{ matrix.python-version }})
+  runs-on: ubuntu-latest
+  strategy:
+    fail-fast: false
+    matrix:
+      python-version: ['3.13', '3.14', '3.15']
+  steps:
+    - uses: actions/checkout@v7
+    - uses: actions/setup-python@v7
+      with:
+        python-version: ${{ matrix.python-version }}
+        cache: pip
+```
+
+Quote versions: `3.10` unquoted is the number `3.1`. `fail-fast: false` lets every job finish; `include` and `exclude` add and remove combinations. From an input: `${{ fromJSON(inputs.python-versions) }}`.
+
+## Reusable workflows
+
+```yaml caption="python-checks.yml: called by other workflows, with one input"
+on:
+  workflow_call:
+    inputs:
+      python-versions:
+        type: string
+        default: '["3.15"]'
+```
+
+```yaml caption="ci.yml: call it as a job; its jobs show as Checks / Lint"
+jobs:
+  checks:
+    name: Checks
+    uses: ./.github/workflows/python-checks.yml
+    with:
+      python-versions: '["3.13", "3.14", "3.15"]'
+```
+
+A **composite action** is `.github/actions/NAME/action.yml` with `runs: using: composite` and `steps`. Use it after checkout: `uses: ./.github/actions/NAME`.
+
+## Expressions and contexts
+
+`${{ … }}` is filled in by GitHub before the step runs. In `if` it's optional, unless the expression starts with `!`.
+
+- `github`: `github.sha`, `github.ref`, `github.event_name`, `github.actor`.
+- `vars`, `secrets`: `vars.CAFE_URL`; `secrets.DEPLOY_TOKEN` (masked in logs).
+- `inputs`, `matrix`: `inputs.greeting`; `matrix.python-version`.
+- `steps`, `needs`: `steps.name.outputs.image`; `needs.image.outputs.image`.
+- `runner`, `env`: `runner.temp`; `env.CAFE_NAME`.
+
+```yaml caption="A condition, a default value, and a step that runs after a failure"
+publish:
+  if: github.ref == 'refs/heads/main'
+  runs-on: ubuntu-latest
+  env:
+    CAFE_NAME: ${{ vars.CAFE_NAME || 'Learn Café' }}
+  steps:
+    - run: echo "Publishing $CAFE_NAME"
+    - if: ${{ !cancelled() }}
+      run: echo "Runs even after a failure"
+```
+
+Operators: `==`, `!=`, `&&`, `||`, `!`. Status: `success()` (the default), `failure()`, `always()`, `cancelled()`. Also `contains`, `startsWith`, `format`, `fromJSON`, `toJSON`, `hashFiles`. Pass untrusted text, such as a pull request's title, to scripts through `env`, never as `${{ }}` inside `run`.
+
+## Passing values
+
+- `echo "image=…" >> "$GITHUB_OUTPUT"` in a step with `id: name`, read as `steps.name.outputs.image`.
+- A job's `outputs: image: ${{ steps.name.outputs.image }}`, read as `needs.JOB.outputs.image`.
+- `echo "IMAGE=…" >> "$GITHUB_ENV"`: `$IMAGE` in the job's later steps.
+- `>> "$GITHUB_STEP_SUMMARY"`: Markdown on the run's page.
+- Files between jobs: `actions/upload-artifact@v7`, then `actions/download-artifact@v8`.
+
+Always set: `GITHUB_SHA`, `GITHUB_REF`, `GITHUB_REPOSITORY`, `GITHUB_ACTOR`, `RUNNER_TEMP`.
+
+## Check it
+
+```bash caption="actionlint checks every workflow; it prints nothing when all is well"
+docker run --rm -v "$PWD:/repo" --workdir /repo rhysd/actionlint:1.7.12
+```

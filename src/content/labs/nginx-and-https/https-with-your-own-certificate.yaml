@@ -1,0 +1,463 @@
+# Terminal Labs for Nginx & HTTPS › HTTPS with Your Own Certificate.
+# Every output was captured from a real run of sample-app/compose.nginx.yaml (nginx 1.30.8, curl 8.23.0, OpenSSL 3.5.9,
+# Docker 29.10.1, Docker Compose 5.8.1), starting from `scripts/nginx-lesson.sh 5` with no certificates yet. curl and
+# openssl ran in the tools shell (`docker compose -f compose.nginx.yaml run --rm tools`), whose prompt starts with the
+# Nginx container's id. Times, dates, process numbers, container ids and the certificate's bytes change between runs.
+labs:
+  - id: make-the-certificates
+    title: Make a certificate authority and a certificate
+    intro: Open the tools shell, make the Learn Café's own certificate authority, use it to sign a certificate for localhost, and check what you made.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: "`docker compose run --rm tools` starts the tools container and opens a shell in it: OpenSSL 3.5.9 and curl 8.23.0, with the `nginx/` folder as its working folder. `--rm` deletes the container when you leave the shell. It shares Nginx's network, so `localhost:8443` in it is Nginx."
+        task: Type `docker compose -f compose.nginx.yaml run --rm tools` and press Enter.
+        hint: '`run --rm tools`, after `docker compose -f compose.nginx.yaml`.'
+        accept:
+          - docker compose -f compose.nginx.yaml run --rm tools
+          - docker compose --file compose.nginx.yaml run --rm tools
+        output: |2
+           Container learn-cafe-nginx-nginx-1 Healthy
+           Container learn-cafe-nginx-cafe-1-1 Healthy
+           Container learn-cafe-nginx-cafe-2-1 Healthy
+           Container learn-cafe-nginx-tools-run-aa1133e7ed45 Created
+        explain: "Compose checked that Nginx and the café were healthy, then created the tools container. The new prompt is the shell inside it: the letters and numbers are the Nginx container's id (yours will differ), `/work` is your `nginx/` folder, and `#` means you're `root` in the container."
+        prompt: 'a10455c40062:/work#'
+
+      - guide: 'Make the CA. `req -x509` makes a certificate that signs itself. `-newkey rsa:2048 -noenc` makes a new key with no password, `-keyout` and `-out` say where to write the key and the certificate, `-days 365` makes it last a year, and `-subj` names it.'
+        task: 'Type `openssl req -x509 -newkey rsa:2048 -noenc -keyout certs/ca.key -out certs/ca.crt -days 365 -utf8 -subj "/CN=Learn Café Local CA" -quiet` and press Enter.'
+        hint: Put the subject in double quotes, because the name has spaces. `-utf8` lets it have the é.
+        accept:
+          - 'openssl req -x509 -newkey rsa:2048 -noenc -keyout certs/ca.key -out certs/ca.crt -days 365 -utf8 -subj "/CN=Learn Café Local CA" -quiet'
+          - "openssl req -x509 -newkey rsa:2048 -noenc -keyout certs/ca.key -out certs/ca.crt -days 365 -utf8 -subj '/CN=Learn Café Local CA' -quiet"
+          - 'openssl req -x509 -newkey rsa:2048 -noenc -keyout certs/ca.key -out certs/ca.crt -days 365 -utf8 -subj "/CN=Learn Café Local CA"'
+        output: |
+          -----
+        explain: "Just a line of dashes: openssl's way of saying it has finished asking questions (`-subj` answered them all). There are now two files: `certs/ca.key`, the CA's private key, and `certs/ca.crt`, its certificate."
+
+      - guide: '`openssl x509` reads a certificate. `-noout` skips printing the certificate itself; `-subject`, `-issuer` and `-dates` print just those parts.'
+        task: Type `openssl x509 -in certs/ca.crt -noout -subject -issuer -dates` and press Enter.
+        hint: '`-in`, then the file, then `-noout` and the three parts.'
+        accept:
+          - openssl x509 -in certs/ca.crt -noout -subject -issuer -dates
+          - openssl x509 -noout -subject -issuer -dates -in certs/ca.crt
+        output: |
+          subject=CN=Learn Café Local CA
+          issuer=CN=Learn Café Local CA
+          notBefore=Dec  4 14:57:49 2026 GMT
+          notAfter=Dec  4 14:57:49 2027 GMT
+        explain: "The subject and the issuer are the same: the CA signed itself. That's what makes it a **root** CA, trusted only by whoever chooses to trust it. It's valid for a year from now, so your dates will differ."
+
+      - guide: 'Now the server. `req -new` makes a **certificate signing request** (CSR) and a new key. The subject is `localhost`, and `-addext "subjectAltName=…"` lists every name it should be valid for: the name `localhost` and the address `127.0.0.1`.'
+        task: 'Type `openssl req -new -newkey rsa:2048 -noenc -keyout certs/server.key -out certs/server.csr -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" -quiet` and press Enter.'
+        hint: No spaces inside `DNS:localhost,IP:127.0.0.1`.
+        accept:
+          - 'openssl req -new -newkey rsa:2048 -noenc -keyout certs/server.key -out certs/server.csr -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" -quiet'
+          - 'openssl req -new -newkey rsa:2048 -noenc -keyout certs/server.key -out certs/server.csr -subj /CN=localhost -addext subjectAltName=DNS:localhost,IP:127.0.0.1 -quiet'
+          - 'openssl req -new -newkey rsa:2048 -noenc -keyout certs/server.key -out certs/server.csr -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"'
+        output: |
+          -----
+        explain: '`certs/server.key` is the private key Nginx will use, and `certs/server.csr` is the request: the public key and the names, waiting to be signed. A real CA would get only the CSR, never the key.'
+
+      - guide: "`x509 -req` signs a request. `-CA` and `-CAkey` are the CA's certificate and key, `-days 90` is how long the certificate lasts, and `-copy_extensions copy` copies the names from the request into the certificate."
+        task: Type `openssl x509 -req -in certs/server.csr -CA certs/ca.crt -CAkey certs/ca.key -out certs/server.crt -days 90 -copy_extensions copy` and press Enter.
+        hint: '`-copy_extensions copy` at the end, or the certificate has no SANs and every client refuses it.'
+        accept:
+          - openssl x509 -req -in certs/server.csr -CA certs/ca.crt -CAkey certs/ca.key -out certs/server.crt -days 90 -copy_extensions copy
+          - openssl x509 -req -in certs/server.csr -CA certs/ca.crt -CAkey certs/ca.key -days 90 -copy_extensions copy -out certs/server.crt
+        output: |
+          Certificate request self-signature ok
+          subject=CN=localhost
+        explain: "`Certificate request self-signature ok` means the CSR was signed with the key it carries, so it's genuine. Then the CA signed it: `certs/server.crt` is the certificate for `localhost`."
+
+      - guide: '`openssl verify` checks a certificate against a CA: the signature, and the dates.'
+        task: Type `openssl verify -CAfile certs/ca.crt certs/server.crt` and press Enter.
+        hint: '`-CAfile` and the CA first, then the certificate to check.'
+        accept:
+          - openssl verify -CAfile certs/ca.crt certs/server.crt
+        output: |
+          certs/server.crt: OK
+        explain: '`OK`: your CA really signed it. This is the check a client makes in every handshake, once it trusts your CA.'
+        featured: true
+
+      - guide: Read the server's certificate. `-ext subjectAltName` adds the names it's valid for.
+        task: Type `openssl x509 -in certs/server.crt -noout -subject -issuer -dates -ext subjectAltName` and press Enter.
+        hint: Like before, with `-ext subjectAltName` on the end.
+        accept:
+          - openssl x509 -in certs/server.crt -noout -subject -issuer -dates -ext subjectAltName
+          - openssl x509 -noout -subject -issuer -dates -ext subjectAltName -in certs/server.crt
+        output: |
+          subject=CN=localhost
+          issuer=CN=Learn Café Local CA
+          notBefore=Dec  4 14:57:49 2026 GMT
+          notAfter=Mar  4 14:57:49 2027 GMT
+          X509v3 Subject Alternative Name:
+              DNS:localhost, IP Address:127.0.0.1
+        explain: 'For `localhost`, signed by `Learn Café Local CA`, valid for 90 days, and good for the name `localhost` and the address `127.0.0.1`. Clients check the address you type against these SANs.'
+
+      - guide: List the files you made.
+        task: Type `ls certs` and press Enter.
+        hint: '`ls`, then the folder.'
+        accept:
+          - ls certs
+          - ls certs/
+          - ls -l certs
+        output: |
+          ca.crt      ca.key      server.crt  server.csr  server.key
+        explain: 'Five files. Nginx needs only `server.crt` and `server.key`; `curl` needs `ca.crt`. Keep `ca.key` most secret of all: whoever has it can sign certificates that anyone trusting your CA believes. Git ignores this folder, so none of them can be committed.'
+
+      - guide: Leave the tools shell, back to your own computer.
+        task: Type `exit` and press Enter.
+        hint: Just `exit`.
+        accept:
+          - exit
+        output: |
+          exit
+        explain: The tools container is deleted (that's `--rm`), but the files stay in `nginx/certs/` on your computer.
+        prompt: 'you@laptop:~/learn/sample-app$'
+
+  - id: turn-on-https
+    title: Turn on HTTPS and the redirect
+    intro: Put this Lesson's end config in place, test it and reload it, then see plain HTTP move to HTTPS and the café's pages served over HTTPS.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: The end config has the two `server` blocks from this Lesson. `cp` copies it over yours, the same as making the changes in an editor.
+        task: Type `cp nginx/lessons/05-https-with-your-own-certificate/end/default.conf nginx/conf.d/default.conf` and press Enter.
+        hint: "`cp`, the end config's path, then your config's path."
+        accept:
+          - cp nginx/lessons/05-https-with-your-own-certificate/end/default.conf nginx/conf.d/default.conf
+          - cp nginx/lessons/05-https-with-your-own-certificate/end/default.conf nginx/conf.d/
+          - cp nginx/lessons/05-https-with-your-own-certificate/end/default.conf nginx/conf.d
+        output: ''
+        explain: Saved, but not loaded yet. Next, test it.
+
+      - guide: Test the config. Nginx also checks it can read the certificate and the key.
+        task: Type `docker compose -f compose.nginx.yaml exec nginx nginx -t` and press Enter.
+        hint: '`exec nginx nginx -t`.'
+        accept:
+          - docker compose -f compose.nginx.yaml exec nginx nginx -t
+          - docker compose --file compose.nginx.yaml exec nginx nginx -t
+        output: |
+          nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+          nginx: configuration file /etc/nginx/nginx.conf test is successful
+        explain: All good, and the certificate and key were found in `/etc/nginx/certs/`. Without them, this would fail and name the missing file.
+
+      - guide: Load it.
+        task: Type `docker compose -f compose.nginx.yaml exec nginx nginx -s reload` and press Enter.
+        hint: '`-s reload`.'
+        accept:
+          - docker compose -f compose.nginx.yaml exec nginx nginx -s reload
+          - docker compose --file compose.nginx.yaml exec nginx nginx -s reload
+        output: |
+          2026/12/04 14:58:23 [notice] 213#213: signal process started
+        explain: The master read the new config and started new workers, which now also listen on 8443 with TLS.
+
+      - guide: Open the tools shell again, for curl 8.23.0 and your CA in `certs/`.
+        task: Type `docker compose -f compose.nginx.yaml run --rm tools` and press Enter.
+        hint: '`run --rm tools`.'
+        accept:
+          - docker compose -f compose.nginx.yaml run --rm tools
+          - docker compose --file compose.nginx.yaml run --rm tools
+        output: |2
+           Container learn-cafe-nginx-nginx-1 Healthy
+           Container learn-cafe-nginx-cafe-1-1 Healthy
+           Container learn-cafe-nginx-cafe-2-1 Healthy
+           Container learn-cafe-nginx-tools-run-aa1133e7ed45 Created
+        explain: You're in the tools shell, in `nginx/`.
+        prompt: 'a10455c40062:/work#'
+
+      - guide: Ask for the menu page over plain HTTP. `-I` shows just the status and headers.
+        task: Type `curl -I http://localhost:8080/menu.html` and press Enter.
+        hint: '`http://`, port `8080`.'
+        accept:
+          - curl -I http://localhost:8080/menu.html
+          - curl --head http://localhost:8080/menu.html
+        output: |
+          HTTP/1.1 301 Moved Permanently
+          Server: nginx/1.30.8
+          Date: Fri, 04 Dec 2026 14:58:33 GMT
+          Content-Type: text/html
+          Content-Length: 169
+          Connection: keep-alive
+          Location: https://localhost:8443/menu.html
+        explain: '`301 Moved Permanently`, and the `Location` is the same page over HTTPS: `https://` + `$host` (`localhost`) + `:8443` + `$request_uri` (`/menu.html`). Plain HTTP now only ever redirects.'
+
+      - guide: Now ask over HTTPS. `--cacert certs/ca.crt` tells curl to trust your CA for this request.
+        task: Type `curl --cacert certs/ca.crt https://localhost:8443/` and press Enter.
+        hint: '`https://` and port `8443`, with `--cacert certs/ca.crt` before the address.'
+        accept:
+          - curl --cacert certs/ca.crt https://localhost:8443/
+          - curl --cacert certs/ca.crt https://localhost:8443
+        output: |
+          <!doctype html>
+          <html lang="en-GB">
+            <head>
+              <meta charset="utf-8" />
+              <meta name="viewport" content="width=device-width, initial-scale=1" />
+              <title>The Learn Café</title>
+              <link rel="stylesheet" href="/css/styles.css" />
+            </head>
+            <body>
+              <header>
+                <img src="/images/logo.svg" alt="" width="64" height="64" />
+                <h1>The Learn Café</h1>
+              </header>
+              <main>
+                <p>Fresh coffee, cakes and pastries, served by Nginx.</p>
+                <p><a href="/menu.html">See the menu</a></p>
+                <img src="/images/latte.jpg" alt="A latte with a leaf drawn in the milk foam" width="200" />
+              </main>
+            </body>
+          </html>
+        explain: "The café's home page, over HTTPS. curl checked the certificate against your CA, its name against `localhost` and its dates, and found nothing wrong, so it printed no warning at all."
+
+      - guide: Look at the headers of an HTTPS answer.
+        task: Type `curl -I --cacert certs/ca.crt https://localhost:8443/menu.html` and press Enter.
+        hint: '`-I`, then `--cacert certs/ca.crt`, then the HTTPS address.'
+        accept:
+          - curl -I --cacert certs/ca.crt https://localhost:8443/menu.html
+          - curl --cacert certs/ca.crt -I https://localhost:8443/menu.html
+        output: |
+          HTTP/2 200
+          server: nginx/1.30.8
+          date: Fri, 04 Dec 2026 14:58:33 GMT
+          content-type: text/html; charset=utf-8
+          content-length: 674
+          last-modified: Fri, 04 Dec 2026 14:55:55 GMT
+          etag: "6b12d47b-2a2"
+          accept-ranges: bytes
+        explain: '`HTTP/2 200`: over TLS, curl and Nginx agreed on HTTP/2, thanks to `http2 on;`. HTTP/2 writes header names in small letters. The page itself is the same file as before.'
+
+      - guide: Follow a redirect all the way. `-L` follows the `Location`, so one command goes from HTTP to HTTPS and on to the café's API.
+        task: Type `curl -L --cacert certs/ca.crt http://localhost:8080/api/menu/tea` and press Enter.
+        hint: '`-L`, then `--cacert`, then the plain `http://` address on 8080.'
+        accept:
+          - curl -L --cacert certs/ca.crt http://localhost:8080/api/menu/tea
+          - curl --location --cacert certs/ca.crt http://localhost:8080/api/menu/tea
+        output: |
+          {
+            "id": "tea",
+            "name": "English breakfast tea",
+            "category": "drinks",
+            "price_pence": 250
+          }
+        explain: "curl got the `301`, followed it to `https://localhost:8443/api/menu/tea`, and the HTTPS server passed `/api/` to the café's app as before. The API works over HTTPS without any change to the app."
+
+  - id: inspect-the-connection
+    title: Check the certificate and the connection
+    intro: You're still in the tools shell. See curl refuse the certificate without your CA, then use openssl s_client to look at the handshake, the chain and the certificate Nginx sends.
+    prompt: 'a10455c40062:/work#'
+    points: 40
+    steps:
+      - guide: Ask for the home page over HTTPS without `--cacert`.
+        task: Type `curl https://localhost:8443/` and press Enter.
+        hint: No `--cacert` this time.
+        accept:
+          - curl https://localhost:8443/
+          - curl https://localhost:8443
+        output: |
+          curl: (60) SSL certificate OpenSSL verify result: unable to get local issuer certificate (20)
+          More details here: https://curl.se/docs/sslcerts.html
+
+          curl failed to verify the legitimacy of the server and therefore could not
+          establish a secure connection to it. To learn more about this situation and
+          how to fix it, please visit the webpage mentioned above.
+        explain: "Error `60`: curl couldn't find the **issuer**, your CA, among the CAs it trusts, so it stopped before sending any HTTP. That's right: it has no way to tell your CA from one an attacker made. Give it `--cacert`, never `-k`."
+
+      - guide: '`openssl s_client` does only the TLS handshake. `-connect` names the server and port, `-CAfile` trusts your CA, `-brief` prints a short summary, and `< /dev/null` sends nothing, so it closes straight after the handshake.'
+        task: Type `openssl s_client -connect localhost:8443 -CAfile certs/ca.crt -brief < /dev/null` and press Enter.
+        hint: '`-connect localhost:8443`, `-CAfile certs/ca.crt`, `-brief`, then `< /dev/null`.'
+        accept:
+          - openssl s_client -connect localhost:8443 -CAfile certs/ca.crt -brief < /dev/null
+          - openssl s_client -connect localhost:8443 -CAfile certs/ca.crt -brief </dev/null
+          - openssl s_client -brief -connect localhost:8443 -CAfile certs/ca.crt < /dev/null
+        output: |
+          Connecting to 127.0.0.1
+          Can't use SSL_get_servername
+          CONNECTION ESTABLISHED
+          Protocol version: TLSv1.3
+          Ciphersuite: TLS_AES_256_GCM_SHA384
+          Peer certificate: CN=localhost
+          Hash used: SHA256
+          Signature type: rsa_pss_rsae_sha256
+          Verification: OK
+          Negotiated TLS1.3 group: X25519MLKEM768
+          DONE
+        explain: "TLS 1.3, the AES-256 cipher, a certificate for `CN=localhost`, and `Verification: OK` against your CA. `X25519MLKEM768` is how the two sides agreed their keys, including a part designed to resist future quantum computers. `Can't use SSL_get_servername` is only a note that the server didn't confirm the name openssl sent; you can ignore it here."
+
+      - guide: Now the same without `-CAfile`, so openssl uses only the CAs it ships with.
+        task: Type `openssl s_client -connect localhost:8443 -brief < /dev/null` and press Enter.
+        hint: Leave out `-CAfile certs/ca.crt`.
+        accept:
+          - openssl s_client -connect localhost:8443 -brief < /dev/null
+          - openssl s_client -connect localhost:8443 -brief </dev/null
+          - openssl s_client -brief -connect localhost:8443 < /dev/null
+        output: |
+          Connecting to 127.0.0.1
+          Can't use SSL_get_servername
+          depth=0 CN=localhost
+          verify error:num=20:unable to get local issuer certificate
+          depth=0 CN=localhost
+          verify error:num=21:unable to verify the first certificate
+          CONNECTION ESTABLISHED
+          Protocol version: TLSv1.3
+          Ciphersuite: TLS_AES_256_GCM_SHA384
+          Peer certificate: CN=localhost
+          Hash used: SHA256
+          Signature type: rsa_pss_rsae_sha256
+          Verification error: unable to verify the first certificate
+          Negotiated TLS1.3 group: X25519MLKEM768
+          DONE
+        explain: "The same encrypted connection, but `Verification error`: error 20 is the same one curl reported. Depth 0 is Nginx's own certificate; openssl couldn't find who signed it. Unlike curl, `s_client` reports the problem and carries on, which is what makes it useful for finding out why a connection fails."
+
+      - guide: Without `-brief`, `s_client` prints everything it learned. It's long; read it from the top.
+        task: Type `openssl s_client -connect localhost:8443 -CAfile certs/ca.crt < /dev/null` and press Enter.
+        hint: Like the first `s_client`, without `-brief`.
+        accept:
+          - openssl s_client -connect localhost:8443 -CAfile certs/ca.crt < /dev/null
+          - openssl s_client -connect localhost:8443 -CAfile certs/ca.crt </dev/null
+        output: |
+          Connecting to 127.0.0.1
+          CONNECTED(00000003)
+          Can't use SSL_get_servername
+          depth=1 CN=Learn Café Local CA
+          verify return:1
+          depth=0 CN=localhost
+          verify return:1
+          ---
+          Certificate chain
+           0 s:CN=localhost
+             i:CN=Learn Café Local CA
+             a:PKEY: RSA, 2048 (bit); sigalg: sha256WithRSAEncryption
+             v:NotBefore: Dec  4 14:57:49 2026 GMT; NotAfter: Mar  4 14:57:49 2027 GMT
+          ---
+          Server certificate
+          -----BEGIN CERTIFICATE-----
+          MIIDHzCCAgegAwIBAgIUe81i1hEGQ5AIbtDr7a/Lv9scIRAwDQYJKoZIhvcNAQEL
+          BQAwHzEdMBsGA1UEAwwUTGVhcm4gQ2Fmw6kgTG9jYWwgQ0EwHhcNMjYxMjA0MTQ1
+          NzQ5WhcNMjcwMzA0MTQ1NzQ5WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwggEiMA0G
+          CSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDEPDMzCf97RMR1vKhoBpX9nYb6zPYY
+          eH18UVXm8UkG0RrXjdMyxunyweBG4Pq8BzzxmU3cA6qBKvgG+qEYoXfNtMN8/n+M
+          yk7Vc7OZojYvPXCSKTQDPtx879rCOPNussAe1mWdzIdIWlZQl6HNeFy/B8A0S1hc
+          4ayH6ekKPMnenD1Jsku4ATGGtOHsl08JG0qY8Fe5w6H9obUk8z3Dhbgd8ZS9W4Dm
+          bKPn4ycY7x4QBoO6nIbQcS5+mhI6WXkqxKZZSeE+G9rW6TaqDsIYW1j3JY/7iYFg
+          P+0pxbSTQb+9nQJ/jOiXcctj4Lvaukj7hRc9DkRLwu1cchV1PEVzDn8xAgMBAAGj
+          XjBcMBoGA1UdEQQTMBGCCWxvY2FsaG9zdIcEfwAAATAdBgNVHQ4EFgQUdqa242M9
+          J8W5tGr2vtEmLb97H9MwHwYDVR0jBBgwFoAU5u5mUpclubPTDQDF2c6zi9KcOOIw
+          DQYJKoZIhvcNAQELBQADggEBAGLeET/6NIxtuDMlJLL8lqnNWl3XKsVQAO8QRaka
+          fJwmXmDLkBKUuouItscEGS3xsi+VciE8WtZwJL+LX+ATzPVTlazTike9oO62GoEN
+          YMryYzLqXEwfSuF3antiJ0TG9ugD5GN+aBtBiQsZXjgko3v7uvld59O9Xj6E5wPI
+          6x2AgC/BpYVuH21VQSm2tIB1qiGTZR0V+wXj8bGjjcW1kzajw93nSN9EetsWV13s
+          LUJ0NItNdtsQSUQEb7VGzSAc0pOFg+wBU7AGIoiTGtQwc7Qq6jK2Iro51i7sVVNi
+          +expPFa3b7Vsgf81AxADdugCoJMdclnQImBGF/Mr2YEGBaU=
+          -----END CERTIFICATE-----
+          subject=CN=localhost
+          issuer=CN=Learn Café Local CA
+          ---
+          No client certificate CA names sent
+          Peer signing digest: SHA256
+          Peer signature type: rsa_pss_rsae_sha256
+          Negotiated TLS1.3 group: X25519MLKEM768
+          ---
+          SSL handshake has read 2447 bytes and written 1604 bytes
+          Verification: OK
+          ---
+          New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384
+          Protocol: TLSv1.3
+          Server public key is 2048 bit
+          This TLS version forbids renegotiation.
+          No ALPN negotiated
+          Early data was not sent
+          Verify return code: 0 (ok)
+          ---
+          DONE
+        explain: "At the top, openssl checked the chain from the CA (depth 1) down to Nginx's certificate (depth 0): `verify return:1` means each link passed. Under **Certificate chain**, `s:` is the subject and `i:` the issuer of the one certificate Nginx sent, with its key size and dates. Then the certificate itself, as text between `BEGIN` and `END`, and at the bottom `Verify return code: 0 (ok)`."
+
+      - guide: Read the certificate Nginx is really sending. `2>/dev/null` hides `s_client`'s notes, and `|` passes the certificate it printed to `openssl x509`.
+        task: Type `openssl s_client -connect localhost:8443 < /dev/null 2>/dev/null | openssl x509 -noout -subject -issuer -dates -ext subjectAltName` and press Enter.
+        hint: '`s_client … < /dev/null 2>/dev/null`, a `|`, then `openssl x509 -noout -subject -issuer -dates -ext subjectAltName`.'
+        accept:
+          - openssl s_client -connect localhost:8443 < /dev/null 2>/dev/null | openssl x509 -noout -subject -issuer -dates -ext subjectAltName
+          - openssl s_client -connect localhost:8443 -CAfile certs/ca.crt < /dev/null 2>/dev/null | openssl x509 -noout -subject -issuer -dates -ext subjectAltName
+          - openssl s_client -connect localhost:8443 </dev/null 2>/dev/null | openssl x509 -noout -subject -issuer -dates -ext subjectAltName
+        output: |
+          subject=CN=localhost
+          issuer=CN=Learn Café Local CA
+          notBefore=Dec  4 14:57:49 2026 GMT
+          notAfter=Mar  4 14:57:49 2027 GMT
+          X509v3 Subject Alternative Name:
+              DNS:localhost, IP Address:127.0.0.1
+        explain: 'Exactly what `certs/server.crt` said, so Nginx is sending the certificate you made. Run this against any HTTPS site (`-connect example.com:443`) to see who its certificate is for and when it runs out.'
+
+  - id: old-tls-refused
+    title: Keep only modern TLS
+    intro: You're still in the tools shell. Connect with TLS 1.2, try TLS 1.1 and watch it refused, then see what curl gets by default.
+    prompt: 'a10455c40062:/work#'
+    points: 30
+    steps:
+      - guide: '`-tls1_2` makes `s_client` offer only TLS 1.2, as an older client would.'
+        task: Type `openssl s_client -connect localhost:8443 -CAfile certs/ca.crt -tls1_2 -brief < /dev/null` and press Enter.
+        hint: Add `-tls1_2` to the `s_client` command you used before.
+        accept:
+          - openssl s_client -connect localhost:8443 -CAfile certs/ca.crt -tls1_2 -brief < /dev/null
+          - openssl s_client -connect localhost:8443 -CAfile certs/ca.crt -tls1_2 -brief </dev/null
+          - openssl s_client -tls1_2 -connect localhost:8443 -CAfile certs/ca.crt -brief < /dev/null
+        output: |
+          Connecting to 127.0.0.1
+          Can't use SSL_get_servername
+          CONNECTION ESTABLISHED
+          Protocol version: TLSv1.2
+          Ciphersuite: ECDHE-RSA-AES256-GCM-SHA384
+          Peer certificate: CN=localhost
+          Hash used: SHA256
+          Signature type: rsa_pss_rsae_sha256
+          Verification: OK
+          Supported Elliptic Curve Point Formats: uncompressed:ansiX962_compressed_prime:ansiX962_compressed_char2
+          Peer Temp Key: X25519, 253 bits
+          DONE
+        explain: 'TLS 1.2 is allowed (`ssl_protocols TLSv1.2 TLSv1.3;`), with a strong cipher: `ECDHE` key exchange and AES-256. TLS 1.2 names its ciphers differently from TLS 1.3, which is why this one looks longer.'
+
+      - guide: 'Now ask curl for TLS 1.1 and nothing newer: `--tlsv1.1` is the lowest version to offer, `--tls-max 1.1` the highest.'
+        task: Type `curl --cacert certs/ca.crt --tlsv1.1 --tls-max 1.1 https://localhost:8443/` and press Enter.
+        hint: '`--tlsv1.1 --tls-max 1.1` before the address.'
+        accept:
+          - curl --cacert certs/ca.crt --tlsv1.1 --tls-max 1.1 https://localhost:8443/
+          - curl --tlsv1.1 --tls-max 1.1 --cacert certs/ca.crt https://localhost:8443/
+        output: |
+          curl: (35) TLS connect error: error:0A0000BF:SSL routines::no protocols available
+        explain: "Error `35`, `no protocols available`: curl's own OpenSSL refused to speak TLS 1.1 at all, before anything reached Nginx. Modern clients have dropped the old versions too. To see what Nginx does, you need a client that's willing to try."
+
+      - guide: "`-cipher DEFAULT@SECLEVEL=0` lowers openssl's own safety level, so it will really offer TLS 1.1 (`-tls1_1`). Only ever do this to test a server."
+        task: Type `openssl s_client -connect localhost:8443 -tls1_1 -cipher DEFAULT@SECLEVEL=0 -brief < /dev/null` and press Enter.
+        hint: '`-tls1_1 -cipher DEFAULT@SECLEVEL=0`, then `-brief < /dev/null`.'
+        accept:
+          - openssl s_client -connect localhost:8443 -tls1_1 -cipher DEFAULT@SECLEVEL=0 -brief < /dev/null
+          - openssl s_client -connect localhost:8443 -tls1_1 -cipher DEFAULT@SECLEVEL=0 -brief </dev/null
+          - openssl s_client -connect localhost:8443 -CAfile certs/ca.crt -tls1_1 -cipher DEFAULT@SECLEVEL=0 -brief < /dev/null
+        output: |
+          Connecting to 127.0.0.1
+          286DB486FFFF0000:error:0A00042E:SSL routines:ssl3_read_bytes:tlsv1 alert protocol version:ssl/record/rec_layer_s3.c:918:SSL alert number 70
+        explain: 'This time Nginx refused. `tlsv1 alert protocol version` (alert number 70) is a message **from the server**: "I don''t speak that version". That''s `ssl_protocols TLSv1.2 TLSv1.3;` at work: no connection, no certificate, nothing sent.'
+
+      - guide: "What does a normal client get? `-v` prints curl's notes on its error output; `2>&1` joins them to the normal output so `grep` can keep the lines about the connection and HTTP version."
+        task: "Type `curl -sv --cacert certs/ca.crt -o /dev/null https://localhost:8443/ 2>&1 | grep -E 'SSL connection|ALPN'` and press Enter."
+        hint: Put the `grep` pattern in quotes, because it has a space and a `|`.
+        accept:
+          - "curl -sv --cacert certs/ca.crt -o /dev/null https://localhost:8443/ 2>&1 | grep -E 'SSL connection|ALPN'"
+          - curl -sv --cacert certs/ca.crt -o /dev/null https://localhost:8443/ 2>&1 | grep -E "SSL connection|ALPN"
+        output: |
+          * ALPN: curl offers h2,http/1.1
+          * SSL connection using TLSv1.3 / TLS_AES_256_GCM_SHA384 / X25519MLKEM768 / RSASSA-PSS
+          * ALPN: server accepted h2
+        explain: 'The best both sides know: TLS 1.3. **ALPN** is how the HTTP version is agreed inside the handshake: curl offered HTTP/2 (`h2`) or HTTP/1.1, and Nginx picked `h2`, because of `http2 on;`.'
+
+      - guide: You're done in the tools shell.
+        task: Type `exit` and press Enter.
+        hint: Just `exit`.
+        accept:
+          - exit
+        output: |
+          exit
+        explain: Back on your computer. Nginx keeps serving HTTPS with your certificate, ready for the next Lesson.
+        prompt: 'you@laptop:~/learn/sample-app$'

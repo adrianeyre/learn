@@ -1,0 +1,315 @@
+---
+title: Artifacts & Reusable Workflows
+description: Pass files between the Learn Café's jobs with artifacts, so the image that's checked is the image that's pushed. Move the lint and tests into a reusable workflow, put the repeated setup steps in a small composite action, and download a run's test results with `gh run download`.
+estimatedMinutes: 30
+recommendedLessons:
+  - ci-cd-with-github-actions/building-pushing-a-docker-image
+  - ci-cd-with-github-actions/workflows-jobs-steps
+  - ci-cd-with-github-actions/matrix-builds-caching
+  - clean-code/small-focused-functions
+  - docker/images-and-layers
+  - ci-cd-with-github-actions/securing-your-pipelines
+relatedCheatsheets:
+  - workflow-syntax
+  - common-workflow-recipes
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Git: '2.47'
+    GitHub CLI: '2.103.3'
+    Docker Engine: '29.10.1'
+    actions/checkout: 'v7.0.1'
+    actions/setup-python: 'v7.1.0'
+    actions/upload-artifact: 'v7.0.2'
+    actions/download-artifact: 'v8.0.2'
+    docker/login-action: 'v4.8.0'
+    pytest: '9.2.0'
+---
+
+<Overview>
+The café's pipeline works, but it has grown. `ci.yml` now has the same three setup steps (check out, set up Python, install) copied into four jobs, and the Docker image job builds the image, checks it and pushes it all in one place. Each job runs on its own runner, so nothing one job makes is there for the next. This Lesson fixes both problems.
+
+First, **artifacts**: files a job uploads so that later jobs, or you, can download them. You'll keep each Test job's results as an artifact, even when a test fails, and you'll pass the café's image from the job that builds and checks it to a separate job that pushes it, so the image that was checked is exactly the image that's published.
+
+Then, **reuse**. A **reusable workflow** is a whole workflow that other workflows can call like a function, with inputs: you'll move Lint and Test into `python-checks.yml`. A **composite action** is a few steps bundled into one, kept in your own repository: you'll make `setup-cafe`, which sets up Python and installs the café's dependencies, so every job says it in one line. Changing how the café is set up then means changing one file, not four jobs.
+
+In two Terminal Labs you'll put the reorganised pipeline through a pull request, watch its jobs appear as `Checks / Lint` and `Checks / Test (Python 3.13)` and update the required checks to match, then list the run's artifacts and download the test results with `gh run download`.
+</Overview>
+
+<Step id="jobs-dont-share-files" title="Jobs don't share files, unless you upload them">
+Remember the hired kitchens from Lesson 2: every job gets a fresh runner, and it's thrown away when the job ends. Anything the job made, such as a test report or a built image, goes with it.
+
+An **artifact** is a file (or a folder of files) that a job uploads to GitHub before its runner disappears. GitHub keeps it with the run, where it can be:
+
+- **downloaded by a later job in the same run**, to carry on with it, or
+- **downloaded by you**, from the run's page or with `gh run download`, to read it.
+
+Two actions do the work:
+
+| Action | What it does | Key inputs |
+| ------ | ------------ | ---------- |
+| `actions/upload-artifact@v7` | Zips the files and uploads them to the run | `name`, `path`, `retention-days` |
+| `actions/download-artifact@v8` | Downloads an artifact into the job's folder | `name` |
+
+Artifacts don't last forever. **`retention-days`** says how long GitHub keeps one (the default is 90 days). Storage counts against your account's quota, so keep big artifacts only as long as you need them. An artifact is also **not a cache**: Lesson 5's cache speeds up runs by keeping pip's downloads between runs, while an artifact is a result of this run that you want to keep or pass on.
+</Step>
+
+<Step id="upload-test-results" title="Keep the test results">
+When a test fails in CI, the log shows it, but a test report is easier to read, and other tools can show it nicely. `pytest --junitxml=FILE` writes a **JUnit XML** report: one line per test, with its time and whether it passed. Each Test job uploads its report as an artifact:
+
+```yaml caption="The Test job runs pytest with a report, then uploads it"
+      - name: Run the tests
+        run: python -m pytest --junitxml=test-results/junit.xml
+      - name: Upload the test results
+        # Upload them even when a test fails: that's when you most want to read them.
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results-python-${{ matrix.python-version }}
+          path: test-results/
+          retention-days: 7
+```
+
+Two details matter:
+
+- **`if: ${{ !cancelled() }}`.** Normally a step is skipped once an earlier step fails. A failing test is exactly when you want the report, so this step runs unless someone cancelled the run.
+- **A different name per matrix job.** The three Test jobs run side by side, and an artifact's name must be unique in a run. Putting the Python version in the name gives three artifacts: `test-results-python-3.13`, `test-results-python-3.14` and `test-results-python-3.15`.
+</Step>
+
+<Step id="pass-the-image" title="Pass the image from one job to the next">
+In Lesson 7, one job built, checked and pushed the image. Splitting it into two jobs makes the pipeline clearer, and lets the push wait for the Smoke test too. But the push job's runner is empty. It could build the image again, but then the image it pushed wouldn't be the one that was checked. Build once, and pass **that** image along:
+
+```yaml caption="The image job saves the image to a file and uploads it"
+      - name: Save the image to a file
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+        run: docker save "$IMAGE:$GITHUB_SHA" | gzip > learn-cafe-image.tar.gz
+      - name: Upload the image as an artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: learn-cafe-image
+          path: learn-cafe-image.tar.gz
+          retention-days: 1
+```
+
+```yaml caption="The publish job downloads it, loads it, and pushes it"
+  publish:
+    name: Push the image
+    needs: [image, smoke]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ${{ needs.image.outputs.image }}
+    steps:
+      - name: Download the image the image job built
+        uses: actions/download-artifact@v8
+        with:
+          name: learn-cafe-image
+      - name: Load the image into Docker
+        run: docker load --input learn-cafe-image.tar.gz
+      # ...log in to ghcr.io, tag it latest, and push both tags...
+```
+
+| Command | What it does |
+| ------- | ------------ |
+| `docker save IMAGE` | Writes the whole image, every layer, as one `tar` file |
+| `gzip` | Squeezes the file, so it uploads and downloads faster (the café's is about 50 MB) |
+| `docker load --input FILE` | Reads the file back into Docker, with its name and tag |
+
+`retention-days: 1` because the image is only needed for the rest of this run; the real copy goes to `ghcr.io`.
+
+The image's **name** travels differently, as a **job output**. The image job gives its "Name the image" step an `id: name`, the step writes `image=ghcr.io/...` to `$GITHUB_OUTPUT`, and the job lists it under `outputs:`. Any job that `needs: image` can then read `${{ needs.image.outputs.image }}`. Use outputs for short text, and artifacts for files.
+
+Notice the whole `publish` job has the `if:` now, and it's the only job with `packages: write`. Pull requests stop after the checks, and the job that can push holds no code it built itself.
+</Step>
+
+<Step id="reusable-workflows" title="A reusable workflow: call a whole workflow">
+Lint and Test are what every Python project at the café would want, with different Python versions. Rather than copy those jobs, put them in their own workflow that other workflows can **call**:
+
+```yaml caption=".github/workflows/python-checks.yml: a reusable workflow"
+name: Python checks
+
+on:
+  workflow_call:
+    inputs:
+      python-versions:
+        description: The Python versions to test on, as a JSON list
+        type: string
+        default: '["3.15"]'
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+      - name: Set up the café
+        uses: ./.github/actions/setup-cafe
+      - name: Lint with ruff
+        run: ruff check --output-format github .
+
+  test:
+    name: Test (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ${{ fromJSON(inputs.python-versions) }}
+    steps:
+      # ...check out, set up the café with matrix.python-version, run pytest, upload the results...
+```
+
+**`on: workflow_call`** is what makes it reusable: it never runs by itself, only when another workflow calls it. **`inputs`** are its parameters, each with a `type` (`string`, `number` or `boolean`) and an optional `default`, read inside it as `${{ inputs.python-versions }}`. An input can't be a list, so the versions are passed as JSON text, and `fromJSON` turns that back into a list for the matrix.
+
+The caller uses it as a **job**, with `uses:` instead of `runs-on:` and `steps:`:
+
+```yaml caption="ci.yml calls the reusable workflow as its checks job"
+jobs:
+  checks:
+    name: Checks
+    uses: ./.github/workflows/python-checks.yml
+    with:
+      python-versions: '["3.13", "3.14", "3.15"]'
+```
+
+`./` means "in this repository". Another repository can call it too, as `OWNER/REPO/.github/workflows/python-checks.yml@main`. A reusable workflow doesn't get the caller's secrets automatically; the caller passes them with `secrets:`, or all of them with `secrets: inherit`. These checks need none.
+
+The called jobs appear under the caller's job name, as **`Checks / Lint`** and **`Checks / Test (Python 3.13)`**. Required checks match job names exactly, so after this change, update your branch's required checks (Lesson 4) to the new names.
+
+<PreferenceBlock for="visual" title="Picture a set menu">
+
+A reusable workflow is like the café's set menu: one card that lists several dishes, cooked the same way every time. A customer orders "the set menu, with tea" (the call, with an input), instead of reading out every dish.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="composite-actions" title="A composite action: bundle a few steps">
+Every job begins the same way: check out the code, set up Python with pip's cache, install the dependencies. A **composite action** bundles steps like these into a single step you can `uses:`. It lives in a folder with an `action.yml` file:
+
+```yaml caption=".github/actions/setup-cafe/action.yml: a composite action"
+name: Set up the café
+description: Set up Python with pip's cache, and install the café's dependencies.
+
+inputs:
+  python-version:
+    description: The Python version to use. Leave it empty to use the one in .python-version.
+    required: false
+    default: ''
+  requirements:
+    description: The requirements file to install.
+    required: false
+    default: requirements-dev.txt
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python ${{ inputs.python-version }}
+      if: inputs.python-version != ''
+      uses: actions/setup-python@v7
+      with:
+        python-version: ${{ inputs.python-version }}
+        cache: pip
+        cache-dependency-path: requirements*.txt
+    - name: Set up Python from .python-version
+      if: inputs.python-version == ''
+      uses: actions/setup-python@v7
+      with:
+        python-version-file: .python-version
+        cache: pip
+        cache-dependency-path: requirements*.txt
+    - name: Install the dependencies
+      shell: bash
+      env:
+        REQUIREMENTS: ${{ inputs.requirements }}
+      run: pip install -r "$REQUIREMENTS"
+```
+
+| Part | What it says |
+| ---- | ------------ |
+| `inputs` | Like a reusable workflow's, read as `${{ inputs.NAME }}` |
+| `runs: using: composite` | "This action is made of steps", rather than JavaScript or a Docker container |
+| `steps` | Ordinary steps, which can `uses:` other actions |
+| `shell: bash` | **Required** on every `run` step in a composite action; there's no default |
+
+A job uses it like any action, after `actions/checkout` (the action is part of your code, so it must be checked out first):
+
+```yaml caption="The Smoke test sets up the café in one step"
+      - name: Check out the code
+        uses: actions/checkout@v7
+      - name: Set up the café
+        uses: ./.github/actions/setup-cafe
+        with:
+          requirements: requirements.txt
+```
+
+Notice the `run` step passes the input through `env:` rather than writing `${{ inputs.requirements }}` into the command, for the same reason as secrets in Lesson 6: the value never becomes part of the script.
+</Step>
+
+<Step id="which-to-reuse" title="Reusable workflow or composite action?">
+Both remove copy-and-paste, but at different sizes:
+
+| | Reusable workflow | Composite action |
+| - | ----------------- | ---------------- |
+| Reuses | Whole **jobs**, with their runners | A few **steps**, inside one job |
+| Lives in | `.github/workflows/NAME.yml`, with `on: workflow_call` | Any folder with an `action.yml`, such as `.github/actions/NAME/` |
+| Used with | `uses:` on a **job** | `uses:` on a **step** |
+| Can choose runners, matrices, `permissions`? | Yes | No, it runs in the caller's job |
+| Gets secrets | Only those passed with `secrets:` | Whatever the step passes in |
+| Shows in the log as | Separate jobs, `Checks / Lint` | One step, `Set up the café` |
+| Café example | `python-checks.yml`: Lint and Test | `setup-cafe`: Python and dependencies |
+
+A quick rule: if what you'd copy has its own `runs-on`, make it a reusable workflow. If it's a few steps that every job repeats, make it a composite action.
+
+Here's the café's whole pipeline after this Lesson, job by job:
+
+| Job | Needs | What it does |
+| --- | ----- | ------------ |
+| `checks` (calls `python-checks.yml`) | | Lint, and Test on three Pythons, uploading each report |
+| `smoke` | `checks` | The smoke test from Lesson 6, set up with `setup-cafe` |
+| `image` | `checks` | Builds and checks the image, uploads it as `learn-cafe-image` |
+| `publish` | `image`, `smoke` | On `main` only: downloads, loads and pushes that same image |
+</Step>
+
+<Step id="push-and-watch" title="Put the new pipeline through a pull request">
+In this Terminal Lab you've made the three files in your editor, exactly as in the last Steps: the new `python-checks.yml`, the new `setup-cafe/action.yml`, and the changed `ci.yml`. (To start from here instead, run `start-lesson.sh 8` on your copy, then make the changes.) Put them through a pull request and watch the checks. The jobs have new names now, so, as in Lesson 5, the pull request can't merge until you update the ruleset in your browser:
+
+1. In your repository, open **Settings**, **Rules**, **Rulesets**, and the `Protect main` ruleset.
+2. Under **Require status checks to pass**, remove **Lint**, **Test (Python 3.13)**, **Test (Python 3.14)** and **Test (Python 3.15)** with their bin icons.
+3. Choose **Add checks**, and add **Checks / Lint**, **Checks / Test (Python 3.13)**, **Checks / Test (Python 3.14)** and **Checks / Test (Python 3.15)**. Choose **Save changes**.
+
+<TerminalLab id="push-the-shared-pipeline" />
+</Step>
+
+<Step id="download-artifacts" title="Download a run's artifacts with gh">
+A run's artifacts are listed on its page, with a download button. From the terminal, **`gh run view`** lists them under **ARTIFACTS**, and **`gh run download`** fetches them:
+
+| Command | What it downloads |
+| ------- | ----------------- |
+| `gh run download RUN-ID` | Every artifact, each into a folder named after it |
+| `gh run download RUN-ID --name NAME` | Just one artifact, unzipped into this folder |
+| `gh run download RUN-ID --name NAME --dir FOLDER` | Just one, into `FOLDER` |
+
+In this Terminal Lab, download the Python 3.15 test results from your pull request's run and check what's inside.
+
+<TerminalLab id="download-the-artifacts" />
+
+<TryIt>
+
+```bash caption="Download every artifact of the run, each into its own folder (the image is about 50 MB)"
+gh run download 19939640385
+```
+
+</TryIt>
+</Step>
+
+<KeyPoints>
+- Every job has a fresh runner, so files don't pass between jobs on their own: upload them with `actions/upload-artifact` and download them in a later job (or with `gh run download`), with `retention-days` to say how long to keep them.
+- Use `if: ${{ !cancelled() }}` to upload test results even when a test fails, and give each matrix job's artifact its own name.
+- Build the image once, pass it to the push job as an artifact with `docker save` and `docker load`, so the image that was checked is the image that's pushed; pass short text such as its name as a job output.
+- A reusable workflow (`on: workflow_call`, with `inputs`) shares whole jobs and is called with `uses:` on a job; its jobs appear as `Checks / Lint`, so update required checks.
+- A composite action (`action.yml` with `runs: using: composite`) bundles a few steps into one `uses:` step; every `run` step in it needs `shell: bash`.
+</KeyPoints>

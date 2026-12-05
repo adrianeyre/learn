@@ -1,0 +1,227 @@
+---
+title: Drift, Import & Refactoring
+description: Spot changes made outside Terraform with plan -refresh-only, bring a container made by hand under Terraform's care with an import block, rename a module safely with a moved block, and fix the state with terraform state commands.
+estimatedMinutes: 25
+recommendedLessons:
+  - docker/running-containers
+  - docker/container-networking
+  - git/branches
+  - terraform/plan-apply
+  - terraform/modules
+  - terraform/remote-state-locking
+relatedCheatsheets:
+  - state-at-a-glance
+  - hcl-reference
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Terraform: '1.17.3'
+    Docker provider: '4.7.0'
+    Docker Engine: '29.10'
+    PostgreSQL: '19.0'
+    Git: '2.54'
+---
+
+<Overview>
+Terraform's code says what the café should look like, and its state says what Terraform made. Real life doesn't always agree with either. Someone changes a container by hand in a hurry. Someone made the till with `docker run` years before the café used Terraform. Someone renames a module in the code, and Terraform thinks the old one should be destroyed and a new one made. This Lesson is about keeping code, state and the real world in line when that happens.
+
+You'll learn three skills. **Drift** is when the real infrastructure has changed outside Terraform: you'll spot it with `terraform plan -refresh-only` and decide whether to put it back or keep it. **Importing** brings something that already exists, such as the café's hand-made till, under Terraform's care with an `import` block, without destroying it and making it again. **Refactoring** means changing how the code is organised without changing what it makes: a `moved` block renames something safely, and the `terraform state` commands let you look inside the state and fix it by hand when you must.
+
+Every team that has used Terraform for more than a few months needs these. Most real projects start with things made by hand, and code always gets tidied as it grows. This Lesson builds on Plan & Apply, because every skill here ends with reading a plan carefully, and on Terraform in CI/CD, where a nightly `plan -detailed-exitcode` can catch drift for you. It's the last Lesson in the Course.
+
+In the Terminal Labs you'll change a container behind Terraform's back and catch it, make the till by hand and import it, rename the specials module with a `moved` block, and use `terraform state list`, `show` and `rm`.
+</Overview>
+
+<Step id="when-reality-changes" title="When reality changes behind Terraform's back">
+Terraform keeps three things in mind:
+
+1. **The code**: the `.tf` files, saying what you want.
+2. **The state**: Terraform's record of what it made, with each thing's real id.
+3. **The real infrastructure**: the containers, networks and volumes that actually exist.
+
+After a `terraform apply`, all three agree. **Drift** is when the real infrastructure no longer matches what Terraform last recorded, because something changed it outside Terraform. At the café, that might be:
+
+- Someone runs `docker update` on the menu container to fix a problem at 7am, and never puts the fix in the code.
+- A cloud provider changes a default setting on its side.
+- Someone deletes a container by hand, thinking it's no longer used.
+
+Drift matters because the next `terraform apply` will quietly **undo** the hand-made change, to make reality match the code again. If that change was the 7am fix, applying an unrelated change at lunchtime puts the problem back. Drift is also a warning sign: someone has the power to change things without a review.
+
+The best defence is to make every change through Terraform, and through a pipeline, as in Terraform in CI/CD. But drift still happens, so you need to spot it, and then decide what to do about it.
+</Step>
+
+<Step id="spot-drift-with-refresh-only" title="Spot drift with plan -refresh-only">
+Every `terraform plan` starts by **refreshing**: it asks the provider for the latest details of everything in the state. Normally, it then compares those details with the code and plans the changes needed to make reality match the code.
+
+**`terraform plan -refresh-only`** stops after the refresh. Instead of planning changes to the infrastructure, it shows what has changed **since the last apply**, under "Objects have changed outside of Terraform". It never changes the infrastructure, so it's a safe way to ask "has anyone changed anything?".
+
+Be ready for some noise. The refresh fills in details the provider didn't record the first time, such as empty lists (`+ dns = []`), and those show up too. Look for lines with `~` and an arrow, `->`, which show an old value changing to a new one: that's real drift.
+
+When you find drift, you have two choices:
+
+| You want to…                      | Do this                                                                                                            |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| **Put it back** to match the code | Run `terraform plan`, check it only undoes the drift, then `terraform apply`                                       |
+| **Keep it**                       | Change the code to match, so `terraform plan` shows no changes. Then `terraform apply -refresh-only` records the new values in the state |
+
+In this Terminal Lab, someone sets the menu container to restart itself **always** (`docker update --restart always`), outside Terraform. The code says `restart = "no"`. You'll catch the change, see the plan to undo it, and put it back. The Lab uses `terraform apply -auto-approve` to skip the "Enter a value:" question, so it doesn't need a second answer. In real work, read the plan and type `yes` yourself.
+
+<TerminalLab id="catch-the-drift" />
+
+<TryIt>
+
+```bash caption="Change the menu container behind Terraform's back, then catch it"
+docker update --restart always cafe-menu
+terraform plan -refresh-only
+```
+
+</TryIt>
+
+In Terraform in CI/CD, you saw `terraform plan -detailed-exitcode` return `2` when there are changes. A scheduled pipeline job that runs it every night is a simple drift alarm: if it returns `2` and nobody has merged anything, something changed by hand.
+</Step>
+
+<Step id="import-with-an-import-block" title="Bring in the hand-made till with an import block">
+Before the café used Terraform, someone set up the till by hand, with `docker run`. The practice repository's `till.sh` does the same, and saves the container's id in a file, `till.id`. The till runs on the café's network, but Terraform knows nothing about it: it isn't in the code or the state.
+
+You can't just add a `resource` block for it and apply. Terraform would try to **create** a second container called `cafe-till`, and Docker would refuse, because that name is taken. You need to tell Terraform "this resource in my code is that container, which already exists". That's **importing**.
+
+Since Terraform 1.5, you import with an **`import` block**, written in the code like everything else. `to` names the resource in your code, and `id` is the real thing's id, in whatever form the provider expects. For a Docker container, that's its long id:
+
+```hcl caption="import.tf at lesson-11-import: bring the till under Terraform's care"
+import {
+  to = docker_container.till
+  id = trimspace(file("${path.module}/till.id"))
+}
+```
+
+`file` reads `till.id`, and `trimspace` removes the line break at the end. You also need the resource block that `to` points at, describing the till as it really is:
+
+```hcl caption="till.tf at lesson-11-import: the till, written as code"
+resource "docker_container" "till" {
+  name         = "cafe-till"
+  image        = "nginx:1.30.8-alpine"
+  network_mode = "cafe-net"
+
+  # The image sets these, not us: leave them as they are.
+  lifecycle {
+    ignore_changes = [env]
+  }
+}
+```
+
+The `lifecycle` block's **`ignore_changes`** tells Terraform not to manage some arguments. The nginx image sets the container's environment variables (`env`) itself; without this line, Terraform would see that the code doesn't list them and plan to **replace** the till to remove them. You'll see that in the next Step.
+
+Because the import is in the code, it's reviewed in a pull request, it shows up in `terraform plan` as "1 to import", and nothing happens until `terraform apply`. Once it's applied, the till is in the state, and the `import` block has done its job: delete it, as `lesson-11-done` does. (Leaving it does no harm; Terraform skips imports that are already done.)
+
+<TerminalLab id="import-the-till" />
+
+Read the plan for an import as carefully as any other. **"1 to import, 0 to add, 1 to change, 0 to destroy"** is what you want: the till is imported, and Terraform only fills in a few settings it keeps for itself, such as `must_run = true`, without touching the container. If an import plan says "must be replaced" or anything "to destroy", stop and fix the code first: applying it would destroy the very thing you meant to keep.
+</Step>
+
+<Step id="review-generated-config" title="Let Terraform write the code, then review it">
+Writing the resource block by hand means knowing every argument that matters. Terraform can write a first draft for you. With an `import` block in place but **no** resource block for it, run:
+
+```bash caption="Ask Terraform to write the resource block for an import"
+terraform plan -generate-config-out=generated.tf
+```
+
+Terraform asks the provider for everything about the till and writes it into `generated.tf`. It only does this for imports that haven't happened yet, so you'd run it before `terraform apply`. Here's what it wrote on a fresh copy of the café at `lesson-11-import`, with the till made by `till.sh` and `till.tf` deleted first:
+
+```hcl caption="The start and end of generated.tf, written by terraform plan -generate-config-out"
+# __generated__ by Terraform
+# Please review these resources and move them into your main configuration files.
+
+# __generated__ by Terraform from "42309c15230a288cf69ce733015cd051679f32575d414e35a3afe8cd54a87999"
+resource "docker_container" "till" {
+  attach                                      = null
+  cgroup_parent                               = null
+  cgroupns_mode                               = null
+  command                                     = ["nginx", "-g", "daemon off;"]
+  container_read_refresh_timeout_milliseconds = null
+  cpu_period                                  = null
+  # … 48 more arguments …
+  wait                                        = null
+  wait_timeout                                = null
+  working_dir                                 = "/"
+}
+```
+
+It sets 57 arguments, most of them `null` or copies of what the image already sets, such as `hostname = "42309c15230a"`. Worse, the same plan says this:
+
+```text caption="Part of the same plan: the generated code would replace the till"
+  # docker_container.till must be replaced
+  # (imported from "42309c15230a288cf69ce733015cd051679f32575d414e35a3afe8cd54a87999")
+  # Warning: this will destroy the imported resource
+-/+ resource "docker_container" "till" {
+      …
+      + env                                         = (known after apply) # forces replacement
+```
+
+The generated code doesn't mention `env`, and the Docker provider can't change a container's environment without replacing it. So applying it would **destroy the till** and make a new one: exactly what an import is meant to avoid. Terraform warns you that config generation is **experimental** and asks you to "review the configuration and edit it as necessary".
+
+So treat generated code as a starting point, never as the answer:
+
+1. **Keep only what matters.** The café's `till.tf` keeps three arguments: `name`, `image` and `network_mode`. Defaults and values the image sets are left out.
+2. **Fix anything that forces replacement.** Here, `ignore_changes = [env]` tells Terraform to leave the image's environment alone.
+3. **Plan again until it says "0 to destroy"**, then move the code into the right file and delete `generated.tf`.
+
+With the tidy `till.tf`, the plan you saw in the Terminal Lab imports the till with nothing to destroy.
+</Step>
+
+<Step id="rename-with-moved" title="Rename safely with a moved block">
+The café's specials page is made by `module "specials"`. The team decides it should be called `specials_board`, to make room for a specials printer later. It's just a name in the code, but Terraform uses names as **addresses**: it records the specials container in the state as `module.specials.docker_container.site`. Rename the module and Terraform sees an address with nothing in the code (so: destroy it) and a new address with nothing in the state (so: create it). The page would go down while it's replaced.
+
+A **`moved` block** tells Terraform that an old address and a new address are the same thing:
+
+```hcl caption="main.tf at lesson-11-done: the module's new name, and a moved block"
+module "specials_board" {
+  source = "./modules/cafe-site"
+  # …
+}
+
+moved {
+  from = module.specials
+  to   = module.specials_board
+}
+```
+
+On the next plan, Terraform moves each thing in the state to its new address, and says so: "has moved to". Nothing is destroyed or created. `moved` works for renaming a resource (`docker_container.orders` to `docker_container.order_store`), renaming a module, moving a resource into a module, or adding `count` or `for_each` to one.
+
+Because a `moved` block is code, it's reviewed in a pull request, and it works for everyone: your teammates' copies, your `dev` and `prod` states and the pipeline all move the same way when they next plan. Leave it in the code for a while, until every copy has applied it. If the module is shared with other teams, keep it for good, as a note of the old name.
+
+<TerminalLab id="rename-with-a-moved-block" />
+</Step>
+
+<Step id="terraform-state-commands" title="Look inside the state, and fix it by hand">
+The **`terraform state`** commands work directly on the state. Two only read it, and are safe at any time:
+
+- **`terraform state list`** lists the address of everything in the state. You used it in the Lab to check the till had been imported.
+- **`terraform state show ADDRESS`** prints everything the state records about one thing, such as `docker_container.till`.
+
+Two change the state, and **only** the state. They never touch the real infrastructure:
+
+- **`terraform state rm ADDRESS`** makes Terraform **forget** something, without destroying it. Use it when something should stop being managed by this code, for example because another team's code will manage it now. After `state rm`, the till is still running; Terraform just doesn't know about it any more.
+- **`terraform state mv OLD NEW`** moves something to a new address in the state. It does what a `moved` block does, but straight away, only in the state you're using, with no review and no record in the code. Prefer a `moved` block; keep `state mv` for one-off fixes.
+
+There's also a code-based way to forget something, like `state rm`: the **`removed` block**. Delete the resource from the code and add `removed { from = docker_container.till }` with `lifecycle { destroy = false }`, and the next apply forgets it without destroying it, reviewed in a pull request like everything else.
+
+Finally, there's an older way to import: the **`terraform import ADDRESS ID`** command. It imports straight into the state, with no plan to review first, so prefer an `import` block. It's useful to put back something you've just removed with `state rm`, which is what you'll do in this Terminal Lab.
+
+**Change the state with care.** Before any command that changes it, make sure nobody else is applying (the lock helps), and make a copy with `terraform state pull > backup.tfstate`. Afterwards, always run `terraform plan`, and check it shows only what you expect.
+
+<TerminalLab id="state-commands" />
+
+<PreferenceBlock for="reading-writing" title="Which tool would you use?">
+
+For each situation, write down whether you'd use `terraform plan -refresh-only`, an `import` block, a `moved` block, a `removed` block or `terraform state rm`, and why. One: a database made by hand two years ago now needs to be managed with Terraform. Two: you want to rename `docker_container.orders` to `docker_container.order_store`. Three: the orders store will be managed by another team's code from now on. Four: someone says they "might have changed something" on the menu container last night. Jot your answers in **Take notes**.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Drift is when the real infrastructure has changed outside Terraform. `terraform plan -refresh-only` shows what changed without changing anything; then either apply to put it back, or change the code to keep it.
+- An `import` block brings something that already exists, such as the hand-made till, under Terraform's care. Write its resource block, check the plan says "to import" with "0 to destroy", apply, then delete the `import` block.
+- `terraform plan -generate-config-out` writes a first draft of the code, but always review it: the till's draft would have replaced it, until it was cut down and given `ignore_changes = [env]`.
+- A `moved` block renames a resource or module safely, moving it in the state instead of destroying it and making it again.
+- `terraform state list` and `state show` read the state; `state rm` forgets something without destroying it, and `state mv` moves it. Prefer `moved` and `removed` blocks, which are reviewed in code, and always plan after changing state by hand.
+</KeyPoints>

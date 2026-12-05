@@ -1,0 +1,307 @@
+---
+title: Grouping & Aggregates
+description: Summarise the café's data with COUNT, SUM, AVG, MIN and MAX, see how COUNT(*) and COUNT(column) treat NULL, group rows with GROUP BY, filter the groups with HAVING, and work out daily takings with a running total from a window function.
+estimatedMinutes: 30
+recommendedLessons:
+  - sql-and-postgresql/joins
+  - sql-and-postgresql/filtering-sorting-limiting
+  - sql-and-postgresql/tables-rows-types
+  - sql-and-postgresql/why-databases
+relatedCheatsheets:
+  - sql-essentials
+  - joins-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    PostgreSQL: '19.0'
+    psql: '19.0'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+So far every query has given you rows: menu items, orders, order lines. But the questions a café owner asks are usually about **totals**. How much did we take yesterday? How many orders came through the app? What's our best-selling coffee? Which customers come in most? Nobody wants 99,977 orders on screen; they want one number, or one line per day, or one line per category.
+
+This Lesson teaches the SQL for that. **Aggregate functions** such as `count`, `sum`, `avg`, `min` and `max` squash many rows into one value. **`GROUP BY`** splits the rows into groups first, such as one group per channel or per day, and runs the aggregates once for each group. **`HAVING`** then keeps only the groups you want, such as customers with at least 100 orders. You'll also learn the difference between `count(*)` and `count(column)`, which comes down to `NULL`, and why a count after a join can be wrong.
+
+Last, you'll take a first look at **window functions**. They work out totals and averages too, but keep every row, so you can show each day's takings next to a running total for the week, or each cake next to the average price of all cakes. They're one of the most useful things in SQL, and many people who've used it for years have never met them.
+
+In four Terminal Labs you'll summarise the menu and the café's six months of takings, count and total by channel and category, use `HAVING` to find the café's regulars, and work out the daily takings for the first week of the year with a running total and a ranking. Start the café first: in the `learn-sql-practice` folder, run `docker compose up --detach --wait`.
+</Overview>
+
+<Step id="aggregate-functions" title="Aggregate functions: many rows in, one value out">
+An **aggregate function** takes a whole column of values and gives back a single answer. There are five you'll use all the time:
+
+| Function     | Gives you                                  | Café example                        |
+| ------------ | ------------------------------------------ | ----------------------------------- |
+| `count(*)`   | How many rows there are                    | How many menu items?                |
+| `sum(x)`     | All the values added together              | Total takings                       |
+| `avg(x)`     | The average (the sum divided by the count) | Average price of a coffee           |
+| `min(x)`     | The smallest value                         | The cheapest item                   |
+| `max(x)`     | The largest value                          | The latest order                    |
+
+Put one in the `SELECT` list and the whole answer becomes **one row**, however many rows went in:
+
+```text caption="Thirty menu items, summarised in one row"
+cafe=# SELECT count(*) AS items, min(price) AS cheapest, max(price) AS dearest, round(avg(price), 2) AS average FROM menu_items;
+ items | cheapest | dearest | average
+-------+----------+---------+---------
+    30 |     2.20 |    6.50 |    3.65
+(1 row)
+```
+
+`avg` gives as many decimal places as it can (`3.6483333333333333` here), so wrap it in `round(…, 2)` for money. `min` and `max` work on text and times as well as numbers: `min(ordered_at)` is the café's first order of the year.
+
+Aggregates run **after** `WHERE`. The `WHERE` decides which rows go in; the aggregate summarises whatever is left. So `SELECT count(*) FROM orders WHERE channel = 'app'` counts only the app orders.
+
+One thing you can't do is mix an aggregate with a plain column, as in `SELECT name, count(*) FROM menu_items`. The count is one row; the names are thirty. Which name would go next to the count? PostgreSQL refuses. You'll see how `GROUP BY` solves that in a moment.
+</Step>
+
+<Step id="count-star-vs-column" title="count(*) or count(column)? It depends on NULL">
+`count` comes in three forms, and they give different answers on the same table:
+
+| Form                      | Counts                                             | On `orders` |
+| ------------------------- | -------------------------------------------------- | ----------- |
+| `count(*)`                | Every row                                          | 99,977      |
+| `count(customer_id)`      | Rows where `customer_id` is **not** `NULL`         | 78,857      |
+| `count(DISTINCT customer_id)` | Different non-`NULL` values                    | 4,989       |
+
+The difference is `NULL`. Walk-in orders have no customer, so `count(customer_id)` skips them. That's a feature: `count(phone)` on `customers` tells you how many have given a phone number (3,464 of 5,000) without a `WHERE`.
+
+The rule is the same for every aggregate: **`sum`, `avg`, `min`, `max` and `count(column)` all ignore `NULL`s**. Only `count(*)` counts rows whatever is in them. Usually that's what you want, but it can surprise you. An average of a column with `NULL`s in it is the average of the values that are there, not of every row.
+
+And when no rows go in at all, `count` gives `0`, but the others give `NULL`, not `0`. There's no soup on the menu:
+
+```text caption="No rows in: count is 0, but sum and avg are NULL"
+cafe=# \pset null '(null)'
+Null display is "(null)".
+cafe=# SELECT count(*) AS items, sum(price) AS total, avg(price) AS average FROM menu_items WHERE category = 'soup';
+ items | total  | average
+-------+--------+---------
+     0 | (null) |  (null)
+(1 row)
+
+cafe=# SELECT coalesce(sum(price), 0) AS total FROM menu_items WHERE category = 'soup';
+ total
+-------
+     0
+(1 row)
+```
+
+**`coalesce(a, b)`** gives `a`, or `b` if `a` is `NULL`. It's the usual way to turn "no takings" into a `0` on a report.
+
+In this Terminal Lab you'll reset the café, summarise the menu, compare the three kinds of `count`, and add up six months of takings.
+
+<TerminalLab id="summarise-with-aggregates" />
+</Step>
+
+<Step id="sum-and-avg-takings" title="Add up expressions, not just columns">
+The café's **takings** are what its customers paid. No column holds that: each order line has a `quantity` and a `unit_price`, so a line's value is `quantity * unit_price`. Aggregates take any expression, so `sum(ol.quantity * ol.unit_price)` works the value out for each line and adds them all up.
+
+Two things decide whether that total is right:
+
+1. **Which rows go in.** Cancelled orders weren't paid for, so they mustn't count. The status is on the order, not the line, so join `order_lines` to `orders` and use `WHERE o.status <> 'cancelled'`. That gives the £647,029.45 you saw in the Lab; with the cancelled orders left in, it's £660,790.25.
+2. **What one row means.** In the Joins Lesson you saw that joining down a one-to-many link repeats rows. Here the join goes **up**, from each line to its one order, so there's still exactly one row per line, and the sum counts each line once.
+
+`avg` works the same way. `round(avg(quantity * unit_price), 2)` over every order line gives `4.03`: the average line is worth about £4. That's not the average **order**, though, because an order can have several lines. Always check what one row stands for before you average it.
+
+| Question                                 | Aggregate                                     | Over rows of…       |
+| ---------------------------------------- | --------------------------------------------- | ------------------- |
+| Total takings                            | `sum(ol.quantity * ol.unit_price)`            | order lines         |
+| Items sold                               | `sum(ol.quantity)`                            | order lines         |
+| Average line value                       | `avg(ol.quantity * ol.unit_price)`            | order lines         |
+| Number of orders                         | `count(*)` (no join) or `count(DISTINCT o.order_id)` | orders, or lines |
+| First and last order                     | `min(o.ordered_at)`, `max(o.ordered_at)`      | orders              |
+</Step>
+
+<Step id="group-by" title="GROUP BY: one answer for each group">
+One total for the whole café is useful, but most reports need one line per **something**: per channel, per category, per day. **`GROUP BY`** does that. It sorts the rows into groups that share the same value, then runs each aggregate once per group:
+
+```sql caption="One row per channel, with its count"
+SELECT channel, count(*) AS orders
+FROM orders
+GROUP BY channel
+ORDER BY orders DESC;
+```
+
+Picture the café's 99,977 orders being dropped into three buckets labelled `counter`, `app` and `phone`. Then each bucket is counted. The answer has three rows, one per bucket.
+
+There's one firm rule. Every column in the `SELECT` list must either be **in the `GROUP BY`**, or be **inside an aggregate**. `channel` is fine, because each group has exactly one channel. But `SELECT category, name, count(*) … GROUP BY category` fails, because the coffee group has eight names and only one row to show them in.
+
+You can group by more than one column, which makes a group for each combination:
+
+```text caption="One group for each channel and status"
+cafe=# SELECT channel, status, count(*) FROM orders GROUP BY channel, status ORDER BY channel, status;
+ channel |  status   | count
+---------+-----------+-------
+ app     | cancelled |   573
+ app     | collected | 29214
+ app     | placed    |     2
+ counter | cancelled |  1257
+ counter | collected | 58921
+ counter | placed    |     2
+ counter | ready     |     6
+ phone   | cancelled |   190
+ phone   | collected |  9810
+ phone   | placed    |     1
+ phone   | ready     |     1
+(11 rows)
+```
+
+Groups work on joined rows too, so you can total the takings for each menu category by joining the lines to the menu and grouping by `mi.category`.
+
+In this Terminal Lab you'll count orders per channel, summarise the menu per category, break the `GROUP BY` rule on purpose, and total the takings per category.
+
+<TerminalLab id="group-by-category" />
+
+<PreferenceBlock for="visual" title="Picture the buckets">
+
+Picture `GROUP BY` as a row of buckets, one for each different value. Every row is dropped into the bucket that matches it. Then each aggregate looks into one bucket at a time: `count(*)` counts what's in it, `sum` adds it up. The answer has one row per bucket, and only things that are the same for the whole bucket (the label, or a total) can go in that row.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="having" title="HAVING: filter the groups, not the rows">
+Which customers have placed at least 100 orders? You need to count orders per customer, then keep only the big counts. `WHERE` can't do the second part: it runs on single rows, **before** any grouping, so there's no count for it to test yet. PostgreSQL says so: "aggregate functions are not allowed in WHERE".
+
+**`HAVING`** is the filter for groups. It runs **after** `GROUP BY`, so it can test an aggregate:
+
+```sql caption="Customers with at least 100 orders"
+SELECT c.customer_id, c.name, count(*) AS orders
+FROM orders AS o
+JOIN customers AS c ON c.customer_id = o.customer_id
+GROUP BY c.customer_id, c.name
+HAVING count(*) >= 100
+ORDER BY orders DESC;
+```
+
+The clauses always go in the same order, and PostgreSQL works through them in roughly this order too:
+
+| Clause      | What it does                                  | Can use aggregates? |
+| ----------- | --------------------------------------------- | ------------------- |
+| `FROM`/`JOIN` | Gathers the rows                            | no                  |
+| `WHERE`     | Throws away single rows                       | no                  |
+| `GROUP BY`  | Puts the rows that are left into groups        | no                  |
+| `HAVING`    | Throws away whole groups                       | yes                 |
+| `SELECT`    | Works out the columns, one row per group      | yes                 |
+| `ORDER BY`  | Sorts the answer                              | yes                 |
+| `LIMIT`     | Keeps the first few rows                      | no                  |
+
+That order explains why you can `ORDER BY` a column alias such as `orders`, but can't use one in `WHERE`.
+
+Use both filters together when you need to: `WHERE o.channel = 'app'` picks which **rows** are counted, then `HAVING count(*) >= 50` picks which **groups** are shown. A test that doesn't involve an aggregate, such as the channel, belongs in `WHERE`: it's clearer, and it throws rows away before the work of grouping them.
+
+In this Terminal Lab you'll try `WHERE` with a count and see it fail, fix it with `HAVING`, then find the café's regulars, and its regular app users.
+
+<TerminalLab id="filter-groups-with-having" />
+
+<PreferenceBlock for="listening" title="Say where each filter goes">
+
+Read a request out loud and listen for "each" or "per". "Customers who ordered on the app, with at least 50 such orders" has two filters: "ordered on the app" is about each **order**, so it's `WHERE`; "at least 50" is about each **customer's group**, so it's `HAVING`.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="daily-takings" title="Daily takings: group by the day">
+The number the café's owner checks every evening is the day's **takings**. Each order has `ordered_at`, an exact moment such as `2026-01-01 07:01:15+00`. To group by day, turn that moment into just its date with **`::date`**, then group by it:
+
+```sql caption="Takings for each day of the first week"
+SELECT o.ordered_at::date AS day, sum(ol.quantity * ol.unit_price) AS takings
+FROM orders AS o
+JOIN order_lines AS ol ON ol.order_id = o.order_id
+WHERE o.status <> 'cancelled' AND o.ordered_at < '2026-01-08'
+GROUP BY day
+ORDER BY day;
+```
+
+`::date` uses your session's time zone, which is UTC on the café's server. A café in London would set its session to `Europe/London` first (as in Tables, Rows & Types), or in summer an order at half past midnight, London time, would count towards the day before.
+
+For one line per month, **`date_trunc('month', o.ordered_at)`** cuts each moment back to the start of its month:
+
+```text caption="Takings for each month"
+cafe=# SELECT date_trunc('month', o.ordered_at)::date AS month, sum(ol.quantity * ol.unit_price) AS takings
+cafe-#   FROM orders AS o JOIN order_lines AS ol ON ol.order_id = o.order_id
+cafe-#  WHERE o.status <> 'cancelled'
+cafe-#  GROUP BY month ORDER BY month;
+   month    |  takings
+------------+-----------
+ 2026-01-01 | 111444.10
+ 2026-02-01 | 100170.40
+ 2026-03-01 | 107685.40
+ 2026-04-01 | 110374.75
+ 2026-05-01 | 109470.30
+ 2026-06-01 | 107884.50
+(6 rows)
+```
+
+February is the shortest month, and it shows. And the best single day? Sort by takings and keep the top three:
+
+```text caption="The three best days of the six months"
+cafe=# SELECT o.ordered_at::date AS day, sum(ol.quantity * ol.unit_price) AS takings
+cafe-#   FROM orders AS o JOIN order_lines AS ol ON ol.order_id = o.order_id
+cafe-#  WHERE o.status <> 'cancelled'
+cafe-#  GROUP BY day ORDER BY takings DESC LIMIT 3;
+    day     | takings
+------------+---------
+ 2026-04-11 | 5155.40
+ 2026-06-13 | 5013.15
+ 2026-02-21 | 5006.45
+(3 rows)
+```
+
+All three are Saturdays. Watch out if you count orders on this join, though: one row is a line, so `count(*)` gives 837 for 1 January when the café took 511 orders. Use `count(DISTINCT o.order_id)`, or count orders in a query without the lines.
+</Step>
+
+<Step id="window-functions" title="Window functions: totals that keep every row">
+`GROUP BY` squashes each group into one row. Sometimes you want the total **and** the rows: each day's takings with a running total beside it, or each cake with the average price of all cakes. That's what a **window function** does. It's an aggregate followed by **`OVER (…)`**, and it keeps every row.
+
+| You write                                    | Each row gets                                       |
+| -------------------------------------------- | --------------------------------------------------- |
+| `avg(price) OVER ()`                         | The average of every row in the answer              |
+| `avg(price) OVER (PARTITION BY category)`    | The average of the rows in its own category         |
+| `sum(takings) OVER (ORDER BY day)`           | The total of every row up to and including this one: a **running total** |
+| `rank() OVER (ORDER BY takings DESC)`        | Its position, 1 for the biggest                     |
+
+The brackets after `OVER` describe the **window**: which rows each row looks at. **`PARTITION BY`** splits the rows into groups, like `GROUP BY`, but without squashing them. **`ORDER BY`** inside `OVER` makes the window grow one row at a time, which is how a running total works.
+
+Daily takings with a running total need a `GROUP BY` (to make one row per day) **and** a window (to add the days up). Window functions run after grouping, so they can use the group's total. That gives the slightly odd-looking `sum(sum(…)) OVER (…)`: the inner `sum` is the day's takings, and the outer `sum … OVER` adds up the days so far. If that nesting is hard to read, a `WITH` clause gives the daily totals a name first, and gets the same answer:
+
+```text caption="The same running total, with the daily totals named first"
+cafe=# WITH daily AS (
+cafe(#   SELECT o.ordered_at::date AS day, sum(ol.quantity * ol.unit_price) AS takings
+cafe(#     FROM orders AS o JOIN order_lines AS ol ON ol.order_id = o.order_id
+cafe(#    WHERE o.status <> 'cancelled' AND o.ordered_at < '2026-01-08'
+cafe(#    GROUP BY day
+cafe(# )
+cafe-# SELECT day, takings, sum(takings) OVER (ORDER BY day) AS running_total FROM daily ORDER BY day;
+    day     | takings | running_total
+------------+---------+---------------
+ 2026-01-01 | 3428.75 |       3428.75
+ 2026-01-02 | 3352.65 |       6781.40
+ 2026-01-03 | 4823.20 |      11604.60
+ 2026-01-04 | 4359.05 |      15963.65
+ 2026-01-05 | 3731.55 |      19695.20
+ 2026-01-06 | 3685.30 |      23380.50
+ 2026-01-07 | 3120.20 |      26500.70
+(7 rows)
+```
+
+psql's prompt shows `cafe(#` while a bracket is still open. Window functions can do much more, such as moving averages and comparing each day with the day before, but these four patterns cover most everyday reports.
+
+In this Terminal Lab you'll total the first week day by day, check the order count, compare cakes and teas with their category's average, and add a running total and a ranking.
+
+<TerminalLab id="daily-takings" />
+
+<PreferenceBlock for="hands-on" title="Try it on your own café">
+
+Build the Practice Repository with `bash learn/src/practice/sql-practice/setup.sh --force --lesson 6` and try these: the takings for each day of June with a running total for the month; the number of orders per channel per month; the menu items that sold fewer than 5,000 in six months (`HAVING`); and each customer's share of their city's orders, using `count(*) OVER (PARTITION BY city)`.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Aggregate functions (`count`, `sum`, `avg`, `min`, `max`) turn many rows into one value. `WHERE` runs first and decides which rows go in, and `sum` and `avg` can add up an expression such as `quantity * unit_price`.
+- `count(*)` counts every row; `count(column)` skips `NULL`s, as do `sum`, `avg`, `min` and `max`; `count(DISTINCT column)` counts different values. After a one-to-many join, `count(*)` counts lines, not orders.
+- `GROUP BY` makes one row per group, and every other column must be inside an aggregate. `HAVING` filters the groups after they're made, so it can test `count(*)`; `WHERE` filters rows before.
+- Daily takings group by `ordered_at::date`. A window function such as `sum(…) OVER (ORDER BY day)` keeps every row and adds a running total; `PARTITION BY` gives each row its own group's total or average.
+</KeyPoints>

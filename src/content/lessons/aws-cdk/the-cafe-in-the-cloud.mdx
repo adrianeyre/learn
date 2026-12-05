@@ -1,0 +1,221 @@
+---
+title: The Café in the Cloud
+description: Deploy the whole dev café to AWS, place an order with curl and find it in DynamoDB, read the diff for a menu change, watch a deploy fail and roll back, then delete every resource the Lesson made.
+estimatedMinutes: 30
+recommendedLessons:
+  - aws-cdk/environments-configuration
+  - aws-cdk/aspects-cdk-nag
+  - terraform/terraform-in-the-cloud
+  - http-and-curl/calling-apis-from-the-shell
+  - kubernetes-cloud/cloud-identity-and-access
+relatedCheatsheets:
+  - cdk-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    aws-cdk-lib: '2.278.0'
+    AWS CDK CLI: '2.1149.0'
+    cdk-nag: '3.1.0'
+    Node.js: '26.14.0'
+    TypeScript: '7.0.2'
+    Git: '2.54'
+    AWS CLI: '2.39'
+cloud: true
+---
+
+<CostCallout>
+
+This Lesson deploys the dev café to AWS: an S3 bucket with the menu page, an API Gateway REST API, five small Lambda functions, three on-demand DynamoDB tables with point-in-time recovery, two SQS queues and their log groups. **Nothing is charged by the hour.** You pay per request and per gigabyte stored, so a few orders cost a fraction of a penny. Expect the whole Lesson to cost **well under 10p**, even if you forget the Clean-up Step for a few days. The biggest risk is forgetting it for months: log groups and the CDK's staging bucket keep a little data until you delete them.
+
+Most of it is covered by AWS's free allowances. Lambda, SQS and DynamoDB storage have always-free monthly allowances, and new accounts get **Free Tier** credits for API Gateway and the rest. Prices change, so check the [AWS Free Tier page](https://aws.amazon.com/free/), and the pricing pages for [API Gateway](https://aws.amazon.com/api-gateway/pricing/), [Lambda](https://aws.amazon.com/lambda/pricing/) and [DynamoDB](https://aws.amazon.com/dynamodb/pricing/on-demand/). Always finish with the Clean-up Step. The Terminal Labs cost nothing, so you can practise there first, or only there.
+
+</CostCallout>
+
+<Overview>
+Everything since Bootstrap & First Deploy has stayed on your computer: you synthesised, diffed and tested templates, but nothing reached AWS. In this Lesson the whole café goes to the cloud: the menu bucket, the orders API, its Lambda functions, the tables and the "order placed" queue, as the **dev** copy of the café that Environments & Configuration made with a Stage.
+
+Deploying is the easy part. The parts that matter in real work are what comes next: finding what you deployed (its **outputs**), checking that it works, here by placing an order with `curl` and finding it in DynamoDB, and changing it safely. You'll add a flat white to the menu and read `cdk diff` before deploying it. Then you'll make a change that passes every check on your computer, but that AWS refuses. You'll see CloudFormation **roll back**, putting every resource back as it was, and read its **stack events** to find out why.
+
+It's the second of the Course's two Cloud Lessons, and it builds on all of them: the stacks and constructs, cross-stack references, permissions, checks and Stages. The stack you deploy here is the one CDK in CI/CD deploys automatically, and the one Refactoring & Importing reorganises.
+
+There are six Terminal Labs: get ready, deploy, place an order, change the menu, watch a deploy fail, and clean up. Commands that need an AWS account show output written in the exact format AWS prints. If you have an account, each Step also has the commands to run for real, and the last Step deletes everything you made.
+</Overview>
+
+<Step id="get-ready" title="Get ready, and sign in">
+You need three things before you deploy.
+
+- **An AWS account and the AWS CLI**, signed in. As in Bootstrap & First Deploy, `aws login` signs you in through your web browser and keeps short-lived credentials on your computer, never in the code. `aws sts get-caller-identity` checks who you are.
+- **The Region `eu-west-2`** (London), because that's what `cafe:region` in `cdk.json` says. Set it as your default with `aws configure set region eu-west-2`, so the AWS CLI looks in the same place.
+- **A bootstrapped environment.** `cdk deploy` uploads the functions' code and the menu to the **CDKToolkit** stack's staging bucket first. If you kept it at the end of Bootstrap & First Deploy, you're ready. If you deleted it, run `npx cdk bootstrap aws://ACCOUNT-ID/eu-west-2` again, with your own account ID.
+
+The dev Stage is **environment-specific**: its account comes from `cafe:account`, which is the placeholder `111111111111`. You don't edit `cdk.json` to deploy. Instead, override it for one command with `-c`, and let the AWS CLI fill in your real account number:
+
+```bash caption="Deploy the dev Stage into the account you're signed in to"
+npx cdk deploy 'Dev/*' -c cafe:account=$(aws sts get-caller-identity --query Account --output text)
+```
+
+`$( … )` runs the command inside and puts what it prints in its place. `--query Account --output text` prints only your 12-digit account number. In the first Lab, before you sign in, you'll use a made-up number to see what the CDK does without credentials.
+
+<TerminalLab id="ready-to-deploy" />
+
+<TryIt title="Run it in your own AWS account">
+
+```bash caption="Start Lesson 11, set your Region, sign in and check who you are"
+git switch --create lesson-11 lesson-11-start
+aws configure set region eu-west-2
+aws login
+aws sts get-caller-identity
+```
+
+</TryIt>
+</Step>
+
+<Step id="deploy-dev" title="Deploy the dev café and find its outputs">
+`'Dev/*'` selects both of the dev Stage's stacks. The CDK works out the order for you: `Dev/Cafe` uses the queue from `Dev/Messaging`, so `Dev-Messaging` is deployed first. For each stack, the CDK:
+
+1. synthesises the app and runs every check, exactly as on your computer;
+2. uploads the **assets**, such as the functions' bundled code and the menu page, to the staging bucket;
+3. asks CloudFormation to make a **change set** (a list of what will change) and then carry it out, showing a progress bar while it works.
+
+Because `Dev/Cafe` adds IAM roles and permissions, the CDK normally stops first, shows you the "IAM Statement Changes" table you met in DynamoDB & Permissions, and asks `Do you wish to deploy these changes (y/n)?`. Read it, then answer `y`. In the Lab, `--require-approval never` skips the question, so the output fits on the screen.
+
+When it finishes, each stack prints its **outputs**: the `CfnOutput`s from Props, Outputs & Cross-Stack References, and the API's URL, which `RestApi` adds by itself. The output names start with the stack's id in the cloud assembly, such as `DevCafe48F640AF`. You can always read them again later from CloudFormation with `aws cloudformation describe-stacks`.
+
+<TerminalLab id="deploy-the-cafe" />
+
+<TryIt title="Run it in your own AWS account">
+
+```bash caption="Deploy the dev café, then read its outputs again from CloudFormation"
+npx cdk deploy 'Dev/*' -c cafe:account=$(aws sts get-caller-identity --query Account --output text)
+aws cloudformation describe-stacks --stack-name Dev-Cafe --query 'Stacks[0].Outputs[].[OutputKey,OutputValue]' --output text
+```
+
+</TryIt>
+</Step>
+
+<Step id="place-an-order" title="Place an order, and find it in DynamoDB">
+The café is live. **curl** sends HTTP requests from the terminal: `-X POST` sends a POST, `-d` sends a body, and `-s` hides curl's progress meter. Save the API's URL in a shell variable first, so you don't have to paste it every time. The query picks the one output whose key is `OrdersApiEndpointAC1CCDAC`.
+
+Then follow one order all the way through:
+
+- **POST /orders** runs `place-order`. It checks the item is on the menu, writes the order to the orders table, sends an "order placed" message to the queue, and answers `201` with the order.
+- **GET /orders** runs `list-orders`, which reads every order back from the table.
+- **`aws dynamodb scan`** reads the table directly, without the API. Its answer is in DynamoDB's own JSON, where each value is labelled with its type: `"S"` means string.
+
+The table's real name isn't in the code. CloudFormation made it up when it made the table, from the stack name, the logical ID and a random ending. Ask CloudFormation for it with `describe-stack-resource`, using the logical ID you met in Apps, Stacks & Constructs.
+
+<TerminalLab id="place-an-order" />
+
+<TryIt title="Run it in your own AWS account">
+
+```bash caption="Find the API, place an order, list orders, then read the table directly"
+API=$(aws cloudformation describe-stacks --stack-name Dev-Cafe --query "Stacks[0].Outputs[?OutputKey=='OrdersApiEndpointAC1CCDAC'].OutputValue" --output text)
+curl -s -X POST "${API}orders" -d '{"item":"latte"}'
+curl -s "${API}orders"
+TABLE=$(aws cloudformation describe-stack-resource --stack-name Dev-Cafe --logical-resource-id OrdersTable315BB997 --query StackResourceDetail.PhysicalResourceId --output text)
+aws dynamodb scan --table-name "$TABLE"
+```
+
+</TryIt>
+</Step>
+
+<Step id="change-and-diff" title="Change the menu, and read the diff first">
+Ama wants a flat white on the menu. `lesson-11-done` adds it in two places: the menu page, `menu/index.html`, and the `MENU` list in `lambda/place-order.ts`, so the API accepts it.
+
+Before deploying any change, run **`cdk diff`**. Against a deployed stack, it compares your new template with the one CloudFormation is running, and shows every resource that will change:
+
+- `[~]` means changed in place, `[+]` added and `[-]` removed. A `[-]` on a table or bucket is the one to stop and think about.
+- A change to a Lambda function's code shows up as a new **`S3Key`**: the name of the new zip in the staging bucket, which is the fingerprint of the code. The same goes for the menu: `BucketDeployment`'s `SourceObjectKeys` points at a new zip.
+- `Metadata` changes, such as `aws:asset:path`, are the CDK's own notes. They change nothing in AWS.
+
+Here, nothing is replaced and nothing is deleted: one function gets new code, and the menu gets uploaded again. That's a safe change, so deploy it, and order a flat white.
+
+<TerminalLab id="add-a-flat-white" />
+
+<TryIt title="Run it in your own AWS account">
+
+```bash caption="Move to the flat white, read the diff, deploy it and order one"
+git switch --detach lesson-11-done
+npx cdk diff 'Dev/*' -c cafe:account=$(aws sts get-caller-identity --query Account --output text)
+npx cdk deploy 'Dev/*' -c cafe:account=$(aws sts get-caller-identity --query Account --output text)
+curl -s -X POST "${API}orders" -d '{"item":"flat white"}'
+```
+
+</TryIt>
+</Step>
+
+<Step id="a-failed-deploy" title="When a deploy fails, CloudFormation rolls back">
+Some mistakes only AWS can find. The tag `lesson-11-broken` reserves 5,000 copies of the place-order function for the lunchtime rush:
+
+```ts caption="lib/cafe-stack.ts at lesson-11-broken: a change that passes every check on your computer"
+const placeOrder = new NodejsFunction(this, 'PlaceOrderFunction', {
+  entry: 'lambda/place-order.ts',
+  runtime: lambda.Runtime.NODEJS_26_X,
+  // Keep 5,000 copies of the function ready for the lunchtime rush.
+  reservedConcurrentExecutions: 5000,
+  …
+});
+```
+
+It synthesises, cdk-nag is happy, and all 22 tests pass. But **reserved concurrency** sets aside part of your account's Lambda **concurrency**: how many copies of your functions can run at once, across the whole account. A new account usually has 1,000 at most, and AWS always keeps at least 100 unreserved for everything else. 5,000 is more than the whole account has, so Lambda refuses.
+
+When a resource fails, CloudFormation doesn't leave the stack half-changed. It **rolls back**: it puts every resource it had already changed back as it was, and the stack ends in **`UPDATE_ROLLBACK_COMPLETE`**. The café keeps working on the old version the whole time. (A stack that fails while being **created** ends in `ROLLBACK_COMPLETE` instead, and must be deleted before you try again.)
+
+The CDK prints the failed resource and its reason. For the full story, read the stack's **events** with `aws cloudformation describe-stack-events`. Events are listed newest first, so read them from the bottom up: the update started, a resource failed, the rollback started, and finished. The first `_FAILED` event is the one to read: later failures are usually just knock-on effects.
+
+<TerminalLab id="when-a-deploy-fails" />
+
+<TryIt title="Run it in your own AWS account">
+
+```bash caption="Try the broken change, read why it failed, then go back to the working café"
+git switch --detach lesson-11-broken
+npm test
+npx cdk deploy 'Dev/*' -c cafe:account=$(aws sts get-caller-identity --query Account --output text)
+aws cloudformation describe-stack-events --stack-name Dev-Cafe --max-items 8 --query 'StackEvents[].[ResourceStatus,LogicalResourceId,ResourceStatusReason]' --output text
+aws cloudformation describe-stacks --stack-name Dev-Cafe --query 'Stacks[0].StackStatus' --output text
+git switch --detach lesson-11-done
+```
+
+</TryIt>
+</Step>
+
+<CleanUpStep id="clean-up" title="Clean up everything">
+If you only did the Labs, there's nothing to clean up. If you deployed for real, delete everything now. There are three parts, because not everything goes when you delete the stacks.
+
+**1. Destroy the dev Stage.** `npx cdk destroy 'Dev/*'` deletes both stacks, `Dev-Cafe` first, because it uses the queue. Dev's tables use `DESTROY` and the menu bucket has `autoDeleteObjects`, so they go too, data and all.
+
+**2. Remove what was retained.** A resource with `DeletionPolicy: Retain` is left behind when its stack is deleted. Check the synthesised template: in the dev café, the five **log groups** that the CDK makes for the functions are retained. Lambda also makes a log group by itself for the CDK's auto-delete function, which isn't in the template at all. They all start with `/aws/lambda/Dev-Cafe-`, so list them and delete them.
+
+**3. Remove the bootstrap stack and its bucket**, unless you'll use the CDK in this account again soon. Deleting the `CDKToolkit` stack removes its roles, its container repository and its SSM parameter. Its **staging bucket** is retained, and it's **versioned**: every file has versions. Delete every version, then the bucket itself.
+
+<TerminalLab id="clean-up-everything" />
+
+<TryIt title="Run it in your own AWS account">
+
+```bash caption="Destroy the dev Stage, then delete the retained log groups"
+npx cdk destroy 'Dev/*' -c cafe:account=$(aws sts get-caller-identity --query Account --output text) --force
+grep -A3 '"DeletionPolicy": "Retain"' cdk.out/assembly-Dev/DevCafe48F640AF.template.json | grep -o 'Dev/Cafe/[^"]*'
+aws logs describe-log-groups --log-group-name-prefix /aws/lambda/Dev-Cafe- --query 'logGroups[].logGroupName' --output text
+for group in $(aws logs describe-log-groups --log-group-name-prefix /aws/lambda/Dev-Cafe- --query 'logGroups[].logGroupName' --output text); do aws logs delete-log-group --log-group-name "$group"; done
+```
+
+```bash caption="Delete the CDKToolkit stack, then empty and delete its versioned staging bucket"
+aws cloudformation delete-stack --stack-name CDKToolkit
+aws cloudformation wait stack-delete-complete --stack-name CDKToolkit
+BUCKET=cdk-hnb659fds-assets-$(aws sts get-caller-identity --query Account --output text)-eu-west-2
+aws s3api delete-objects --bucket "$BUCKET" --delete "$(aws s3api list-object-versions --bucket "$BUCKET" --query '{Objects: Versions[].{Key: Key, VersionId: VersionId}}' --output json)"
+aws s3 rb "s3://$BUCKET"
+aws cloudformation list-stacks --stack-status-filter CREATE_COMPLETE UPDATE_COMPLETE UPDATE_ROLLBACK_COMPLETE --query 'StackSummaries[].StackName'
+```
+
+</TryIt>
+
+If `delete-objects` says there is nothing to delete, the bucket is already empty: go straight to `aws s3 rb`. When the last command prints `[]`, no stacks are left, and nothing more can be charged. You can also check the S3, DynamoDB and CloudWatch Logs pages in the AWS console.
+</CleanUpStep>
+
+<KeyPoints>
+- `npx cdk deploy 'Dev/*' -c cafe:account=…` deploys a whole Stage, in the right order. Find what you made in the outputs it prints, or later with `aws cloudformation describe-stacks`.
+- Check a deployed API end to end: `curl` a POST and a GET, then read the table itself with `aws dynamodb scan`. CloudFormation names resources for you, so ask it with `describe-stack-resource`.
+- Run `cdk diff` before every deploy: `[~]` changes in place, `[-]` deletes, and new code shows as a new `S3Key`. If a resource fails, CloudFormation rolls the whole stack back; read `describe-stack-events` from the oldest `_FAILED` event.
+- `cdk destroy` leaves retained resources behind: check each template's `DeletionPolicy`, delete the log groups, then the CDKToolkit stack and its versioned staging bucket.
+</KeyPoints>

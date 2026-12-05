@@ -1,0 +1,127 @@
+# Traefik, an Ingress controller, for the kind practice cluster (Kubernetes Fundamentals › Ingress).
+#   kubectl apply -f traefik.yaml
+#   kubectl delete -f traefik.yaml
+#
+# Runs one Traefik Pod on the control-plane Node (the one labelled ingress-ready=true in kind-cluster.yaml),
+# listening on that Node's ports 80 and 443. kind maps those to ports 8080 and 8443 on your computer.
+# It also adds the IngressClass `traefik` and makes it the cluster's default, so an Ingress without
+# `ingressClassName` (like k8s/ingress.yaml) uses Traefik. On a real cluster you'd usually install
+# Traefik with its Helm chart instead: https://doc.traefik.io/traefik/getting-started/kubernetes/
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: traefik
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: traefik
+  namespace: traefik
+---
+# What Traefik may read: Ingresses and IngressClasses, and the Services, EndpointSlices and Secrets they use.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: traefik
+rules:
+  - apiGroups: ['']
+    resources: [services, secrets, nodes, configmaps]
+    verbs: [get, list, watch]
+  - apiGroups: ['']
+    resources: [namespaces]
+    verbs: [list, watch]
+  - apiGroups: ['']
+    resources: [pods]
+    verbs: [get]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [list, watch]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses, ingressclasses]
+    verbs: [get, list, watch]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses/status]
+    verbs: [update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: traefik
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: traefik
+subjects:
+  - kind: ServiceAccount
+    name: traefik
+    namespace: traefik
+---
+# The class an Ingress names in `ingressClassName`. The annotation makes it the default.
+apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata:
+  name: traefik
+  annotations:
+    ingressclass.kubernetes.io/is-default-class: 'true'
+spec:
+  controller: traefik.io/ingress-controller
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: traefik
+  namespace: traefik
+  labels:
+    app.kubernetes.io/name: traefik
+spec:
+  replicas: 1
+  # The old Pod must free the Node's ports before a new one can start.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: traefik
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: traefik
+    spec:
+      serviceAccountName: traefik
+      # Run on the control-plane Node, where kind sends ports 8080 and 8443.
+      nodeSelector:
+        ingress-ready: 'true'
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+      containers:
+        - name: traefik
+          image: traefik:v3.8.0
+          args:
+            - --entrypoints.web.address=:8000
+            - --entrypoints.websecure.address=:8443
+            - --entrypoints.websecure.http.tls=true
+            - --providers.kubernetesingress=true
+            - --providers.kubernetesingress.ingressendpoint.hostname=localhost
+            - --ping=true
+            - --global.checknewversion=false
+            - --global.sendanonymoususage=false
+          ports:
+            # hostPort opens the port on the Node itself.
+            - name: web
+              containerPort: 8000
+              hostPort: 80
+            - name: websecure
+              containerPort: 8443
+              hostPort: 443
+          readinessProbe:
+            httpGet:
+              path: /ping
+              port: 8080
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]

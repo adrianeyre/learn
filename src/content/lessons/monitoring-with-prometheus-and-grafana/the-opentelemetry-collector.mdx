@@ -1,0 +1,242 @@
+---
+title: The OpenTelemetry Collector
+description: Configure the OpenTelemetry Collector's receivers, processors and exporters, wire them into pipelines that carry the Learn Café's logs, metrics and traces through one Collector, and add tail sampling that keeps every failed or slow trace while counting every span.
+estimatedMinutes: 30
+recommendedLessons:
+  - observability/opentelemetry
+  - monitoring-with-prometheus-and-grafana/collecting-logs-with-loki
+  - monitoring-with-prometheus-and-grafana/traces-with-tempo
+  - monitoring-with-prometheus-and-grafana/the-stack-on-kubernetes
+  - monitoring-with-prometheus-and-grafana/metrics-prometheus
+relatedCheatsheets:
+  - grafana-stack-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    Docker Compose: '5.8'
+    OpenTelemetry Collector Contrib: '0.166.0'
+    Prometheus: '3.16.0'
+    Loki: '3.7.11'
+    logcli: '3.7.11'
+    Tempo: '3.1.1'
+    curl: '8.23.0'
+cloud: false
+hrCallout: false
+---
+
+<Overview>
+In every Lesson so far, the **OpenTelemetry Collector** has been quietly doing its job in the middle of the stack. The café sends it spans, it reads the café's log files, and it sends everything on to Tempo, Loki and Prometheus. This Lesson opens it up and shows you how to configure it yourself.
+
+The Collector matters because it puts one simple, swappable step between your apps and your tools. The café only needs to know one address. If the team moves from Tempo to another trace store, or wants to send a copy of everything somewhere new, only the Collector's config changes, not the app. And because every signal passes through it, the Collector is the natural place to add labels, drop noise and decide which traces are worth keeping.
+
+You'll learn the four kinds of building block, **receivers**, **processors**, **exporters** and **connectors**, and how a **pipeline** joins them up for each signal. Then you'll learn **sampling**: keeping only some traces, so the cost of storing them stays sensible, without losing the ones you'll need.
+
+In this Lesson's starting point the Collector only passes traces to Tempo: no logs reach Loki, and no span metrics reach Prometheus. In the Terminal Labs you'll see that for yourself, then load a config that routes all three signals through the one Collector, and check each one arrives. Finally you'll add **tail sampling** that keeps every failed or slow trace and 1 in 10 of the rest, and use the Collector's own metrics to see how many traces it kept.
+</Overview>
+
+<Step id="why-a-collector" title="Why put a Collector in the middle?">
+An app could send its telemetry straight to each store: spans to Tempo, logs to Loki, metrics to Prometheus. Many small setups do. The **Collector** is a separate program that sits in between, and it helps in four ways:
+
+- **One address for the app.** The café sends everything to `otel-collector:4318` and doesn't care what happens next.
+- **Change tools without changing apps.** Swap Tempo for another store, or send to two at once, by changing only the Collector's config.
+- **One place to process.** Add the environment to everything, drop health-check spans, or remove personal data before it's stored, once, for every service.
+- **It protects the apps.** If a store is slow or down, the Collector holds and retries data, instead of the café's requests getting slow.
+
+The Collector is part of the OpenTelemetry project. The café's stack runs **`otelcol-contrib`**, the build that includes components from the community, such as the `file_log` receiver and the `tail_sampling` processor. In Lesson 9 you'll see the same Collector run on every Kubernetes Node.
+</Step>
+
+<Step id="building-blocks" title="Receivers, processors, exporters">
+A Collector's config has a section for each kind of building block. Each one is a list of **components**, each with a name and its settings.
+
+- **Receivers** take data in. `otlp` listens for OTLP on ports 4317 (gRPC) and 4318 (HTTP). `file_log` tails log files. There are receivers for Prometheus scrapes, Kafka, syslog and many more.
+- **Processors** change data on the way through. `batch` groups data into bigger, fewer requests. `memory_limiter` refuses new data when the Collector is short of memory. `resource` adds or changes attributes, such as `deployment.environment`.
+- **Exporters** send data on. `otlp_grpc/tempo` sends spans to Tempo over gRPC; `otlp_http/loki` sends logs to Loki's `/otlp` address.
+
+```yaml caption="monitoring/lessons/08-the-opentelemetry-collector/otel-collector/config.yaml, the starting point (shortened)"
+receivers:
+  otlp:
+    protocols:
+      grpc: { endpoint: 0.0.0.0:4317 }
+      http: { endpoint: 0.0.0.0:4318 }
+processors:
+  batch:
+    timeout: 2s
+exporters:
+  otlp_grpc/tempo:
+    endpoint: tempo:4317
+    tls:
+      insecure: true
+```
+
+A name can have a `/` and a word after it, such as `otlp_grpc/tempo`. The part before the `/` is the **type** of component; the part after is your own name for this copy. That's how one config can have two OTLP exporters, `otlp_http/loki` and `otlp_http/prometheus`, each with its own address.
+</Step>
+
+<Step id="pipelines" title="Pipelines join the blocks up">
+Defining a component doesn't switch it on. The **`service.pipelines`** section decides what runs. Each pipeline carries **one signal**, traces, logs or metrics, and lists its receivers, its processors **in order**, and its exporters:
+
+```yaml caption="The starting point's only pipeline"
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlp_grpc/tempo]
+```
+
+Data flows left to right: every receiver feeds the first processor, each processor feeds the next, and the last one feeds **every** exporter. A component in no pipeline is never started, and the Collector refuses to start if a pipeline names a component that isn't defined.
+
+So the starting config carries **only traces**. The café still writes its log files, but nothing reads them, so Loki stays empty. Prometheus still scrapes the café's own `/metrics`, but the span metrics, made by the Collector, are missing.
+
+The Collector also has metrics about itself, on port 8888, which Prometheus scrapes. `otelcol_receiver_accepted_spans` counts spans received, and `otelcol_exporter_sent_spans` counts spans sent on. They're the first thing to check when data goes missing.
+
+<TerminalLab id="see-what-the-collector-does" />
+
+Spans come in and go out; no logs and no span metrics. The Collector is doing exactly what its one pipeline says.
+</Step>
+
+<Step id="three-signals" title="Route all three signals through one Collector">
+To carry logs and metrics too, add a pipeline for each, plus the components they need. Here are the parts the finished config, `monitoring/otel-collector/config.yaml`, adds:
+
+```yaml caption="What the finished config adds (shortened)"
+receivers:
+  file_log: # tail the café's and kitchen's JSON log files
+    include: [/var/log/cafe/*.log]
+exporters:
+  otlp_http/loki:
+    endpoint: http://loki:3100/otlp
+  otlp_http/prometheus:
+    endpoint: http://prometheus:9090/api/v1/otlp
+connectors:
+  span_metrics: # turn spans into request counts and durations
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, resource, batch]
+      exporters: [otlp_grpc/tempo, span_metrics]
+    logs:
+      receivers: [file_log, otlp]
+      processors: [memory_limiter, resource, batch]
+      exporters: [otlp_http/loki]
+    metrics:
+      receivers: [span_metrics, otlp]
+      processors: [memory_limiter, resource, batch]
+      exporters: [otlp_http/prometheus]
+```
+
+`span_metrics` is a **connector**: it's an **exporter** in one pipeline and a **receiver** in another. Here it takes every span from the traces pipeline, counts it, and feeds those counts into the metrics pipeline, which sends them to Prometheus. Connectors are how one signal turns into another inside the Collector.
+
+Notice how the `otlp` receiver appears in all three pipelines. One receiver, one port, but logs and metrics sent over OTLP go to the logs and metrics pipelines, and spans go to traces.
+
+Before restarting the Collector with a new config, check it. `otelcol-contrib validate --config=<file>` builds the whole config without starting it, and reports any mistake.
+
+<TerminalLab id="route-all-three-signals" />
+
+One Collector now carries all three signals: logs to Loki, spans to Tempo, and span metrics to Prometheus. Its own metrics count each kind going in and coming out.
+</Step>
+
+<Step id="processor-order" title="Processors run in order">
+The order of `processors` in a pipeline is the order they run, so it matters:
+
+1. **`memory_limiter` first**, so the Collector refuses data before it does any work on it when memory is short. The apps' SDKs will retry later.
+2. **Processors that change or drop data in the middle**, such as `resource`, `attributes`, `filter` or sampling.
+3. **`batch` last**, just before the exporters, so what's sent is the final data, in as few requests as possible.
+
+```yaml caption="The resource processor in the finished config"
+processors:
+  resource:
+    attributes:
+      - key: deployment.environment
+        value: compose
+        action: upsert # set it, whether or not it's there already
+```
+
+That's where the `deployment_environment` label in Loki comes from. On Kubernetes, the same processor would say `kubernetes`, and the app wouldn't change.
+
+Processors can do much more. `filter` drops data that matches a condition, such as health-check spans. `transform` rewrites data with a small language, for example to remove an email address from a log line before it's stored. Doing it in the Collector means it happens once, for every service.
+</Step>
+
+<Step id="sampling" title="Sampling: keep the traces that matter">
+The café makes a trace for every request. A busy service makes millions a day, and storing every one gets expensive. **Sampling** keeps only some of them. There are two kinds:
+
+- **Head sampling** decides when a trace **starts**, before anything has happened, for example "keep 1 in 10". It's cheap, but it can't know which traces will turn out interesting, so it throws away 9 in 10 errors too.
+- **Tail sampling** waits until a trace has **finished**, looks at the whole thing, then decides. It can keep **every** trace with an error or a slow span, and only a few of the boring ones. It costs more, because the Collector holds every trace in memory while it waits.
+
+```yaml caption="Tail sampling in monitoring/lessons/08-the-opentelemetry-collector/examples/sampling.yaml"
+tail_sampling:
+  decision_wait: 5s # give a trace 5 seconds to finish
+  policies: # keep it if ANY policy says keep
+    - name: keep-errors
+      type: status_code
+      status_code: { status_codes: [ERROR] }
+    - name: keep-slow
+      type: latency
+      latency: { threshold_ms: 300 }
+    - name: some-of-the-rest
+      type: probabilistic
+      probabilistic: { sampling_percentage: 10 }
+```
+
+Because tail sampling needs **every** span of a trace in the same place, it belongs in a Collector that sees whole traces. With many Collectors, teams put a load-balancing layer in front so each trace's spans all reach the same one.
+
+<PreferenceBlock for="visual" title="Picture the café's CCTV">
+
+The café's camera records all day. Head sampling is deciding in the morning to keep only Tuesday's tape. Tail sampling is watching each hour back at the end of the day and keeping every hour where something happened, plus a few quiet ones for comparison.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="count-before-you-sample" title="Count before you sample">
+Sampling has a trap. If the span metrics connector only sees the traces that were kept, the request rates in Prometheus drop to about a tenth, and the error rate looks terrible, because every error is kept. Your dashboards and alerts would be wrong.
+
+The answer is to count **every** span first, then sample. The **`forward`** connector passes data from one pipeline into another, so the sampling config splits the traces into two pipelines:
+
+```yaml caption="Two traces pipelines: count everything, then sample what goes to Tempo"
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, resource]
+      exporters: [span_metrics, forward]
+    traces/sampled:
+      receivers: [forward]
+      processors: [tail_sampling, batch]
+      exporters: [otlp_grpc/tempo]
+```
+
+Every span goes to `span_metrics`, so the metrics are right. Only the traces `tail_sampling` keeps reach Tempo. Pipeline names, like component names, can have a `/` and your own word after the signal type.
+
+In the Lab you'll make the kitchen fail 1 order in 10, load the sampling config, and use the Collector's own metrics to see how many traces each policy kept, and how many spans went to Tempo.
+
+<TerminalLab id="sample-the-traces" />
+
+Tempo now stores under a fifth of the spans, yet every failed order is there, and Prometheus still counts every request. That's the point of sampling: lower cost, without losing the traces you'll need.
+</Step>
+
+<Step id="collector-health" title="Watch the Collector itself">
+Once everything passes through the Collector, it becomes important, so watch it like any other service. Its own metrics, on port 8888, tell you most of what you need:
+
+```promql caption="Collector health questions in PromQL"
+rate(otelcol_receiver_refused_spans[5m])        # is it refusing data (memory_limiter)?
+rate(otelcol_exporter_send_failed_spans[5m])    # is a store refusing what it sends? (appears after a failure)
+otelcol_exporter_queue_size                     # is data piling up, waiting to be sent?
+```
+
+A few habits help:
+
+- **Validate before restarting**, with `otelcol-contrib validate`. A Collector that won't start stops every signal at once.
+- **Use the `debug` exporter** while you build a pipeline. Add it to a pipeline's exporters and the Collector prints what passes through to its own log (`docker compose logs otel-collector`). Remove it when you're done.
+- **Turn up the Collector's own logs** with `service.telemetry.logs.level: debug` if a component misbehaves, and back to `warn` afterwards.
+- **Keep the `health_check` extension**, so Docker or Kubernetes can tell if it's alive.
+
+When you're done, clear the fault with `docker compose run --rm tools curl -s -X DELETE http://kitchen:8000/faults`, then stop the stack with `docker compose down --volumes`. To start this Lesson again, restore its starting config with `git restore monitoring/lessons/08-the-opentelemetry-collector`. Lesson 9 runs the same stack on Kubernetes.
+</Step>
+
+<KeyPoints>
+- The **Collector** sits between the apps and the stores: apps send to one address, and only the Collector's config changes when the tools do.
+- **Receivers** take data in, **processors** change it in order (`memory_limiter` first, `batch` last), and **exporters** send it on. Nothing runs unless a **pipeline** in `service.pipelines` uses it.
+- One Collector can route **all three signals**: one pipeline per signal, sharing the `otlp` receiver. A **connector** such as `span_metrics` joins pipelines, turning spans into metrics.
+- **Tail sampling** decides after a trace finishes, so it can keep every failed or slow trace and a few of the rest; head sampling decides at the start and can't. Count span metrics **before** sampling, using the `forward` connector.
+- Check a config with **`validate`** before restarting, and watch the Collector's own `otelcol_*` metrics for refused, failed and queued data.
+</KeyPoints>

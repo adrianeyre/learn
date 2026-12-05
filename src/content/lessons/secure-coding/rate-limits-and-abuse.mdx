@@ -1,0 +1,211 @@
+---
+title: Rate Limits & Abuse
+description: See how doing an allowed thing too often becomes an attack. Guess a customer's password with a five-line loop, then add a rate limit that answers 429 Too Many Requests with a Retry-After header, and learn the token bucket and when to limit per user or per IP address.
+estimatedMinutes: 30
+recommendedLessons:
+  - secure-coding/passwords-and-authentication
+  - secure-coding/thinking-like-an-attacker
+  - api-design/http-methods-and-status-codes
+  - api-design/idempotency-and-safe-retries
+relatedCheatsheets:
+  - owasp-top-10-at-a-glance
+  - secure-code-review-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    FastAPI: '0.165.1'
+    pytest: '9.2.0'
+    Git: '2.54'
+    curl: '8.7'
+---
+
+<Overview>
+Every weakness so far has been a request the café shouldn't have accepted at all. This Lesson is about requests that are perfectly allowed, one at a time, but harmful when someone sends thousands of them. Logging in is allowed. Guessing a password is just logging in with the wrong one, over and over, until it's right. That's **abuse**: using a feature as it was built, but far more often, or for a purpose nobody meant.
+
+The defence is a **rate limit**: a rule about how often something may happen, such as "5 wrong passwords a minute for each email". When someone goes over it, the API answers `429 Too Many Requests` and a `Retry-After` header saying how many seconds to wait. Honest customers almost never notice. A script that wanted to try a million passwords is slowed to a crawl.
+
+You'll learn how to choose what to count, the **token bucket**, the most common way to build a rate limit, and the trade-offs between limiting each user and limiting each IP address. Each choice stops some attacks and lets others through, and some can even be turned against your own customers.
+
+In the Terminal Labs you'll write a short shell loop that tries a list of common passwords against Sam's account until one works. Then you'll bring in a test that proves there's no limit, add the café's rate limit, and run the same loop again to see it stopped with a 429.
+</Overview>
+
+<Step id="allowed-but-too-often" title="Allowed things, too often">
+An API is a list of things anyone, or any logged-in customer, may do. Abuse is doing them so often, or so cleverly, that they cause harm. None of it needs a bug in the usual sense:
+
+- **Brute force**: trying every password, or a list of the most common ones, against one account until one works.
+- **Credential stuffing**: trying email and password pairs stolen from another website's data breach, because many people use the same password everywhere.
+- **Scraping**: copying a whole menu, price list or set of profiles, page by page, much faster than any person would read it.
+- **Flooding**: sending so many requests, or such slow and expensive ones, that the API has no time left for real customers. That's a **denial of service**, the D in STRIDE.
+- **Spam and fraud**: placing hundreds of fake orders, or trying stolen card numbers one after another to find which still work.
+
+Computers are fast and never get bored. A person might try five passwords before giving up. A five-line script will try five million while its owner sleeps. So any feature that guesses can be made against, or that costs the café something every time, needs a limit on **how often**.
+
+Logging in is the most important one to limit, because it's the front door. Lesson 4 made the café's passwords much harder to crack if they're stolen, and gave every failed login the same answer. But it didn't stop anyone guessing at the front door itself.
+</Step>
+
+<Step id="exploit-unlimited-logins" title="Guess Sam's password with a loop">
+At `lesson-8-start`, `POST /login` checks the password and answers `401 Unauthorized` if it's wrong. That's all. There's no count of failures, no slowing down and no limit, so a script can keep asking for as long as it likes.
+
+A **shell loop** runs the same command once for each item in a list. This one tries a few of the most common passwords in the world, in order, and prints each guess with the status code it got:
+
+```sh caption="The guessing loop, in outline (the Lab has the whole command)"
+for guess in 123456 password qwerty letmein coffee sunshine1; do
+  curl -s -o /dev/null -w "$guess %{http_code}\n" ...
+done
+```
+
+Real attackers use lists of millions of passwords from old breaches, and Sam's `sunshine1` is exactly the sort of password that's on them.
+
+Remember the rule: you're about to attack **your own local copy**, and nothing else.
+
+In this Terminal Lab you'll start Lesson 8 and the café, then in a second terminal try one wrong password, send 100 wrong passwords as fast as you can, and finally run the guessing loop.
+
+<TerminalLab id="guess-for-ever" />
+</Step>
+
+<Step id="what-a-rate-limit-is" title="What a rate limit is">
+A **rate limit** is a rule of the form "at most N of something, per time period, for each key". Each part is a choice:
+
+- **What to count**: every request, or only the ones that matter? The café counts **wrong passwords**, not logins, so a customer who logs in correctly ten times a day is never limited.
+- **How many, how often**: the café allows 5 wrong passwords a minute. Enough for someone who's forgotten whether they used a capital letter; far too few for a guessing script.
+- **The key**: what the count is kept for. The café keeps one count for each email address (more on that choice later).
+
+When the limit is reached, the API answers with a status code made for exactly this: **`429 Too Many Requests`**. It's a 4xx code, so it says "the problem is how you're asking", and an honest client, such as the café's app, knows to wait and try again rather than give up. The answer includes a **`Retry-After`** header, the number of seconds to wait:
+
+```http caption="The start of a 429 answer"
+HTTP/1.1 429 Too Many Requests
+retry-after: 60
+```
+
+Two details make the café's limit hard to get around:
+
+- **The right password is turned away too, while the limit lasts.** If it weren't, the 429 would only come after wrong guesses, and a `200` would still mean "that one was right", so the script would just keep going.
+- **The key is tidied first.** `SAM@example.com` and ` sam@example.com ` are the same account, so the café counts them together, using the email in lowercase with spaces trimmed. Otherwise an attacker could change the capitals to get a fresh count.
+
+A rate limit slows attacks down; it doesn't make guessing impossible. 5 a minute is still 7,200 guesses a day, so it works alongside the rest: strong passwords, a second check such as a code sent to a phone (**multi-factor authentication**), and an alert to the café's staff when one account sees a lot of failures.
+</Step>
+
+<Step id="the-token-bucket" title="The token bucket">
+How does a server keep count? The most common design is the **token bucket**. Picture a bucket that holds a few tokens, like the tokens at a fairground:
+
+1. The bucket starts **full**, with, say, 5 tokens. That's its **capacity**, how big a **burst** (lots at once) it allows.
+2. **Every request takes one token.** If there's a token, the request goes ahead.
+3. **Tokens drip back in** at a steady **rate**, such as one every 12 seconds, until the bucket is full again. It never overflows.
+4. **If the bucket is empty, the answer is 429**, and `Retry-After` is how long until the next token drips in.
+
+So a token bucket allows a short burst, then a steady pace, which is just how people behave: a few quick tries, then a pause. Each key, such as each email address, gets its own bucket. Here it is in Python, with a pretend clock so you can see what happens second by second:
+
+```python caption="bucket.py, run in Python 3.15"
+import math
+
+
+class TokenBucket:
+    """Holds up to `capacity` tokens and gains `rate` new tokens a second. Each request takes one token."""
+
+    def __init__(self, capacity, rate, now):
+        self.capacity, self.rate = capacity, rate
+        self.tokens, self.updated = capacity, now  # it starts full
+
+    def allow(self, now):
+        # Top the bucket up for the time that has passed, but never past full.
+        self.tokens = min(self.capacity, self.tokens + (now - self.updated) * self.rate)
+        self.updated = now
+        if self.tokens >= 1:
+            self.tokens -= 1
+            return True
+        return False
+
+    def retry_after(self):
+        """Whole seconds until there's a token again."""
+        return math.ceil((1 - self.tokens) / self.rate)
+
+
+bucket = TokenBucket(capacity=5, rate=1 / 12, now=0)  # 5 tries at once, then 1 more every 12 seconds
+for second in [0, 0, 0, 0, 0, 0, 6, 12, 13, 60]:
+    if bucket.allow(now=second):
+        print(f"{second:>2}s: allowed ({bucket.tokens:.1f} tokens left)")
+    else:
+        print(f"{second:>2}s: 429, Retry-After: {bucket.retry_after()}")
+```
+
+```text caption="Output of python bucket.py"
+ 0s: allowed (4.0 tokens left)
+ 0s: allowed (3.0 tokens left)
+ 0s: allowed (2.0 tokens left)
+ 0s: allowed (1.0 tokens left)
+ 0s: allowed (0.0 tokens left)
+ 0s: 429, Retry-After: 12
+ 6s: 429, Retry-After: 6
+12s: allowed (0.0 tokens left)
+13s: 429, Retry-After: 11
+60s: allowed (3.0 tokens left)
+```
+
+Five requests at once use up the bucket, and the sixth gets a 429 with `Retry-After: 12`. At 12 seconds one token has dripped back, so one more request goes ahead. By 60 seconds the bucket has filled up again.
+
+There are other designs. A **fixed window** counts requests in each clock minute, which is simple but lets a script send 5 at 10:00:59 and 5 more at 10:01:00. A **sliding window** looks back over the last 60 seconds from now instead. The café's limit, in `cafe/limits.py`, is a sliding window: it keeps the time of each recent wrong password for each email, and turns the email away while there are 5 in the last minute. All of them answer the same question: "has this key used up its share yet?".
+</Step>
+
+<Step id="test-then-fix" title="Prove it with a test, then add the limit">
+As always: first a test that fails because the hole is there, then the fix, then the test passes.
+
+The test for this Lesson is `tests/test_limits.py` at `lesson-8-done`. It sends 5 wrong passwords for Sam, then the right one, and expects a 429 with a `Retry-After` between 1 and 60 seconds. It also checks that the limit is only for Sam's email (Priya can still log in), that a right password before the limit clears the count, and, with a pretend clock, that the limit ends after a minute.
+
+```python caption="The first test in tests/test_limits.py"
+def test_after_5_wrong_passwords_the_next_try_is_429_with_retry_after():
+    for guess in ["123456", "password", "qwerty", "letmein", "coffee"]:
+        assert login(guess).status_code == 401
+    response = login("sunshine1")  # even the right password has to wait
+    assert response.status_code == 429
+    assert 1 <= int(response.headers["Retry-After"]) <= 60
+```
+
+In this Terminal Lab you'll stop the café, bring in the test and watch it fail, look at the fix, then bring the fix in and watch every test pass.
+
+<TerminalLab id="limit-then-test" />
+</Step>
+
+<Step id="replay-the-attack" title="Replay the attack">
+Now run the same guessing loop against the fixed café, and look closely at the answer the script gets.
+
+In this Terminal Lab you'll run the loop again, look at the full 429 answer, and check that the limit is kept for Sam's email only, however it's written.
+
+<TerminalLab id="replay-limited" />
+
+<PreferenceBlock for="hands-on" title="Wait it out">
+
+After the loop, keep sending the right password for Sam with `curl -i` every 15 seconds or so and watch `retry-after` count down. Once the minute is up, the right password logs Sam in again with a `200`. Then send 4 wrong passwords and the right one: the count starts again from nothing, because a right password clears it.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="per-user-or-per-ip" title="Per user, per IP, or both?">
+The biggest choice in a rate limit is its **key**: who shares a count. The two usual choices are the account (the email being logged in to) and the **IP address**, the number that identifies the computer, or the network, a request came from. Each stops different attacks.
+
+| Key                        | Stops                                                                                 | Lets through, or gets wrong                                                                                                                         |
+| -------------------------- | ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Per user** (each email)  | Many guesses at one account, from any number of computers                              | **Password spraying**: one common password tried on thousands of different emails, so no single email reaches its limit. And anyone can lock Sam out on purpose |
+| **Per IP address**         | One computer trying many accounts, or flooding the API                                 | Attacks spread over thousands of computers (a **botnet**). And many honest people can share one IP address: everyone in an office, a school or on the café's Wi-Fi |
+
+The café limits **per user**, which is the most important for a login, but notice the second weakness in its row. Anyone can send 5 wrong passwords for Sam's email every minute and keep Sam locked out for as long as they like, without ever knowing the password. A defence has become a way to deny service. Real services soften this in several ways:
+
+- **Limit both**, per user and per IP, and per pair of user and IP, so a stranger's failures don't lock Sam out of their own phone.
+- **Slow down instead of locking**: make each extra try wait a little longer, or ask for a **CAPTCHA** (a small puzzle that's easy for people and hard for scripts) instead of refusing outright.
+- **Let the owner back in another way**, such as a link sent to their email address.
+
+Two practical warnings:
+
+- **Find the real IP address carefully.** Behind a proxy or load balancer, every request seems to come from the proxy, and the client's address is in a header such as `X-Forwarded-For`. But a client can write that header too. Only trust it when your own proxy set it, or an attacker can give themselves a fresh IP address with every request.
+- **Keep counts where every server can see them.** The café keeps its counts in memory, which is fine for one server, and its code says so. With three servers behind a load balancer, each would have its own count, and an attacker would get three times the guesses. Real services keep counts in a shared store, such as Redis, or use the rate limiting built into their API gateway.
+
+The same thinking works for any feature you limit: count per customer for things customers do, per IP address for things anyone can do without logging in, and a total for the whole API so that no flood can take it down.
+</Step>
+
+<KeyPoints>
+- Abuse is using an allowed feature too often: brute-forcing passwords, credential stuffing, scraping or flooding. At `lesson-8-start` a five-line loop could guess Sam's password, because the café never counted wrong ones.
+- A rate limit allows at most N of something per time period for each key. When it's reached, answer `429 Too Many Requests` with a `Retry-After` header saying how many seconds to wait.
+- At `lesson-8-done` the café allows 5 wrong passwords a minute for each email, and then turns away even the right password until the minute is up, so a 200 can't give the answer away.
+- A token bucket holds a few tokens, each request takes one, and tokens drip back at a steady rate: a short burst, then a steady pace.
+- Per-user limits stop guessing at one account but can lock its owner out; per-IP limits stop one computer but miss botnets and catch shared networks. Real services combine them, and slow down rather than lock out.
+</KeyPoints>

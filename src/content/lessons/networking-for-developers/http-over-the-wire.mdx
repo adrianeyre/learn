@@ -1,0 +1,258 @@
+---
+title: HTTP Over the Wire
+description: See what an HTTP request and response really look like on the network. Read curl -v line by line, send a request by hand with nc, watch keep-alive reuse a connection, and find out what HTTP/2 and HTTP/3 change.
+estimatedMinutes: 25
+recommendedLessons:
+  - networking-for-developers/dns
+  - command-line/pipes-redirection
+  - networking-for-developers/tcp-udp-ports
+  - http-and-curl/how-the-web-talks
+  - http-and-curl/anatomy-of-an-http-request
+  - http-and-curl/methods-status-codes
+  - http-and-curl/headers-content-types
+lastVerified:
+  date: 2026-12-05
+  tools:
+    curl: '8.23.0'
+    OpenBSD netcat: '1.234.1'
+    nginx: '1.30.8'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+relatedCheatsheets:
+  - network-debugging-commands
+  - ports-and-protocols
+---
+
+<Overview>
+**HTTP** is how browsers, apps and APIs ask a server for something and get an answer. Almost every request your code makes, from loading a web page to calling a payment API, is an HTTP request. Libraries and frameworks hide the details, which is great until something goes wrong: a request that hangs, a missing header, a proxy that answers instead of your app. Then it helps a lot to know what is actually sent over the network.
+
+The surprise for many developers is how simple it is. An HTTP/1.1 request is a few lines of plain text, sent over a TCP connection like the ones in the TCP, UDP & Ports Lesson. The server sends a few lines of text back, then the content. You can read every byte with `curl -v`, and you can even type a request yourself.
+
+This Lesson follows one request for the Learn Café's menu across the wire. You'll learn to read `curl -v` output line by line, what the request line, the headers and the blank line are for, and how a response is put together. Then you'll see **keep-alive**, which lets one connection carry many requests, and what **HTTP/2** and **HTTP/3** change: HTTP/2 splits requests into numbered streams on one connection, and HTTP/3 moves HTTP off TCP altogether. This Lesson is HTTP "on the network"; the HTTP & curl Course covers methods, status codes, headers, cookies and caching in detail.
+
+In three Terminal Labs you'll read `curl -v` output for the café's menu, send a request by hand with `nc`, and watch one connection carry two requests, first with HTTP/1.1 and then with HTTP/2. Start the café at this Lesson's starting point, from the folder above `learn-networking-practice`: `bash learn/src/practice/networking-practice/setup.sh --force --lesson 5`.
+</Overview>
+
+<Step id="http-rides-on-tcp" title="HTTP is text sent over a TCP connection">
+When you run `curl http://learn-cafe.test/menu/`, four things happen, one after another:
+
+1. **DNS**: `curl` looks up `learn-cafe.test` and gets `172.30.80.10`, as in the DNS Lesson.
+2. **Connect**: it opens a **TCP connection** to that address on port **80**, the usual port for `http://`. (`https://` uses port 443.)
+3. **Request**: it sends the HTTP request, a few lines of text, down the connection.
+4. **Response**: the server sends its answer back up the same connection: a few lines of text, then the menu.
+
+HTTP itself doesn't know about addresses, packets or lost data. It relies on TCP to deliver its text in order, with nothing missing. That's what "HTTP over TCP" means: HTTP is the conversation, and TCP is the phone line it happens on.
+
+At the Learn Café, the server you connect to is the **proxy**, nginx. It reads your request, passes it to one of the two menu services, `menu-1` or `menu-2`, and sends you their answer. You'll meet proxies properly in the Proxies & Reverse Proxies Lesson; for now, the proxy is "the café's website".
+
+<PreferenceBlock for="visual" title="Picture a phone call">
+
+Picture the TCP connection as a phone line between your laptop and the café. Dialling is the connect. HTTP is what you say once someone picks up: "Can I have the menu, please?" and the reply: "Sure, here it is." Keep-alive, later in this Lesson, is staying on the line to ask a second question instead of hanging up and dialling again.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="curl-verbose" title="Watch a request with curl -v">
+`curl` normally prints only the content it gets back. Add `-v` (verbose) and it prints everything that happens on the way, with a symbol at the start of each line to say what it is:
+
+| Starts with | What it is                                                     |
+| ----------- | -------------------------------------------------------------- |
+| `*`         | A note from `curl` about what it's doing: DNS, connecting      |
+| `>`         | A line `curl` **sent** to the server: the request              |
+| `<`         | A line `curl` **received** from the server: the response       |
+| nothing     | The content (the **body**) of the response                     |
+
+Here's the café's menu fetched from a laptop through the published port, 8080:
+
+```text caption="curl -v on the laptop: the café's menu through port 8080 (your curl version and port numbers may differ)"
+sam@laptop:~/learn-networking-practice$ curl -v http://localhost:8080/menu/
+* Host localhost:8080 was resolved.
+* IPv6: ::1
+* IPv4: 127.0.0.1
+*   Trying [::1]:8080...
+* Established connection to localhost (::1 port 8080) from ::1 port 41678
+* using HTTP/1.x
+> GET /menu/ HTTP/1.1
+> Host: localhost:8080
+> User-Agent: curl/8.23.0
+> Accept: */*
+>
+* Request completely sent off
+< HTTP/1.1 200 OK
+< Server: nginx/1.30.8
+< Date: Thu, 03 Dec 2026 17:42:25 GMT
+< Content-Type: text/plain; charset=utf-8
+< Content-Length: 141
+< Connection: keep-alive
+< X-Served-By: menu-1
+<
+Learn Café menu (from menu-1)
+  Latte        £3.20
+  Flat white   £3.10
+  Tea          £2.00
+  Croissant    £2.60
+  Scone        £2.40
+* Connection #0 to host localhost:8080 left intact
+```
+
+Read it top to bottom and you can see all four stages. The `*` lines at the top are DNS (`localhost` has an IPv6 and an IPv4 address) and the TCP connect. The `>` lines are the request. The `<` lines are the response, and then the menu. The last line says the connection was **left intact**: kept open, in case `curl` had another request to send.
+
+In this Terminal Lab you'll run `curl -v` from the toolbox, inside the café, where the proxy is on its normal port, 80. You'll fetch the menu twice and ask for a page that doesn't exist.
+
+<TerminalLab id="read-curl-verbose" />
+</Step>
+
+<Step id="the-request" title="The request: a request line, headers and a blank line">
+An HTTP/1.1 request is plain text, one item per line:
+
+```text caption="The request curl sent for the café's menu"
+GET /menu/ HTTP/1.1
+Host: learn-cafe.test
+User-Agent: curl/8.23.0
+Accept: */*
+
+```
+
+- The **request line** comes first. It has three parts: the **method** (`GET`, "give me"), the **path** (`/menu/`, which thing) and the **version** (`HTTP/1.1`).
+- Then come the **headers**, one per line, each a name, a colon and a value. They add detail about the request.
+- A **blank line** ends the headers. A request that sends data, such as a `POST` with a new order, puts its **body** after the blank line.
+
+`Host` is the one header HTTP/1.1 insists on. The request line only has the path, not the name, and one server at one address can host many websites. `Host: learn-cafe.test` tells the server which one you want. Leave it out and the server answers `400 Bad Request`, which you'll see for yourself in the next Lab. `User-Agent` says which program is asking, and `Accept: */*` says "I'll take any kind of content".
+
+Every line actually ends with two invisible characters, a **carriage return** and a **line feed**, written `\r\n`. Curl adds them for you; when you type a request by hand, you add them yourself.
+
+The HTTP & curl Course goes much further with all of this: the other methods, such as `POST` and `DELETE`, and the headers you'll use every day.
+</Step>
+
+<Step id="the-response" title="The response: a status line, headers and the body">
+The server's answer has the same shape: a first line, headers, a blank line, and then the content.
+
+```text caption="The response the café's proxy sent back"
+HTTP/1.1 200 OK
+Server: nginx/1.30.8
+Date: Thu, 03 Dec 2026 17:42:25 GMT
+Content-Type: text/plain; charset=utf-8
+Content-Length: 141
+Connection: keep-alive
+X-Served-By: menu-1
+
+Learn Café menu (from menu-1)
+  Latte        £3.20
+  Flat white   £3.10
+  Tea          £2.00
+  Croissant    £2.60
+  Scone        £2.40
+```
+
+- The **status line** has the version, a three-digit **status code** and a short **reason**: `200 OK` means it worked. You'll also see `404 Not Found` (nothing at that path) and, later in this Course, `502 Bad Gateway` (the proxy couldn't reach the app behind it).
+- The **headers** describe the answer. `Content-Type` says what kind of content it is: plain text, in UTF-8. `Server` says the proxy is nginx. `X-Served-By` is the café's own header, saying which menu service answered.
+- **`Content-Length: 141`** says the body is exactly 141 bytes. That matters on the wire: it's how `curl` knows where this response ends, so it can keep the connection open for another one.
+- After the blank line comes the **body**, the menu itself.
+
+Headers are where most surprises hide. A wrong `Content-Type`, or a header a proxy added or removed, explains a lot of "it works in the browser but not in my code" problems. That's why `curl -v` is often the first thing to run.
+
+<PreferenceBlock for="reading-writing" title="Label a response">
+
+Copy the response above onto paper or into a file, and label each part: status line, status code, reason, each header's name and value, the blank line, the body. Then do the same for the `404 Not Found` response in the first Lab. Which headers are the same, and which changed?
+
+</PreferenceBlock>
+</Step>
+
+<Step id="http-by-hand" title="Send a request by hand">
+Because HTTP/1.1 is just text, you don't need `curl` to speak it. `nc` (netcat) opens a TCP connection and sends whatever you give it, then prints whatever comes back. Join it to `printf`, which prints text including the `\r\n` line endings, with a pipe, `|`:
+
+```text caption="A request typed by hand, sent with nc, and the café's raw response"
+toolbox:~# printf 'GET / HTTP/1.1\r\nHost: learn-cafe.test\r\nConnection: close\r\n\r\n' | nc learn-cafe.test 80
+HTTP/1.1 200 OK
+Server: nginx/1.30.8
+Date: Thu, 03 Dec 2026 17:43:25 GMT
+Content-Type: text/plain
+Content-Length: 39
+Connection: close
+
+Welcome to the Learn Café. Try /menu/
+```
+
+Each `\r\n` ends a line, and the final `\r\n\r\n` is the end of the last header plus the blank line that ends the request. `Connection: close` asks the server to hang up after answering, so `nc` stops instead of waiting.
+
+What comes back is exactly what travelled over the network: no `<` marks, nothing tidied up. This is what anyone who could see the network between you and the server could read too, because plain HTTP isn't encrypted. Keep that in mind for the TLS & HTTPS Lesson.
+
+In this Terminal Lab you'll send three requests by hand: the welcome page, the menu, and a request with no `Host` header, to see the server refuse it.
+
+<TerminalLab id="http-by-hand" />
+</Step>
+
+<Step id="keep-alive" title="Keep-alive: many requests on one connection">
+Opening a TCP connection costs time: a three-way handshake before any HTTP can be sent, and with HTTPS, a TLS handshake on top. If every request opened a new connection, a web page with 50 images would pay that cost 50 times.
+
+**Keep-alive** (also called a **persistent connection**) fixes this: after a response, the connection stays open, and the next request goes down the same one. In HTTP/1.0, connections closed after every response unless both sides asked for keep-alive. In HTTP/1.1, keep-alive is the **default**, and either side can end it by sending `Connection: close`. A server also closes connections that sit idle for too long.
+
+You can see it in `curl -v`:
+
+- Every time you run `curl`, it's a new program, so it opens a new connection. The `from 172.30.80.100 port …` number in the `Established connection` line changes each time.
+- Give one `curl` command two addresses on the same server, and the second request says **`Reusing existing http: connection`**: no DNS, no connect, straight to the request.
+- Send `Connection: close` and the response says `Connection: close` too, and `curl` reports **`shutting down connection #0`**.
+
+There's a limit. On one HTTP/1.1 connection, requests take turns: the second can't start until the first response has completely arrived. If one response is slow, everything behind it waits. This is called **head-of-line blocking**. To get round it, browsers open about six connections to each server at once. HTTP/2 has a better answer.
+</Step>
+
+<Step id="http2" title="HTTP/2: binary frames and streams on one connection">
+**HTTP/2** keeps everything HTTP means (methods, paths, status codes, headers) and changes how it travels:
+
+- **Binary frames, not text.** Requests and responses are split into small binary **frames**. You can't type HTTP/2 by hand with `nc`, which is why `curl -v` shows its own readable version instead.
+- **Streams.** Each request and its response travel on a numbered **stream**. `curl` opens stream 1 for the first request, then 3, then 5: requests from the client always get odd numbers.
+- **Multiplexing.** Many streams share one connection at the same time. Frames from different streams take turns on the wire, so a slow response no longer holds up the others at the HTTP level, and a browser needs only one connection per server.
+- **Compressed headers.** Headers that repeat on every request, such as `User-Agent`, are compressed. Header names are always lower case, and the request line becomes **pseudo-headers**: `:method`, `:path`, `:scheme` and `:authority` (the `Host`).
+
+How do both sides agree to use HTTP/2? Browsers only use it over HTTPS. During the TLS handshake, the client lists the protocols it speaks, and the server picks one. This is called **ALPN**. In `curl -v` you'll see `ALPN: curl offers h2,http/1.1` and then `ALPN: server accepted h2` (`h2` is HTTP/2's short name). The café's proxy offers HTTP/2 on its HTTPS port, 443 (8443 on your laptop), while ordinary `http://` requests on port 80 use HTTP/1.1.
+
+In this Terminal Lab you'll watch keep-alive reuse a connection, ask the server to close it, then fetch two pages over HTTP/2 and see them travel on streams 1 and 3. HTTPS needs the café's certificate to be trusted, so you'll add `--cacert /certs/learn-cafe-ca.crt`; the TLS & HTTPS Lesson explains exactly why.
+
+<TerminalLab id="reuse-and-multiplex" />
+</Step>
+
+<Step id="http3" title="HTTP/3: HTTP over QUIC and UDP">
+HTTP/2 fixed head-of-line blocking at the HTTP level, but one problem is left: underneath, it's still one TCP connection. TCP delivers everything in order, so if one packet is lost, TCP holds back everything after it until the lost packet is sent again, even frames for other streams that arrived safely. On a patchy mobile network, that hurts.
+
+**HTTP/3** moves HTTP off TCP. It runs over **QUIC**, a newer transport protocol that runs on top of **UDP** (usually UDP port 443). QUIC does the jobs TCP did, such as resending lost packets and keeping data in order, but separately for each stream, so a lost packet only holds up its own stream. It also changes a few other things:
+
+- **Encryption is built in.** QUIC always uses TLS 1.3, and sets up the connection and the encryption together, in a single round trip. Reconnecting to a server it has visited before can even send the request straight away.
+- **Connections survive moving.** A QUIC connection has its own ID rather than being tied to an address and port, so walking from Wi-Fi onto mobile data doesn't have to break it.
+- **The meaning is the same.** Methods, paths, status codes and headers work just as in HTTP/2.
+
+A browser usually finds out a server speaks HTTP/3 from a response header, `Alt-Svc: h3=":443"`, on an earlier HTTP/2 or HTTP/1.1 response, and tries QUIC next time. If UDP is blocked, for example by a company firewall, it quietly falls back to HTTP/2 over TCP. That's why HTTP/3 never fully replaces the others.
+
+You can't try HTTP/3 on the café. Its nginx isn't set up to listen for QUIC, only TCP ports are published, and the toolbox's `curl` wasn't built with HTTP/3 support. You can check `curl` for yourself: the `Features:` line lists `HTTP2` but not `HTTP3`.
+
+```text caption="The toolbox's curl supports HTTP2 but not HTTP3 (the first line shows aarch64 on Apple silicon Macs, x86_64 on most PCs)"
+toolbox:~# curl --version
+curl 8.23.0 (aarch64-alpine-linux-musl) libcurl/8.23.0 OpenSSL/3.5.9 zlib/1.3.2 brotli/1.2.1 zstd/1.5.7 c-ares/1.34.9 libidn2/2.3.8 libpsl/0.21.5 nghttp2/1.70.0
+Release-Date: 2026-10-14
+Protocols: dict file ftp ftps gopher gophers http https imap imaps ipfs ipns mqtt mqtts pop3 pop3s rtsp smtp smtps telnet tftp ws wss
+Features: alt-svc AsynchDNS brotli HSTS HTTP2 HTTPS-proxy IDN IPv6 Largefile libz PSL SSL threadsafe UnixSockets zstd
+```
+
+A `curl` built with HTTP/3 lists `HTTP3` there, and `curl --http3 https://…` asks for it.
+
+| Version  | Runs over        | How it travels                         | Main change                                         |
+| -------- | ---------------- | -------------------------------------- | --------------------------------------------------- |
+| HTTP/1.1 | TCP              | Text, one request at a time            | Keep-alive by default                               |
+| HTTP/2   | TCP (with TLS)   | Binary frames, many streams at once    | Multiplexing and compressed headers                 |
+| HTTP/3   | QUIC over UDP    | Binary frames, streams handled by QUIC | No TCP head-of-line blocking, faster set-up, moving |
+
+For everything HTTP means rather than how it travels, such as methods, status codes, headers, cookies and caching, take the HTTP & curl Course next.
+
+<PreferenceBlock for="listening" title="Three ways to carry the post">
+
+Say it as three ways of sending letters. HTTP/1.1 is one postman carrying one letter at a time. HTTP/2 is one van carrying lots of letters at once, but if the van gets stuck in traffic, every letter waits. HTTP/3 is a team of bikes sharing the same route: if one bike gets a puncture, the others keep going.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- HTTP travels over a connection: DNS finds the address, TCP connects (port 80 for HTTP, 443 for HTTPS), then the request goes out and the response comes back.
+- `curl -v` shows it all: `*` lines are curl's notes, `>` lines were sent and `<` lines were received.
+- A request is a request line (method, path, version), headers such as `Host`, and a blank line; a response is a status line such as `200 OK`, headers such as `Content-Length`, a blank line and the body.
+- Keep-alive, the default in HTTP/1.1, reuses one connection for many requests; `Connection: close` ends it.
+- HTTP/2 sends binary frames on numbered streams, many at once on one connection; HTTP/3 does the same over QUIC on UDP, so a lost packet only holds up its own stream.
+</KeyPoints>

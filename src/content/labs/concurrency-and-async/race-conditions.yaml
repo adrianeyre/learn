@@ -1,0 +1,198 @@
+# Terminal Labs for Concurrency & Async › Race Conditions
+labs:
+  - id: reproduce-the-race
+    title: Run the Saturday rush
+    intro: You're in the kitchen's practice repository with its virtual environment active, on your `lesson-2` branch. Start Lesson 3, read the Saturday rush, and run it twice to see whether the lost updates are a one-off.
+    prompt: '(.venv) you@laptop:~/learn-concurrency-practice (lesson-2)$'
+    points: 30
+    steps:
+      - guide: '`lesson-3-start` adds the Saturday rush. Make a `lesson-3` branch there and switch to it.'
+        task: Type `git switch --create lesson-3 lesson-3-start` and press Enter.
+        hint: The branch name, `lesson-3`, comes first, then the tag.
+        accept:
+          - git switch --create lesson-3 lesson-3-start
+          - git switch -c lesson-3 lesson-3-start
+          - git checkout -b lesson-3 lesson-3-start
+        output: |
+          Switched to a new branch 'lesson-3'
+        prompt: '(.venv) you@laptop:~/learn-concurrency-practice (lesson-3)$'
+        explain: You're on a new `lesson-3` branch, at the start of this Lesson.
+
+      - guide: Read the `rush` function, lines 17 to 30 of `kitchen/rush.py`.
+        task: Type `sed -n '17,30p' kitchen/rush.py` and press Enter.
+        hint: The line numbers and the `p` go inside quotes.
+        accept:
+          - sed -n '17,30p' kitchen/rush.py
+          - sed -n "17,30p" kitchen/rush.py
+        output: |
+          def rush(pour_seconds: float = POUR_SECONDS) -> int:
+              """Run the rush, and return how much milk the stock count says is left."""
+              stock = Stock({"milk": MILK}, pour_seconds=pour_seconds)
+
+              def barista() -> None:
+                  for _ in range(LATTES_EACH):
+                      stock.take("milk")
+
+              threads = [threading.Thread(target=barista) for _ in range(BARISTAS)]
+              for thread in threads:
+                  thread.start()
+              for thread in threads:
+                  thread.join()
+              return stock.left("milk")
+        explain: 'One `Stock`, shared by four threads. Each thread runs `barista`, which takes milk five times. Start them all, join them all, then report what the count says is left. Nothing here looks wrong: the bug is in how the threads share `stock`.'
+
+      - guide: Run the Saturday rush.
+        featured: true
+        task: Type `python -m kitchen.rush` and press Enter.
+        hint: '`kitchen.rush`, with a dot.'
+        accept:
+          - python -m kitchen.rush
+          - python3 -m kitchen.rush
+        output: |
+          4 baristas poured 5 lattes each: 20 portions of milk used
+          Milk left: 35 of 40 (it should be 20)
+          Lost updates: 15
+        explain: 'Twenty portions poured, but the count only went down by 5. In each of the five rounds, all four baristas read the same number, and all four wrote back that number minus one. Only one write in four counted: 15 lost updates.'
+
+      - guide: A real race usually gives a different wrong answer each time. Run it again and compare.
+        task: Type `python -m kitchen.rush` again and press Enter.
+        hint: The same command again.
+        accept:
+          - python -m kitchen.rush
+          - python3 -m kitchen.rush
+        output: |
+          4 baristas poured 5 lattes each: 20 portions of milk used
+          Milk left: 35 of 40 (it should be 20)
+          Lost updates: 15
+        explain: "Exactly the same: 15 lost, every run. The slow pour between reading and writing forces every barista to read before anyone writes. That's deliberate, so you can study the bug instead of waiting for it."
+
+  - id: hide-and-seek
+    title: Hide the race, and look inside +=
+    intro: You're on your `lesson-3` branch at `lesson-3-start`, with the virtual environment active. Change how long the pour takes, check how often Python switches threads, and see the separate steps inside `count += 1`.
+    prompt: '(.venv) you@laptop:~/learn-concurrency-practice (lesson-3)$'
+    points: 30
+    steps:
+      - guide: '`--pour` sets how many seconds each pour takes. With `0`, nothing pauses between reading the count and writing it.'
+        task: Type `python -m kitchen.rush --pour 0` and press Enter.
+        hint: Two dashes before `pour`, then a space and `0`.
+        accept:
+          - python -m kitchen.rush --pour 0
+          - python3 -m kitchen.rush --pour 0
+          - python -m kitchen.rush --pour=0
+        output: |
+          4 baristas poured 5 lattes each: 20 portions of milk used
+          Milk left: 20 of 40 (it should be 20)
+          Lost updates: 0
+        explain: 'Right answer, no lost updates. The code is exactly as broken as before; the race is just **hiding**, because no thread ever stops between its read and its write. This is how races slip through quick tests.'
+
+      - guide: Now give the pour a tiny pause, one thousandth of a second.
+        task: Type `python -m kitchen.rush --pour 0.001` and press Enter.
+        hint: '`0.001`, with two zeros after the point.'
+        accept:
+          - python -m kitchen.rush --pour 0.001
+          - python3 -m kitchen.rush --pour 0.001
+          - python -m kitchen.rush --pour=0.001
+        output: |
+          4 baristas poured 5 lattes each: 20 portions of milk used
+          Milk left: 35 of 40 (it should be 20)
+          Lost updates: 15
+        explain: 'Fifteen lost again. A wait of one millisecond is enough: any wait between the read and the write lets the other threads in. Real programs wait in that gap all the time, for a database, a web service or a log file.'
+
+      - guide: Without any sleep, how often does Python switch from one running thread to another? `sys.getswitchinterval()` gives the answer in seconds.
+        task: "Type `python -c 'import sys; print(sys.getswitchinterval())'` and press Enter."
+        hint: Single quotes around the Python code.
+        accept:
+          - "python -c 'import sys; print(sys.getswitchinterval())'"
+          - "python3 -c 'import sys; print(sys.getswitchinterval())'"
+        output: |
+          0.005
+        explain: 'Every 5 milliseconds, Python may switch threads, even if nobody is waiting. That can land between any two bytecode instructions, so races without a sleep are rare, not impossible. Testers sometimes set this much smaller with `sys.setswitchinterval` to shake races out.'
+
+      - guide: '`dis.dis` shows the bytecode Python runs for some code. Look at `count += 1`.'
+        task: 'Type `python -c ''import dis; dis.dis("count += 1")''` and press Enter.'
+        hint: Single quotes around the Python code, and double quotes around `count += 1`.
+        accept:
+          - 'python -c ''import dis; dis.dis("count += 1")'''
+          - 'python3 -c ''import dis; dis.dis("count += 1")'''
+        output: |
+          0           RESUME                   0
+
+          1           LOAD_NAME                0 (count)
+                      LOAD_SMALL_INT           1
+                      BINARY_OP               13 (+=)
+                      STORE_NAME               0 (count)
+                      LOAD_COMMON_CONSTANT     7 (None)
+                      RETURN_VALUE
+        explain: '`LOAD_NAME` reads `count`, `BINARY_OP` adds 1, and `STORE_NAME` writes it back: read, modify, write, as separate instructions. (Ignore `RESUME` and the last two lines, which every snippet has. Older Pythons name some instructions differently, such as `LOAD_CONST`, but the load, add and store are always there.) A thread switch between the load and the store loses an update, so `+=` is not atomic.'
+
+  - id: catch-the-race
+    title: Catch the race in a test
+    intro: You're on your `lesson-3` branch at `lesson-3-start`, with the virtual environment active. Bring in the race test from `lesson-3-done`, run it, and make it fail for real.
+    prompt: '(.venv) you@laptop:~/learn-concurrency-practice (lesson-3)$'
+    points: 30
+    steps:
+      - guide: '`lesson-3-done` is the next commit after `lesson-3-start`, so `git merge` fast-forwards your branch to it.'
+        task: Type `git merge lesson-3-done` and press Enter.
+        hint: '`git merge`, then the tag name.'
+        accept:
+          - git merge lesson-3-done
+          - git merge --ff-only lesson-3-done
+        output: |
+          Updating 5091dca..c5176b8
+          Fast-forward
+           tests/test_race.py | 14 ++++++++++++++
+           1 file changed, 14 insertions(+)
+           create mode 100644 tests/test_race.py
+        explain: One new file, `tests/test_race.py`. The kitchen's code hasn't changed, so the race is still there.
+
+      - guide: Run every test.
+        task: Type `python -m pytest -q` and press Enter.
+        hint: The same command as in earlier Lessons.
+        accept:
+          - python -m pytest -q
+          - python -m pytest --quiet
+          - pytest -q
+          - python -m pytest
+        output: |
+          .....x...                                                                [100%]
+          8 passed, 1 xfailed in 1.00s
+        explain: 'Eight passed and one **xfailed**: the `x` is the race test, which failed just as its `xfail` mark said it would. The suite stays green, but the bug is written down where nobody can miss it.'
+
+      - guide: '`-rx` adds a short summary of every xfailed test, with the reason given in its mark. Run only the race tests.'
+        task: Type `python -m pytest -q -rx tests/test_race.py` and press Enter.
+        hint: '`-rx` is a dash, `r`, then `x`.'
+        accept:
+          - python -m pytest -q -rx tests/test_race.py
+          - python -m pytest -rx -q tests/test_race.py
+          - pytest -q -rx tests/test_race.py
+        output: |
+          x.                                                                       [100%]
+          =========================== short test summary info ============================
+          XFAIL tests/test_race.py::test_the_rush_counts_every_portion_of_milk - a lost update: two baristas read the same count (fixed in Lesson 4)
+          1 passed, 1 xfailed in 0.54s
+        explain: 'The summary gives the reason from the mark: a lost update, to be fixed in Lesson 4. The passing test is the instant-pour one, where the race hides.'
+
+      - guide: '`--runxfail` makes pytest ignore `xfail` marks and report those tests like any other. See the real failure.'
+        task: Type `python -m pytest -q --runxfail tests/test_race.py` and press Enter.
+        hint: Two dashes, then `runxfail` as one word.
+        accept:
+          - python -m pytest -q --runxfail tests/test_race.py
+          - python -m pytest --runxfail -q tests/test_race.py
+          - pytest -q --runxfail tests/test_race.py
+        output: |
+          F.                                                                       [100%]
+          =================================== FAILURES ===================================
+          __________________ test_the_rush_counts_every_portion_of_milk __________________
+
+              @pytest.mark.xfail(strict=True, reason="a lost update: two baristas read the same count (fixed in Lesson 4)")
+              def test_the_rush_counts_every_portion_of_milk():
+          >       assert rush() == 20  # 40 to start with, and 4 baristas pour 5 lattes each
+                  ^^^^^^^^^^^^^^^^^^^
+          E       assert 35 == 20
+          E        +  where 35 = rush()
+
+          tests/test_race.py:8: AssertionError
+          =========================== short test summary info ============================
+          FAILED tests/test_race.py::test_the_rush_counts_every_portion_of_milk - asser...
+          1 failed, 1 passed in 0.55s
+        explain: '`assert 35 == 20`: the same 35 the rush printed. The test is right and the code is wrong. Because the mark has `strict=True`, the day the race is fixed this test will pass, pytest will report it as a failure, and you will know to remove the mark.'

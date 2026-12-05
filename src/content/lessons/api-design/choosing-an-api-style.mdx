@@ -1,0 +1,197 @@
+---
+title: 'Choosing a Style: REST, RPC, GraphQL & Events'
+description: Place the same café order as a REST resource, an RPC call, a GraphQL mutation and an event. Weigh up each style's strengths and weaknesses, choose the right one for real café jobs, and look back over the Course.
+estimatedMinutes: 22
+recommendedLessons:
+  - api-design/what-makes-a-good-api
+  - event-driven-architecture/event-driven-architecture-explained
+  - ddd/domain-events
+relatedCheatsheets:
+  - api-design-checklist
+  - http-status-codes-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    FastAPI: '0.165.1'
+    pytest: '9.2.0'
+    Git: '2.54'
+    curl: '8.7'
+---
+
+<Overview>
+Every Lesson in this Course has shaped the café's API in one style: **REST**, where each thing is a resource with its own URL, and HTTP's methods and status codes do the talking. It's the most common style on the web, but it isn't the only one. Three others come up again and again: **RPC**, where you call a procedure by name; **GraphQL**, where the client asks for exactly the fields it wants; and **events**, where a service announces what has happened and others react.
+
+None of them is best. Each one is good at some jobs and awkward at others, and many real systems use two or three side by side. Knowing the trade-offs lets you pick the right style for each job, instead of using whatever you used last time.
+
+This Lesson takes one request, "Sam (customer C42) would like a latte", and sends it all four ways. The café runs three of them for real: `POST /v2/orders` (REST), `POST /rpc` (RPC, in the JSON-RPC 2.0 format), and a `cafe.order.placed` event written to `events.jsonl` every time an order is placed. GraphQL is shown on paper, because the café runs no GraphQL server.
+
+In the Terminal Labs you'll place the order as REST and as RPC with `curl`, compare how each one reports a mistake, read the events the café announces, and see a retried order announce only one event. Then the Challenge asks you to choose a style for several café jobs. As this is the last Lesson, it ends with a look back over the whole Course, and a look ahead to Secure Coding.
+</Overview>
+
+<Step id="one-order-four-ways" title="One order, four ways">
+Here is the same order in each style, at a glance. Each one answers a different question.
+
+| Style   | The client says…                                 | How the café does it                                      |
+| ------- | ------------------------------------------------ | --------------------------------------------------------- |
+| REST    | "Make a new order resource with this in it."     | `POST /v2/orders`, answered `201 Created` with a Location |
+| RPC     | "Run the `placeOrder` procedure with these."     | `POST /rpc` with the procedure's name in the body         |
+| GraphQL | "Place this order, and send back only these."    | One `/graphql` URL (shown on paper only)                  |
+| Events  | Nobody asks. The café says "An order was placed" | A `cafe.order.placed` line added to `events.jsonl`        |
+
+The first three are **request and reply**: a client asks, and waits for an answer. Events are different: the café **announces** something after it has happened, and doesn't wait for anyone.
+
+The commit for this Lesson, `lesson-10-done`, adds `cafe/rpc.py` for the RPC style, `cafe/events.py` for events, and a `styles/` folder with the same order written out for each style. Underneath, it's the same café: the RPC call and the REST call both end up in the same `place_order` code, and both announce the same event.
+</Step>
+
+<Step id="rest-resources" title="REST: resources at URLs">
+**REST** (REpresentational State Transfer) is the style you've used all Course. The API is a set of **resources**, the café's menu items, orders and customers, each at its own URL. HTTP's methods say what to do with them (`GET` to read, `POST` to make, `PATCH` to change, `DELETE` to remove), and status codes say how it went.
+
+**Strengths:**
+
+- It uses HTTP fully. Caches, browsers, proxies and monitoring tools all understand `GET`, `404` and `Cache-Control`, so you get a lot for free.
+- It's easy to guess. If `GET /v2/orders/24` works, a developer can guess what `DELETE /v2/orders/24` does.
+- It suits public APIs, where many strangers need to learn it quickly, and data that fits naturally into things with names.
+
+**Weaknesses:**
+
+- Actions that aren't about one thing can feel awkward. "Recalculate every price on the menu" isn't a noun.
+- A screen that needs lots of related data may need many requests (**under-fetching**), or get back far more fields than it needs (**over-fetching**).
+
+In this Terminal Lab you'll start the Lesson, bring in the RPC and event code, and place Sam's latte the REST way.
+
+<TerminalLab id="order-a-latte-the-rest-way" />
+</Step>
+
+<Step id="rpc-calls" title="RPC: call a procedure by name">
+**RPC** (Remote Procedure Call) treats the API as a set of functions you can call from far away. The request names the function and gives its arguments; the reply is what the function returns. The café speaks **JSON-RPC 2.0**, a small, simple standard for RPC over JSON: every call goes to one URL, `POST /rpc`, and the body says which **method** (procedure) to run.
+
+```json caption="styles/rpc.json: placing Sam's latte as a JSON-RPC 2.0 call"
+{
+  "jsonrpc": "2.0",
+  "method": "placeOrder",
+  "params": { "customer_id": "C42", "lines": [{ "item_id": "latte", "quantity": 1 }] },
+  "id": 1
+}
+```
+
+The `id` is the caller's own label for the call; the reply carries the same `id`, so the caller can match them up. JSON-RPC always answers `200 OK`, even when something goes wrong. A failure comes back as an `error` in the body, with a number code: `-32601` means "there's no such method".
+
+**Strengths:**
+
+- It maps straight onto code: one procedure, one call. Actions like `recalculatePrices` or `refundOrder` feel natural.
+- Fast, typed RPC systems such as **gRPC** are popular between a company's own services, where both sides are written by the same people.
+
+**Weaknesses:**
+
+- HTTP can't see what happened. Every answer is `200 OK`, so caches, monitoring and retry tools can't tell success from failure without reading the body.
+- There are no URLs to explore or guess, and client and server are tied closely to each other's procedure names.
+
+In this Terminal Lab you'll place the same order with RPC, then make the same kind of mistake both ways and compare the answers.
+
+<TerminalLab id="order-a-latte-the-rpc-way" />
+</Step>
+
+<Step id="graphql-queries" title="GraphQL: ask for exactly what you need">
+**GraphQL** has one URL, usually `POST /graphql`, and a **schema** that describes every type and field the API offers. The client sends a query naming exactly the fields it wants, and gets back exactly those, no more and no fewer. A query that changes something is called a **mutation**.
+
+The café doesn't run a GraphQL server, but here is what Sam's latte would look like if it did:
+
+```graphql caption="styles/place-order.graphql: the same order as a GraphQL mutation (not served by the café)"
+# GraphQL: one URL (POST /graphql), and the client says exactly which fields it wants back.
+# The café doesn't run a GraphQL server; this is what the same order would look like if it did.
+mutation {
+  placeOrder(input: { customerId: "C42", lines: [{ itemId: "latte", quantity: 1 }] }) {
+    id
+    status
+    total {
+      amount
+    }
+  }
+}
+```
+
+The client asks for only the order's `id`, `status` and `total.amount`. The REST answer sends back everything: the customer, every line and the time it was placed.
+
+**Strengths:**
+
+- Each screen gets exactly the data it needs in one request, even when it's spread over several types. Great for phone apps on slow connections, and for many different clients with different needs.
+- The schema is a typed contract, a bit like OpenAPI, and tools can check queries against it before they're sent.
+
+**Weaknesses:**
+
+- Caching is harder: everything goes to one URL, usually as a `POST`, so ordinary HTTP caches can't help.
+- The server is more complicated, and a client can write a very expensive query. You need limits on how deep and how big a query can be.
+- Like RPC, errors usually come back with `200 OK`, inside the body.
+</Step>
+
+<Step id="events-announce" title="Events: announce what happened">
+In the other three styles, a client asks and the API answers. With **events**, nobody asks. The café **publishes** an event when something has happened, and any service that cares **subscribes** and reacts in its own time. The café doesn't know or care who's listening.
+
+Every time an order is placed, by REST or RPC, `cafe/events.py` adds one line to `events.jsonl`. Each line is shaped like a **CloudEvent**, a standard shape for events: `specversion`, a `type` (`cafe.order.placed`), a `source`, a unique `id`, the `time` it happened and the `data`. A real café would publish it to a **message broker**, such as Kafka, a service that stores events and passes them on to every subscriber. The kitchen screen could show the order, and the loyalty scheme could add a stamp, without the ordering code calling either of them.
+
+**Strengths:**
+
+- Loose **coupling**: the sender doesn't depend on the listeners. A new listener can join without changing the café's code.
+- It copes with bursts and slow listeners. If the loyalty scheme is down for a minute, it catches up from the broker afterwards.
+
+**Weaknesses:**
+
+- There's no reply. The sender can't ask a question or know when everyone has reacted, so the system is **eventually consistent**: for a moment, the loyalty card may not show the new stamp yet.
+- It's harder to follow what happened, and you need a broker to run and look after.
+- Listeners may see an event twice, so they must be safe to repeat, just like the retries in the Idempotency Lesson.
+
+Events don't replace request and reply. The till still needs an answer when it places an order, so it uses REST, and the café announces the event afterwards for everyone else.
+
+In this Terminal Lab you'll read the events the café has announced, and check that a retried order announces only one.
+
+<TerminalLab id="hear-the-events" />
+</Step>
+
+<Step id="choosing-a-style" title="Choosing a style">
+Start with the question, not the style. Ask: **who is calling, what do they need back, and do they need an answer at all?**
+
+| If…                                                                         | Reach for |
+| --------------------------------------------------------------------------- | --------- |
+| Many strangers will use it, the data is things with names, caching helps    | REST      |
+| Your own services call each other's actions, and speed matters             | RPC       |
+| Many different screens or apps each need a different slice of linked data   | GraphQL   |
+| Something has happened, others may react, and the sender doesn't need a reply | Events    |
+
+Some rules of thumb:
+
+- **REST is a good default** for a public API. It's the easiest to learn, debug and cache.
+- **Don't change style to fix a design problem.** A messy REST API usually becomes a messy GraphQL API. Fix the design first.
+- **Mixing styles is normal.** The café uses REST for its clients and events between its own services. A delivery company might want GraphQL for its app. Each style can sit on the same core code, as `cafe/rpc.py` does.
+- **Everything in this Course still applies.** Clear names, helpful errors, safe retries, versioning and a published contract matter in every style. GraphQL has its schema, gRPC has its `.proto` files, and events can be described with AsyncAPI, a cousin of OpenAPI.
+
+<PreferenceBlock for="reading-writing" title="Choose a style for apps you use">
+
+Think of three apps or services you use every day, such as a banking app, a music app and a parcel tracker. For each one, write down one thing it asks a server for, and one thing that might be announced as an event. Which style would you choose for each, and why?
+
+</PreferenceBlock>
+</Step>
+
+<Step id="look-back-and-where-next" title="Look back, and where next">
+Over this Course you took the café's ordering API from a first draft, written in a hurry, to an API other developers can rely on:
+
+- **Shape**: resources at URLs, the right methods and status codes, and consistent request and response shapes with money as exact strings.
+- **Kindness**: errors that say what went wrong and how to fix it, in Problem Details; pages, filters and sorting for long lists.
+- **Safety**: an `Idempotency-Key` so a retried order is made only once.
+- **Change**: `/v1` and `/v2` side by side, with a Sunset date, and a published OpenAPI contract with a test that catches breaking changes.
+- **Judgement**: knowing when REST is right, and when RPC, GraphQL or events would serve better.
+
+The next Course is **Secure Coding**, which carries on from this one. It takes a copy of the café's API with a weakness planted in each Lesson, and you'll find and fix each one: input that can't be trusted, injection, logging in, access control, secrets, rate limits and more. It's on its way, so look out for it in the catalogue.
+
+In this last Terminal Lab you'll see the café's whole journey in its Git history, and run every test one final time.
+
+<TerminalLab id="the-whole-journey" />
+</Step>
+
+<KeyPoints>
+- REST makes each thing a resource at a URL and uses HTTP's methods and status codes, so it's easy to learn and cache: a good default for public APIs.
+- RPC calls a procedure by name. It suits actions and your own services, but HTTP can't see failures when every answer is 200 OK.
+- GraphQL lets each client ask for exactly the fields it needs from one URL, at the cost of harder caching and a more complex server.
+- Events announce what has happened, so others can react without the sender knowing them, but there's no reply and things settle a moment later.
+- Choose by who calls, what they need back and whether they need a reply at all. Mixing styles is normal, and good design matters in every one.
+</KeyPoints>

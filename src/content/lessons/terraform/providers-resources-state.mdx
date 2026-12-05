@@ -1,0 +1,177 @@
+---
+title: Providers, Resources & State
+description: Learn the three things every Terraform project is made of. Download the Docker provider, describe the café's menu page as resources, make it with terraform apply, and look inside the state file Terraform uses to remember what it made.
+estimatedMinutes: 20
+recommendedLessons:
+  - terraform/what-is-infrastructure-as-code
+  - docker/images-and-layers
+  - docker/running-containers
+  - terraform/plan-apply
+relatedCheatsheets:
+  - terraform-cli-essentials
+  - state-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Terraform: '1.17.3'
+    Docker provider: '4.7.0'
+    Docker Engine: '29.10'
+    nginx: '1.30.8'
+    Git: '2.54'
+---
+
+<Overview>
+Every Terraform project is built from three things. **Providers** are plug-ins that let Terraform talk to a platform, such as Docker or AWS. **Resources** are the things you want that platform to make: an image, a container, a network. And **state** is Terraform's memory: a file that records what it has made, so that next time it knows what's already there.
+
+You need all three to understand what Terraform does when you type `terraform apply`. The provider does the talking, the resources say what should exist, and the state links each resource in your code to the real thing it made. When state is missing or wrong, Terraform can't tell what it owns, and that's how real teams end up with duplicates or surprises, so it pays to know what's in it.
+
+This Lesson uses the café's menu page from Lesson 1, written in `main.tf`. Terraform's **Docker provider** makes it as a real container on your own computer.
+
+In the Terminal Labs you'll download the Docker provider with `terraform init`, make the menu page with `terraform apply`, look inside the state with `terraform state list` and `terraform state show`, remove the container behind Terraform's back to see how it notices, and destroy everything at the end.
+</Overview>
+
+<Step id="providers" title="Providers: how Terraform talks to Docker">
+Terraform itself only knows how to read `.tf` files, plan and keep track of things. It doesn't know what a container or a storage bucket is. For that it uses a **provider**: a plug-in that knows how to talk to one platform's **API** (the set of requests a program answers). The AWS provider talks to AWS. The Docker provider talks to Docker on your computer, the same way the `docker` command does.
+
+The top of `main.tf` says which providers the café needs:
+
+```hcl caption="The terraform and provider blocks at the top of main.tf"
+terraform {
+  required_providers {
+    docker = {
+      source  = "kreuzwerker/docker"
+      version = "4.7.0"
+    }
+  }
+}
+
+provider "docker" {}
+```
+
+- The **`terraform` block** holds settings for Terraform itself. `required_providers` lists each provider, with a local name (`docker`), where to download it from and which version.
+- `source = "kreuzwerker/docker"` is its address in the **Terraform Registry**, the public library of providers: `kreuzwerker` is the group that writes it, and `docker` is its name. It's a **partner** provider, written by people outside HashiCorp, like most providers.
+- `version = "4.7.0"` pins one exact version, so everyone gets the same behaviour.
+- The **`provider` block** configures the provider. `{}` means "use the defaults", which for Docker is the Docker running on this computer. For AWS, this is where you'd set the region.
+
+Providers are downloaded by **`terraform init`**, which you run once in every new folder. It puts them in a hidden `.terraform` folder, and writes a **lock file**, `.terraform.lock.hcl`, with the exact version and checksums it chose. Commit the lock file, so every teammate and every CI run gets exactly the same provider. Never commit `.terraform`; `init` can always make it again.
+
+In this Terminal Lab you'll start Lesson 2 and run `terraform init`.
+
+<TerminalLab id="init-the-docker-provider" />
+</Step>
+
+<Step id="resources" title="Resources: the things you want">
+A **resource** is one thing you want to exist, described in a `resource` block. The café's menu page needs two: the nginx image, and a container made from it.
+
+```hcl caption="The two resources in main.tf: an image and a container that uses it"
+resource "docker_image" "nginx" {
+  name         = "nginx:1.30.8-alpine"
+  keep_locally = true
+}
+
+resource "docker_container" "menu" {
+  name  = "cafe-menu"
+  image = docker_image.nginx.image_id
+
+  ports {
+    internal = 80
+    external = 8080
+  }
+
+  upload {
+    file    = "/usr/share/nginx/html/index.html"
+    content = file("${path.module}/site/index.html")
+  }
+}
+```
+
+Each `resource` block has two labels:
+
+- The **type**, such as `docker_container`. It starts with the provider's name, so Terraform knows which provider handles it.
+- The **name**, such as `menu`. It's only used inside your code. The container's real name in Docker is the `name` **argument**: `"cafe-menu"`.
+
+Together they make the resource's **address**, `docker_container.menu`, which is how Terraform and you refer to it. Inside the braces are **arguments**: the settings the provider's documentation lists for that type, such as `ports` and `upload`. `keep_locally = true` tells Terraform to leave the image on your computer when it destroys this resource, so it doesn't download it again every time.
+
+Look at `image = docker_image.nginx.image_id`. That's a **reference**: it reads the `image_id` of the image resource. Terraform sees it and knows the image must be made before the container. You never write the order down; Terraform works it out from the references.
+</Step>
+
+<Step id="apply" title="Make the menu page with terraform apply">
+**`terraform apply`** makes the real world match your code. It plans what to do, shows you the plan, waits for you to type `yes`, then calls the provider to make each change.
+
+In the Labs, you'll add **`-auto-approve`**, which skips the "Enter a value:" question so each Lab Step is one command. In real work you leave it off, read the plan, and type `yes` yourself: the plan is your last chance to spot a mistake. The next Lesson is all about reading plans.
+
+<TryIt>
+
+```bash caption="Make the café's menu page, then check it's there"
+terraform apply
+curl -s http://localhost:8080
+docker ps
+```
+
+</TryIt>
+
+`docker ps` lists every running container on your computer, so you'll see `cafe-menu` there, beside any others you have running. Terraform only looks after the ones it made.
+
+In this Terminal Lab you'll apply `main.tf`, check the menu page, and list the resources Terraform now looks after.
+
+<TerminalLab id="make-the-menu-page" />
+</Step>
+
+<Step id="state" title="State: Terraform's memory">
+When Terraform makes something, it writes it down in its **state**. By default, that's a file called **`terraform.tfstate`** in the same folder. For each resource, the state holds:
+
+- its **address** in your code, such as `docker_container.menu`;
+- its **id** in the real world, such as the container's long Docker id;
+- every **attribute** the provider reported back: its name, image, ports, network address and dozens of settings you never chose.
+
+That link between address and id is what makes Terraform work. Your code says "there should be a `docker_container.menu`". The state says "that's container `44f275c6…`". So next time, Terraform asks Docker about that exact container, compares it with your code, and plans only the difference. Without the state, Terraform would think nothing exists and try to make it all again, and Docker would refuse, because `cafe-menu` is already taken.
+
+Every `plan` and `apply` starts with a **refresh**: Terraform uses the ids in the state to ask the provider how each thing looks now, and updates its picture before comparing.
+
+So treat the state with care:
+
+- **Never edit it by hand.** Use `terraform state` commands, which you'll meet later in the Course.
+- **Never commit it to Git.** It can hold passwords and other secrets, and it describes the things on one computer, not the code. The practice repository's `.gitignore` leaves it out.
+- **Don't lose it.** If it's deleted, Terraform forgets what it made, and the things it made are left running with no owner. Teams keep it somewhere shared and safe, which you'll do in Remote State & Locking.
+
+In this Terminal Lab you'll look at what the state holds, find the file, and apply the same code a second time.
+
+<TerminalLab id="look-inside-state" />
+
+<PreferenceBlock for="visual" title="Draw the three columns">
+
+Draw three columns: **Code** (`main.tf`), **State** (`terraform.tfstate`) and **Real world** (Docker). Write `docker_container.menu` in the first, its id in the second and a box for the container in the third, then draw lines joining them. Every plan Terraform makes is a comparison across those lines.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="state-and-reality" title="When reality and state disagree">
+Your state is only Terraform's memory of the real world, and the real world can change without telling it. Someone tidies up with `docker rm`. A container crashes and is removed. A colleague clicks something in a console.
+
+The refresh at the start of every plan catches this. If Terraform asks Docker about a container in its state and Docker says it doesn't exist, Terraform drops it from its picture. Your code still says it should exist, so the plan is to create it again. That's the declarative way at work: you don't write a "repair" script; you apply the same code, and Terraform puts back what's missing.
+
+When you've finished, **`terraform destroy`** removes everything in the state, in the reverse order to how it was made. It shows a plan with `-` against each resource and asks for `yes` first, like `apply`. After it, the state file is still there, but it lists no resources.
+
+One more thing: `terraform init` made a lock file at the start of this Lesson, and Git doesn't track it yet. The `lesson-2-done` tag commits it, and you should too when you've finished the Lab, so switching to the next Lesson's branch works smoothly:
+
+<TryIt>
+
+```bash caption="Commit the lock file Terraform made"
+git add .terraform.lock.hcl
+git commit --message "Record the Docker provider's version and checksums in the lock file"
+```
+
+</TryIt>
+
+In this Terminal Lab you'll remove the menu page's container with Docker, see Terraform's plan to put it back, apply it, and then destroy everything.
+
+<TerminalLab id="when-reality-changes" />
+</Step>
+
+<KeyPoints>
+- A provider is a plug-in that lets Terraform talk to one platform's API; `required_providers` says which ones, from where and at which version, and `terraform init` downloads them and writes the lock file you commit.
+- A resource is one thing you want to exist, written as `resource "TYPE" "NAME"`; its address, such as `docker_container.menu`, is how you refer to it, and references between resources decide the order they're made in.
+- `terraform apply` plans, asks for `yes`, then makes the changes; `-auto-approve` skips the question, which is fine in a Lab but not in real work.
+- The state file records each resource's address, real-world id and attributes, so Terraform knows what it made, refreshes it before every plan and only changes the difference; never edit it, commit it or lose it.
+- If something is removed behind Terraform's back, the next plan creates it again, and `terraform destroy` removes everything the state lists.
+</KeyPoints>

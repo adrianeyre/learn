@@ -1,0 +1,245 @@
+---
+title: Producers
+description: Send the café's orders to Kafka from the till, see what a record holds, and watch the key choose the partition so each customer's orders stay in order.
+estimatedMinutes: 20
+recommendedLessons:
+  - kafka/topics-partitions-and-offsets
+  - docker/docker-compose
+relatedCheatsheets:
+  - producer-and-consumer-settings
+  - kafka-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    Docker Compose: '5.8'
+    Apache Kafka: '4.4'
+    confluent-kafka: '2.16'
+---
+
+<Overview>
+A **producer** is any program that writes events to Kafka. In the Learn Café, the till is the producer: every time a customer orders, it sends an "order placed" event to the `orders-placed` topic. This Lesson looks closely at what a producer actually sends, and how it decides where each event goes.
+
+It matters because the producer makes choices that the rest of the system has to live with. The **key** it puts on each event decides the partition, and so which events stay in order with each other. The way it **batches** events decides how fast it can go. And because two producers can disagree about where a key belongs, a small mistake here can quietly break the order of one customer's events.
+
+In real work you'll write producers in your own language using a Kafka library, as the till does in Python, and you'll use Kafka's console producer to send test events by hand. Either way, the ideas are the same. This Lesson builds on the partitions and keys from Topics, Partitions & Offsets; the next Lesson, Consumers & Consumer Groups, looks at the other end.
+
+In the first Terminal Lab you start Kafka on its own, send six orders from the till, and print every part of the records it wrote. In the second you send orders for one customer at a time, send records with no key, and use the console producer to show that two different producers can put the same key on different partitions.
+</Overview>
+
+<Step id="meet-the-producer" title="Meet the till: a producer">
+A **producer** is any program that writes events to Kafka. In the Learn Café, the **till** is the producer: every time a customer orders, it sends an "order placed" event to the `orders-placed` topic. In this Lesson you look closely at how it does that.
+
+The till is a short Python program, `events/producer.py`, that uses a Kafka library called `confluent-kafka`. Its heart is one call to `produce`, inside a loop that makes one random order each time round:
+
+```python caption="Sending one order, in events/producer.py (shortened)"
+order = random_order(customer=args.customer)
+producer.produce(args.topic, key=order.key, value=order.to_bytes(), on_delivery=delivered)
+```
+
+`produce` doesn't send the order across the network straight away. It hands it to the library, which sends it soon after, along with others. When Kafka replies, the library runs the `delivered` function, which prints a line saying where the order was stored. The next Steps take this call apart: what the record holds, how it's sent, and how the key picks its partition.
+
+In this Lesson you start Kafka without the till or the kitchen running, so that you choose when each order is sent, and nothing reads the orders except you.
+</Step>
+
+<Step id="what-is-a-record" title="What a record holds">
+Each event a producer sends is stored as a **record** (Kafka also calls it a **message**). A record has four parts:
+
+- a **key**: what the event is about. The till uses the customer's name, such as `Ali`;
+- a **value**: the event itself, such as "Ali ordered a coffee";
+- **headers**: optional extra labels, like a sticky note on the outside. The till doesn't use any;
+- a **timestamp**: when the record was made. The producer adds it for you.
+
+Kafka doesn't understand Python, JSON or customers. It only stores **bytes**: plain numbers that a computer can save and send. So before sending, the producer turns the key and the value into bytes. This is called **serialising**. The program that reads the record does the opposite, **deserialising**, to get the order back. Here's how the Sample App does it in `events/orders.py`:
+
+```python caption="The key and value of an order, in events/orders.py"
+@property
+def key(self) -> bytes:
+    return self.customer.encode()
+
+def to_bytes(self) -> bytes:
+    return json.dumps(asdict(self), separators=(",", ":")).encode()
+```
+
+The key is the customer's name as bytes. The value is the whole order written as **JSON**, a common text format for data, then turned into bytes. Lesson 8 (Schemas & Serialisation) shows better ways to agree on the shape of the data.
+
+<PreferenceBlock for="reading-writing" title="The four parts of a record">
+
+| Part      | What it's for                                     | In the café                |
+| --------- | ------------------------------------------------- | -------------------------- |
+| Key       | Says what the event is about; picks the partition | The customer's name, `Ali` |
+| Value     | The event itself                                  | The order, as JSON         |
+| Headers   | Optional extra labels                             | None                       |
+| Timestamp | When the record was made                          | Added by the producer      |
+
+</PreferenceBlock>
+</Step>
+
+<Step id="send-from-the-till" title="Send orders from the till">
+Here's the till run once, to send six random orders. `docker compose run --rm` starts a one-off container for the `till` service and removes it when it finishes:
+
+```bash caption="Send six orders from the till"
+docker compose run --rm till python -m events.producer --count 6
+```
+
+```text caption="Output of the till (Compose's own progress lines left out)"
+%4|1796233172.599|GETPID|cafe-till#producer-1| [thrd:main]: Failed to acquire idempotence PID from broker kafka:9092/1: Broker: Coordinator load in progress: retrying
+✓ order placed → orders-placed partition 2 offset 0
+✓ order placed → orders-placed partition 2 offset 1
+✓ order placed → orders-placed partition 2 offset 2
+✓ order placed → orders-placed partition 2 offset 3
+✓ order placed → orders-placed partition 0 offset 0
+✓ order placed → orders-placed partition 0 offset 1
+```
+
+The first line may appear the first time only. Kafka was still getting ready, so the till waited a moment and tried again by itself. Your orders, and so your partitions, will differ.
+
+Each `✓` line comes from a **delivery callback**: a small piece of code that Kafka's library runs when Kafka replies "got it, and here's where I put it". The reply says which partition the record went to, and its offset there. The till prints it, so you know the order is safe.
+
+Look at the order of the replies: all of partition 2's, then all of partition 0's. That's because a producer doesn't send each record on its own. It collects records for the same partition into a **batch** and sends the batch in one go, which is much faster. A setting called **`linger.ms`** says how long the producer waits for more records to fill a batch: 5 milliseconds by default.
+
+The till also asks Kafka to confirm each write fully before it counts it as delivered, with a setting called **`acks`**. Lesson 7 (Delivery Guarantees) explains what `acks` means and why it matters.
+</Step>
+
+<Step id="read-the-records" title="Look inside the records">
+Kafka comes with a **console consumer**: a small tool that reads records and prints them. Here it prints every part of the six records. `--from-beginning` reads from offset 0, and `--max-messages 6` stops after six:
+
+```bash caption="Print the six records with their timestamp, partition, offset, headers and key"
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic orders-placed --from-beginning --max-messages 6 --formatter-property print.timestamp=true --formatter-property print.partition=true --formatter-property print.offset=true --formatter-property print.headers=true --formatter-property print.key=true
+```
+
+```text caption="Output of the console consumer (your orders, ids and times will differ)"
+The consumer rebalance protocol (KIP-848) is production-ready! Set group.protocol=consumer to try it out. See https://kafka.apache.org/documentation/#consumer_rebalance_protocol
+CreateTime:1796233172092	Partition:0	Offset:0	NO_HEADERS	Eli	{"order_id":"eab884dd-a27a-4dba-af95-655d06e76de8","customer":"Eli","item":"tea","quantity":3,"placed_at":"2026-12-02T17:39:32+00:00"}
+CreateTime:1796233172092	Partition:0	Offset:1	NO_HEADERS	Bea	{"order_id":"e4c5cb8c-39ca-472a-b072-23334fd17032","customer":"Bea","item":"cake","quantity":1,"placed_at":"2026-12-02T17:39:32+00:00"}
+CreateTime:1796233172092	Partition:2	Offset:0	NO_HEADERS	Ali	{"order_id":"ea683a9a-50f7-4314-8d27-506590cb1d9e","customer":"Ali","item":"toast","quantity":1,"placed_at":"2026-12-02T17:39:32+00:00"}
+CreateTime:1796233172092	Partition:2	Offset:1	NO_HEADERS	Ali	{"order_id":"9a089259-5a6a-4e3f-a0f2-a58bad97406e","customer":"Ali","item":"hot chocolate","quantity":1,"placed_at":"2026-12-02T17:39:32+00:00"}
+CreateTime:1796233172092	Partition:2	Offset:2	NO_HEADERS	Cam	{"order_id":"9ba0c40a-3134-48a5-8cb4-5a88426bd87d","customer":"Cam","item":"cake","quantity":2,"placed_at":"2026-12-02T17:39:32+00:00"}
+CreateTime:1796233172092	Partition:2	Offset:3	NO_HEADERS	Cam	{"order_id":"d5708296-7018-4aca-aa8a-e3de20776107","customer":"Cam","item":"toast","quantity":2,"placed_at":"2026-12-02T17:39:32+00:00"}
+Processed a total of 6 messages
+```
+
+The first line is a tip about a newer way for consumers to work together. You can ignore it. Then each line is one record, with its parts separated by gaps:
+
+- `CreateTime:1796233172092` is the timestamp: the number of milliseconds since 1 January 1970, which is how computers often count time;
+- `Partition` and `Offset` say where the record is stored;
+- `NO_HEADERS` means the record has no headers;
+- `Eli` is the key, and the JSON after it is the value.
+
+The console consumer has deserialised the bytes back into text so you can read them.
+
+In this Terminal Lab you start Kafka and the topic, send six orders from the till, print every part of the records, and count the records in each partition.
+
+<TerminalLab id="send-orders" />
+</Step>
+
+<Step id="key-chooses-partition" title="The key chooses the partition">
+The producer uses the key to decide which partition a record goes to. It feeds the key into a **hash function**: a recipe that turns any text into a number, and always gives the same number for the same text. Then it divides that number by the number of partitions (3) and uses the **remainder**: 0, 1 or 2. So the same key always lands on the same partition.
+
+The till has a `--customer` option that sends every order from one customer. Send three orders from Ali, then three from Bea:
+
+```bash caption="Send three orders from Ali, then three from Bea"
+docker compose run --rm till python -m events.producer --count 3 --customer Ali
+docker compose run --rm till python -m events.producer --count 3 --customer Bea
+```
+
+```text caption="Output of the two till runs (your offsets will differ)"
+✓ order placed → orders-placed partition 2 offset 4
+✓ order placed → orders-placed partition 2 offset 5
+✓ order placed → orders-placed partition 2 offset 6
+✓ order placed → orders-placed partition 0 offset 2
+✓ order placed → orders-placed partition 0 offset 3
+✓ order placed → orders-placed partition 0 offset 4
+```
+
+All of Ali's orders went to partition 2, and all of Bea's went to partition 0, just as they did in the last Step. Your offsets will differ, but the partitions won't: the hash of `Ali` never changes.
+
+Why does this matter? Kafka keeps records **in order within a partition**, but not across partitions. Because all of Ali's orders are on one partition, the kitchen always reads them in the order Ali placed them. Her coffee is never made before the order that came first.
+
+There's a catch. The hash spreads keys across partitions, but not always evenly. With the till's recipe, the café's five regulars (Ali, Bea, Cam, Dee and Eli) all land on partitions 0 and 2, so the till never writes to partition 1. With thousands of customers this evens out, but with a few keys, one partition can end up much busier than the others.
+</Step>
+
+<Step id="no-key" title="Records with no key">
+A key is optional. A record with no key has a **null key** ("null" means "nothing"). Then there's no hash to follow, so the producer needs another way to choose.
+
+Here's what happens, using Kafka's **console producer**, which sends each line you give it as one record, with no key. These commands send three lines, twice. `printf` prints the lines, and the `|` pipes them into the console producer; `-T` lets `docker compose exec` read from a pipe. Then `kafka-get-offsets.sh` shows the next offset of each partition, which is the number of records it holds:
+
+```bash caption="Send three records with no key, twice, then count the records in each partition"
+printf 'tea\ncake\ntoast\n' | docker compose exec -T kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic orders-placed
+printf 'tea\ncake\ntoast\n' | docker compose exec -T kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic orders-placed
+docker compose exec kafka /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server localhost:9092 --topic orders-placed
+```
+
+```text caption="Output of kafka-get-offsets.sh: topic, partition and next offset"
+orders-placed:0:5
+orders-placed:1:3
+orders-placed:2:10
+```
+
+Before this Step, partitions 0 and 2 held 5 and 7 records, and partition 1 held none. Now partition 1 has 3 and partition 2 has 3 more. Each run of three records went, all together, to **one** partition.
+
+That's **sticky partitioning**. With no key, the producer sticks to one partition until a batch is full or sent, then picks another. That makes bigger batches, which is faster, and over time the records spread across every partition. But with no key there's no promise about order: records with no key can be read in a different order from the one they were sent in. Your partitions may differ, because the producer picks them at random.
+</Step>
+
+<Step id="console-producer" title="Two producers, two hash recipes">
+The console producer can read keys too. `parse.key=true` tells it each line holds a key and a value, and `key.separator=:` says the first colon separates them. Here three keyed records are piped in, two for Bea and one for a new customer, Fay. (The kitchen isn't running in this Lesson, so these short values won't upset it.)
+
+```bash caption="Send three keyed records with the console producer"
+printf 'Bea:{"item":"tea"}\nFay:{"item":"coffee"}\nBea:{"item":"cake"}\n' | docker compose exec -T kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic orders-placed --reader-property parse.key=true --reader-property key.separator=:
+```
+
+Now print the partition, offset and key of every record in the topic. `print.value=false` leaves out the values, to keep it short:
+
+```bash caption="Print the partition, offset and key of all 21 records"
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic orders-placed --from-beginning --max-messages 21 --formatter-property print.partition=true --formatter-property print.offset=true --formatter-property print.key=true --formatter-property print.value=false
+```
+
+```text caption="Output of the console consumer (the tip line left out; your order may differ)"
+Partition:0	Offset:0	Eli
+Partition:0	Offset:1	Bea
+Partition:0	Offset:2	Bea
+Partition:0	Offset:3	Bea
+Partition:0	Offset:4	Bea
+Partition:2	Offset:0	Ali
+Partition:2	Offset:1	Ali
+Partition:2	Offset:2	Cam
+Partition:2	Offset:3	Cam
+Partition:2	Offset:4	Ali
+Partition:2	Offset:5	Ali
+Partition:2	Offset:6	Ali
+Partition:2	Offset:7	null
+Partition:2	Offset:8	null
+Partition:2	Offset:9	null
+Partition:2	Offset:10	Bea
+Partition:2	Offset:11	Fay
+Partition:2	Offset:12	Bea
+Partition:1	Offset:0	null
+Partition:1	Offset:1	null
+Partition:1	Offset:2	null
+Processed a total of 21 messages
+```
+
+Every Ali is on partition 2, and the records with no key show as `null`. But look at Bea! The till put her orders on partition 0, yet the console producer put both of hers on partition 2. Each producer kept Bea's orders together, but they didn't agree with each other.
+
+That's because the console producer is written in Java and the till uses a Python library, and the two use **different hash recipes** by default. The rule "same key, same partition" only holds if every producer writing to a topic uses the same recipe. In a real system, choose one recipe and set it on every producer.
+
+In this Terminal Lab you carry on from the first one: send orders for one customer at a time, send records with no key, then send keyed records with the console producer and list where every record landed. The last command tidies up.
+
+<TerminalLab id="keys-and-partitions" />
+
+<PreferenceBlock for="hands-on" title="Watch the batches yourself">
+
+Send 20 orders with `docker compose run --rm till python -m events.producer --count 20`. The `✓` lines arrive grouped by partition, one batch at a time. Then add `--interval 1` to wait a second between orders: now each order is sent in its own batch, so the lines come one by one.
+
+</PreferenceBlock>
+
+You've now seen everything a producer does: it builds a record, serialises it to bytes, uses the key to choose a partition, collects records into batches, and gets a delivery reply for each one. Next, in Consumers & Consumer Groups, the kitchen reads these orders, and you add more cooks to share the work.
+</Step>
+
+<KeyPoints>
+- A producer sends records to a topic. Each record has a key, a value, optional headers and a timestamp, all stored by Kafka as bytes.
+- The producer serialises the key and value to bytes; whoever reads them deserialises them again.
+- The key's hash chooses the partition, so records with the same key always go to the same partition and stay in order. Every producer on a topic must use the same hash recipe.
+- A record with no key goes to whichever partition the producer is sticking to for the current batch, so there's no promise about its order.
+- Producers send records in batches, waiting up to `linger.ms` to fill them, and a delivery callback reports each record's partition and offset.
+</KeyPoints>

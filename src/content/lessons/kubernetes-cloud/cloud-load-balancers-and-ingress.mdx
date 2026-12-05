@@ -1,0 +1,298 @@
+---
+title: Cloud Load Balancers & Ingress
+description: See a LoadBalancer Service create a real Azure load balancer, find out why one address per Service gets expensive, then share one address between apps with the Gateway API, and compare each provider's Ingress and Gateway options.
+estimatedMinutes: 25
+recommendedLessons:
+  - kubernetes-cloud/deploying-to-aks
+  - kubernetes-fundamentals/services-and-networking
+  - kubernetes-fundamentals/ingress
+relatedCheatsheets:
+  - aks
+  - gke
+  - eks
+  - gke-vs-eks-vs-aks
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Azure CLI: '2.94'
+    Docker Engine: '29.10'
+    kubectl: '1.36'
+    kind: '0.33'
+    Kubernetes: '1.37'
+    Gateway API: '1.5'
+cloud: true
+---
+
+<CostCallout>
+
+This Lesson builds the same AKS cluster as Lesson 5 (two Nodes, a registry and a small disk in Azure's UK South region), then adds a few load balancer addresses. While it all exists, expect it to cost **about 25p an hour** (roughly £6 a day if you forget it):
+
+- **The control plane:** nothing on AKS's Free tier.
+- **Two Nodes** (`Standard_D2s_v5`) and their disks: about 22p an hour. The Gateway's helpers run on these Nodes, so they add nothing extra.
+- **The Azure Load Balancer:** about 2p an hour for its first five rules, then less than 1p an hour for each extra rule. **Each public IP address** costs well under 1p an hour, plus a tiny amount for data.
+- **Azure Container Registry (Basic):** about 13p for each day it exists.
+
+The cluster takes several minutes to create, so set aside about 30 minutes in all, and do the Clean-up Step straight away. New Azure accounts usually come with free credit for their first 30 days. Prices are approximate (converted from US dollars) and change over time, so check the [AKS](https://azure.microsoft.com/en-gb/pricing/details/kubernetes-service/), [Virtual Machines](https://azure.microsoft.com/en-gb/pricing/details/virtual-machines/linux/), [Load Balancer](https://azure.microsoft.com/en-gb/pricing/details/load-balancer/), [IP address](https://azure.microsoft.com/en-gb/pricing/details/ip-addresses/) and [Container Registry](https://azure.microsoft.com/en-gb/pricing/details/container-registry/) pricing pages.
+
+</CostCallout>
+
+<Overview>
+An app in a cluster is no use until people can reach it. This Lesson is about the **front door**: how traffic from the internet gets into a cloud cluster and on to the right Pods. In Kubernetes Fundamentals you met `LoadBalancer` Services and Ingress on kind, where nothing could make a real load balancer. In the cloud, the same objects make real, paid-for load balancers and public addresses.
+
+The problem this Lesson solves is cost and sprawl. Giving every app its own `LoadBalancer` Service is quick, but each one gets its own public address, its own rules and its own hourly bill. Real companies run dozens of web apps, so they share one front door and route by website name and path instead. Today the way to do that is the **Gateway API**, which has taken over from the older Ingress now that the popular ingress-nginx controller is retired.
+
+You'll use the AKS cluster from Lesson 5, Deploying to AKS, because its Free tier has no control-plane charge. The ideas carry straight over to GKE and EKS, and the last Step compares all three. The next Lesson, Cloud Identity & Access, moves from "who can reach my app" to "what is my app allowed to reach".
+
+There are two Terminal Labs. In the first you turn the café's Service into a `LoadBalancer`, list the load balancer and public addresses Azure made with `az network`, then add a second Service and watch the addresses (and the bill) grow. In the second you put the café behind one shared Gateway with an HTTPRoute, and see how the Gateway picks a route by host name. The Labs are free; to do it for real, run the same commands in your own Azure account and finish with the Clean-up Step.
+</Overview>
+
+<Step id="ways-in" title="Ways into a cluster">
+A cluster is no use to customers if nobody can reach it. In Kubernetes Fundamentals you met the ways in:
+
+- a **`LoadBalancer` Service** asks the cloud for a **load balancer**: a machine with a public address that passes traffic on to your Pods. Every such Service gets its own address;
+- an **Ingress** is a set of web rules, such as "send `cafe.example.com` to the café Service". An **Ingress controller** reads those rules and does the work, so many apps can share **one** address;
+- the **Gateway API** is the newer, more flexible way to write those rules. It's where Kubernetes is heading.
+
+You'll try all three on **one** provider, to keep the cost down. This Lesson uses **AKS**: its Free tier has no control-plane charge, while GKE and EKS charge for each cluster. (GKE's monthly free credit covers one cluster, but only one.) The ideas are the same on every provider, and the last Step compares them.
+
+Lesson 5 deleted everything, so you'll build the café on AKS again. If you'd rather use GKE or EKS, the commands in Lesson 3 or Lesson 4 get you to the same point, and the table at the end tells you what to use there.
+</Step>
+
+<Step id="set-up" title="Build the café on AKS again">
+These are Lesson 5's commands, with two additions to `az aks create`, explained below. Sign in with `az login` first if you need to. Creating the cluster takes **several minutes**.
+
+```bash caption="Make the resource group and registry, then build and push the café image"
+ACR_NAME=learncafe$RANDOM$RANDOM
+az group create --name learn-rg --location uksouth
+az acr create --resource-group learn-rg --name $ACR_NAME --sku Basic
+az acr login --name $ACR_NAME
+cd learn/sample-app
+docker build --platform linux/amd64 --tag $ACR_NAME.azurecr.io/learn-cafe:1.0 .
+docker push $ACR_NAME.azurecr.io/learn-cafe:1.0
+```
+
+```bash caption="Create the cluster with Gateway API support, then connect kubectl"
+az aks create --resource-group learn-rg --name learn --tier free --node-count 2 --node-vm-size Standard_D2s_v5 --attach-acr $ACR_NAME --enable-gateway-api --enable-app-routing-istio
+az aks get-credentials --resource-group learn-rg --name learn
+```
+
+```bash caption="Apply the café's files, run one Pod, make it recreate on updates, and use the image from your registry"
+kubectl apply -f k8s/configmap.yaml -f k8s/secret.yaml -f k8s/pvc.yaml -f k8s/deployment.yaml -f k8s/service.yaml
+kubectl scale deployment/cafe --replicas=1
+kubectl patch deployment cafe --patch '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}'
+kubectl set image deployment/cafe cafe=$ACR_NAME.azurecr.io/learn-cafe:1.0
+kubectl rollout status deployment/cafe --timeout=10m
+```
+
+The two new flags turn on AKS's managed Gateway API support:
+
+- `--enable-gateway-api` installs the Gateway API's object types (its **CRDs**, custom resource definitions), so the cluster understands `Gateway` and `HTTPRoute`;
+- `--enable-app-routing-istio` turns on the **application routing add-on** with its Gateway API engine. It's built on **Istio**, a well-known traffic tool, but it only handles traffic coming in.
+
+As in Lesson 5, the café runs **one** Pod, because its ReadWriteOnce disk plugs into one Node at a time. The **Recreate** strategy stops the old Pod, so it lets go of the disk, before the new one starts.
+</Step>
+
+<Step id="load-balancer-service" title="A LoadBalancer Service makes a cloud load balancer">
+Change the café's Service to a `LoadBalancer`, as in Lesson 5. Watch until `EXTERNAL-IP` changes from `<pending>` to a public address, then press **Ctrl+C** and visit it:
+
+```bash caption="Make the café a LoadBalancer Service, watch for its address, then visit it"
+kubectl patch service cafe --patch '{"spec":{"type":"LoadBalancer"}}'
+kubectl get service cafe --watch
+EXTERNAL_IP=$(kubectl get service cafe --output jsonpath='{.status.loadBalancer.ingress[0].ip}')
+curl http://$EXTERNAL_IP/
+```
+
+So what did Azure actually make? AKS keeps the cluster's parts in its `MC_` node resource group. List the load balancers and public IP addresses in it:
+
+```bash caption="List the load balancers and public IP addresses in the node resource group"
+NODE_RG=$(az aks show --resource-group learn-rg --name learn --query nodeResourceGroup --output tsv)
+az network lb list --resource-group $NODE_RG --output table
+az network public-ip list --resource-group $NODE_RG --output table
+```
+
+There's one load balancer, called `kubernetes`. AKS made it with the cluster, so the Nodes could reach the internet. There are two public IP addresses: the Nodes' own **outbound** address, and a new one whose name starts with `kubernetes-`. That one is the café's. Its `Address` matches your `EXTERNAL-IP`.
+
+Nobody clicked anything in Azure. The **cloud controller**, a part of AKS's control plane, saw a `LoadBalancer` Service and added a **frontend** (the public address), a **rule** (port 80 goes to the café's Nodes) and a **health probe** to the load balancer. Delete the Service and it removes them again.
+</Step>
+
+<Step id="one-per-service" title="One address per Service adds up">
+Every `LoadBalancer` Service gets its own address. Pretend the café has a second app, a menu board, by exposing the same Pods through a second Service:
+
+```bash caption="Add a second LoadBalancer Service, then list the public IP addresses again"
+kubectl expose deployment cafe --name cafe-2 --type LoadBalancer --port 80 --target-port http
+kubectl get service cafe-2 --watch
+az network public-ip list --resource-group $NODE_RG --output table
+```
+
+When `cafe-2` has its own `EXTERNAL-IP`, press **Ctrl+C**. The list now has **three** addresses. Each new Service adds another public IP address and more rules, and you pay for each by the hour. The providers do this differently:
+
+- **AKS** puts every Service on the one shared `kubernetes` load balancer, with its own public IP address and rules;
+- **GKE** and **EKS** make a whole new load balancer for each Service, each with its own hourly charge.
+
+Either way, ten apps mean ten addresses and ten bills, plus ten addresses to give to customers. The menu board was only pretend, so delete it straight away:
+
+```bash caption="Delete the second Service"
+kubectl delete service cafe-2
+```
+
+Now try this Step and the last one in the Terminal Lab. Each Step explains the command, then you type it and see what Azure prints.
+
+<TerminalLab id="one-address-per-service" />
+
+<PreferenceBlock for="listening" title="The shop with ten front doors">
+
+Picture a shopping centre where every shop has its own front door onto the street, with its own door staff. That's one load balancer per Service: simple, but you pay for every door. An Ingress or Gateway is the centre's one main entrance. One set of door staff reads where each visitor wants to go, and points them to the right shop.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="share-one-door" title="Share one door: Ingress and the Gateway API">
+To share one address, you describe web **routes**: which website name (**host**) and which **path**, such as `/orders`, go to which Service. There are two ways to write them.
+
+The **Ingress** is the older way. The Sample App has one, `k8s/ingress.yaml`: it sends `cafe.localtest.me` to the café Service. On its own it does nothing. An **Ingress controller** must read it, and you pick one with `ingressClassName`.
+
+For years the most popular controller was **ingress-nginx**. Its maintainers retired it in March 2026, and Microsoft's support for AKS's add-on built on it (`az aks approuting enable`, class `webapprouting.kubernetes.azure.com`) ended in November 2026. So on AKS today you use the **Gateway API** instead. It splits the job into three objects, each owned by a different person:
+
+| Object           | What it says                                          | Usually written by           |
+| ---------------- | ----------------------------------------------------- | ---------------------------- |
+| **GatewayClass** | Which software runs gateways, such as `approuting-istio` | The cloud provider        |
+| **Gateway**      | "Give me a door, listening for web traffic on port 80" | The team that runs the cluster |
+| **HTTPRoute**    | "Send `cafe.localtest.me` to the café Service"         | The café's own team          |
+
+Each team only touches its own part. The Gateway API can also do things Ingress can't without extra settings, such as splitting traffic between two versions of an app. Check that AKS has set up its GatewayClass:
+
+```bash caption="List the GatewayClasses in the cluster"
+kubectl get gatewayclass
+```
+
+It lists `approuting-istio`, with `ACCEPTED` set to `True`. That means AKS's gateway engine is ready for you to ask for a Gateway.
+</Step>
+
+<Step id="cafe-behind-gateway" title="Put the café behind a Gateway">
+First, take the café's own door away: change its Service back to `ClusterIP`, and its public address is deleted. Then, in `learn/sample-app`, save this file as `cafe-gateway.yaml`. It's the Sample App's `ingress.yaml` written in the Gateway API: the same host, the same path and the same Service.
+
+```bash caption="Change the café Service back to ClusterIP"
+kubectl patch service cafe --patch '{"spec":{"type":"ClusterIP"}}'
+```
+
+```yaml caption="cafe-gateway.yaml: a Gateway, and a route from cafe.localtest.me to the café"
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: cafe
+spec:
+  gatewayClassName: approuting-istio
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: cafe
+spec:
+  parentRefs:
+    - name: cafe
+  hostnames:
+    - cafe.localtest.me
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: cafe
+          port: 80
+```
+
+Apply it and wait until the Gateway is **Programmed**, which means it has its public address. That takes a minute or two. The commands use the long name `gateways.gateway.networking.k8s.io`, so `kubectl` can't mix it up with other tools' objects that are also called Gateway.
+
+```bash caption="Create the Gateway and route, wait for the Gateway, then save its address"
+kubectl apply -f cafe-gateway.yaml
+kubectl wait --for=condition=Programmed gateways.gateway.networking.k8s.io/cafe --timeout=5m
+GATEWAY_IP=$(kubectl get gateways.gateway.networking.k8s.io cafe --output jsonpath='{.status.addresses[0].value}')
+echo $GATEWAY_IP
+```
+
+```bash caption="Visit the café through the Gateway, with and without its host name"
+curl --header 'Host: cafe.localtest.me' http://$GATEWAY_IP/
+curl --include http://$GATEWAY_IP/
+```
+
+The first `curl` says it's visiting `cafe.localtest.me`, so the Gateway sends it to the café, and you get the welcome message. The second gives no host name, so no route matches and the Gateway answers `404 Not Found`. That's how one address serves many apps: another team adds its own HTTPRoute, say for `menu.localtest.me`, to the **same** Gateway, and gets no new address.
+
+The door itself is still a cloud load balancer. AKS made a Service called `cafe-approuting-istio`, of type `LoadBalancer`, for the Gateway's helper Pods. See it with `kubectl get service cafe-approuting-istio`. But it's **one** address, however many routes you add.
+
+Walk through the whole swap in the Terminal Lab, from checking the GatewayClass to finding the Gateway's own load balancer Service.
+
+<TerminalLab id="share-one-gateway" />
+</Step>
+
+<Step id="provider-options" title="Each provider's load balancers and Ingress options">
+You've seen AKS. GKE and EKS give the same three ways in, with their own names:
+
+| What | GKE (Google Cloud) | EKS (AWS) | AKS (Azure) |
+| --- | --- | --- | --- |
+| A `LoadBalancer` Service makes | A network load balancer for each Service | A Classic Load Balancer by default; a Network Load Balancer with the AWS Load Balancer Controller | A public IP address and rules on the shared Azure Load Balancer |
+| Ingress | Built in: GKE's own controller makes an Application Load Balancer, even with no `ingressClassName` | Install the AWS Load Balancer Controller, then use `ingressClassName: alb` for an Application Load Balancer | The NGINX add-on (`webapprouting.kubernetes.azure.com`), out of support since November 2026; or Application Gateway for Containers |
+| Gateway API | GKE's Gateway controller, such as the class `gke-l7-global-external-managed`. Always on in Autopilot | The AWS Load Balancer Controller, for Application and Network Load Balancers (generally available since January 2026) | The application routing add-on (`approuting-istio`); or Application Gateway for Containers |
+
+So the Sample App's `ingress.yaml` works almost unchanged on GKE. On EKS it needs `ingressClassName: alb` and an annotation to make the load balancer public. On AKS today, use a Gateway instead, as you just did.
+
+All three providers now treat the Gateway API as the way forward. Its objects are the same everywhere: only the `gatewayClassName` changes. That makes it a good habit to learn now. Every provider also charges roughly the same kind of price for a load balancer: a small fee each hour, plus a little for the data it carries.
+
+<PreferenceBlock for="reading-writing" title="Which way in should I use?">
+
+- **One app, just testing:** a `LoadBalancer` Service. It's the quickest way to get a public address.
+- **Several web apps or websites:** one Gateway, with an HTTPRoute for each app. It's one address and one bill.
+- **Existing Ingress files:** they still work wherever an Ingress controller is supported, such as GKE and EKS. Plan to move them to the Gateway API.
+- **Traffic that isn't web traffic**, such as a database: a `LoadBalancer` Service, because Ingress only handles web traffic.
+
+</PreferenceBlock>
+</Step>
+
+<CleanUpStep id="clean-up" title="Clean up: delete everything">
+If you only did the Terminal Labs, nothing was created and there's nothing to delete. If you ran the commands for real, do this Step now.
+
+Delete things in the right order. First the Gateway and route: that removes the Gateway's load balancer Service and its public address. Then the café's Service, Deployment and storage claim, so AKS deletes the disk. Last, the whole resource group, which takes the registry, the cluster and its `MC_` node resource group with it.
+
+<TryIt>
+
+```bash caption="Delete the Gateway and route, then the café's Service, Deployment, storage claim and settings, then the resource group"
+kubectl delete -f cafe-gateway.yaml
+kubectl delete -f k8s/service.yaml -f k8s/deployment.yaml -f k8s/pvc.yaml -f k8s/secret.yaml -f k8s/configmap.yaml
+az group delete --name learn-rg --yes --no-wait
+rm cafe-gateway.yaml
+```
+
+```bash caption="Remove the cluster from kubectl's settings, and the image and registry login from Docker"
+kubectl config delete-context learn
+kubectl config delete-cluster learn
+kubectl config delete-user clusterUser_learn-rg_learn
+docker image rm $ACR_NAME.azurecr.io/learn-cafe:1.0
+docker logout $ACR_NAME.azurecr.io
+```
+
+</TryIt>
+
+Deleting the group takes several minutes. Then check nothing is left:
+
+<TryIt>
+
+```bash caption="List your resource groups"
+az group list --output table
+```
+
+</TryIt>
+
+Wait until neither `learn-rg` nor `MC_learn-rg_learn_uksouth` is listed. A free `NetworkWatcherRG` group may stay behind, and you can leave it. If you followed Lesson 3 or Lesson 4 instead, delete the Ingress or Gateway first, then the cluster, as that Lesson's Clean-up Step shows, so no load balancer is left behind.
+</CleanUpStep>
+
+<KeyPoints>
+- A `LoadBalancer` Service makes the cloud create a real load balancer address for it, and removes it again when the Service is deleted.
+- Each `LoadBalancer` Service gets its own public address and costs money every hour, so many apps mean many bills.
+- An Ingress or a Gateway shares one address between many apps, using host names and paths to route the traffic.
+- The Gateway API (GatewayClass, Gateway, HTTPRoute) is the direction of travel: ingress-nginx is retired, and AKS, GKE and EKS all offer managed Gateways.
+- Delete Ingresses, Gateways and LoadBalancer Services before the cluster, so no load balancer is left behind.
+</KeyPoints>

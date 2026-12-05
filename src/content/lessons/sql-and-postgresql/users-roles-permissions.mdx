@@ -1,0 +1,299 @@
+---
+title: Users, Roles & Permissions
+description: Create PostgreSQL roles that can log in, give them exactly the privileges they need with GRANT, take privileges away with REVOKE, read them back with \du and \dp, connect as another role, set up least privilege for the café's app and a reporting user, and see what pg_hba.conf controls.
+estimatedMinutes: 30
+recommendedLessons:
+  - secure-coding/access-control
+  - secure-coding/injection
+  - secure-coding/secrets-and-configuration
+  - sql-and-postgresql/changing-data
+  - sql-and-postgresql/tables-rows-types
+  - sql-and-postgresql/backup-restore
+relatedCheatsheets:
+  - psql-commands
+lastVerified:
+  date: 2026-12-05
+  tools:
+    PostgreSQL: '19.0'
+    psql: '19.0'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+Up to now you've done everything as `postgres`, the **superuser**: the one user who can read, change and delete anything in the database, and even delete the database itself. That's fine for learning, but the café's real programs should never connect like that. The app that takes orders doesn't need to read the suppliers' details. The manager's reporting tool doesn't need to change anything at all. If either one is broken into, or simply has a bug, the damage it can do is limited only by what its user is allowed to do.
+
+This Lesson teaches you to give each program its own user, with only the access it needs. In PostgreSQL every user is a **role**. You'll create roles with **`CREATE ROLE`**, give them **privileges** on tables with **`GRANT`**, and take privileges away with **`REVOKE`**. You'll read who can do what with psql's **`\du`** and **`\dp`**, and connect as another role to see the rules work, and fail, from the other side. This idea, giving everyone the least they need to do their job, is called **least privilege**, and it's one of the oldest rules in security.
+
+Last, you'll look at **`pg_hba.conf`**, the file that decides who may **connect** at all, from where, and how they prove who they are, before any `GRANT` is checked.
+
+In five Terminal Labs you'll create a `reporting` role and watch it get "permission denied", grant it read-only access to the café, give the café's app just enough to take orders, take customers' personal details away from reporting, and read the café's `pg_hba.conf` and try a wrong password.
+</Overview>
+
+<Step id="roles" title="Every connection is a role">
+Whenever a program connects to PostgreSQL, it says which **role** it is. A role is PostgreSQL's word for a user, and it's also used for groups of users, as you'll see later. Everything the connection does is checked against that role's permissions.
+
+When you type `docker compose exec db psql`, you connect as the role `postgres`, because the Practice Repository sets that as the default. You can ask which role you are with **`current_user`**:
+
+```text caption="Who am I connected as?"
+cafe=# SELECT current_user;
+ current_user
+--------------
+ postgres
+(1 row)
+```
+
+psql's **`\du`** lists every role ("describe users"). On a fresh café there is only one:
+
+```text caption="The café starts with one role: postgres"
+cafe=# \du
+                             List of roles
+ Role name |                         Attributes
+-----------+------------------------------------------------------------
+ postgres  | Superuser, Create role, Create DB, Replication, Bypass RLS
+```
+
+The **attributes** say what a role may do across the whole server. `postgres` has them all. **Superuser** is the big one: a superuser skips every permission check. That's why nothing has ever said "permission denied" to you so far.
+
+The `#` at the end of the prompt is psql telling you that you're a superuser. Connect as an ordinary role and the prompt ends in `>` instead, as in `cafe=>`. It's a handy reminder of how careful you need to be.
+</Step>
+
+<Step id="create-role" title="Create a role that can log in">
+**`CREATE ROLE`** makes a new role. On its own, a role can't connect: you have to give it the **`LOGIN`** attribute. The café's manager wants a user for the reporting tool that builds the weekly sales charts:
+
+```sql caption="A role for the café's reporting tool"
+CREATE ROLE reporting LOGIN;
+```
+
+Some attributes you can add after the name:
+
+| Attribute              | What it allows                                                      |
+| ---------------------- | ------------------------------------------------------------------- |
+| `LOGIN`                | Connecting to the server                                            |
+| `PASSWORD 'secret'`    | A password, for connections that must give one                      |
+| `CREATEDB`             | Creating new databases                                              |
+| `CREATEROLE`           | Creating, changing and dropping other roles                         |
+| `SUPERUSER`            | Everything, skipping every check; keep it for `postgres` alone      |
+
+`CREATE USER reporting;` is a shortcut for `CREATE ROLE reporting LOGIN;`. `ALTER ROLE` changes a role's attributes later, and `DROP ROLE` removes one. Role names in lower case with underscores, such as `cafe_app`, save you from quoting them.
+
+A new role starts with **no privileges** on the café's tables. It can connect, but the tables belong to `postgres`, and only a table's **owner** (or a superuser) can use it until someone grants access. To try a role out, connect as it with **`--username`**:
+
+```bash caption="Connect to the café's database as reporting"
+docker compose exec db psql --username reporting
+```
+
+No password is asked for, because the Practice Repository trusts connections from inside its own container. You'll see why, and where that's set, in the last Step.
+
+In this Terminal Lab you'll start from a fresh café, list the roles, create `reporting`, and connect as it.
+
+<TerminalLab id="meet-the-roles" />
+</Step>
+
+<Step id="grant" title="GRANT gives a role privileges">
+A **privilege** is permission to do one kind of thing to one object, such as reading the `orders` table. **`GRANT`** gives privileges to a role:
+
+```sql caption="Let reporting read every table in the café"
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO reporting;
+```
+
+Read it from left to right: give the **`SELECT`** privilege, on **every table in the `public` schema** (where the café's tables live), **to** the `reporting` role. You can name tables instead, separated by commas, and give several privileges at once:
+
+```sql caption="Name the privileges and the tables"
+GRANT SELECT, INSERT, UPDATE ON orders, order_lines TO cafe_app;
+```
+
+These are the privileges a table can have:
+
+| Privilege    | Lets the role…                                  | Letter in `\dp` |
+| ------------ | ----------------------------------------------- | --------------- |
+| `SELECT`     | read rows                                       | `r` (read)      |
+| `INSERT`     | add rows                                        | `a` (append)    |
+| `UPDATE`     | change rows                                     | `w` (write)     |
+| `DELETE`     | remove rows                                     | `d`             |
+| `TRUNCATE`   | empty the whole table in one go                 | `D`             |
+| `REFERENCES` | create a foreign key that points at the table   | `x`             |
+| `TRIGGER`    | create a trigger on the table                   | `t`             |
+| `MAINTAIN`   | run maintenance such as `VACUUM` and `ANALYZE`  | `m`             |
+
+`GRANT ALL PRIVILEGES` gives them all, which is almost never what you want. Each privilege is separate: `SELECT` doesn't include `UPDATE`, and `UPDATE` doesn't include `DELETE`. One more thing catches people out: a role's **`UPDATE`** and **`DELETE`** with a `WHERE` also need `SELECT`, because the database has to read the rows to find the ones that match.
+</Step>
+
+<Step id="read-privileges" title="Read the privileges with \dp">
+psql's **`\dp`** ("describe privileges") shows who can do what to a table. After the `GRANT` above, the `orders` table shows this:
+
+```text caption="The privileges on orders after reporting was granted SELECT"
+cafe=# \dp orders
+                                  Access privileges
+ Schema |  Name  | Type  |     Access privileges      | Column privileges | Policies
+--------+--------+-------+----------------------------+-------------------+----------
+ public | orders | table | postgres=arwdDxtm/postgres+|                   |
+        |        |       | reporting=r/postgres       |                   |
+(1 row)
+```
+
+Each line in **Access privileges** reads **who = what / granted by whom**:
+
+| Entry                          | Means                                                          |
+| ------------------------------ | -------------------------------------------------------------- |
+| `postgres=arwdDxtm/postgres`   | `postgres`, the owner, has all eight privileges               |
+| `reporting=r/postgres`         | `reporting` may `SELECT` (`r`), granted by `postgres`         |
+
+The `+` at the end of a line only means the list carries on below. `\dp` with no table name lists every table, and `\dp customers` or `\dp stock` shows just one.
+
+`GRANT` also says nothing about **creating** things. Since PostgreSQL 15, ordinary roles can't create tables in the `public` schema unless someone grants `CREATE ON SCHEMA public`, so `reporting` can read the café but can't add its own tables to it.
+
+In this Terminal Lab you'll grant `reporting` read-only access, read it back with `\dp`, then connect as `reporting` and try to read, delete and create.
+
+<TerminalLab id="grant-reporting" />
+
+<PreferenceBlock for="reading-writing" title="Decode an access privileges line">
+
+Write down in plain words what each of these means: `cafe_app=arw/postgres`, `baristas=rw/postgres` and `reporting=r/postgres`. Which of the three roles could delete a row? (Answers: `cafe_app` may select, insert and update; `baristas` may select and update; `reporting` may only select; all were granted by `postgres`. None of them has `d`, so none could delete.)
+
+</PreferenceBlock>
+</Step>
+
+<Step id="least-privilege" title="Least privilege: the café's app and the reporting user">
+**Least privilege** means giving each role the **smallest set of privileges it needs to do its job**, and nothing "just in case". It doesn't stop mistakes or attacks happening, but it limits the damage when they do. If someone finds an SQL injection hole in the café's app, they can do whatever the app's role can do: with `postgres`, that's everything; with a least-privilege role, it's only what taking orders needs.
+
+So start from what each program **does**, then grant exactly that:
+
+| Table          | The café's app (`cafe_app`) needs…                       | The reporting tool (`reporting`) needs… |
+| -------------- | -------------------------------------------------------- | --------------------------------------- |
+| `menu_items`   | `SELECT`, to show the menu                               | `SELECT`                                |
+| `stock`        | `SELECT`, to show what's sold out                        | `SELECT`                                |
+| `customers`    | `SELECT`, to look up a loyalty card                      | Only the columns for charts, not names or emails |
+| `orders`       | `SELECT`, `INSERT`, `UPDATE`, to place and track orders  | `SELECT`                                |
+| `order_lines`  | `SELECT`, `INSERT`, `UPDATE`                             | `SELECT`                                |
+| `suppliers`    | nothing                                                  | `SELECT`                                |
+
+Notice what's missing. Neither role gets `DELETE` anywhere: cancelling an order is an `UPDATE` of its `status`, so the café never loses its history. The app can't see the suppliers at all. And the reporting tool can't change a thing.
+
+The app's role also needs a **password**, because in real life it connects over the network from another computer. Never write that password in the app's code: keep it in an environment variable or a secrets store, as the Secure Coding Course's Secrets & Configuration Lesson explains. Typing it into `CREATE ROLE … PASSWORD '…'` is fine here, but on a real server use psql's `\password cafe_app`, which asks for it without leaving it in your history.
+
+In this Terminal Lab you'll create `cafe_app`, give it exactly the privileges in the table, then connect as the app and see what it can and can't do.
+
+<TerminalLab id="the-cafe-app" />
+</Step>
+
+<Step id="revoke" title="REVOKE takes privileges away">
+**`REVOKE`** is the opposite of `GRANT`. It has the same shape, with **`FROM`** instead of `TO`:
+
+```sql caption="Take customers away from reporting"
+REVOKE SELECT ON customers FROM reporting;
+```
+
+The café needs it right now. When `reporting` was given `SELECT` on **all** tables, that included `customers`, with every customer's name, email and phone number. The reporting tool only draws charts: how many customers live in each city, and how their loyalty points grow. It has no business reading personal details.
+
+You don't have to take away the whole table. PostgreSQL can grant privileges on **columns** too: name them in brackets after the privilege.
+
+```sql caption="Let reporting read only the columns its charts need"
+GRANT SELECT (customer_id, city, loyalty_points, joined_on) ON customers TO reporting;
+```
+
+Now `SELECT city, count(*) FROM customers GROUP BY city` works for `reporting`, but `SELECT name, email FROM customers` is refused, and so is `SELECT *`, because `*` includes columns it can't read. `\dp customers` shows the column privileges in their own column.
+
+Use `REVOKE` whenever a job changes: when the reporting tool is retired, when someone leaves, or when you find a role has more than it needs. Removing a role entirely takes `DROP ROLE`, which PostgreSQL only allows once the role has no privileges left and owns nothing.
+
+In this Terminal Lab you'll swap `reporting`'s access to `customers` for just four columns, and check it from both sides.
+
+<TerminalLab id="take-it-back" />
+</Step>
+
+<Step id="group-roles" title="Group roles and tables that don't exist yet">
+Two more ideas make roles easier to manage as the café grows.
+
+**Group roles.** Instead of granting the same privileges to every barista one by one, create a role that can't log in, grant the privileges to it, then make each person a **member**. Members get the group's privileges:
+
+```text caption="A baristas group, and Mei as a member of it"
+cafe=# CREATE ROLE baristas NOLOGIN;
+CREATE ROLE
+cafe=# GRANT SELECT, UPDATE ON stock TO baristas;
+GRANT
+cafe=# CREATE ROLE mei LOGIN IN ROLE baristas;
+CREATE ROLE
+cafe=# \du
+                             List of roles
+ Role name |                         Attributes
+-----------+------------------------------------------------------------
+ baristas  | Cannot login
+ cafe_app  |
+ mei       |
+ postgres  | Superuser, Create role, Create DB, Replication, Bypass RLS
+ reporting |
+```
+
+When a barista leaves, `DROP ROLE` removes their role, and the group's privileges stay ready for the next new starter. You can also add an existing role to a group with `GRANT baristas TO mei`.
+
+**Tables that don't exist yet.** `GRANT … ON ALL TABLES IN SCHEMA public` covers the tables that exist **when you run it**. A table created afterwards, such as the café's new `bookings` table, starts with no privileges for anyone but its owner:
+
+```text caption="A new table, and reporting can't read it"
+cafe=# CREATE TABLE bookings (booking_id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name text NOT NULL);
+CREATE TABLE
+cafe=# SET ROLE reporting;
+SET
+cafe=> SELECT count(*) FROM bookings;
+ERROR:  permission denied for table bookings
+cafe=> RESET ROLE;
+RESET
+cafe=# ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO reporting;
+ALTER DEFAULT PRIVILEGES
+```
+
+`SET ROLE reporting` lets a superuser act as another role for a while, a quick way to test, and `RESET ROLE` goes back. **`ALTER DEFAULT PRIVILEGES`** sets the privileges that tables created **from now on** (by the role running it, here `postgres`) will get, so `reporting` can read every future table without anyone remembering to grant it.
+</Step>
+
+<Step id="pg-hba-conf" title="pg_hba.conf decides who may connect">
+Everything so far happens **after** a role has connected. Before that, PostgreSQL checks a file called **`pg_hba.conf`** ("host-based authentication"). It decides whether a connection is allowed at all, and how the role must prove who it is. `SHOW hba_file` tells you where it is.
+
+Each line is a rule, read from top to bottom. The **first line that matches** the connection decides, and if no line matches, the connection is refused. These are the café's rules, with the comments left out:
+
+```text caption="The café's pg_hba.conf, without its comments"
+you@laptop:~/learn-sql-practice$ docker compose exec db grep -Ev '^(#|$)' /var/lib/postgresql/19/docker/pg_hba.conf
+local   all             all                                     trust
+host    all             all             127.0.0.1/32            trust
+host    all             all             ::1/128                 trust
+local   replication     all                                     trust
+host    replication     all             127.0.0.1/32            trust
+host    replication     all             ::1/128                 trust
+host all all all scram-sha-256
+```
+
+| Column     | Means                                              | Examples                                                       |
+| ---------- | -------------------------------------------------- | -------------------------------------------------------------- |
+| Type       | How the connection arrives                         | `local` (a Unix socket on the same computer), `host` (the network) |
+| Database   | Which databases the rule covers                    | `all`, `cafe`, `replication` (for copying the server)          |
+| User       | Which roles the rule covers                        | `all`, `reporting`                                             |
+| Address    | Where on the network it may come from (`host` only) | `127.0.0.1/32` (this computer), `all` (anywhere)              |
+| Method     | How the role proves who it is                      | `trust`, `scram-sha-256`, `reject`                             |
+
+So the café's file says: connections from **inside the container itself**, over the socket or to `127.0.0.1`, are **trusted** with no password. That's why `--username reporting` just worked. **Any other address** must give a password, checked with **`scram-sha-256`**, the safe modern method. (`trust` is only safe here because no port is published, so nothing outside the container can reach it.) `reject` refuses a match outright, for example to block one role from the network.
+
+Keep the two layers apart:
+
+| Layer           | Asks                                         | Set with                       |
+| --------------- | -------------------------------------------- | ------------------------------ |
+| `pg_hba.conf`   | May this role connect from here, and how does it prove it? | Editing the file, then `SELECT pg_reload_conf();` |
+| Privileges      | Now it's connected, what may it do?          | `GRANT` and `REVOKE`           |
+
+On a managed PostgreSQL service in the cloud you don't edit `pg_hba.conf` yourself: the provider's network and firewall settings play the same part.
+
+In this Terminal Lab you'll find the file, read its rules through PostgreSQL, then connect over the network as `cafe_app`, first with the wrong password and then the right one.
+
+<TerminalLab id="read-pg-hba" />
+
+<PreferenceBlock for="visual" title="Picture the café's two doors">
+
+Picture `pg_hba.conf` as the café's front door, with a list on it: staff coming in from the back (the container itself) walk straight through, and everyone else shows a password. Once you're inside, privileges are the keys on your key ring: `reporting` has keys that only open cupboards for looking, `cafe_app` has keys to the order book, and only `postgres` has the master key. Getting through the door never gives you a key.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Every connection is a role. `CREATE ROLE name LOGIN` makes one that can connect, `\du` lists them, and a superuser such as `postgres` skips every permission check.
+- `GRANT privileges ON tables TO role` gives access and `REVOKE privileges ON tables FROM role` takes it away; `\dp` shows it as `role=arwd…/grantor`, and you can test it by connecting with `docker compose exec db psql --username role`.
+- Least privilege: grant each role only what its job needs. The café's app may read the menu and place and update orders, but never delete or see suppliers; the reporting user may only read, and only the customer columns its charts use.
+- Group roles share privileges between members, and `ALTER DEFAULT PRIVILEGES` covers tables that don't exist yet.
+- `pg_hba.conf` decides who may connect, to which database, from where, and how they prove it (`trust`, `scram-sha-256`, `reject`); the first matching line wins, and `GRANT` only matters once a role is in.
+</KeyPoints>

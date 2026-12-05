@@ -1,0 +1,175 @@
+---
+title: HCL Reference
+description: Terraform's language, HCL, on one sheet. Blocks and addresses, types, input variables, outputs and locals, expressions and functions, dependencies, modules, and the blocks for importing and renaming.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Terraform: '1.17.3'
+    Docker provider: '4.7.0'
+    AWS provider: '6.74.0'
+---
+
+## Blocks and arguments
+
+Terraform code is written in **HCL** (HashiCorp Configuration Language), in `.tf` files. Terraform reads every `.tf` file in the folder together. A **block** has a type, labels and a body in `{ }`. Each **argument** in it sets a value with `=`. `#` starts a comment.
+
+```hcl caption="A resource block: the resource type, then your name for it"
+resource "docker_volume" "orders" {
+  name = "cafe-orders-data"
+}
+```
+
+| Block | What it's for |
+| --- | --- |
+| `terraform` | `required_providers` and the `backend` |
+| `provider "docker"` | Set up a provider |
+| `resource "TYPE" "NAME"` | Something Terraform makes and looks after |
+| `data "TYPE" "NAME"` | A **data source**: reads something that exists |
+| `variable "NAME"` | An input you can change without editing code |
+| `output "NAME"` | A value shown after `apply`, or given by a module |
+| `locals` | Named values, worked out once |
+| `module "NAME"` | Use a folder of Terraform code |
+| `import`, `moved` | Bring in a hand-made thing; rename safely |
+
+Blocks inside a resource, such as `ports { }` and `lifecycle { }`, are **nested blocks**.
+
+## Providers
+
+```hcl caption="Pin the Docker provider to an exact version, then set it up"
+terraform {
+  required_providers {
+    docker = {
+      source  = "kreuzwerker/docker"
+      version = "4.7.0"
+    }
+  }
+}
+
+provider "docker" {}
+```
+
+The AWS provider block sets `region = var.region`, and `default_tags` to tag everything it makes.
+
+## Names you can refer to
+
+| Write | Means |
+| --- | --- |
+| `docker_image.nginx.image_id` | A resource's attribute |
+| `data.docker_registry_image.nginx.name` | A data source's attribute |
+| `var.menu_port` | An input variable |
+| `local.prefix` | A local value |
+| `module.menu.url` | A module's output |
+| `path.module` | The folder this `.tf` file is in |
+| `terraform.workspace` | The workspace's name, such as `dev` |
+
+## Types
+
+| Type | Example from the café |
+| --- | --- |
+| `string` | `"cafe-menu"` |
+| `number` | `8080` |
+| `bool` | `true` |
+| `list(…)` | `[docker_container.orders]` |
+| `map(…)` | `{ dev = 100, prod = 200 }` |
+
+`map(number)` is a map whose values are all numbers. A map's keys come out in alphabetical order. `set`, `object` and `tuple` describe other shapes.
+
+## Input variables
+
+```hcl caption="variables.tf: a typed variable with a validation rule (description left out)"
+variable "menu_port" {
+  type    = number
+  default = 8080
+
+  validation {
+    condition     = var.menu_port >= 1024 && var.menu_port <= 65535
+    error_message = "The menu port must be a number from 1024 to 65535."
+  }
+}
+```
+
+A variable with no `default` must be given a value: `-var menu_port=80` (refused by the rule above), `-var-file=weekend.tfvars` (a file of `name = value` lines), or the environment variable `TF_VAR_orders_password`. `sensitive = true` hides a value on screen, but it is **still saved in the state**.
+
+## Outputs and locals
+
+```hcl caption="modules/cafe-site/outputs.tf: what the module gives back"
+output "url" {
+  description = "Where to see the page."
+  value       = "http://localhost:${var.port}"
+}
+```
+
+```hcl caption="A local value, used in every name"
+locals {
+  prefix = "cafe"
+}
+```
+
+Use it as `"${local.prefix}-menu"`. A local saves repeating a value; a variable lets someone change it.
+
+## Expressions and functions
+
+| Expression | Example |
+| --- | --- |
+| Value in a string | `"${local.prefix}-orders"` |
+| Sums | `var.menu_port + 1` |
+| Compare, and | `var.menu_port >= 1024 && …` |
+| One of two | `local.workspace == "default" ? "cafe" : "cafe-${local.workspace}"` |
+| Map item | `module.pages.files["menu.html"]` |
+
+| Function | What it does |
+| --- | --- |
+| `file`, `templatefile` | Read a file; fill in a `.tmpl` template |
+| `lookup(map, key, default)` | A map's value, or the default |
+| `abspath`, `trimspace` | Full path; remove spaces and new lines |
+| `filemd5`, `format` | A file's fingerprint; format a number |
+
+## Dependencies
+
+Using another resource's value is an **implicit dependency**: `network = docker_network.cafe.name` makes the network first. When the link is hidden in text, add an **explicit dependency**:
+
+```hcl caption="Start the orders store before the menu, which finds it by name"
+env        = ["ORDERS_HOST=${local.prefix}-orders"]
+depends_on = [docker_container.orders]
+```
+
+## Modules
+
+A **module** is a folder of `.tf` files: its variables are its inputs and its outputs are what it gives back. Run `terraform init` after adding one.
+
+```hcl caption="Call the café's own module with its four inputs"
+module "menu" {
+  source = "./modules/cafe-site"
+
+  name    = "${local.prefix}-menu"
+  port    = var.menu_port
+  page    = module.pages.files["menu.html"].content
+  network = docker_network.cafe.name
+}
+```
+
+A Registry module has `source = "hashicorp/dir/template"` and `version = "1.0.2"`. Call a module twice (`menu`, `specials`) for two copies; its resources get addresses like `module.menu.docker_container.site`.
+
+## Import, rename and ignore
+
+```hcl caption="import.tf: bring the hand-made till under Terraform's care"
+import {
+  to = docker_container.till
+  id = trimspace(file("${path.module}/till.id"))
+}
+```
+
+```hcl caption="Renamed a module: move it in the state instead of replacing it"
+moved {
+  from = module.specials
+  to   = module.specials_board
+}
+```
+
+```hcl caption="Inside a resource: leave the image's env alone"
+lifecycle {
+  ignore_changes = [env]
+}
+```
+
+A `removed` block makes Terraform forget something without destroying it, like `terraform state rm`.

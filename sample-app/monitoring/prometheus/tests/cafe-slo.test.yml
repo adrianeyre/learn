@@ -1,0 +1,58 @@
+# Unit tests for rules/cafe-slo.yml: the SLI recording rules and both burn-rate alerts.
+#   docker compose -f compose.monitoring.yaml run --rm promtool test rules prometheus/tests/cafe-slo.test.yml
+rule_files:
+  - ../rules/cafe-slo.yml
+
+evaluation_interval: 1m
+
+tests:
+  # 10% of requests fail for 2 hours: 20 times the safe rate (0.5%), so both alerts fire.
+  - interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="cafe", route="/orders", status="201"}'
+        values: '0+90x120'
+      - series: 'http_requests_total{job="cafe", route="/orders", status="500"}'
+        values: '0+10x120'
+    promql_expr_test:
+      # Rounded, because 10 / 100 in floating point is 0.09999999999999999.
+      - expr: round(cafe:http_errors:ratio_rate5m, 0.001)
+        eval_time: 30m
+        exp_samples:
+          - labels: '{}'
+            value: 0.1
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: CafeErrorBudgetBurnFast
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              team: cafe
+              service: cafe
+            exp_annotations:
+              summary: The café is burning its error budget fast
+              description: 'At this rate the 30-day error budget will be gone in days, not weeks.'
+      - eval_time: 90m
+        alertname: CafeErrorBudgetBurnSlow
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              team: cafe
+              service: cafe
+            exp_annotations:
+              summary: The café is slowly burning its error budget
+              description: 'Errors are above the rate the 30-day SLO allows. Look at it this week.'
+
+  # 0.2% of requests fail: inside the budget, so nothing fires.
+  - interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="cafe", route="/orders", status="201"}'
+        values: '0+998x120'
+      - series: 'http_requests_total{job="cafe", route="/orders", status="500"}'
+        values: '0+2x120'
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: CafeErrorBudgetBurnFast
+        exp_alerts: []
+      - eval_time: 90m
+        alertname: CafeErrorBudgetBurnSlow
+        exp_alerts: []

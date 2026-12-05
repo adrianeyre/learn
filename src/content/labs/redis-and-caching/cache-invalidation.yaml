@@ -1,0 +1,432 @@
+# Terminal Labs for Redis & Caching › Cache Invalidation
+# Output captured from learn-redis-practice (src/practice/redis-practice/setup.sh --force --lesson 6) with Docker 29.10.1, Docker
+# Compose 5.8.1 and curl 8.7.1, against redis:8.12.0-trixie, with redis-cli 8.12.0 run in the redis container in a
+# real terminal. Only the Date headers, the TTLs and the request times change between runs.
+labs:
+  - id: see-a-stale-price
+    title: Catch a stale price
+    intro: You're in your home folder, with the Learn repository in a folder called `learn` and Docker running. Start the café at Lesson 6, where the menu service caches with cache-aside for 60 seconds, then change the flat white's price and see what customers get.
+    prompt: 'you@laptop:~$'
+    points: 30
+    steps:
+      - guide: "`setup.sh --force --lesson 6` makes a fresh copy of the Practice Repository at Lesson 6's starting point, `lesson-6-start`, and starts the café with an empty Redis. That's the cache-aside code from the last Lesson: no invalidation yet."
+        task: Type `bash learn/src/practice/redis-practice/setup.sh --force --lesson 6` and press Enter.
+        hint: '`--force`, then `--lesson 6`, after the path to `setup.sh`.'
+        accept:
+          - bash learn/src/practice/redis-practice/setup.sh --force --lesson 6
+          - bash learn/src/practice/redis-practice/setup.sh --lesson 6 --force
+          - bash learn/src/practice/redis-practice/setup.sh -f -l 6
+        output: |
+          Starting the café for Lesson 6 (the first time, Docker downloads Redis and Python, which takes a minute or two)…
+          ✓ Created the practice repository in learn-redis-practice at lesson-6-start, and started the café
+
+            Next: cd learn-redis-practice
+                  curl http://localhost:8090/menu
+                  docker compose exec redis redis-cli   (type quit to leave)
+        explain: A fresh café, with the menu service caching each answer in Redis for 60 seconds.
+
+      - guide: Move into the repository's folder.
+        task: Type `cd learn-redis-practice` and press Enter.
+        hint: Press Tab after `learn-redis` to finish the name.
+        accept:
+          - cd learn-redis-practice
+          - cd learn-redis-practice/
+        output: ''
+        explain: "You're in the café's folder."
+        prompt: 'you@laptop:~/learn-redis-practice$'
+
+      - guide: '`curl -i` shows the headers of the answer as well as its body. The `X-Served-From` header says whether the answer came from the `kitchen` or the `cache`. Ask for the flat white, menu item 2.'
+        task: Type `curl -i http://localhost:8090/menu/2` and press Enter.
+        hint: '`curl -i`, then the address ending in `/menu/2`.'
+        accept:
+          - curl -i http://localhost:8090/menu/2
+          - curl -i localhost:8090/menu/2
+          - curl --include http://localhost:8090/menu/2
+        output: |
+          HTTP/1.0 200 OK
+          Server: LearnCafeMenu/1.0
+          Date: Thu, 03 Dec 2026 20:46:32 GMT
+          Content-Type: application/json
+          Content-Length: 71
+          X-Served-From: kitchen
+
+          {"id": 2, "name": "Flat white", "category": "coffee", "price": "3.20"}
+        explain: 'A miss: Redis was empty, so the kitchen answered (it took a second) and the menu service kept a copy in `menu:item:2`. The price is £3.20.'
+
+      - guide: Ask again.
+        task: Type `curl -i http://localhost:8090/menu/2` and press Enter.
+        hint: The same command again. Press the Up arrow to get it back.
+        accept:
+          - curl -i http://localhost:8090/menu/2
+          - curl -i localhost:8090/menu/2
+          - curl --include http://localhost:8090/menu/2
+        output: |
+          HTTP/1.0 200 OK
+          Server: LearnCafeMenu/1.0
+          Date: Thu, 03 Dec 2026 20:46:33 GMT
+          Content-Type: application/json
+          Content-Length: 71
+          X-Served-From: cache
+
+          {"id": 2, "name": "Flat white", "category": "coffee", "price": "3.20"}
+        explain: 'A hit: `X-Served-From: cache`, straight back from Redis.'
+
+      - guide: 'The chef puts the flat white up to £3.40. `-X PUT` sends a PUT request, which changes the item, and `-d` sends the new price as JSON.'
+        task: 'Type `curl -X PUT -d ''{"price": "3.40"}'' http://localhost:8090/menu/2` and press Enter.'
+        hint: 'Single quotes around the JSON, and double quotes inside it: `''{"price": "3.40"}''`.'
+        accept:
+          - 'curl -X PUT -d ''{"price": "3.40"}'' http://localhost:8090/menu/2'
+          - 'curl -X PUT -d ''{"price": "3.40"}'' localhost:8090/menu/2'
+          - 'curl -X PUT -d ''{"price":"3.40"}'' http://localhost:8090/menu/2'
+          - 'curl -X PUT --data ''{"price": "3.40"}'' http://localhost:8090/menu/2'
+        output: |
+          {"id": 2, "name": "Flat white", "category": "coffee", "price": "3.40"}
+        explain: The kitchen has the new price, £3.40.
+
+      - guide: Now be a customer, and ask for the flat white again.
+        task: Type `curl -i http://localhost:8090/menu/2` and press Enter.
+        hint: The same `curl -i` as before.
+        accept:
+          - curl -i http://localhost:8090/menu/2
+          - curl -i localhost:8090/menu/2
+          - curl --include http://localhost:8090/menu/2
+        output: |
+          HTTP/1.0 200 OK
+          Server: LearnCafeMenu/1.0
+          Date: Thu, 03 Dec 2026 20:46:34 GMT
+          Content-Type: application/json
+          Content-Length: 71
+          X-Served-From: cache
+
+          {"id": 2, "name": "Flat white", "category": "coffee", "price": "3.20"}
+        explain: "**Stale data.** The kitchen says £3.40, but the customer is told £3.20, from the cache. Changing the price didn't touch Redis, and a hit never checks the kitchen."
+
+      - guide: '`TTL` shows how many seconds the stale copy has left before Redis deletes it.'
+        task: Type `docker compose exec redis redis-cli TTL menu:item:2` and press Enter.
+        hint: '`docker compose exec redis redis-cli`, then `TTL menu:item:2`.'
+        accept:
+          - docker compose exec redis redis-cli TTL menu:item:2
+          - docker compose exec redis redis-cli ttl menu:item:2
+        output: |
+          (integer) 58
+        explain: The wrong price will be served for up to 58 more seconds. That's TTL-based invalidation on its own. The TTL limits how long a copy can be stale, but doesn't stop it.
+
+      - guide: You don't have to wait. Deleting the copy by hand is explicit invalidation.
+        task: Type `docker compose exec redis redis-cli DEL menu:item:2` and press Enter.
+        hint: '`DEL`, then the key `menu:item:2`.'
+        accept:
+          - docker compose exec redis redis-cli DEL menu:item:2
+          - docker compose exec redis redis-cli del menu:item:2
+        output: |
+          (integer) 1
+        explain: One key deleted. The next request for item 2 will miss.
+
+      - guide: Ask for the flat white once more.
+        task: Type `curl -i http://localhost:8090/menu/2` and press Enter.
+        hint: The same `curl -i` as before.
+        accept:
+          - curl -i http://localhost:8090/menu/2
+          - curl -i localhost:8090/menu/2
+          - curl --include http://localhost:8090/menu/2
+        output: |
+          HTTP/1.0 200 OK
+          Server: LearnCafeMenu/1.0
+          Date: Thu, 03 Dec 2026 20:46:35 GMT
+          Content-Type: application/json
+          Content-Length: 71
+          X-Served-From: kitchen
+
+          {"id": 2, "name": "Flat white", "category": "coffee", "price": "3.40"}
+        explain: A miss, so the kitchen answered with the right price, £3.40, and a fresh copy went into Redis. Next, you'll make the menu service do that delete itself.
+
+  - id: delete-on-write
+    title: Delete the copies when the price changes
+    intro: "You're in `learn-redis-practice` at `lesson-6-start`, with the café running. Switch to `lesson-6-done`, where `change_price` deletes the cached copies, and watch them go when the price changes."
+    prompt: 'you@laptop:~/learn-redis-practice$'
+    points: 30
+    steps:
+      - guide: '`git log --oneline lesson-6-start..lesson-6-done` lists the commits after `lesson-6-start`, up to `lesson-6-done`: the change this Lesson makes.'
+        task: Type `git log --oneline lesson-6-start..lesson-6-done` and press Enter.
+        hint: Two dots between the two tags, with no spaces.
+        accept:
+          - git log --oneline lesson-6-start..lesson-6-done
+        output: |
+          a423596 Delete cached copies when a price changes, and stop stampedes with a lock
+        explain: 'One commit. Its first half is explicit invalidation, which this Lab tries; the second half, the lock, is for the last Lab.'
+
+      - guide: '`git switch --detach lesson-6-done` checks out the files at that tag.'
+        task: Type `git switch --detach lesson-6-done` and press Enter.
+        hint: '`--detach` comes before the tag name.'
+        accept:
+          - git switch --detach lesson-6-done
+          - git checkout lesson-6-done
+        output: |
+          Previous HEAD position was 4919ef9 Cache the menu with cache-aside, for 60 seconds
+          HEAD is now at a423596 Delete cached copies when a price changes, and stop stampedes with a lock
+        explain: '`menu/app.py` now has the new `change_price`. The menu service is still running the old code, though.'
+
+      - guide: "`./reset.sh` starts the café again, running the code in `menu/`, with an empty Redis and the kitchen's prices back to the start."
+        task: Type `./reset.sh` and press Enter.
+        hint: A dot and a slash, then `reset.sh`.
+        accept:
+          - ./reset.sh
+          - bash reset.sh
+        output: |
+          ✓ The café is ready. Try: curl http://localhost:8090/menu
+        explain: The new code is running, and the flat white is £3.20 again.
+
+      - guide: Fill the cache with both copies that hold the flat white's price. First the whole menu; `-s -o /dev/null` throws the answer away, so it doesn't fill your screen.
+        task: Type `curl -s -o /dev/null http://localhost:8090/menu` and press Enter.
+        hint: '`-s`, then `-o /dev/null`, then the address ending in `/menu`.'
+        accept:
+          - curl -s -o /dev/null http://localhost:8090/menu
+          - curl -s -o /dev/null localhost:8090/menu
+          - curl -so /dev/null http://localhost:8090/menu
+        output: ''
+        explain: Nothing printed, but the menu service cached the whole menu in `menu:all`.
+
+      - guide: Then the flat white on its own.
+        task: Type `curl http://localhost:8090/menu/2` and press Enter.
+        hint: '`curl`, then the address ending in `/menu/2`.'
+        accept:
+          - curl http://localhost:8090/menu/2
+          - curl localhost:8090/menu/2
+          - curl -s http://localhost:8090/menu/2
+        output: |
+          {"id": 2, "name": "Flat white", "category": "coffee", "price": "3.20"}
+        explain: '£3.20, and now cached in `menu:item:2`.'
+
+      - guide: '`EXISTS` with two keys counts how many of them are there.'
+        task: Type `docker compose exec redis redis-cli EXISTS menu:all menu:item:2` and press Enter.
+        hint: '`EXISTS`, then both keys.'
+        accept:
+          - docker compose exec redis redis-cli EXISTS menu:all menu:item:2
+          - docker compose exec redis redis-cli exists menu:all menu:item:2
+          - docker compose exec redis redis-cli EXISTS menu:item:2 menu:all
+        output: |
+          (integer) 2
+        explain: Both copies are cached, and both hold £3.20.
+
+      - guide: Change the price to £3.40, as before.
+        task: 'Type `curl -X PUT -d ''{"price": "3.40"}'' http://localhost:8090/menu/2` and press Enter.'
+        hint: 'Single quotes around the JSON, and double quotes inside it: `''{"price": "3.40"}''`.'
+        accept:
+          - 'curl -X PUT -d ''{"price": "3.40"}'' http://localhost:8090/menu/2'
+          - 'curl -X PUT -d ''{"price": "3.40"}'' localhost:8090/menu/2'
+          - 'curl -X PUT -d ''{"price":"3.40"}'' http://localhost:8090/menu/2'
+          - 'curl -X PUT --data ''{"price": "3.40"}'' http://localhost:8090/menu/2'
+        output: |
+          {"id": 2, "name": "Flat white", "category": "coffee", "price": "3.40"}
+        explain: The kitchen has £3.40. This time `change_price` also ran `cache.delete("menu:all", "menu:item:2")`.
+
+      - guide: Check the two copies again.
+        task: Type `docker compose exec redis redis-cli EXISTS menu:all menu:item:2` and press Enter.
+        hint: The same `EXISTS` as before.
+        accept:
+          - docker compose exec redis redis-cli EXISTS menu:all menu:item:2
+          - docker compose exec redis redis-cli exists menu:all menu:item:2
+          - docker compose exec redis redis-cli EXISTS menu:item:2 menu:all
+        output: |
+          (integer) 0
+        explain: "Both gone, deleted the moment the price changed. That's explicit invalidation: no waiting for the TTL."
+
+      - guide: Ask for the flat white as a customer.
+        task: Type `curl -i http://localhost:8090/menu/2` and press Enter.
+        hint: '`curl -i`, then the address ending in `/menu/2`.'
+        accept:
+          - curl -i http://localhost:8090/menu/2
+          - curl -i localhost:8090/menu/2
+          - curl --include http://localhost:8090/menu/2
+        output: |
+          HTTP/1.0 200 OK
+          Server: LearnCafeMenu/1.0
+          Date: Thu, 03 Dec 2026 20:46:58 GMT
+          Content-Type: application/json
+          Content-Length: 71
+          X-Served-From: kitchen
+
+          {"id": 2, "name": "Flat white", "category": "coffee", "price": "3.40"}
+        explain: A miss, so the kitchen answered with the new price straight away. No customer ever sees £3.20 after the change.
+
+      - guide: And once more.
+        task: Type `curl -i http://localhost:8090/menu/2` and press Enter.
+        hint: Press the Up arrow to get the command back.
+        accept:
+          - curl -i http://localhost:8090/menu/2
+          - curl -i localhost:8090/menu/2
+          - curl --include http://localhost:8090/menu/2
+        output: |
+          HTTP/1.0 200 OK
+          Server: LearnCafeMenu/1.0
+          Date: Thu, 03 Dec 2026 20:46:58 GMT
+          Content-Type: application/json
+          Content-Length: 71
+          X-Served-From: cache
+
+          {"id": 2, "name": "Flat white", "category": "coffee", "price": "3.40"}
+        explain: 'A hit, with the right price. The cache is fast again, and correct.'
+
+      - guide: "`docker compose logs menu --tail 9` shows the menu service's last nine log lines: each request, and each time it asked the kitchen."
+        task: Type `docker compose logs menu --tail 9` and press Enter.
+        hint: '`logs`, the service `menu`, then `--tail 9`.'
+        accept:
+          - docker compose logs menu --tail 9
+          - docker compose logs --tail 9 menu
+          - docker compose logs menu -n 9
+          - docker compose logs -n 9 menu
+        output: |
+          menu-1  | kitchen: reading the whole menu
+          menu-1  | GET /menu -> 200 in 1007 ms
+          menu-1  | kitchen: reading item 2
+          menu-1  | GET /menu/2 -> 200 in 1001 ms
+          menu-1  | kitchen: changing the price of item 2 to 3.40
+          menu-1  | PUT /menu/2 -> 200 in 1000 ms
+          menu-1  | kitchen: reading item 2
+          menu-1  | GET /menu/2 -> 200 in 1001 ms
+          menu-1  | GET /menu/2 -> 200 in 0 ms
+        explain: 'The whole story: two misses filled the cache, the PUT changed the kitchen (and deleted the copies), one miss fetched the new price, and the last request was a hit in under a millisecond.'
+
+  - id: stop-a-stampede
+    title: Cause a stampede, then stop it
+    intro: "You're in `learn-redis-practice` at `lesson-6-done`. Go back to `lesson-6-start`, send ten requests at once to a cold menu and count the kitchen's questions; then do the same with the lock at `lesson-6-done`."
+    prompt: 'you@laptop:~/learn-redis-practice$'
+    points: 30
+    steps:
+      - guide: Go back to the code without the lock.
+        task: Type `git switch --detach lesson-6-start` and press Enter.
+        hint: '`git switch --detach`, then the tag.'
+        accept:
+          - git switch --detach lesson-6-start
+          - git checkout lesson-6-start
+        output: |
+          Previous HEAD position was a423596 Delete cached copies when a price changes, and stop stampedes with a lock
+          HEAD is now at 4919ef9 Cache the menu with cache-aside, for 60 seconds
+        explain: Plain cache-aside again.
+
+      - guide: Start the café with that code and an empty Redis, so the menu is cold.
+        task: Type `./reset.sh` and press Enter.
+        hint: A dot and a slash, then `reset.sh`.
+        accept:
+          - ./reset.sh
+          - bash reset.sh
+        output: |
+          ✓ The café is ready. Try: curl http://localhost:8090/menu
+        explain: Nothing is cached, and the kitchen hasn't been asked anything yet.
+
+      - guide: >-
+          Lunchtime, just as the menu's copy expired. `seq 10` prints the numbers 1 to 10, and `xargs -P 10` runs the
+          curl command once for each, all ten at the same time, printing how long each one took.
+        task: "Type `seq 10 | xargs -P 10 -I{} curl -s -o /dev/null -w '%{time_total}s\\n' http://localhost:8090/menu` and press Enter."
+        hint: '`-P 10` runs ten at once. `-w` prints the time taken, followed by a new line.'
+        accept:
+          - "seq 10 | xargs -P 10 -I{} curl -s -o /dev/null -w '%{time_total}s\\n' http://localhost:8090/menu"
+          - "seq 10 | xargs -P 10 -I{} curl -s -o /dev/null -w '%{time_total}s\\n' localhost:8090/menu"
+          - "seq 10 | xargs -P 10 -I {} curl -s -o /dev/null -w '%{time_total}s\\n' http://localhost:8090/menu"
+        output: |
+          1.009080s
+          1.009844s
+          1.009698s
+          1.003718s
+          1.007178s
+          1.002344s
+          1.002024s
+          1.002985s
+          1.001993s
+          1.001806s
+        explain: Every request took a second. Each one missed, so each one went to the kitchen.
+
+      - guide: '`/stats` says how many times the kitchen has been asked since the menu service started.'
+        task: Type `curl http://localhost:8090/stats` and press Enter.
+        hint: The address ending in `/stats`.
+        accept:
+          - curl http://localhost:8090/stats
+          - curl localhost:8090/stats
+          - curl -s http://localhost:8090/stats
+        output: |
+          {"kitchen_queries": 10}
+        explain: "**Ten** questions for the kitchen, all for the same menu, all at once. That's a cache stampede. With fifty customers, or a database slower than a second, it would get much worse."
+
+      - guide: Now switch to the code with the lock.
+        task: Type `git switch --detach lesson-6-done` and press Enter.
+        hint: '`git switch --detach lesson-6-done`.'
+        accept:
+          - git switch --detach lesson-6-done
+          - git checkout lesson-6-done
+        output: |
+          Previous HEAD position was 4919ef9 Cache the menu with cache-aside, for 60 seconds
+          HEAD is now at a423596 Delete cached copies when a price changes, and stop stampedes with a lock
+        explain: '`cache_aside` now takes `lock:<key>` with `SET … NX EX 5` before asking the kitchen.'
+
+      - guide: Start it again with an empty Redis, so the menu is cold once more.
+        task: Type `./reset.sh` and press Enter.
+        hint: A dot and a slash, then `reset.sh`.
+        accept:
+          - ./reset.sh
+          - bash reset.sh
+        output: |
+          ✓ The café is ready. Try: curl http://localhost:8090/menu
+        explain: The kitchen's count is back to zero.
+
+      - guide: The same ten requests at once.
+        task: "Type `seq 10 | xargs -P 10 -I{} curl -s -o /dev/null -w '%{time_total}s\\n' http://localhost:8090/menu` and press Enter."
+        hint: Press the Up arrow until you find it.
+        accept:
+          - "seq 10 | xargs -P 10 -I{} curl -s -o /dev/null -w '%{time_total}s\\n' http://localhost:8090/menu"
+          - "seq 10 | xargs -P 10 -I{} curl -s -o /dev/null -w '%{time_total}s\\n' localhost:8090/menu"
+          - "seq 10 | xargs -P 10 -I {} curl -s -o /dev/null -w '%{time_total}s\\n' http://localhost:8090/menu"
+        output: |
+          1.006272s
+          1.011632s
+          1.008848s
+          1.016344s
+          1.010274s
+          1.015705s
+          1.013872s
+          1.018136s
+          1.012051s
+          1.023648s
+        explain: Still about a second each, because the menu was cold and somebody had to wait for the kitchen. But who asked it?
+
+      - guide: Check the kitchen's count.
+        task: Type `curl http://localhost:8090/stats` and press Enter.
+        hint: The address ending in `/stats`.
+        accept:
+          - curl http://localhost:8090/stats
+          - curl localhost:8090/stats
+          - curl -s http://localhost:8090/stats
+        output: |
+          {"kitchen_queries": 1}
+        explain: '**One.** One request won the lock and asked the kitchen; the other nine waited, then took its copy from Redis. Same wait for the customers, a tenth of the work for the kitchen.'
+
+      - guide: The log shows the same thing from the menu service's side.
+        task: Type `docker compose logs menu --tail 12` and press Enter.
+        hint: '`logs`, the service `menu`, then `--tail 12`.'
+        accept:
+          - docker compose logs menu --tail 12
+          - docker compose logs --tail 12 menu
+          - docker compose logs menu -n 12
+          - docker compose logs -n 12 menu
+        output: |
+          menu-1  | kitchen: reading the whole menu
+          menu-1  | GET /menu -> 200 in 1004 ms
+          menu-1  | GET /menu -> 200 in 1009 ms
+          menu-1  | GET /menu -> 200 in 1007 ms
+          menu-1  | GET /menu -> 200 in 1015 ms
+          menu-1  | GET /menu -> 200 in 1009 ms
+          menu-1  | GET /menu -> 200 in 1014 ms
+          menu-1  | GET /menu -> 200 in 1012 ms
+          menu-1  | GET /menu -> 200 in 1016 ms
+          menu-1  | GET /menu -> 200 in 1011 ms
+          menu-1  | GET /menu -> 200 in 1022 ms
+          menu-1  | GET /stats -> 200 in 0 ms
+        explain: 'Only one `kitchen: reading the whole menu` line for ten requests.'
+
+      - guide: The lock was only needed while the kitchen was busy. Check it has gone.
+        task: Type `docker compose exec redis redis-cli EXISTS lock:menu:all` and press Enter.
+        hint: '`EXISTS`, then the key `lock:menu:all`.'
+        accept:
+          - docker compose exec redis redis-cli EXISTS lock:menu:all
+          - docker compose exec redis redis-cli exists lock:menu:all
+        output: |
+          (integer) 0
+        explain: The winner deleted the lock as soon as the copy was in Redis. If it had crashed instead, `EX 5` would have removed the lock after 5 seconds.

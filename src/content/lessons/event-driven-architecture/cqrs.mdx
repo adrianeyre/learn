@@ -1,0 +1,114 @@
+---
+title: CQRS
+description: Split the café into a write side that takes commands and a read side built for questions, then watch the manager's dashboard catch up with the events.
+estimatedMinutes: 18
+recommendedLessons:
+  - event-driven-architecture/event-sourcing
+  - event-driven-architecture/idempotency-ordering-and-delivery
+  - kafka/stream-processing
+relatedCheatsheets:
+  - eda-patterns-at-a-glance
+  - reliability-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+The café's manager has one question every evening: how many orders did we take, how much money came in, and what sold? Since the Event Sourcing Lesson, every answer is in the event store. But the store is a long list of everything that ever happened. To answer one simple question, something has to read every event from the very first one, every time.
+
+**CQRS** stands for **Command Query Responsibility Segregation**. It's a long name for a simple idea: the code that changes things (commands) and the code that answers questions (queries) don't have to share one model. The write side takes commands, checks them and records events. The read side keeps its own model, shaped exactly for the questions people ask, and builds it from those events. You meet it all over real systems: a shop's search page, an order history screen, a sales report. Each one is a read model fed by events.
+
+This Lesson builds on Event Sourcing, which gave the café its store of events. The next Lesson, Idempotency, Ordering & Delivery, looks at what happens when those events arrive twice or in the wrong order.
+
+In the two Terminal Labs you'll see that the event store alone can only answer by replaying, then switch to the café with a dashboard, and watch the dashboard fall behind and catch up as a **projector** reads new events.
+</Overview>
+
+<Step id="one-model-for-everything" title="The event store is great for writing, not for asking">
+At `lesson-7-start`, every event the café publishes goes into `cafe-events.jsonl`. That's perfect for the till: placing an order means checking it and adding one line to the end. Nothing is ever overwritten.
+
+Now the manager asks, "What did we sell today?" The store doesn't keep a total anywhere. To answer, you have to read every event from the start, pick out the `OrderPlaced` ones and add them up. With four events that's instant. With four million it isn't, and the manager asks the same question many times a day.
+
+The shape that's best for writing (a list of facts, in order) is rarely the shape that's best for reading (a total, a table, a search). Trying to make one model do both makes it bad at both.
+
+In this Terminal Lab you'll place two orders and look at the event store, then see what the refactoring adds.
+
+<TerminalLab id="answer-from-the-events" />
+</Step>
+
+<Step id="commands-and-queries" title="Commands change things, queries answer questions">
+CQRS starts from an older rule called **Command Query Separation**: a method should either change something (a **command**) or answer a question (a **query**), but not both. A method that does both is surprising: you can't ask it a question without changing something by accident.
+
+CQRS takes the same idea up to the size of the whole system:
+
+- The **write side** (the command side) handles commands such as `PlaceOrder`. It checks them, and records what happened as events. This is the till and the event store you already have.
+- The **read side** (the query side) answers questions. It has its own **read model**: data shaped for one job, such as the dashboard's totals. It never takes commands.
+
+The two sides don't call each other. Events are the only bridge: the write side publishes them, and the read side reads them to keep its model up to date. That means each side can be changed, stored and scaled in its own way. A busy shop might have one write side and ten read models: one for search, one for order history, one for the warehouse.
+</Step>
+
+<Step id="the-read-model" title="A projector builds the read model from events">
+The refactoring at `lesson-7-done` adds the manager's dashboard in `cafe/dashboard.py`. The read model is a small JSON file, `dashboard.json`, holding exactly what the dashboard shows. A **projector** builds it: it reads events it hasn't seen yet and applies each one.
+
+```python caption="Applying one event to the dashboard, in cafe/dashboard.py at lesson-7-done"
+def apply(dashboard, record):
+    """Updates the dashboard with one event. Events it doesn't care about only move its position on."""
+    if record["type"] == "OrderPlaced":
+        dashboard["orders"] += 1
+        dashboard["takings"] += record["data"]["total"]
+        for item in record["data"]["items"]:
+            dashboard["sold"][item] = dashboard["sold"].get(item, 0) + 1
+    dashboard["position"] = record["id"]
+```
+
+The `position` is the id of the last event the dashboard has applied. It's like a bookmark: next time, the projector carries on from there instead of starting again.
+
+```python caption="The projector carries on from the dashboard's position, in cafe/dashboard.py"
+def project(store, path):
+    """Applies every event the dashboard hasn't seen yet, then saves it. Returns how many it applied."""
+    dashboard = load(path)
+    ids = [r["id"] for r in store.records]
+    start = ids.index(dashboard["position"]) + 1 if dashboard["position"] else 0
+    new = store.records[start:]
+    for record in new:
+        apply(dashboard, record)
+    save(path, dashboard)
+```
+
+Showing the dashboard is now a quick query: `python -m cafe dashboard` reads `dashboard.json` and nothing else. It never touches the event store.
+</Step>
+
+<Step id="eventual-consistency" title="The read side catches up: eventual consistency">
+There's a catch. The dashboard is only as fresh as the last time the projector ran. Place an order, look at the dashboard straight away, and the new order isn't there yet. Run the projector, and it is.
+
+This is called **eventual consistency**: the read model will match the events, but not at every instant. In the café the gap lasts until someone runs `python -m cafe project`. In a real system a projector runs all the time, and the gap is usually well under a second, but it never quite reaches zero.
+
+Most of the time that's fine. A manager doesn't mind if the dashboard is a second behind. Where it matters, design for it: show "as of 12:04", or after a Learner places an order, show them their own order from the write side instead of the read model.
+
+In this Terminal Lab you'll switch to the café with a dashboard, project the orders from the last Lab, and watch the dashboard fall behind and catch up.
+
+<TerminalLab id="the-dashboard-catches-up" />
+
+<PreferenceBlock for="hands-on" title="Add a question to the read model">
+
+On your `lesson-7-dashboard` branch, make the dashboard count how many orders had a named customer. Add a `"regulars": 0` entry to `EMPTY` in `cafe/dashboard.py`, add one to it in `apply` when `record["data"]["customer"]` isn't `None`, and print it in `show`. Then run `python -m cafe rebuild` and `python -m cafe dashboard`. The events didn't change at all: a new read model is built from the history you already have.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="when-to-use-cqrs" title="Rebuild any time, and know when to skip it">
+Because the read model is built from events, you can throw it away and build it again whenever you like. That's what `python -m cafe rebuild` does: delete `dashboard.json` and replay every event. If the dashboard has a bug, or the manager wants a new figure, fix the projector and rebuild. Nothing is lost, because the events are the truth and the read model is only a view of them.
+
+CQRS isn't free, though. There are now two models to understand, a projector to keep running, and screens that can be a moment out of date. For a small app where one table answers every question, that's more trouble than it's worth. Reach for CQRS when reading and writing really pull in different directions: many more reads than writes, questions that need data shaped very differently, or read models that need to scale on their own.
+</Step>
+
+<KeyPoints>
+- CQRS splits the write side, which handles commands and records events, from the read side, which answers queries.
+- A read model is data shaped for one set of questions, such as the dashboard's totals in `dashboard.json`.
+- A projector builds the read model from events, carrying on from its last position.
+- The read side is eventually consistent: it catches up with the events, but may be a moment behind.
+- You can rebuild a read model from the events any time; only use CQRS when reads and writes really need different models.
+</KeyPoints>

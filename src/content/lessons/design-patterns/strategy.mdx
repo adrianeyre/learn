@@ -1,0 +1,205 @@
+---
+title: Strategy
+description: Replace the café's if/elif discount chain with the Strategy pattern, so each discount is its own small object that the order can swap at run time, and a new discount never touches the order.
+estimatedMinutes: 25
+recommendedLessons:
+  - design-patterns/what-patterns-are-and-aren-t
+  - solid/open-closed
+  - design-patterns/patterns-the-pythonic-way
+relatedCheatsheets:
+  - patterns-at-a-glance
+  - which-pattern-when
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+The Learn Café has four discounts: none, happy hour, loyalty and staff. At the moment `Order.total()` picks one with an `if`/`elif` chain, comparing a string with each discount in turn. It works, but every new discount means opening up `Order` and adding another branch, and a typo in a discount's name isn't noticed until that line of code runs in front of a customer.
+
+The **Strategy** pattern fixes this. Each discount becomes its own small object, and every one of them has the same method, `apply`. The order doesn't need to know which discount it has, or how many there are. It just asks whichever one it was given to `apply` itself. Strategy is one of the most common patterns in real code: you'll meet it in payment methods at a shop's checkout, in route choices in a maps app (fastest, shortest, no motorways), in compression settings, and in Python's own `sorted(..., key=...)`.
+
+In the last Lesson, What Patterns Are (and Aren't), you toured the café's code and spotted the discount chain as the first problem to fix. Here you fix it. The next Lesson, Observer, takes on the second one: the kitchen that's wired to exactly two "order ready" screens.
+
+In the Terminal Labs you'll find the chain and see a typo slip past it, look at the code after the change and run its tests, swap discounts on a live order in the Python shell, and see that adding a student discount touches just one file and its test.
+</Overview>
+
+<Step id="the-discount-chain" title="The problem: a chain of if/elif">
+Here's how an order works out its total at the start of this Lesson:
+
+```python caption="Order.total() in cafe/orders.py at lesson-2-start"
+    def total(self):
+        subtotal = self.subtotal()
+        if self.discount == "none":
+            return subtotal
+        elif self.discount == "happy-hour":
+            return subtotal - subtotal * 20 // 100
+        elif self.discount == "loyalty":
+            return max(subtotal - 100, 0)
+        elif self.discount == "staff":
+            return subtotal // 2
+        else:
+            raise ValueError(f"unknown discount: {self.discount}")
+```
+
+`self.discount` is a string, such as `"happy-hour"`, set by the till. Prices are whole pence, so `subtotal * 20 // 100` is 20% of the subtotal, rounded down to a whole penny.
+
+Nothing here is wrong today. The trouble is what happens next:
+
+- **Every new discount edits `Order`.** A student discount, a "second coffee half price" offer, a birthday treat: each one is another `elif` in a class whose real job is holding an order. Each edit risks breaking a discount that worked yesterday, and the chain only gets longer.
+- **Typos fail late.** Spell it `"happy hour"` with a space instead of a hyphen and nothing complains when you set it. The mistake is only found when `total()` runs and falls through to the `else`, which may be at the till, in front of a customer.
+- **The discounts are hard to test on their own.** To test happy hour, you have to build a whole order and set a string on it.
+
+In this Terminal Lab you'll start the Lesson, find the chain, and watch a typo get all the way to `total()`.
+
+<TerminalLab id="see-the-chain" />
+</Step>
+
+<Step id="the-strategy-pattern" title="The Strategy pattern">
+The Gang of Four describe Strategy like this: define a family of ways of doing a job, put each one in its own object, and make them **interchangeable**, which means any one can be swapped in for any other. Then the code that needs the job done can use whichever one it's given, chosen while the program runs. Strategy is a **behavioural** pattern: it's about how objects share out the work.
+
+It has three parts:
+
+- **The strategy**: the one method every way of doing the job agrees to have. For the café, it's `apply(subtotal)`, which takes the price before the discount and returns the price after it.
+- **The concrete strategies**: one small class for each way of doing the job. `HappyHour`, `Loyalty`, `Staff`, and `NoDiscount` for when there's no discount at all.
+- **The context**: the code that uses a strategy, without knowing which one it has. Here, that's `Order`. It holds a discount object and, when asked for its total, calls `apply` on it.
+
+Think of the till as having one slot, with a box of discount cartridges beside it. Each cartridge works out a discount in its own way, but they're all the same shape, so any one fits the slot. The till doesn't care which is in there. Putting in a different cartridge changes how the till behaves, without opening the till up.
+
+`NoDiscount` is worth a second look. It does nothing: it returns the subtotal unchanged. But because it exists, an order _always_ has a discount object, so `Order` never needs an `if` to check whether there is one. A strategy that does nothing on purpose is a common trick, sometimes called a **null object**.
+</Step>
+
+<Step id="discounts-as-objects" title="The after code: one class for each discount">
+At `lesson-2-done` the discounts live in their own file, `cafe/discounts.py`:
+
+```python caption="The discount strategies, in cafe/discounts.py at lesson-2-done"
+"""Discounts. Each one is a strategy: an object with an apply method that works out the new total."""
+
+
+class NoDiscount:
+    name = "no discount"
+
+    def apply(self, subtotal):
+        return subtotal
+
+
+class HappyHour:
+    """20% off, from 3pm to 5pm."""
+
+    name = "happy hour"
+
+    def apply(self, subtotal):
+        return subtotal - subtotal * 20 // 100
+
+
+class Loyalty:
+    """£1 off for loyalty card holders."""
+
+    name = "loyalty"
+
+    def apply(self, subtotal):
+        return max(subtotal - 100, 0)
+
+
+class Staff:
+    """Staff pay half price."""
+
+    name = "staff"
+
+    def apply(self, subtotal):
+        return subtotal // 2
+```
+
+Each class does one thing: works out one kind of discount. Each also has a `name`, so the till can print which discount it used. And `Order`, the context, shrinks:
+
+```python caption="A new order starts with no discount, in cafe/orders.py at lesson-2-done"
+    def __init__(self, number):
+        self.number = number
+        self.drinks = []
+        self.discount = NoDiscount()
+        self.status = "placed"
+```
+
+```python caption="The order just asks its discount, in cafe/orders.py at lesson-2-done"
+    def total(self):
+        return self.discount.apply(self.subtotal())
+```
+
+Eleven lines of `if`/`elif` became one. `Order` no longer knows that happy hour exists, or how many discounts there are. The till passes a discount object instead of a string, `till.set_discount(HappyHour())`, and nothing else in the café changes. Python doesn't make you declare that the four classes share a method; it's enough that they all have `apply`. (Lesson 9 shows how this "if it has the method, it fits" idea lets you go even lighter.)
+
+Each discount can now be tested on its own, in one line: `assert HappyHour().apply(540) == 432`.
+
+In this Terminal Lab you'll jump to the end of the Lesson, read the new code, see how `Order` changed, and run the discount tests and the café's shift.
+
+<TerminalLab id="the-strategy-version" />
+</Step>
+
+<Step id="swap-at-run-time" title="Swapping strategies while the program runs">
+The point of Strategy is that the choice happens **at run time**: while the program is running, not when the code is written. The same order can be given one discount, then another, and work out a different total each time. Nothing about the order changes except which object sits in its `discount`.
+
+```python caption="Swapping discounts on one order, in tests/test_discounts.py at lesson-2-done"
+def test_an_order_uses_whichever_discount_it_is_given():
+    order = Order(1)
+    order.add(Drink("latte"))
+    order.add(Drink("espresso"))
+    assert order.total() == 540
+    order.discount = HappyHour()
+    assert order.total() == 432
+```
+
+Typos also behave better. Mistype a class name, such as `Loyaltee()`, and Python stops on that very line with a `NameError`, and even suggests the name you meant. Your code editor can underline it before you run anything. Compare that with the string `"happy hour"`, which looked fine until `total()` ran.
+
+In this Terminal Lab you'll build an order in the Python shell and swap its discount three times.
+
+<TerminalLab id="swap-discounts" />
+</Step>
+
+<Step id="a-new-discount" title="A new discount is one new class">
+The café now wants a student discount: 10% off with a student card. Before Strategy, that meant another `elif` inside `Order.total()`. Now it means writing one new class, next to the others:
+
+```python caption="The student discount, in cafe/discounts.py on the student-discount branch"
+class Student:
+    """10% off with a student card."""
+
+    name = "student"
+
+    def apply(self, subtotal):
+        return subtotal - subtotal * 10 // 100
+```
+
+The `student-discount` branch adds exactly that, plus one test. `Order`, the till and every other discount stay exactly as they were. That's the **Open/Closed Principle** from SOLID in action: the code is _open_ for new discounts but _closed_ to edits, because you add new behaviour by adding new code, not by changing code that already works and is already tested. The SOLID Course's Open/Closed Lesson explores the principle on its own; Strategy is one of the most common ways to follow it.
+
+In this Terminal Lab you'll compare `lesson-2-done` with `student-discount`, see the only two files that changed, and run the discount tests on the branch.
+
+<TerminalLab id="add-a-student-discount" />
+</Step>
+
+<Step id="when-to-use-strategy" title="When to use Strategy, and when not to">
+Reach for Strategy when:
+
+- There are **several ways to do one job**, and you choose between them while the program runs: a discount, a delivery charge, a way to sort, a file format to save in.
+- The list of ways **keeps growing**, so a chain of `if`/`elif` keeps getting longer and keeps being edited.
+- You want to **test each way on its own**.
+
+Don't reach for it when there are only one or two choices that never change. A single `if` that charges VAT or doesn't is clearer than two classes and a slot to put them in. Every pattern has a cost: here, more classes, and one more step to follow when you read the code ("which discount is this order holding?"). Pay that cost only when the chain is really causing you trouble. Lesson 10, Choosing a Pattern and Avoiding Pattern Overload, comes back to this.
+
+You'll meet Strategy everywhere in real code:
+
+- **Python's `sorted` and `list.sort`** take a `key` function: the way to compare is a strategy you pass in. So do `min` and `max`.
+- **Payment methods** in an online shop: card, PayPal, gift voucher. The checkout calls `pay(amount)` on whichever one the customer picked.
+- **Compression and file formats**: Python's `shutil.make_archive` takes a format such as `"zip"` or `"gztar"` and looks up the matching archiver for you.
+- **Web frameworks** often let you choose strategies in settings, such as how passwords are hashed or where sessions are stored.
+
+The café's discount classes each have one method and no other data that changes. In Python, a plain function can do that job just as well: `sorted` takes a function, not a class. Lesson 9, Patterns the Pythonic Way, turns these four classes into four functions and shows when that lighter version is the better choice.
+</Step>
+
+<KeyPoints>
+- Strategy puts each way of doing one job in its own object with the same method, so any one can be swapped in for another while the program runs.
+- Its parts are the strategy (the shared method, `apply`), the concrete strategies (`NoDiscount`, `HappyHour`, `Loyalty`, `Staff`) and the context that uses them (`Order`).
+- `Order.total()` went from an eleven-line `if`/`elif` chain on a string to `return self.discount.apply(self.subtotal())`.
+- A new discount is one new class: the `student-discount` branch changes only `cafe/discounts.py` and its test, following the Open/Closed Principle.
+- Skip Strategy for one or two fixed choices; you already use it in Python's `sorted(..., key=...)`, and Lesson 9 shows the lighter version with plain functions.
+</KeyPoints>

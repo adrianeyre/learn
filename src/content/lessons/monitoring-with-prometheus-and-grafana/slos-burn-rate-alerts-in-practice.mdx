@@ -1,0 +1,306 @@
+---
+title: SLOs & Burn-Rate Alerts in Practice
+description: Turn the café's 99.5% availability SLO into Prometheus recording rules, write multi-window burn-rate alerts that page for a fast burn and open a ticket for a slow one, test them with promtool, watch them fire, and build an SLO dashboard in Grafana.
+estimatedMinutes: 30
+recommendedLessons:
+  - observability/alerts-that-matter
+  - observability/what-to-measure
+  - monitoring-with-prometheus-and-grafana/from-principles-to-a-stack
+  - monitoring-with-prometheus-and-grafana/the-stack-on-kubernetes
+  - monitoring-with-prometheus-and-grafana/alerting-with-alertmanager
+  - monitoring-with-prometheus-and-grafana/promql-basics
+  - monitoring-with-prometheus-and-grafana/dashboards-with-grafana
+relatedCheatsheets:
+  - slo-worksheet
+  - promql-essentials
+  - grafana-stack-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    Docker Compose: '5.8'
+    Prometheus: '3.16.0'
+    promtool: '3.16.0'
+    Alertmanager: '0.35.1'
+    amtool: '0.35.1'
+    Grafana: '13.3.2'
+    curl: '8.23.0'
+    jq: '1.8.2'
+cloud: false
+hrCallout: false
+---
+
+<Overview>
+An alert like "more than 5% of requests failed for 2 minutes" sounds sensible, but it goes wrong both ways. A two-minute blip at 3 a.m. that nobody would ever notice wakes someone up. And a steady 2% failure rate, all day, every day, never fires at all, even though customers are being let down far more often than you promised. The Observability Course gave the better idea: set a **service level objective** (SLO), and alert on how fast you're spending its **error budget**. This Lesson builds that, for real, with the tools from this Course.
+
+You'll start from one sentence, "99.5% of requests to the café succeed, measured over 30 days", and turn it into three things. First, **recording rules**: Prometheus works out the café's error ratio over several time windows every few seconds, and saves each one as a new, cheap-to-read metric. Second, **multi-window burn-rate alerts**: one that pages someone when the budget is burning fast, and one that opens a ticket when it's burning slowly. Each checks a long window and a short one, so it's both sure and quick to stop. Third, an **SLO dashboard** in Grafana that answers "how much budget is left, and how fast is it going?" at a glance.
+
+It matters because this is how many teams decide when to wake someone up. Burn-rate alerts are quiet when things are fine, loud when customers really are hurting, and they connect every alert to a promise you made.
+
+In the Terminal Labs the café starts with 2 requests in 100 failing: four times what its SLO allows. You'll measure that with PromQL, add the rules, check and unit-test them with `promtool`, and see the slow-burn ticket arrive. Then you'll make the café fail 1 request in 10, watch the fast-burn page fire, fix it, and watch the page stop. Finally you'll load the SLO dashboard into Grafana as code.
+</Overview>
+
+<Step id="the-cafes-slo" title="The café's SLO, in numbers">
+An SLO needs three things: what counts as a **good** event, the **target** share of good events, and the **window** it's measured over. The café's is:
+
+> 99.5% of requests to the café succeed (don't answer with a 5xx status), measured over 30 days.
+
+The measurement itself is the **service level indicator** (SLI): good events divided by all events. Here it's easier to count the bad ones, so the café's SLI is the **error ratio**: requests that answered 5xx, divided by all requests. Requests that answered 4xx, such as a customer asking for a menu item that doesn't exist, count as successes: the café did its job, the customer asked for something wrong.
+
+The **error budget** is what's left over: 100% − 99.5% = **0.5%** of requests may fail. At the café's 2 requests a second, 30 days is about 5.2 million requests, so about 25,900 of them may fail before the SLO is missed. That's the budget to spend on bad deploys, slow kitchens and bad luck.
+
+| Target | Error budget | Failures allowed in 30 days at 2 requests a second |
+| ------ | ------------ | -------------------------------------------------- |
+| 99%    | 1%           | about 51,800                                       |
+| 99.5%  | 0.5%         | about 25,900                                       |
+| 99.9%  | 0.1%         | about 5,200                                        |
+
+Each extra nine makes the budget ten times smaller. Choose the target from what customers need, not the highest number you can think of: a café that's never allowed to fail can never change anything.
+</Step>
+
+<Step id="measure-the-sli" title="Measure the SLI with PromQL">
+The café counts every request in `http_requests_total`, with `route` and `status` labels. You already know how to turn that counter into an error ratio with PromQL:
+
+```promql caption="The café's error ratio over the last 10 minutes: 5xx requests per second, divided by all requests per second"
+sum(rate(http_requests_total{job="cafe", status=~"5.."}[10m]))
+  /
+sum(rate(http_requests_total{job="cafe"}[10m]))
+```
+
+`status=~"5.."` matches any status starting with 5. The `[10m]` is the **window**: how far back each `rate` looks. A short window shows what's happening right now but jumps around; a long one is steadier but slow to change.
+
+Now compare the ratio with the budget. The **burn rate** is how many times faster than allowed the budget is being spent:
+
+```text caption="Burn rate: the error ratio, divided by the error budget"
+burn rate = error ratio ÷ (1 − SLO target) = error ratio ÷ 0.005
+```
+
+A burn rate of 1 spends the budget in exactly 30 days. A burn rate of 4 spends it in 30 ÷ 4 = 7½ days. A burn rate of 0.5 leaves half the budget unspent.
+
+This Lesson starts with the café failing 2 requests in 100 at random, from the fault switch. Start the Lesson, then measure it in the Lab:
+
+<TryIt>
+
+```bash caption="Start Lesson 10 afresh: no SLO rules yet, and the café fails 2 requests in 100"
+export COMPOSE_FILE=compose.monitoring.yaml
+scripts/monitoring-lesson.sh 10
+```
+
+</TryIt>
+
+<TerminalLab id="measure-the-sli" />
+
+About 1 request in 80 failed in the last 10 minutes: a burn rate of about 2.4, and on its way up to the 4 that 2% would give, because a random 2% takes a while to even out. Either way, the café is spending its budget faster than it can afford.
+</Step>
+
+<Step id="recording-rules" title="Recording rules: work it out once">
+You could put that query straight into an alert. But alerts need the error ratio over several windows, up to **3 days**, every 10 seconds, and so do dashboards. Working out `rate(…[3d])` means reading three days of samples each time. A **recording rule** works it out once per evaluation and saves the answer as a new metric, which is cheap to read.
+
+Recording rules live in rule files, next to alerting rules:
+
+```yaml caption="The start of cafe-slo.yml: the SLI over two of its windows, and the objective"
+groups:
+  - name: cafe-slo-recording
+    rules:
+      # The SLI: the share of café requests that failed, over each window the alerts use.
+      - record: cafe:http_errors:ratio_rate5m
+        expr: (sum(rate(http_requests_total{job="cafe", status=~"5.."}[5m])) or vector(0)) / sum(rate(http_requests_total{job="cafe"}[5m]))
+      - record: cafe:http_errors:ratio_rate1h
+        expr: (sum(rate(http_requests_total{job="cafe", status=~"5.."}[1h])) or vector(0)) / sum(rate(http_requests_total{job="cafe"}[1h]))
+      # The objective itself, for dashboards to draw next to the SLI.
+      - record: cafe:slo_availability:objective
+        expr: vector(0.995)
+```
+
+The full file has the same rule for seven windows: `5m`, `30m`, `1h`, `2h`, `6h`, `1d` and `3d`. Three details matter:
+
+- **The name** follows Prometheus's convention, `level:metric:operations`: aggregated to the café (`cafe`), from the HTTP errors (`http_errors`), as a ratio of rates over 5 minutes (`ratio_rate5m`). Anyone can read what it holds from its name.
+- **`or vector(0)`** handles a café with no failures at all. If no 5xx series exists yet, the top half of the division is empty, and so is the answer. `or vector(0)` puts a 0 there instead, so the ratio is 0, not missing.
+- **The objective as a metric** lets a dashboard draw the target line from Prometheus, so it's written down in one place.
+
+The finished file is `monitoring/prometheus/rules/cafe-slo.yml`. This Lesson's Prometheus reads its rules from `monitoring/lessons/10-slos-burn-rate-alerts-in-practice/rules/`, which starts empty. Write your own `cafe-slo.yml` there, or copy the finished one:
+
+<TryIt>
+
+```bash caption="Copy the finished SLO rules into this Lesson's rules folder"
+cp monitoring/prometheus/rules/cafe-slo.yml monitoring/lessons/10-slos-burn-rate-alerts-in-practice/rules/
+```
+
+</TryIt>
+</Step>
+
+<Step id="burn-rate-windows" title="Two windows for every alert">
+Which burn rate should wake someone up? A burn rate of 1 is exactly on budget. A burn rate of 4, as at the café, spends the month's budget in a week: worth fixing this week, but not at 3 a.m. A burn rate of 14.4 spends **2%** of the whole month's budget in one hour, and empties it in about two days: that's worth a page.
+
+Google's _Site Reliability Workbook_ suggests four checks, which the café uses as they are:
+
+| Burn rate | Long window | Short window | Spends            | Alert                       |
+| --------- | ----------- | ------------ | ----------------- | --------------------------- |
+| 14.4      | 1 hour      | 5 minutes    | 2% of the budget  | Page (`severity: page`)     |
+| 6         | 6 hours     | 30 minutes   | 5% of the budget  | Page (`severity: page`)     |
+| 3         | 1 day       | 2 hours      | 10% of the budget | Ticket (`severity: ticket`) |
+| 1         | 3 days      | 6 hours      | 10% of the budget | Ticket (`severity: ticket`) |
+
+To get the error-ratio threshold, multiply the burn rate by the budget: 14.4 × 0.005 = 0.072, so "more than 7.2% of requests failing".
+
+Why **two** windows for each? Each one fixes a problem with the other:
+
+- **The long window makes it sure.** Over a whole hour, a two-minute blip barely moves the ratio, so it can't page anyone. Only a real, lasting burn gets over the line.
+- **The short window makes it stop.** After you fix the café, the 1-hour ratio stays high for up to an hour, because it still remembers the bad part. The 5-minute window drops within 5 minutes. The alert needs **both** to be over the line, so it stops as soon as the fix works.
+
+The short window is one twelfth of the long one, a rule of thumb from the same book.
+
+<PreferenceBlock for="visual" title="Picture it as a fuel gauge on a long drive">
+
+The error budget is a full tank for a 30-day drive. The burn rate is how fast the needle is falling. A slow leak (burn rate 1–3) gets a note for the mechanic. A gushing leak (burn rate 14.4) means pull over now. Checking over the last hour stops a single bump in the road from alarming you; checking the last 5 minutes tells you the leak has stopped after you've patched it.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="burn-rate-alerts" title="Write the burn-rate alerts">
+Each alert joins its two checks with `and`: both the long and the short window must be over the threshold. The two pairs at the same severity are joined with `or`, so either one can fire it:
+
+```yaml caption="The alerts in cafe-slo.yml: a fast burn pages someone, a slow burn opens a ticket"
+- name: cafe-slo-alerts
+  rules:
+    # Fast burn: 2% of the month's budget in 1 hour, or 5% in 6 hours. Wake someone up.
+    - alert: CafeErrorBudgetBurnFast
+      expr: |
+        (cafe:http_errors:ratio_rate1h > (14.4 * 0.005) and cafe:http_errors:ratio_rate5m > (14.4 * 0.005))
+        or
+        (cafe:http_errors:ratio_rate6h > (6 * 0.005) and cafe:http_errors:ratio_rate30m > (6 * 0.005))
+      labels:
+        severity: page
+        team: cafe
+        service: cafe
+      annotations:
+        summary: The café is burning its error budget fast
+
+    # Slow burn: 10% of the budget in 3 days, or 10% in 1 day at 3 times the safe rate. A ticket, not a page.
+    - alert: CafeErrorBudgetBurnSlow
+      expr: |
+        (cafe:http_errors:ratio_rate1d > (3 * 0.005) and cafe:http_errors:ratio_rate2h > (3 * 0.005))
+        or
+        (cafe:http_errors:ratio_rate3d > (1 * 0.005) and cafe:http_errors:ratio_rate6h > (1 * 0.005))
+      labels:
+        severity: ticket
+        team: cafe
+        service: cafe
+      annotations:
+        summary: The café is slowly burning its error budget
+```
+
+(The real file adds a `description` to each.) Notice what's missing: there's no `for:`. The long window already makes sure the problem is real, so waiting longer would only make the page late.
+
+The labels do the routing. Alertmanager's config from Lesson 6 sends `severity="ticket"` alerts to the `cafe-tickets` receiver, repeated once a day, and everything else from the café team to `cafe-pager`. The same SLO gets the right kind of attention for each speed of burn.
+
+Writing the thresholds as `14.4 * 0.005` instead of `0.072` keeps the SLO visible in the rule. If the target changes to 99.9%, you change one number in each place, and you can see why.
+</Step>
+
+<Step id="test-the-rules" title="Check, test and load the rules">
+A broken rule file stops Prometheus loading **any** rules from it, and a rule with the wrong threshold won't fire when you need it. So check both before you load them:
+
+- **`promtool check rules`** checks a rule file is valid: the YAML, every PromQL expression and every name.
+- **`promtool test rules`** runs **unit tests** for rules. A test file gives pretend input series and says which alerts should be firing at which time.
+
+This Lesson's tests are ready in `monitoring/lessons/10-slos-burn-rate-alerts-in-practice/tests/cafe-slo.test.yml`:
+
+```yaml caption="Part of one test from cafe-slo.test.yml (shortened): 10% of requests fail for 2 hours, so the fast-burn alert must fire"
+rule_files:
+  - ../rules/cafe-slo.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="cafe", route="/orders", status="201"}'
+        values: '0+90x120'
+      - series: 'http_requests_total{job="cafe", route="/orders", status="500"}'
+        values: '0+10x120'
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: CafeErrorBudgetBurnFast
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              team: cafe
+              service: cafe
+```
+
+`0+90x120` is a short way to write a counter that starts at 0 and goes up by 90 each minute, 120 times. The file also checks the slow-burn alert and has a second test where only 0.2% of requests fail, inside the budget, so **nothing** may fire. A test that something stays quiet is as important as one that it fires.
+
+Then reload Prometheus. Its `/-/reload` address re-reads the config and every rule file, without a restart. In the Lab you'll copy the rules, check, test and load them, and see what they make:
+
+<TerminalLab id="record-and-alert" />
+
+All seven windows show the same ratio, because Prometheus has only been running for a few minutes: a 3-day window can't look back further than the data it has. On a server that's been up for days, the long windows hold steady while the short ones move. Even so, the slow-burn ticket arrived. The café has been failing 2% of requests, more than the 0.5% the 3-day check allows, and it's still failing them now.
+</Step>
+
+<Step id="watch-it-burn" title="Watch a fast burn page, then stop">
+Now a real incident: the café starts failing 1 request in 10. That's a burn rate of 20, which would empty the month's budget in a day and a half. The fast-burn alert should page, and then stop soon after you fix it.
+
+The fault switch from Lesson 1 changes the café's error rate while it runs: `PUT /faults` with `{"error_rate": 0.1}` sets it, and `DELETE /faults` clears it.
+
+<TerminalLab id="watch-the-budget-burn" />
+
+The page came within two minutes of the café going wrong, and stopped within three minutes of the fix. On a stack this new, every window holds the same few minutes of data, so they all moved together. On a real server, the 1-hour and 6-hour windows would hold the bad spell for hours, and it's the 5-minute and 30-minute windows that would let the page stop this quickly. The slow-burn ticket stays open, which is right: the café really did spend a lot of its budget, and someone should look at why this week.
+</Step>
+
+<Step id="slo-dashboard" title="An SLO dashboard">
+Alerts tell you when to look. A dashboard tells you where you stand: is there budget left this month to ship a risky change, or should you spend the week on reliability? The café's SLO dashboard has four panels, each a PromQL query you've met in this Lesson:
+
+| Panel                       | Type        | Query                                                                                             |
+| --------------------------- | ----------- | ------------------------------------------------------------------------------------------------- |
+| Availability (30 days)      | Stat        | `1 - (5xx requests ÷ all requests over [30d])`                                                    |
+| Error budget left (30 days) | Gauge       | `1 - (5xx ÷ all over [30d]) / (1 - 0.995)`: 100% is untouched, below 0 is an SLO missed           |
+| Burn rate (1 hour)          | Stat        | `cafe:http_errors:ratio_rate1h / (1 - 0.995)`                                                     |
+| Burn rate by window         | Time series | `ratio_rate5m`, `ratio_rate1h` and `ratio_rate6h`, each ÷ `(1 - 0.995)`, as three lines |
+
+The two 30-day panels use `increase(…[30d])` straight from the counter, not a recording rule. They're only drawn when someone opens the dashboard, not every 10 seconds, so the cost is fine. The burn-rate panels read the recording rules, so they always agree with the alerts.
+
+As in Lesson 5, the dashboard is **code**: a JSON file in Grafana's dashboards folder, which Grafana reloads every 10 seconds. Here's the burn-rate stat panel from it:
+
+```json caption="One panel from cafe-slo.json, without its position: the 1-hour burn rate, orange from 1 and red from 14.4"
+{
+  "type": "stat",
+  "title": "Burn rate (1 hour)",
+  "description": "1 spends the budget in exactly 30 days. Over 14.4 for an hour pages someone.",
+  "datasource": { "type": "prometheus", "uid": "prometheus" },
+  "fieldConfig": {
+    "defaults": {
+      "unit": "none",
+      "decimals": 1,
+      "thresholds": {
+        "mode": "absolute",
+        "steps": [
+          { "color": "green", "value": null },
+          { "color": "orange", "value": 1 },
+          { "color": "red", "value": 14.4 }
+        ]
+      }
+    }
+  },
+  "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "background" },
+  "targets": [{ "refId": "A", "expr": "cafe:http_errors:ratio_rate1h / (1 - 0.995)" }]
+}
+```
+
+The thresholds and `colorMode: background` turn the whole panel green, orange or red, so anyone can read it from across the room. This Lesson's Grafana reads dashboards from `monitoring/lessons/10-slos-burn-rate-alerts-in-practice/dashboards/`, which starts empty. In the Lab you'll copy the finished `cafe-slo.json` there and check Grafana has loaded it:
+
+<TerminalLab id="slo-dashboard" />
+
+<PreferenceBlock for="hands-on" title="Read the SLO dashboard">
+
+Open [http://localhost:3000](http://localhost:3000), then **Dashboards › Learn Café › Café SLO**. Find the spell when the café failed 1 in 10 on **Burn rate by window**: the 5-minute line shoots up first and drops first, and the 1-hour line follows it more slowly. Then add a panel of your own: a stat for `cafe:http_errors:ratio_rate1d / (1 - 0.995)`, the 1-day burn rate, and save the dashboard as JSON into the same folder.
+
+</PreferenceBlock>
+
+When you've finished, stop the stack with `docker compose down --volumes`. That's the Course: you can collect, query, show, alert on and reason about every signal from a real service, on Compose and on Kubernetes.
+</Step>
+
+<KeyPoints>
+- An SLO is a target for an SLI over a window: the café's is 99.5% of requests not 5xx over 30 days, so its **error budget** is 0.5%. The **burn rate** is the error ratio divided by the budget.
+- **Recording rules** such as `cafe:http_errors:ratio_rate1h` work out the SLI for each window once, so alerts and dashboards read it cheaply; name them `level:metric:operations` and use `or vector(0)` for when nothing has failed.
+- **Multi-window burn-rate alerts** need a long window (it's real) **and** a short window (it's still happening): page at 14.4× over 1 hour or 6× over 6 hours, open a ticket at 3× over 1 day or 1× over 3 days.
+- Check rule files with `promtool check rules`, unit-test them with `promtool test rules`, then reload Prometheus with `POST /-/reload`.
+- An **SLO dashboard** shows availability, error budget left and burn rate by window, kept as JSON in Grafana's dashboards folder.
+</KeyPoints>

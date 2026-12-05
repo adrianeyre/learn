@@ -1,0 +1,310 @@
+---
+title: Consumers & Consumer Groups
+description: Watch the kitchen read orders from Kafka and save its place with committed offsets, scale it to share the partitions, see a rebalance, and add a second group that reads the same orders on its own.
+estimatedMinutes: 22
+recommendedLessons:
+  - kafka/producers
+  - kafka/topics-partitions-and-offsets
+  - docker/docker-compose
+relatedCheatsheets:
+  - producer-and-consumer-settings
+  - kafka-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    Docker Compose: '5.8'
+    Apache Kafka: '4.4'
+    confluent-kafka: '2.16'
+---
+
+<Overview>
+A **consumer** is a program that reads events from Kafka. In the Learn Café, the kitchen is the consumer: it reads each "order placed" event and makes the order. This Lesson shows how a consumer keeps its place, and how several consumers share the work as a **consumer group**.
+
+These ideas solve two real problems. First, consumers stop: they crash, get restarted or are updated. Kafka lets each group save a bookmark, its **committed offset**, so a consumer that comes back carries on exactly where it stopped, with nothing missed and nothing done twice. Second, one consumer often can't keep up. A group lets you add more copies of the same program, and Kafka shares the topic's partitions between them automatically, moving the work around (a **rebalance**) whenever one joins or leaves.
+
+You'll use this every time you run a service that reads from Kafka. "Consumer lag" (how far a group is behind) is one of the first numbers people check when something is slow, and moving a group's bookmarks is how teams replay events after fixing a bug. This Lesson builds on Producers, which wrote the orders; the next Lesson, Replication & Fault Tolerance, keeps those orders safe when a broker fails.
+
+In the first Terminal Lab you start the café, read the kitchen group's bookmarks and lag, close the kitchen and watch it catch up when it opens again. In the second you scale the kitchen to three, four and two cooks and watch each rebalance, then start a second group, the loyalty scheme, and move its bookmarks back to the start.
+</Overview>
+
+<Step id="start-the-cafe" title="Start the café and watch the kitchen">
+A **consumer** is a program that reads events from Kafka. In the Learn Café, the **kitchen** is the consumer: it reads each "order placed" event and makes the order. In this Lesson the whole café runs: Kafka, the topic, the till (which places a random order every 2 seconds) and the kitchen. About 20 seconds after it starts, the kitchen's last few lines look like this:
+
+```bash caption="Go into the Sample App folder, start the café, and show the kitchen's last 6 lines"
+cd learn/sample-app
+docker compose up --detach --wait
+docker compose logs --tail 6 kitchen
+```
+
+```text caption="Output of docker compose logs (your orders will differ)"
+kitchen-1  | ☕ Dee ordered 1 × coffee (partition 0, offset 3)
+kitchen-1  | ☕ Dee ordered 2 × tea (partition 0, offset 4)
+kitchen-1  | ☕ Ali ordered 1 × cake (partition 2, offset 2)
+kitchen-1  | ☕ Cam ordered 1 × tea (partition 2, offset 3)
+kitchen-1  | ☕ Cam ordered 1 × toast (partition 2, offset 4)
+kitchen-1  | ☕ Ali ordered 2 × hot chocolate (partition 2, offset 5)
+```
+
+The kitchen works in a **poll loop**: again and again, it asks Kafka "anything new for me?" and handles whatever comes back. Here's the heart of it, from `events/consumer.py`:
+
+```python caption="The poll loop in events/consumer.py (shortened)"
+consumer.subscribe([args.topic])
+while running:
+    msg = consumer.poll(1.0)
+    if msg is None:
+        continue
+    order = OrderPlaced.from_bytes(msg.value())
+    print(f"☕ {order.customer} ordered {order.quantity} × {order.item} ...")
+```
+
+`subscribe` says which topic to read. `poll(1.0)` waits up to 1 second for the next record; if nothing comes, it simply asks again. Kafka doesn't push orders at the kitchen: the kitchen **pulls** them, at its own pace.
+</Step>
+
+<Step id="committed-offsets" title="Bookmarks: committed offsets">
+To remember where it got to, the kitchen saves its place in each partition, back in Kafka. That saved place is a **committed offset**: like a bookmark, it's the offset of the next record to read. By default the kitchen's library commits every 5 seconds by itself.
+
+The kitchen belongs to a **consumer group** called `kitchen`. Kafka's `kafka-consumer-groups.sh` tool shows a group's bookmarks:
+
+```bash caption="Describe the kitchen consumer group"
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group kitchen
+```
+
+```text caption="Output of kafka-consumer-groups.sh --describe (your numbers and ids will differ)"
+GROUP           TOPIC           PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG             CONSUMER-ID                                  HOST            CLIENT-ID
+kitchen         orders-placed   0          5               5               0               rdkafka-f9e28b18-7984-46e4-a007-adb8f5a3fc79 /172.18.0.5     rdkafka
+kitchen         orders-placed   1          -               0               -               rdkafka-f9e28b18-7984-46e4-a007-adb8f5a3fc79 /172.18.0.5     rdkafka
+kitchen         orders-placed   2          6               6               0               rdkafka-f9e28b18-7984-46e4-a007-adb8f5a3fc79 /172.18.0.5     rdkafka
+```
+
+One row per partition:
+
+- **CURRENT-OFFSET** is the group's committed offset: the bookmark;
+- **LOG-END-OFFSET** is the offset the next new record will get, at the end of the partition;
+- **LAG** is the gap between them: how many records are waiting to be read. `0` means the kitchen is keeping up;
+- **CONSUMER-ID** is the consumer reading that partition. One kitchen reads all three.
+
+Partition 1 shows `-`: it's empty, because the till's five regular customers all hash to partitions 0 and 2 (the Producers Lesson explains why). The kitchen reads it, but there's never anything there.
+</Step>
+
+<Step id="kitchen-closes" title="Close the kitchen, then open it again">
+Bookmarks matter most when a consumer stops. Here's what happens when the kitchen is stopped but the till keeps taking orders. About 20 seconds later, the group looks like this:
+
+```bash caption="Stop the kitchen, wait, then describe the group"
+docker compose stop kitchen
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group kitchen
+```
+
+```text caption="Output of kafka-consumer-groups.sh --describe with the kitchen stopped"
+Consumer group 'kitchen' has no active members.
+
+GROUP           TOPIC           PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG             CONSUMER-ID     HOST            CLIENT-ID
+kitchen         orders-placed   0          6               14              8               -               -               -
+kitchen         orders-placed   2          6               8               2               -               -               -
+```
+
+Nobody is reading, but the group and its bookmarks are still saved in Kafka. Orders pile up, so the lag grows: 8 waiting on partition 0, and 2 on partition 2. Partition 1 isn't listed at all: the kitchen never read anything there, so it never saved a bookmark for it.
+
+Then the kitchen is started again. A few seconds later:
+
+```bash caption="Start the kitchen again, show its last 14 lines, and describe the group"
+docker compose start kitchen
+docker compose logs --tail 14 kitchen
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group kitchen
+```
+
+```text caption="Output of docker compose logs and kafka-consumer-groups.sh --describe (your numbers will differ)"
+kitchen-1  | ☕ Dee ordered 3 × hot chocolate (partition 0, offset 8)
+kitchen-1  | ☕ Eli ordered 1 × tea (partition 0, offset 9)
+kitchen-1  | ☕ Eli ordered 2 × cake (partition 0, offset 10)
+kitchen-1  | ☕ Eli ordered 2 × toast (partition 0, offset 11)
+kitchen-1  | ☕ Dee ordered 3 × cake (partition 0, offset 12)
+kitchen-1  | ☕ Bea ordered 2 × cake (partition 0, offset 13)
+kitchen-1  | ☕ Cam ordered 1 × tea (partition 2, offset 6)
+kitchen-1  | ☕ Cam ordered 1 × hot chocolate (partition 2, offset 7)
+kitchen-1  | ☕ Ali ordered 1 × tea (partition 2, offset 8)
+kitchen-1  | ☕ Eli ordered 3 × toast (partition 0, offset 14)
+kitchen-1  | ☕ Bea ordered 3 × coffee (partition 0, offset 15)
+kitchen-1  | ☕ Bea ordered 3 × hot chocolate (partition 0, offset 16)
+kitchen-1  | ☕ Eli ordered 1 × tea (partition 0, offset 17)
+kitchen-1  | ☕ Cam ordered 2 × tea (partition 2, offset 9)
+
+GROUP           TOPIC           PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG             CONSUMER-ID                                  HOST            CLIENT-ID
+kitchen         orders-placed   0          18              18              0               rdkafka-f01b0d22-9d63-490c-bccc-6b0ca1e7c7bf /172.18.0.5     rdkafka
+kitchen         orders-placed   1          -               0               -               rdkafka-f01b0d22-9d63-490c-bccc-6b0ca1e7c7bf /172.18.0.5     rdkafka
+kitchen         orders-placed   2          10              10              0               rdkafka-f01b0d22-9d63-490c-bccc-6b0ca1e7c7bf /172.18.0.5     rdkafka
+```
+
+The kitchen picked up exactly where its bookmarks said: partition 2 from offset 6, and partition 0 from offset 6 too (run `docker compose logs kitchen` without `--tail` to see further back). It quickly caught up on the waiting orders, and the lag is back to 0. No order was missed, and none was made twice. The `CONSUMER-ID` is new, because this is a new run of the kitchen, but the group is the same.
+
+**Why it matters:** in real systems, consumers are restarted all the time, for updates or after a crash. Committed offsets are what make that safe. Watching LAG is how you spot a consumer that's stuck or too slow: if it keeps growing, the group isn't keeping up.
+
+In this Terminal Lab you do it all yourself: start the café, read the kitchen's bookmarks, close the kitchen, watch the lag grow, and open it again.
+
+<TerminalLab id="kitchen-bookmarks" />
+</Step>
+
+<Step id="scale-the-kitchen" title="Add more cooks">
+Lunchtime: one cook can't keep up. The fix is to run three kitchens instead of one. `--scale kitchen=3` tells Compose to run three containers of the `kitchen` service, all in the same `kitchen` group:
+
+```bash caption="Run three kitchens, then (after about 20 seconds) show who reads which partition"
+docker compose up --detach --scale kitchen=3
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group kitchen --members --verbose
+```
+
+```text caption="Output of kafka-consumer-groups.sh --describe --members --verbose (your ids will differ)"
+GROUP           CONSUMER-ID                                  HOST            CLIENT-ID       #PARTITIONS     CURRENT-EPOCH   CURRENT-ASSIGNMENT   TARGET-EPOCH    TARGET-ASSIGNMENT
+kitchen         rdkafka-6b44d74f-a09c-4950-a383-99f3fe9387da /172.18.0.7     rdkafka         1               -               orders-placed:1      -               -
+kitchen         rdkafka-5d33fede-45e9-47c5-ab2a-0dfd9d4226cf /172.18.0.6     rdkafka         1               -               orders-placed:0      -               -
+kitchen         rdkafka-f01b0d22-9d63-490c-bccc-6b0ca1e7c7bf /172.18.0.5     rdkafka         1               -               orders-placed:2      -               -
+```
+
+`--members` lists each consumer in the group, and `--verbose` adds what it's reading. Three consumers, one partition each (`#PARTITIONS` is `1`). That's the rule of a consumer group: **each partition is read by exactly one consumer in the group**, so the group shares the work and no order is made twice. Look at the logs:
+
+```bash caption="Show the last 4 lines from each kitchen"
+docker compose logs --tail 4 kitchen
+```
+
+```text caption="Output of docker compose logs (your orders will differ)"
+kitchen-2  | ☕ Dee ordered 2 × hot chocolate (partition 0, offset 20)
+kitchen-2  | ☕ Bea ordered 2 × coffee (partition 0, offset 21)
+kitchen-2  | ☕ Dee ordered 1 × cake (partition 0, offset 22)
+kitchen-2  | ☕ Eli ordered 2 × cake (partition 0, offset 23)
+kitchen-1  | ☕ Ali ordered 3 × coffee (partition 2, offset 12)
+kitchen-1  | ☕ Cam ordered 2 × tea (partition 2, offset 13)
+kitchen-1  | ☕ Cam ordered 2 × cake (partition 2, offset 14)
+kitchen-1  | ☕ Ali ordered 2 × hot chocolate (partition 2, offset 15)
+```
+
+`kitchen-2` makes partition 0's orders and `kitchen-1` makes partition 2's. `kitchen-3` has partition 1, which is empty, so it has nothing to print. Three cooks, but only two are busy: a group can only share out the work as evenly as the keys spread across the partitions.
+</Step>
+
+<Step id="rebalance" title="More cooks than partitions, and a cook going home">
+A fourth cook shows a limit. Here are the members about 20 seconds after scaling to four:
+
+```bash caption="Run four kitchens, then show who reads which partition"
+docker compose up --detach --scale kitchen=4
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group kitchen --members --verbose
+```
+
+```text caption="Output of kafka-consumer-groups.sh --describe --members --verbose with four kitchens"
+GROUP           CONSUMER-ID                                  HOST            CLIENT-ID       #PARTITIONS     CURRENT-EPOCH   CURRENT-ASSIGNMENT   TARGET-EPOCH    TARGET-ASSIGNMENT
+kitchen         rdkafka-6b44d74f-a09c-4950-a383-99f3fe9387da /172.18.0.7     rdkafka         1               -               orders-placed:2      -               -
+kitchen         rdkafka-5d33fede-45e9-47c5-ab2a-0dfd9d4226cf /172.18.0.6     rdkafka         1               -               orders-placed:1      -               -
+kitchen         rdkafka-0be08676-92b9-47b8-91a8-9ce3a750c413 /172.18.0.8     rdkafka         1               -               orders-placed:0      -               -
+kitchen         rdkafka-f01b0d22-9d63-490c-bccc-6b0ca1e7c7bf /172.18.0.5     rdkafka         0               -               -                    -               -
+```
+
+Four consumers, but only three partitions, and a partition can't be split. So one consumer has `0` partitions and sits idle, waiting in case another one leaves. **A group can't usefully have more consumers than the topic has partitions.** To share work between more consumers, a topic needs more partitions.
+
+Notice too that the partitions moved. When the new consumer joined, Kafka shared all the partitions out again. That's a **rebalance**. It happens whenever a consumer joins or leaves the group. During a rebalance, the group pauses briefly; afterwards each consumer starts each new partition from the group's bookmark.
+
+Then two cooks go home, by scaling down to two:
+
+```bash caption="Scale back to two kitchens, then show who reads which partition"
+docker compose up --detach --scale kitchen=2
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group kitchen --members --verbose
+```
+
+```text caption="Output of kafka-consumer-groups.sh --describe --members --verbose with two kitchens"
+GROUP           CONSUMER-ID                                  HOST            CLIENT-ID       #PARTITIONS     CURRENT-EPOCH   CURRENT-ASSIGNMENT   TARGET-EPOCH    TARGET-ASSIGNMENT
+kitchen         rdkafka-5d33fede-45e9-47c5-ab2a-0dfd9d4226cf /172.18.0.6     rdkafka         2               -               orders-placed:0,1    -               -
+kitchen         rdkafka-f01b0d22-9d63-490c-bccc-6b0ca1e7c7bf /172.18.0.5     rdkafka         1               -               orders-placed:2      -               -
+```
+
+Another rebalance. The two cooks who left handed back their partitions, and the two still working shared all three: one now reads partitions 0 and 1. If a consumer crashes instead of leaving politely, Kafka notices when it stops checking in, and rebalances in the same way after a short wait.
+
+<PreferenceBlock for="reading-writing" title="Consumers and partitions in a group">
+
+| Consumers in the group | Partitions (3) shared out           |
+| ---------------------- | ----------------------------------- |
+| 1                      | One consumer reads all 3            |
+| 2                      | One reads 2, the other reads 1      |
+| 3                      | Each reads 1                        |
+| 4                      | Three read 1 each; one sits idle    |
+
+</PreferenceBlock>
+</Step>
+
+<Step id="second-group" title="A second group: the loyalty scheme">
+The café starts a loyalty scheme that gives a stamp for every order. It needs to see **every** order too, but it mustn't take orders away from the kitchen. So it uses its own consumer group, `loyalty`.
+
+Each group keeps its own bookmarks, so **every group gets its own copy of every record**. Within a group the work is shared out; between groups nothing is shared. Here's the Sample App's consumer run once, in the `loyalty` group, stopping after 5 orders. `--env KAFKA_GROUP_ID=loyalty` chooses the group:
+
+```bash caption="Read 5 orders as the loyalty group"
+docker compose run --rm --env KAFKA_GROUP_ID=loyalty kitchen python -m events.consumer --max-messages 5
+```
+
+```text caption="Output of the loyalty consumer (Compose's own progress lines left out; your orders will differ)"
+☕ Ali ordered 1 × tea (partition 2, offset 0)
+☕ Ali ordered 1 × cake (partition 2, offset 1)
+☕ Ali ordered 1 × cake (partition 2, offset 2)
+☕ Cam ordered 1 × tea (partition 2, offset 3)
+☕ Cam ordered 1 × toast (partition 2, offset 4)
+```
+
+It started at offset 0, the very first order, even though the kitchen read these long ago. Why there? A brand-new group has no bookmarks yet, so the setting **`auto.offset.reset`** decides where it starts. The Sample App sets it to `earliest`, the oldest record still kept. The other choice, `latest`, starts with the next new record and skips everything before. Listing the groups and describing the new one shows its bookmarks:
+
+```bash caption="List the consumer groups, then describe the loyalty group"
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --list
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group loyalty
+```
+
+```text caption="Output of kafka-consumer-groups.sh --list and --describe (your numbers will differ)"
+loyalty
+kitchen
+
+Consumer group 'loyalty' has no active members.
+
+GROUP           TOPIC           PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG             CONSUMER-ID     HOST            CLIENT-ID
+loyalty         orders-placed   2          5               24              19              -               -               -
+```
+
+The `loyalty` group has its own bookmark: offset 5 on partition 2, after the 5 orders it read, with 19 still to go there. It has no bookmark yet on partitions 0 and 1, because it hasn't read anything from them. Meanwhile the kitchen's bookmarks haven't moved backwards at all: the two groups don't affect each other.
+</Step>
+
+<Step id="reset-offsets" title="Move a group's bookmarks">
+Suppose the loyalty scheme had a bug and gave the wrong stamps. Once it's fixed, you want it to read every order again from the start. You can move a group's bookmarks with `--reset-offsets`. It only works while the group has no running consumers, which is true for `loyalty` now.
+
+It is good practice to run it with `--dry-run` first, which shows what would happen without changing anything, and then for real with `--execute`:
+
+```bash caption="Show, then make, the change: move the loyalty group back to the earliest offsets"
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --reset-offsets --group loyalty --topic orders-placed --to-earliest --dry-run
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --reset-offsets --group loyalty --topic orders-placed --to-earliest --execute
+```
+
+```text caption="Output of the --execute command (the --dry-run output is the same)"
+GROUP           TOPIC           PARTITION  NEW-OFFSET
+loyalty         orders-placed   0          0
+loyalty         orders-placed   2          0
+loyalty         orders-placed   1          0
+```
+
+Every partition's bookmark is now at offset 0. Run the loyalty consumer again, for 3 orders:
+
+```bash caption="Read 3 orders as the loyalty group, after the reset"
+docker compose run --rm --env KAFKA_GROUP_ID=loyalty kitchen python -m events.consumer --max-messages 3
+```
+
+```text caption="Output of the loyalty consumer after the reset (your orders will differ)"
+☕ Eli ordered 2 × coffee (partition 0, offset 0)
+☕ Bea ordered 1 × tea (partition 0, offset 1)
+☕ Eli ordered 1 × coffee (partition 0, offset 2)
+```
+
+Back to offset 0, this time on partition 0. Kafka keeps records after they're read, so any group can go back and read them again. Other choices include `--to-latest` (skip everything waiting) and `--to-offset 10` (go to one exact offset).
+
+In this Terminal Lab you carry on from the first one: scale the kitchen up and down and watch each rebalance, then run the loyalty group, move its bookmarks back to the start and read again. The last command tidies up.
+
+<TerminalLab id="share-the-work" />
+
+You've now seen both sides of Kafka: producers write records, and consumers in groups read them, sharing the partitions and keeping their place with committed offsets. Next, Replication & Fault Tolerance shows how Kafka keeps those records safe when a broker fails.
+</Step>
+
+<KeyPoints>
+- A consumer reads records in a poll loop, pulling them from Kafka at its own pace.
+- A consumer group saves its place in each partition as a committed offset; LAG is how many records are waiting after that bookmark.
+- Within a group, each partition is read by exactly one consumer, so more consumers share the work, but any beyond the number of partitions sit idle.
+- When a consumer joins or leaves, Kafka rebalances: it shares the partitions out again, and each consumer carries on from the group's bookmarks.
+- Each group gets every record and keeps its own bookmarks; `auto.offset.reset` decides where a new group starts, and `--reset-offsets` moves a group's bookmarks.
+</KeyPoints>

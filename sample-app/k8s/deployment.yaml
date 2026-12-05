@@ -1,0 +1,86 @@
+# Runs the Sample App (Kubernetes Fundamentals › Pods, Deployments & ReplicaSets).
+# The image name is replaced per cluster: `learn-cafe:1.0` is loaded into kind locally,
+# and the Kubernetes in the Cloud Lessons push it to each provider's registry.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cafe
+  labels:
+    app.kubernetes.io/name: learn-cafe
+spec:
+  # The HPA (hpa.yaml) adjusts this between 1 and 5 once it's applied.
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: learn-cafe
+  # The PVC is ReadWriteOnce, so every replica must share one Node; spread over Nodes
+  # instead by removing the volume (see Storage Lesson).
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: learn-cafe
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cafe
+          image: learn-cafe:1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: cafe-config
+          env:
+            - name: ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: cafe-secret
+                  key: ADMIN_TOKEN
+            - name: DATA_DIR
+              value: /data
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            # The root filesystem is read-only, so gunicorn gets a writable /tmp.
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            # Requests are needed for the HPA to work out CPU use.
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ['ALL']
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: cafe-data
+        - name: tmp
+          emptyDir: {}

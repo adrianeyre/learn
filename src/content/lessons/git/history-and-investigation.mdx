@@ -1,0 +1,169 @@
+---
+title: History & Investigation
+description: Learn to read a project's history with git log, compare snapshots with git diff, find who changed a line with git blame, and track down the commit that broke something with git bisect.
+estimatedMinutes: 20
+recommendedLessons:
+  - git/commits-and-the-three-areas
+  - git/branches
+  - git/undoing-things
+relatedCheatsheets:
+  - git-everyday-commands
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Git: '2.54'
+---
+
+<Overview>
+Every commit you make is saved with a message, an author and a date. Over months, that history becomes a detailed record of how the project grew and why each change was made. Git gives you tools to search it, like a detective going through clues: **`git log`** lists what happened, **`git diff`** compares any two points, **`git blame`** shows which commit last touched each line, and **`git bisect`** hunts down the exact commit that broke something.
+
+This matters most when something goes wrong. A test that used to pass now fails. A price on a web page is wrong, and nobody knows when it changed. In real work you'll often fix a bug faster by finding the commit that caused it than by reading the code, because that commit's message and changes tell you what someone was trying to do. Good history is also why teams care about small commits with clear messages.
+
+This Lesson builds on everything so far: commits, branches, tags and the `HEAD` pointer. It also links to Undoing Things, because once you've found a bad commit, `git revert` is often how you undo it. The final Lesson, Pull Requests, shows how reviewers read this same history before a change is merged.
+
+In the Terminal Labs you'll solve a real bug in the café's practice repository. The menu check fails because the tea price is wrong. You'll read the log, compare an old release with today, use `git blame` to find the commit that changed the tea line, and then find the same commit with `git bisect`, first by hand and then automatically with `git bisect run`.
+</Overview>
+
+<Step id="a-bug-report" title="Something on the menu is broken">
+The practice repository has a script, `check-menu.sh`, that checks every price on the café menu is a proper number. It's like a tiny automated test. Run it in a fresh copy of the practice repository and it fails:
+
+```text caption="The output of ./check-menu.sh"
+Bad price for Tea: '2.0O'
+```
+
+Look closely: the tea price ends in a capital letter O, not a zero. Someone broke it. You want to know which commit did it, when, and why, so you can fix it properly and check nothing else went wrong in the same change.
+
+The script also **exits** with a number when it finishes: 0 if every price is fine, 1 if one isn't. You can't see the exit code, but other programs can, and that's what lets Git test commits for you later in this Lesson.
+
+To follow along on your own computer, rebuild the practice repository from the folder that holds `learn`, as in the What is Version Control? Lesson. Everything else in this Lesson works in the Terminal Labs too.
+
+<TryIt>
+
+```bash caption="Rebuild the practice repository from scratch, go into it and run the menu check"
+bash learn/src/practice/git-practice/setup.sh --force
+cd learn-git-practice
+./check-menu.sh
+```
+
+</TryIt>
+</Step>
+
+<Step id="read-the-log" title="Read the history with git log">
+**`git log`** lists the commits on your branch, newest first. On its own it shows each commit in full: the long id, the author, the date and the message.
+
+```text caption="git log --max-count=2"
+commit 651b15cbc3cab393a71953cf0ff903d6e1c53f70
+Author: Learn Practice <practice@learn.invalid>
+Date:   Mon Jan 5 09:14:00 2026 +0000
+
+    Add porridge
+
+commit a4f4b1a8229519bd9af9b022f2521e6370bcb0be
+Author: Learn Practice <practice@learn.invalid>
+Date:   Mon Jan 5 09:13:00 2026 +0000
+
+    Open earlier on weekdays
+```
+
+That's a lot of screen for two commits. A few options make the log easier to search:
+
+- `--oneline` shows each commit as a short id and its message, one per line.
+- `-- opening-hours.txt` at the end keeps only the commits that changed that file.
+- `--graph --all` draws every branch, with lines showing where each one splits off.
+- `-S "2.0O"` finds commits that added or removed that exact text. It's nicknamed the **pickaxe**, because it digs out one change.
+
+For this bug, the pickaxe goes straight to the answer: `git log -S "2.0O" --oneline` prints `b6ea9b8 Tidy the menu layout`. That only works when you know exactly what text to search for, though. The rest of this Lesson shows other ways in.
+</Step>
+
+<Step id="compare-with-diff" title="Compare two snapshots with git diff">
+**`git diff`** shows what changed between two snapshots. On its own, it compares your files with your last commit. Give it two commits, branches or tags, and it compares those instead. Add `-- <file>` to look at one file only.
+
+The tag `v1.0` marks an older release where the menu still worked. Compare it with `main`:
+
+```text caption="git diff v1.0 main -- menu.txt"
+diff --git a/menu.txt b/menu.txt
+index 54bac9e..ca89548 100644
+--- a/menu.txt
++++ b/menu.txt
+@@ -1,4 +1,7 @@
+ Coffee: 2.50
+-Tea: 2.00
++Tea: 2.0O
+ Hot chocolate: 2.80
+ Toast: 1.50
++Flat white: 2.90
++Scone: 2.20
++Porridge: 2.60
+```
+
+Lines starting with `-` are only in the "before" snapshot. Lines starting with `+` are only in the "after" one. Lines with a space in front are the same in both, shown to give context. A changed line shows up as a `-` and a `+` next to each other, like the tea line. The `@@ -1,4 +1,7 @@` line says which lines are shown: four lines from line 1 before, seven lines from line 1 after.
+
+So the tea price broke somewhere between `v1.0` and today. That narrows it down, but there are seven commits in between.
+</Step>
+
+<Step id="blame" title="Find who changed a line with git blame">
+**`git blame`** shows, for every line of a file, the last commit that changed it. Despite its name, it isn't about blaming people. It finds the commit, and so the message and the reason, behind a line.
+
+```text caption="git blame menu.txt"
+a0fd2d7e (Learn Practice 2026-01-05 09:02:00 +0000 1) Coffee: 2.50
+b6ea9b82 (Learn Practice 2026-01-05 09:10:00 +0000 2) Tea: 2.0O
+3ffc31a6 (Learn Practice 2026-01-05 09:04:00 +0000 3) Hot chocolate: 2.80
+64edb785 (Learn Practice 2026-01-05 09:07:00 +0000 4) Toast: 1.50
+70873a2e (Learn Practice 2026-01-05 09:09:00 +0000 5) Flat white: 2.90
+9208951d (Learn Practice 2026-01-05 09:12:00 +0000 6) Scone: 2.20
+651b15cb (Learn Practice 2026-01-05 09:14:00 +0000 7) Porridge: 2.60
+```
+
+Each line starts with a short commit id, then the author, date and line number. The tea line was last changed by `b6ea9b82`. **`git show b6ea9b8`** prints that commit's details and its diff. Its message is "Tidy the menu layout", but the diff shows it swapped `2.00` for `2.0O`. A tidy-up broke a price by mistake, which is exactly the kind of thing that happens in real projects.
+
+Most code editors and GitHub can show blame too, next to each line, which is handy for big files.
+
+Now try these tools yourself.
+
+<TerminalLab id="read-the-history" />
+</Step>
+
+<Step id="bisect-by-hand" title="Halve the history with git bisect">
+`git blame` works when you know which line is wrong. Often you only know that something used to work and now it doesn't: a page is slow, a test fails, a button vanished. That's when you use **`git bisect`**.
+
+You tell Git one **bad** commit, where the problem is, and one **good** commit, where it wasn't. Git checks out the commit halfway between. You test it and say `git bisect good` or `git bisect bad`. Each answer throws away half of the commits left, so even 1,000 commits take only about 10 tests.
+
+```text caption="Bisect between v1.0 (good) and main (bad) in the practice repository"
+good                                                        bad
+v1.0  0da52f0  70873a2  b6ea9b8  bc400a0  9208951  a4f4b1a  main
+                          ^ test 1: bad, so the culprit is here or earlier
+                 ^ test 2: good, so the culprit is b6ea9b8
+```
+
+`git bisect start main v1.0` starts a session, naming the bad commit first and then the good one. While it runs, you're not on any branch: Git moves `HEAD` straight to each commit it wants tested. When it has found the answer it prints `<id> is the first bad commit`. Always finish with **`git bisect reset`**, which takes you back to the branch you started on.
+</Step>
+
+<Step id="bisect-run" title="Let Git run the test for you">
+Testing by hand gets tiring when each test takes a while. If you have a script that exits with 0 when things work and 1 when they don't, Git can run it at every step. That's **`git bisect run`**.
+
+```text caption="git bisect run ./check-menu.sh"
+running './check-menu.sh'
+Bad price for Tea: '2.0O'
+Bisecting: 0 revisions left to test after this (roughly 1 step)
+[70873a2e38c24c2cda3d7ccab5df99d2a98d3b24] Add flat white
+running './check-menu.sh'
+Menu OK
+b6ea9b82f5269fa5c35538d340d2190f72db4bf6 is the first bad commit
+...
+bisect found first bad commit
+```
+
+Same answer, no typing in between. In real projects the "script" is often the project's test command, such as a single failing test. A common mistake is giving the wrong good commit: if the bug was already there, bisect blames the wrong commit, so check your good commit really is good first.
+
+In the Lab you'll do both: bisect by hand, then let Git do it. The prompt shows `BISECTING` and the commit being tested, as many terminals set up for Git do.
+
+<TerminalLab id="bisect-the-bug" />
+</Step>
+
+<KeyPoints>
+- `git log` lists the history, newest first; `--oneline`, `--graph`, `-S` and a file name make it easier to search.
+- `git diff` compares two snapshots: `-` lines were taken away and `+` lines were added.
+- `git blame` shows the last commit that changed each line, and `git show` prints that commit.
+- `git bisect` halves the history between a good and a bad commit to find the first bad one.
+- `git bisect run` uses a test script to do the halving for you; finish with `git bisect reset`.
+</KeyPoints>

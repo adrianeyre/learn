@@ -1,0 +1,155 @@
+---
+title: Open/Closed
+description: Learn the Open/Closed Principle by letting new café discounts plug into the price calculator, without opening up code that already works.
+estimatedMinutes: 18
+recommendedLessons:
+  - solid/single-responsibility
+  - solid/liskov-substitution
+relatedCheatsheets:
+  - solid-at-a-glance
+  - code-smells-and-fixes
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+The Learn Café keeps inventing new discounts: staff get 20% off, happy hour takes 50p off every drink, and now students want 10% off. At the moment, every new discount means opening up the price calculator and adding another `elif` to a chain that already works and already has tests. Each time, you risk breaking the discounts that were fine yesterday.
+
+The **Open/Closed Principle** is the "O" in SOLID. It says code should be **open for extension** but **closed for modification**: you should be able to add new behaviour by adding new code, not by editing code that is finished and tested. You meet it all the time in real work: plug-ins for an editor, payment providers in a shop, new file formats in a photo app. Each one plugs into a slot the original code left open.
+
+This Lesson builds on Single Responsibility, which gave pricing its own class. Here you give that class a slot that discounts plug into. The next Lesson, Liskov Substitution, looks at what every plug-in must promise so the slot keeps working.
+
+In the two Terminal Labs you'll add a student discount the old way and see it edit the price calculator, then add the same discount after the refactoring and see that the price calculator isn't touched at all.
+</Overview>
+
+<Step id="a-new-discount" title="Every new discount opens up the price calculator">
+After the Single Responsibility Lesson, the café has a `PriceCalculator` class whose only job is working out what an order costs. That's a good start. But look at how it chooses a discount:
+
+```python caption="PriceCalculator.price at lesson-3-start, in cafe/pricing.py"
+    def price(self, items, discount_code=None):
+        menu_items = [self.menu.find(item) for item in items]
+        subtotal = sum(item.price for item in menu_items)
+        if discount_code is None:
+            discount = 0
+        elif discount_code == "STAFF":
+            discount = subtotal * 20 // 100
+        elif discount_code == "HAPPYHOUR":
+            discount = 50 * len([item for item in menu_items if item.kind == "drink"])
+        else:
+            raise ValueError(f"{discount_code} is not a discount code")
+        return Price(subtotal, discount, subtotal - discount)
+```
+
+Every discount lives inside one `if`/`elif` chain. To add a student discount, someone has to open this method and add another `elif` in the middle. The method grows every time marketing has an idea, and every edit is a chance to break the staff or happy hour discount by mistake.
+
+A chain of `if`/`elif` that checks a type or a code, and keeps growing, is a common **code smell**: a sign in the code that a design principle could help.
+
+In this Terminal Lab you'll see the student discount refused, then look at a branch where someone added it the old way.
+
+<TerminalLab id="student-discount-the-old-way" />
+</Step>
+
+<Step id="open-and-closed" title="Open for extension, closed for modification">
+The Open/Closed Principle was first written down by Bertrand Meyer in 1988. It sounds like a riddle: how can code be open and closed at the same time? The trick is that it means two different things.
+
+- **Open for extension**: you can make the code do new things, such as handle a new discount.
+- **Closed for modification**: you do that without editing the code that already works. Its tests still pass, and nobody needs to review it again.
+
+The way to get both is to find the part that keeps changing (here, the discount rules) and give it a **slot**: a small, fixed shape that new pieces can plug into. The code around the slot stays the same. New behaviour arrives as new code that fits the slot.
+
+Think of a coffee machine that takes pods. The machine is closed: you don't open it up to make a new flavour. But it's open for extension: any pod of the right shape works. In code, the shape of the slot is usually an **abstract class** (or an interface): a class that names the methods every plug-in must have, without doing the work itself.
+</Step>
+
+<Step id="the-discount-slot" title="Give discounts a slot to plug into">
+The refactoring at `lesson-3-done` makes `Discount` the slot. It's an abstract class: every discount has a `code` and a method, `amount_off`, that works out how many pence to take off.
+
+```python caption="The Discount slot and the new PriceCalculator, in cafe/pricing.py at lesson-3-done"
+class Discount(ABC):
+    """One kind of discount. Every discount has a code and works out how much to take off."""
+
+    code = ""
+
+    @abstractmethod
+    def amount_off(self, menu_items, subtotal):
+        """How many pence to take off this order."""
+
+
+class PriceCalculator:
+    def __init__(self, menu, discounts):
+        self.menu = menu
+        self.discounts = {discount.code: discount for discount in discounts}
+
+    def price(self, items, discount_code=None):
+        menu_items = [self.menu.find(item) for item in items]
+        subtotal = sum(item.price for item in menu_items)
+        discount = 0
+        if discount_code is not None:
+            if discount_code not in self.discounts:
+                raise ValueError(f"{discount_code} is not a discount code")
+            discount = self.discounts[discount_code].amount_off(menu_items, subtotal)
+        return Price(subtotal, discount, subtotal - discount)
+```
+
+`PriceCalculator` no longer knows any discount by name. It's given a list of discounts, looks up the one whose code matches, and asks it for `amount_off`. Each discount is now its own small class in `cafe/discounts.py`:
+
+```python caption="The staff discount as its own class, in cafe/discounts.py"
+class StaffDiscount(Discount):
+    """Staff get 20% off."""
+
+    code = "STAFF"
+
+    def amount_off(self, menu_items, subtotal):
+        return subtotal * 20 // 100
+```
+
+This way of swapping in different rules that share one shape is often called the **Strategy pattern**. Each discount is a strategy for working out money off.
+</Step>
+
+<Step id="plug-in-a-new-discount" title="Plug in the student discount">
+Now add the student discount again, on top of the refactoring. This time it's a new class that fits the `Discount` slot, plus one more entry in the list of discounts the café uses:
+
+```python caption="The student discount, added in cafe/discounts.py on the student-discount-after branch"
+class StudentDiscount(Discount):
+    """Students get 10% off."""
+
+    code = "STUDENT"
+
+    def amount_off(self, menu_items, subtotal):
+        return subtotal * 10 // 100
+
+
+ALL_DISCOUNTS = [StaffDiscount(), HappyHourDiscount(), StudentDiscount()]
+```
+
+`cafe/pricing.py` isn't touched. Its tests don't need to change, and the staff and happy hour discounts can't break, because nobody opened their code. The new discount comes with its own small test file.
+
+In this Terminal Lab you'll compare the two branches, run the tests and take a real order with the new discount.
+
+<TerminalLab id="plug-in-the-student-discount" />
+
+<PreferenceBlock for="hands-on" title="Write your own discount">
+
+On the `lesson-3-done` tag, add a `LOYALTY` class to `cafe/discounts.py` that makes the cheapest item free (`min(item.price for item in menu_items)`), add it to `ALL_DISCOUNTS`, then run `python -m cafe latte scone --discount LOYALTY`. Check with `git diff --stat` that `cafe/pricing.py` is unchanged.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="where-it-stops" title="Closed doesn't mean never touched">
+Be honest about what changed: the list `ALL_DISCOUNTS` still gained one entry. Some code always has to choose which pieces to plug in. The aim isn't that no file ever changes. The aim is that the code with the real logic, which is tested and trusted, stays closed. Adding a name to a list is a small, safe edit; rewriting the middle of a method isn't.
+
+Don't add slots everywhere "just in case", either. A slot costs something: more classes, more files, and code that is harder to follow from top to bottom. Add one when a part has actually changed a few times, or clearly will. The café has three kinds of discount and more on the way, so a slot earns its keep. The opening hours on the window sign change once a year, so they don't need one; the Lesson When Not to Use SOLID looks at that.
+
+A good rule of thumb: the first time, just write the code. The second time a similar change comes along, notice it. The third time, make a slot.
+</Step>
+
+<KeyPoints>
+- The Open/Closed Principle: code should be open for extension but closed for modification.
+- A growing `if`/`elif` chain on a type or code is a smell that a slot would help.
+- Give the changing part a slot (an abstract class such as `Discount`), and add new behaviour as new classes that fit it.
+- Something still chooses which pieces to plug in, such as `ALL_DISCOUNTS`; the tested logic is what stays closed.
+- Only add a slot where change really happens, not everywhere just in case.
+</KeyPoints>

@@ -1,0 +1,108 @@
+questions:
+  - prompt: Which selector picks only the café's requests that failed with a 5xx status?
+    options:
+      - text: '`http_requests_total{job="cafe", status=~"5.."}`'
+        correct: true
+      - text: '`http_requests_total{job="cafe", status="5.."}`'
+      - text: '`http_requests_total{job="cafe"} |= "5"`'
+      - text: '`http_requests_total{job="cafe", status>=500}`'
+    explanation: '`=~` matches a regular expression, and `5..` matches any three-character status starting with 5. `=` compares exact text, so `"5.."` would only match a status written as "5..". `|=` is LogQL, not PromQL, and label matchers can''t compare numbers with `>=`.'
+
+  - prompt: What does `http_requests_total{job="cafe"}[1m]` return?
+    options:
+      - text: 'A range vector: every sample from the last minute, for each matching series'
+        correct: true
+      - text: The number of requests in the last minute
+      - text: The requests a second, averaged over a minute
+      - text: Only the newest sample of each series
+    explanation: Square brackets make a range vector, about 6 samples per series with a 10-second scrape. It can't be graphed by itself; a function such as `rate()` or `increase()` turns each window into one number.
+
+  - prompt: Which query gives the café's requests a second, over the last 5 minutes?
+    options:
+      - text: '`sum(rate(http_requests_total{job="cafe"}[5m]))`'
+        correct: true
+      - text: '`sum(http_requests_total{job="cafe"})`'
+      - text: '`rate(sum(http_requests_total{job="cafe"}))`'
+      - text: '`avg(http_requests_total{job="cafe"}[5m])`'
+    explanation: Take the `rate` of each series, then `sum` the rates. The raw counter is a running total, not a speed. Summing before `rate` breaks when one series resets, and `avg` can't take a range vector.
+
+  - prompt: Prometheus scrapes every 10 seconds. Why is `rate(http_requests_total[15s])` a bad idea?
+    options:
+      - text: The window holds only one or two samples, so the result is often missing or jumpy
+        correct: true
+      - text: '`rate` only accepts windows in whole minutes'
+      - text: It counts every request twice
+      - text: It makes Prometheus scrape every 15 seconds instead
+    explanation: '`rate` needs at least two samples in the window, and a window of at least four scrapes is safe. `[1m]` is the shortest sensible window here, and `[5m]` is a good default.'
+
+  - prompt: What does `sum by (route) (rate(http_requests_total{job="cafe"}[5m]))` return?
+    options:
+      - text: One requests-a-second number for each route, with only the `route` label left
+        correct: true
+      - text: One number for the whole café
+      - text: One number for each route and status
+      - text: The total requests for each route since the café started
+    explanation: '`by (route)` adds the rates up separately for each value of `route`, and drops every other label. Use `by (route, status)` to keep both, or plain `sum` for one total.'
+
+  - prompt: You divide `sum by (job) (rate(…{status=~"5.."}[5m]))` by `sum(rate(…[5m]))` and get no answer at all. Why?
+    options:
+      - text: The two sides have different labels (`job` and none), so no series match
+        correct: true
+      - text: PromQL can't divide one query by another
+      - text: There were no requests in the last 5 minutes
+      - text: '`status=~"5.."` isn''t allowed inside `rate`'
+    explanation: Division matches series with the same labels. The top has a `job` label and the bottom has none, so nothing pairs up. Make both sides `sum by (job)`.
+
+  - prompt: Why must the `le` label be kept when you add up buckets for `histogram_quantile`?
+    options:
+      - text: '`le` says which bucket each count belongs to, and `histogram_quantile` needs it to find the percentile'
+        correct: true
+      - text: Prometheus forbids dropping `le` from any query
+      - text: "`le` holds the request's trace id"
+      - text: '`le` makes the answer come out in milliseconds'
+    explanation: Each bucket is a series with an `le` ("less than or equal to") label. If `sum` drops it, all the buckets are added into one number and there's nothing to look up. Write `sum by (le)`, or `sum by (route, le)` for one percentile per route.
+
+  - prompt: The kitchen's tickets all take about 0.26 seconds, yet `histogram_quantile(0.95, …)` says 0.44. Why?
+    options:
+      - text: The answer falls in the 0.25–0.5 bucket, and Prometheus estimates by assuming tickets are spread evenly across it
+        correct: true
+      - text: '`histogram_quantile` adds the scrape interval to every duration'
+      - text: The 95th percentile is always higher than the slowest request
+      - text: Prometheus is counting each ticket twice
+    explanation: A histogram only knows how many requests fell in each bucket, not their exact times. Inside a wide bucket, Prometheus guesses evenly, so the estimate can be well off. Bucket edges near the values you care about give better answers.
+
+  - prompt: The café's 95th percentile is 0.35 seconds and the kitchen's is 0.44. What is the 95th percentile for both together?
+    options:
+      - text: You can't tell from those two numbers; add the buckets together first, then use `histogram_quantile`
+        correct: true
+      - text: 0.395, their average
+      - text: 0.44, the bigger one
+      - text: 0.79, their sum
+    explanation: Percentiles can't be averaged or added. The right way is `histogram_quantile(0.95, sum by (le) (rate(…_bucket{job=~"cafe|kitchen"}[5m])))`, which combines the buckets before estimating.
+
+  - prompt: In the RED method for the café's API, what does the **E** query measure?
+    options:
+      - text: The share of requests that failed with a 5xx status
+        correct: true
+      - text: Every request that didn't return 200, including 404s
+      - text: The number of error lines in the café's logs
+      - text: How many alerts are firing
+    explanation: Errors are the service failing, so 5xx statuses. A 404 means the customer asked for something that isn't there, not that the café broke. As a ratio it's the 5xx rate divided by the total rate.
+
+  - prompt: The café's error ratio is 2%, but all its errors are 502s on `/orders`. What's the most likely story?
+    options:
+      - text: The kitchen behind the café is failing, and the café passes that on as 502 Bad Gateway
+        correct: true
+      - text: The café's menu pages are broken
+      - text: Customers are asking for pages that don't exist
+      - text: Prometheus is failing to scrape the café
+    explanation: 502 means the service you called was fine but the one behind it failed. Every order asks the kitchen for a ticket, so a failing kitchen shows up as 502s on `/orders` only. RED for the kitchen confirms it.
+
+  - prompt: You want to know if the kitchen ever had more than 3 requests in progress in the last 10 minutes. Which query fits?
+    options:
+      - text: '`max_over_time(http_requests_in_progress{job="kitchen"}[10m])`'
+        correct: true
+      - text: '`rate(http_requests_in_progress{job="kitchen"}[10m])`'
+      - text: '`increase(http_requests_in_progress{job="kitchen"}[10m])`'
+      - text: '`histogram_quantile(0.99, http_requests_in_progress{job="kitchen"})`'
+    explanation: '`http_requests_in_progress` is a gauge, so use an `_over_time` function on it. `rate` and `increase` are for counters only, and `histogram_quantile` needs bucket series. Because scrapes are 10 seconds apart, a very short peak could still be missed.'

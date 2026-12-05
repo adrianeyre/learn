@@ -1,0 +1,80 @@
+# CDK in CI/CD (Lesson 12): check the café on every pull request, and deploy dev when a change is merged.
+#   Every pull request and push: npm ci, cdk synth (which runs our Aspect and cdk-nag), then the Jest tests.
+#   Pull request, once AWS is set up: cdk diff against what's deployed, for reviewers to read before they approve.
+#   Merge to main, once AWS is set up: deploy the Dev stage.
+# The AWS jobs need one repository variable, AWS_ROLE_ARN: a role that GitHub may use through OpenID Connect
+# (OIDC). Until it's set, they're skipped. No AWS keys are stored in GitHub.
+name: CDK
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# One deploy at a time, and never cancel one halfway through.
+concurrency:
+  group: cdk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Synth and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.14.0
+          cache: npm
+      - run: npm ci
+      # '**' selects every stack, including the ones inside the Dev and Prod Stages. A finding fails the job.
+      - run: npx cdk synth --quiet '**'
+      - run: npm test
+
+  diff:
+    name: Diff (dev)
+    if: github.event_name == 'pull_request' && vars.AWS_ROLE_ARN != ''
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # lets the job sign in to AWS with OpenID Connect
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.14.0
+          cache: npm
+      - run: npm ci
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: eu-west-2
+      - run: npx cdk diff 'Dev/*' -c "cafe:account=$(aws sts get-caller-identity --query Account --output text)"
+
+  deploy:
+    name: Deploy (dev)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AWS_ROLE_ARN != ''
+    needs: check
+    runs-on: ubuntu-latest
+    environment: dev # you can make GitHub wait for someone to approve
+    permissions:
+      contents: read
+      id-token: write # lets the job sign in to AWS with OpenID Connect
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.14.0
+          cache: npm
+      - run: npm ci
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: eu-west-2
+      - run: >-
+          npx cdk deploy 'Dev/*' --require-approval never
+          -c "cafe:account=$(aws sts get-caller-identity --query Account --output text)"

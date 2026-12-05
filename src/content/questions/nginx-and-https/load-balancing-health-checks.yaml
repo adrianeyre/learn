@@ -1,0 +1,109 @@
+# Question Pool for Nginx & HTTPS › Load Balancing & Health Checks (PRD §5.7).
+questions:
+  - prompt: Which config spreads the café's `/api/` requests across `cafe-1` and `cafe-2`?
+    options:
+      - text: '`upstream cafe { server cafe-1:8000; server cafe-2:8000; }` in `http`, and `proxy_pass http://cafe;` in the location'
+        correct: true
+      - text: Two `proxy_pass` lines in the same location, one for each copy
+      - text: '`proxy_pass http://cafe-1:8000,cafe-2:8000;`'
+      - text: Two `server { }` blocks, one listening for each copy
+    explanation: "An `upstream` block names the group, and `proxy_pass` to that name lets Nginx pick a copy for each request. A location takes only one `proxy_pass`, and it can't take a comma-separated list. `server { }` blocks are websites Nginx serves, not the copies it passes requests to."
+
+  - prompt: 'Where does an `upstream` block go?'
+    options:
+      - text: In the `http` context, outside any `server` block
+        correct: true
+      - text: Inside the `location` that uses it
+      - text: Inside the `events` block
+      - text: In each copy of the app's own config
+    explanation: "`upstream` belongs to `http`, so any `server` can use it; in the café's config it's at the top of `conf.d/default.conf`, which is included inside `http`. Nginx refuses it inside a `location` or `events`, and the app copies know nothing about it."
+
+  - prompt: 'With the default method and both copies healthy, what does a loop of six requests to `/cafe/` print for `served_by`?'
+    options:
+      - text: The copies take turns, such as `cafe-1`, `cafe-2`, `cafe-1`, `cafe-2`, …
+        correct: true
+      - text: '`cafe-1` six times, because it is listed first'
+      - text: Whichever copy has the lowest IP address, every time
+      - text: A random copy each time, with no pattern
+    explanation: "The default is round robin: Nginx takes turns. A copy listed first only goes first; it doesn't get everything. Choosing by IP address is `ip_hash`, and it uses the client's address, not the copies'. Round robin isn't random: it follows a strict order (per worker process)."
+
+  - prompt: Most of the café's requests are quick, but the daily sales report keeps a copy busy for 20 seconds. Which method should it use?
+    options:
+      - text: '`least_conn;`, so new requests go to the copy with the fewest requests in progress'
+        correct: true
+      - text: Round robin, so both copies get the same number of requests
+      - text: '`ip_hash;`, so each client always gets the same copy'
+      - text: '`max_fails=1;`, so the busy copy is left out'
+    explanation: "`least_conn` sees that one copy is busy with the report and sends quick requests to the other. Round robin counts requests, not how long they take, so half of them would queue behind the report. `ip_hash` is about keeping clients on one copy, not about load. `max_fails` is for failures, and a slow copy isn't a failed one."
+
+  - prompt: When is `ip_hash;` the right choice for the café?
+    options:
+      - text: When the app keeps each user's session in one copy's memory, and it can't be changed yet
+        correct: true
+      - text: When you want the load spread as evenly as possible
+      - text: When requests take very different times
+      - text: When every copy reads and writes the same database
+    explanation: "`ip_hash` keeps a client on one copy, which helps only an app that keeps state in each copy. It can make the load uneven, for example when many users share one office's IP address. Requests of different lengths call for `least_conn`. With shared state in a database, any copy can answer, so round robin is simpler and better."
+
+  - prompt: 'What do `max_fails=2 fail_timeout=10s` on a `server` line in an `upstream` mean?'
+    options:
+      - text: After 2 failed requests within 10 seconds, leave that copy out for 10 seconds, then try it again
+        correct: true
+      - text: Check the copy's health endpoint every 10 seconds, and give up after 2 tries
+      - text: Wait 10 seconds for each answer, and retry each request twice
+      - text: Restart the copy's container after 2 failures
+    explanation: "That's a passive health check: Nginx counts real requests that fail, and `fail_timeout` is both the window and how long the copy is left out. Checking a health endpoint on a timer is an active check, which needs NGINX Plus. Waiting for answers is `proxy_read_timeout`, and Nginx never restarts containers; that's Docker's or Kubernetes' job."
+
+  - prompt: You stop `cafe-2` and run six requests. All six are answered by `cafe-1`, but two of them take about 2 seconds longer. Why?
+    options:
+      - text: Those were `cafe-2`'s turns; Nginx waited `proxy_connect_timeout 2s` for it, then retried on `cafe-1`, until `max_fails=2` left `cafe-2` out
+        correct: true
+      - text: '`cafe-1` was slow because it was answering twice as many requests'
+      - text: Nginx was reloading its config
+      - text: curl retried the requests by itself
+    explanation: "Passive health checks learn from real requests, so the first requests to a dead copy pay for the discovery, here one connect timeout each. Nginx retried them on `cafe-1`, so no error reached you. `cafe-1` handles six quick requests easily, nothing was reloaded, and curl doesn't retry without `--retry`."
+
+  - prompt: "Which line in Nginx's error log shows the passive health check taking a copy out?"
+    options:
+      - text: '`[warn] … upstream server temporarily disabled while connecting to upstream`'
+        correct: true
+      - text: '`[notice] … signal process started`'
+      - text: '`[emerg] … unexpected "}"`'
+      - text: '`GET /cafe/ HTTP/2.0" 200`'
+    explanation: '`upstream server temporarily disabled` is logged when a copy reaches `max_fails`. `signal process started` is a reload, `[emerg] unexpected` is a config mistake from `nginx -t`, and a `200` line is a successful request in the access log.'
+
+  - prompt: How is an active health check different from Nginx's passive one?
+    options:
+      - text: The load balancer asks each copy's health endpoint on a timer by itself, so it can find a dead copy before any visitor's request does
+        correct: true
+      - text: An active check counts failed visitor requests, like `max_fails`
+      - text: An active check only runs when you reload Nginx
+      - text: There is no difference; they are two names for the same thing
+    explanation: "Active checks test copies on their own schedule, so no real request has to fail first; in Nginx they need NGINX Plus's `health_check`, and Docker, Kubernetes and cloud load balancers do them too. Counting failed visitor requests is the passive check. Neither waits for a reload, and they're genuinely different."
+
+  - prompt: With round robin, Sam places an order and then fetches it four times, getting `200`, `404`, `200`, `404`. What's going on?
+    options:
+      - text: Each copy keeps its own orders, so every other request reaches the copy that never saw the order
+        correct: true
+      - text: The order is being deleted and created again
+      - text: Nginx is caching the 404
+      - text: The database is down half the time
+    explanation: "The order was stored on the copy that took the `POST`. Round robin sends every other `GET` to the other copy, which answers 404. Nothing deletes the order, this config has no cache, and there's no shared database here, which is exactly the problem."
+
+  - prompt: Why are sticky sessions a trade-off rather than a fix?
+    options:
+      - text: When a client's copy stops, its data is lost to it anyway, and the load can become uneven
+        correct: true
+      - text: They make every request slower
+      - text: They don't work over HTTPS
+      - text: They stop Nginx's health checks from working
+    explanation: "Stickiness keeps a client where its data is, but that data still lives on one copy, so it's gone if the copy stops, and busy clients or shared IP addresses pile onto one copy. Choosing a copy by hash is fast, it works over HTTPS (Nginx terminates TLS first), and health checks still run."
+
+  - prompt: What's the real fix for the café's orders going missing behind the load balancer?
+    options:
+      - text: Keep orders in shared state, such as a database, that every copy uses
+        correct: true
+      - text: Use `ip_hash;` in the upstream
+      - text: Run only one copy of the app
+      - text: Raise `max_fails` so copies are never left out
+    explanation: 'With shared state, any copy can answer any request, so the load balancer can use round robin and copies can come and go. `ip_hash` only hides the problem until a copy stops. One copy loses the reason for load balancing. `max_fails` is about failures, not where data lives.'

@@ -1,0 +1,256 @@
+---
+title: Migrations
+description: Learn why a database's tables should only ever change through numbered migration files that live in Git with the code, how a tiny runner applies each one once and remembers it in schema_migrations, and how to change a live database safely by expanding first and contracting later. Then write and run migration 004, which gives every café customer loyalty points without losing a row.
+estimatedMinutes: 30
+recommendedLessons:
+  - databases-and-data-modelling/tables-rows-and-keys
+  - git/what-is-version-control
+  - api-design/versioning-and-breaking-changes
+  - event-driven-architecture/event-schemas-and-versioning
+  - databases-and-data-modelling/transactions-and-acid
+  - databases-and-data-modelling/normalisation
+relatedCheatsheets:
+  - sql-at-a-glance
+  - data-modelling-and-normal-forms
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    SQLite: '3.54.1'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+The café's database is never finished. This week the owner wants loyalty points; next month it might be phone numbers, or a new table for gift cards. Each of those is a change to the **schema**, the shape of the tables. Changing the schema on your own laptop is easy: type an `ALTER TABLE` and it's done. The hard part is that the café has many copies of its database: yours, a teammate's, the one every test builds, and the real one behind the tills, full of real orders. Every copy has to make exactly the same change, in the same order, exactly once, and the real one has to keep taking orders while it happens.
+
+The answer is a **migration**: a small, numbered file of SQL that makes one change to the schema. Migrations live in Git next to the code, so the code and the tables it expects always travel together. A **migration runner** applies the files a database hasn't had yet, in number order, and writes down each one it has applied. Run it on any copy, at any time, and that copy ends up with the same schema as every other.
+
+This matters in every real project. Teams that change databases by hand end up with copies that quietly disagree, and with outages when new code meets an old table. Tools such as Alembic, Flyway, Liquibase and the migrations built into Django and Rails all work the way this Lesson shows; the café's runner is under 100 lines of Python, so you can see the whole idea.
+
+In four Terminal Labs you'll look at the café's three migrations and the table that remembers them, write and run migration 004 to add loyalty points while keeping every customer, see which changes are safe on a live database and watch a broken migration undo itself, and then find out what goes wrong when someone edits a migration that has already run.
+</Overview>
+
+<Step id="why-migrations" title="Why schema changes need migrations">
+Imagine the café wants to give customers **loyalty points**. On your laptop you open the SQLite shell and type:
+
+```sql caption="A change made by hand, on one copy of the database"
+ALTER TABLE customers ADD COLUMN loyalty_points INTEGER NOT NULL DEFAULT 0;
+```
+
+It works, and you write code that reads `loyalty_points`. Then a teammate pulls your code. Their database never had that `ALTER TABLE`, so your code crashes with `no such column: loyalty_points`. The tests build their own database from scratch, so they fail too. And the real database behind the tills? Somebody has to remember to type the same thing there, exactly right, on the day the new code goes live.
+
+The problem is that a schema change made by hand **isn't written down anywhere the code can see**. There's no record of which copies have had it. That's called **schema drift**: copies of the same database that slowly stop matching.
+
+A **migration** fixes that. It's a file holding the SQL for one schema change, saved in Git with the code that needs it:
+
+| Without migrations                               | With migrations                                           |
+| ------------------------------------------------ | --------------------------------------------------------- |
+| Changes typed by hand, on each copy              | Each change is a file in Git, reviewed like code          |
+| Nobody knows which copies have had which changes | Each database records the migrations it has had           |
+| A new copy needs every change remembered          | A new copy runs every file, oldest first                  |
+| Code and tables can be out of step               | Pull the code and you pull the migrations it needs        |
+
+The schema now has **versions**, like the code. Version 3 means "migrations 1 to 3 have run". Bringing any database up to date means running whatever it's missing.
+
+<PreferenceBlock for="visual" title="Picture a staircase">
+
+Picture the schema as a staircase. Each migration is one numbered step: 001 makes the first tables, 002 adds allergens, 003 adds an index. Every database is standing on one step, and the runner walks it up, one step at a time, to the top. Nobody ever jumps a step, and nobody walks down.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="numbered-files" title="Numbered, forward-only files">
+The café keeps its migrations in a folder called `migrations`. Each file's name starts with **three digits**, then an underscore and a few words saying what it does:
+
+```text caption="The café's migrations at the start of Lesson 9"
+migrations/
+├── 001_create_tables.sql              customers, menu_items, orders, order_lines, stock
+├── 002_allergens.sql                  allergens and the join table menu_item_allergens
+└── 003_index_orders_by_customer.sql   an index for finding a customer's orders
+```
+
+Three rules make this work:
+
+1. **The number sets the order.** `002` always runs after `001`, because `menu_item_allergens` points at `menu_items`, which `001` makes. The words are only for people.
+2. **Each file runs once on each database.** Running `001` twice would fail: the tables already exist.
+3. **Forward only.** Migrations only ever go up. If `004` turns out to be wrong, you don't change it or undo it by hand: you add `005` to put it right. Some tools also let you write a "down" file to undo each one, but undoing a change that has already met real data is risky (a dropped column's data is gone), so many teams, and the café, only go forward.
+
+A whole database can be rebuilt from nothing by running every file in order. That's exactly what `python -m cafe.build` does, before it loads the sample data from `seed.sql`. So the migrations aren't just a list of changes: **they are the schema**, written down step by step.
+
+In this Terminal Lab you'll start Lesson 9, look at the migrations, and ask the runner which ones your database has had.
+
+<TerminalLab id="look-at-the-migrations" />
+</Step>
+
+<Step id="the-runner" title="The runner remembers: schema_migrations">
+How does the runner know which files a database has had? It keeps a list **inside the database itself**, in a table it makes the first time it runs:
+
+```sql caption="The runner's own table, made by cafe/migrate.py"
+CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL) STRICT
+```
+
+Each row is one migration this database has had, such as `(3, '003_index_orders_by_customer.sql')`. The highest number is the database's **version**. Because the list lives in the database, a copy carries its own history with it: your laptop's database and the tills' database each know exactly where they are.
+
+Here's the heart of the café's runner, `migrate()` in `cafe/migrate.py`:
+
+```python caption="How the runner applies each migration it hasn't had, from cafe/migrate.py"
+def migrate(conn, folder=MIGRATIONS):
+    """Apply every migration the database hasn't had, oldest first. Returns the names of the ones applied."""
+    done = applied_versions(conn)
+    applied = []
+    for number, path in migration_files(folder):
+        if number in done:
+            continue
+        conn.execute("BEGIN")
+        try:
+            conn.executescript(path.read_text(encoding="utf-8"))
+            conn.execute("INSERT INTO schema_migrations (version, name) VALUES (?, ?)", (number, path.name))
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
+        applied.append(path.name)
+    return applied
+```
+
+Read it line by line:
+
+- `applied_versions` reads the numbers already in `schema_migrations`.
+- `migration_files` lists the folder's files in number order, and refuses a file that isn't named like `004_add_phone.sql`.
+- Any file whose number is already there is **skipped**. That's why running the runner twice is safe.
+- Each new file runs inside a **transaction**: `BEGIN`, then the file's SQL, then the row in `schema_migrations`, then `COMMIT`. If anything fails, `ROLLBACK` undoes the lot. Either the whole migration happens and is recorded, or none of it does.
+
+That last point is worth a moment. A migration with two statements that fails on the second would otherwise leave the database half-changed and unrecorded, so the next run would try the first statement again and fail. SQLite (like PostgreSQL) can undo `CREATE TABLE` and `ALTER TABLE` in a transaction, so the café's runner never leaves a half-done migration. (Some databases, such as MySQL, can't, which is one reason to keep each migration small.) The Transactions & ACID Lesson explains `BEGIN`, `COMMIT` and `ROLLBACK` in full.
+</Step>
+
+<Step id="write-a-migration" title="Write and run migration 004">
+Now the café's change. Migration 004 gives every customer loyalty points:
+
+```sql caption="migrations/004_add_loyalty_points.sql"
+-- Loyalty points for every customer (Lesson 9). An "expand" change: adding a column with a default doesn't break
+-- any code that already reads or writes customers, so it is safe to run while the tills are still taking orders.
+ALTER TABLE customers ADD COLUMN loyalty_points INTEGER NOT NULL DEFAULT 0 CHECK (loyalty_points >= 0);
+```
+
+**`ALTER TABLE`** changes a table that already exists. `ADD COLUMN` adds one column to every row, old and new, with the same type and rules you'd write in `CREATE TABLE`. Every existing customer gets `0`, the `DEFAULT`, and the `CHECK` stops points ever going below zero.
+
+Notice what's **not** in the file: no `BEGIN` or `COMMIT` (the runner adds those) and no `DROP TABLE customers` followed by a new `CREATE TABLE`. Rebuilding a table would throw away every customer. `ALTER TABLE` changes the table **in place, keeping the data**, which is the whole point on a database full of real orders.
+
+The workflow is the same as for any code change:
+
+1. Write a test that needs the change. `lesson-9-done` has one: `tests/test_loyalty_points.py` checks that every customer starts at 0 points, that points can't go below 0, and that an old database at version 3 is brought up to version 4 without losing its customers.
+2. Watch it fail.
+3. Add the next numbered file: `004`, because `003` is the newest.
+4. Run the runner on your database, and the tests again.
+
+<TryIt>
+
+Write `migrations/004_add_loyalty_points.sql` yourself in your editor, or bring in the finished file with `git checkout lesson-9-done -- migrations/004_add_loyalty_points.sql`. Then run `python -m cafe.migrate --status` and `python -m cafe.migrate`.
+
+</TryIt>
+
+In this Terminal Lab you'll bring in the test and watch it fail, add migration 004, run it on the `cafe.db` you built at version 3, and check every customer is still there.
+
+<TerminalLab id="write-and-run-004" />
+</Step>
+
+<Step id="add-a-column-safely" title="Changing a live database safely">
+On your laptop, a migration runs while nothing else is using the database. On the café's real database, the tills are taking orders at the same moment. And new code is never switched on everywhere at the same instant: for a while, **old code and new code run side by side**, against the same tables. So a migration on a live database must not break the code that's already running.
+
+Some changes are safe for old code, and some aren't:
+
+| Change                                             | Safe while old code runs? | Why                                                                        |
+| -------------------------------------------------- | ------------------------- | -------------------------------------------------------------------------- |
+| Add a table                                        | Yes                       | Old code never mentions it                                                 |
+| Add a column that allows `NULL`, or has a `DEFAULT` | Yes                       | Old `INSERT`s leave it out, and it gets its default                        |
+| Add a `NOT NULL` column with **no** default         | No                        | Existing rows have no value for it. SQLite refuses it outright             |
+| Add an index                                       | Yes                       | Queries give the same answers, only faster (but it can take a while to build) |
+| Rename a column or table                           | No                        | Old code still asks for the old name                                      |
+| Drop a column or table                             | No                        | Old code still reads or writes it                                          |
+| Tighten a rule (a new `CHECK` or `NOT NULL`)       | Careful                   | Existing rows may break it, and old code may still write rows that do      |
+
+Migration 004 is on the safe side: an old till that runs `INSERT INTO customers (name, email) VALUES (...)` keeps working, and the new customer simply starts with 0 points. One trap: code that says `SELECT *` and expects exactly three columns gets four now. Name the columns you want, and adding one never surprises your code.
+
+<PreferenceBlock for="reading-writing" title="Sort these changes">
+
+Write each of these café changes in one of two lists, "safe while old code runs" and "needs more than one step": add a `gift_cards` table; drop `stock`; add `phone TEXT` to `customers`; rename `menu_items.price_pence` to `price`; add an index on `orders (placed_at)`; add `allergens.notes TEXT NOT NULL` with no default. (Safe: the table, the phone column and the index. The rest need more than one step, which the next Step shows.)
+
+</PreferenceBlock>
+
+In this Terminal Lab you'll act as an old till on the new schema, try a change SQLite refuses, and add a broken migration to watch the runner keep none of it.
+
+<TerminalLab id="safe-and-unsafe-changes" />
+</Step>
+
+<Step id="expand-and-contract" title="Expand, then contract">
+What about a change that **isn't** safe, such as renaming a column? Say the café wants `customers.name` to become `full_name`. The quick way is one statement, and it breaks every till still running the old code:
+
+```text caption="Renaming in one step: old code that asks for name now fails (on a copy of cafe.db)"
+(.venv) you@laptop:~/learn-db-practice (lesson-9)$ cp cafe.db scratch.db
+(.venv) you@laptop:~/learn-db-practice (lesson-9)$ python -m sqlite3 scratch.db "ALTER TABLE customers RENAME COLUMN name TO full_name"
+(.venv) you@laptop:~/learn-db-practice (lesson-9)$ python -m sqlite3 scratch.db "SELECT name FROM customers WHERE id = 1"
+OperationalError (SQLITE_ERROR): no such column: name
+```
+
+The safe way is called **expand and contract** (also "parallel change"). You split one breaking change into several safe ones, with code releases in between:
+
+1. **Expand.** A migration adds the new thing alongside the old, and copies the data across. Old code still works, because nothing it uses has gone.
+2. **Move the code.** Release code that writes to both columns and reads the new one. Wait until no old code is running anywhere.
+3. **Contract.** A later migration removes the old thing, now that nothing uses it.
+
+```text caption="Expand, then (later) contract, on another copy of cafe.db"
+(.venv) you@laptop:~/learn-db-practice (lesson-9)$ cp cafe.db scratch2.db
+(.venv) you@laptop:~/learn-db-practice (lesson-9)$ python -m sqlite3 scratch2.db "ALTER TABLE customers ADD COLUMN full_name TEXT"
+(.venv) you@laptop:~/learn-db-practice (lesson-9)$ python -m sqlite3 scratch2.db "UPDATE customers SET full_name = name WHERE full_name IS NULL"
+(.venv) you@laptop:~/learn-db-practice (lesson-9)$ python -m sqlite3 scratch2.db "SELECT name, full_name FROM customers WHERE id <= 2"
+('Priya Shah', 'Priya Shah')
+('Sam Lee', 'Sam Lee')
+(.venv) you@laptop:~/learn-db-practice (lesson-9)$ python -m sqlite3 scratch2.db "ALTER TABLE customers DROP COLUMN name"
+(.venv) you@laptop:~/learn-db-practice (lesson-9)$ python -m sqlite3 scratch2.db "SELECT * FROM customers WHERE id = 1"
+(1, 'priya@example.com', 12, 'Priya Shah')
+(.venv) you@laptop:~/learn-db-practice (lesson-9)$ rm scratch.db scratch2.db
+```
+
+Priya keeps the 12 points she earned in the last Lab, and her name has moved to the new column.
+
+In a real project, the first two statements would be one migration (say `005_add_full_name.sql`), and the `DROP COLUMN` would be a different migration (`007_drop_customers_name.sql`) that ships days or weeks later. That's why every step stays safe: at each moment, every piece of running code finds the columns it expects.
+
+Migration 004 is an expand step all by itself. If the café ever replaced loyalty points with something else, removing the column would be a contract step, written only once no code read it.
+
+<PreferenceBlock for="listening" title="Say it as a rule">
+
+Say it out loud: "Add first. Move the code. Remove last." Adding never breaks running code; removing only breaks code that still uses the thing removed, so you remove it only when nothing does.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="never-edit-applied" title="Never edit a migration that has run">
+Once a migration has run on any database other than your own laptop's (a teammate's, the tests', the tills'), treat the file as **frozen**. Never edit it. Here's why.
+
+The runner decides what to run by the **number** alone. If you change `004` after it has run, every database that already has version 4 skips it: your change never reaches them. But any database built from scratch (a new teammate's laptop, every test run) runs the edited file. Now two databases both say "version 4" and have different tables. That's schema drift again, the very thing migrations were meant to stop, and it's hidden, because the version numbers match.
+
+The rule is simple: **to change something a migration did, add a new migration.** Got the default wrong in `004`? Write `005_fix_loyalty_default.sql`. Every database runs it once, and they all end up the same.
+
+| You want to…                              | Do this                                                                     |
+| ----------------------------------------- | --------------------------------------------------------------------------- |
+| Change the schema                         | Add the next numbered file                                                  |
+| Fix a migration that hasn't left your laptop | Edit it, rebuild your database with `python -m cafe.build`, and run the tests |
+| Fix a migration that has run elsewhere    | Leave it alone; add a new migration that puts it right                      |
+| Undo a change                             | Add a new migration that undoes it (and expand/contract if code uses it)    |
+| See where a database is                   | `python -m cafe.migrate --status`, or `SELECT * FROM schema_migrations`     |
+
+Real projects use a migration tool rather than a homemade runner: **Alembic** (with Python's SQLAlchemy), **Flyway** and **Liquibase** (often with Java), the migrations built into **Django** and **Ruby on Rails**, and many more. They add useful extras, such as writing a migration for you from your code, or a checksum that warns if an applied file has changed. Underneath, they all do what the café's runner does: numbered files, run once each, in order, recorded in a table.
+
+In this Terminal Lab you'll break the rule on purpose: edit migration 004 after it has run, and see two databases that both say "version 4" disagree.
+
+<TerminalLab id="never-edit-an-applied-migration" />
+</Step>
+
+<KeyPoints>
+- Schema changes made by hand aren't recorded anywhere, so copies of a database drift apart. A migration is a file of SQL for one change, kept in Git with the code that needs it, so every copy can make the same change.
+- Migration files are numbered (`004_add_loyalty_points.sql`) and run forward only, in number order, once each. Running them all from nothing rebuilds the whole schema.
+- The runner records each migration it applies in `schema_migrations`, skips the ones a database already has, and runs each in a transaction, so a failed migration leaves no change behind.
+- On a live database, old and new code run side by side. Adding a table, or a column with a default, is safe. A breaking change such as a rename is split into expand (add the new and copy the data), move the code, then contract (remove the old).
+- Never edit a migration once it has run anywhere: databases that have it won't see the change, so they drift. Add a new migration instead.
+</KeyPoints>

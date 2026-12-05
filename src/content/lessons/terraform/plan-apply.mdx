@@ -1,0 +1,171 @@
+---
+title: Plan & Apply
+description: Learn Terraform's everyday loop of init, fmt, validate, plan, apply and destroy. Add the café's orders store, save a plan and apply exactly that plan, then read a plan for a harmless-looking rename and spot that it would delete every order.
+estimatedMinutes: 25
+recommendedLessons:
+  - terraform/providers-resources-state
+  - docker/volumes-and-bind-mounts
+  - docker/container-networking
+  - git/branches
+  - terraform/drift-import-refactoring
+relatedCheatsheets:
+  - terraform-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Terraform: '1.17.3'
+    Docker provider: '4.7.0'
+    Docker Engine: '29.10'
+    nginx: '1.30.8'
+    Redis: '8.12.0'
+    Git: '2.54'
+---
+
+<Overview>
+Every change you make with Terraform follows the same loop. You get the folder ready with `terraform init`, tidy the code with `terraform fmt`, check it with `terraform validate`, see what would happen with `terraform plan`, and make it happen with `terraform apply`. When you've finished with something, `terraform destroy` removes it. Six commands, and you'll use them every day.
+
+The most important of them is `plan`, because it's where you catch mistakes. A plan says exactly what Terraform will create, change, replace or destroy. Most plans are what you expected. But now and then a small, innocent-looking edit makes a plan that destroys something full of data, and the plan is the only warning you get. Learning to read a plan before you trust it is the most useful Terraform skill there is.
+
+This Lesson adds the café's **orders store**: a Redis database in a container, on its own Docker network, keeping its orders in a Docker volume. Then a teammate suggests renaming the volume. It's one line, and it looks like a tidy-up. Its plan tells a different story.
+
+In the Terminal Labs you'll initialise the folder and let `terraform fmt` tidy an untidy file, validate it, save a plan with `-out` and apply exactly that plan, then read the rename's plan, spot the risky change, go back to safety and destroy the café.
+</Overview>
+
+<Step id="the-everyday-loop" title="The everyday loop">
+At `lesson-3-start`, the café has a new file, `orders.tf`, beside `main.tf`. Terraform reads every `.tf` file in the folder as one configuration, so you can split your code into files however you like. This one adds four resources for the orders store:
+
+- `docker_network.cafe`: a private Docker **network** called `cafe-net`, so the orders store can only be reached by containers on it.
+- `docker_volume.orders`: a Docker **volume** called `cafe-orders-data`, storage that lives outside the container, so the orders survive when the container is replaced.
+- `docker_image.redis` and `docker_container.orders`: Redis, a small, fast database, running in a container called `cafe-orders`.
+
+Here's the loop you'll go round, every time you change anything:
+
+| Command              | What it does                                                            | Changes anything?  |
+| -------------------- | ----------------------------------------------------------------------- | ------------------ |
+| `terraform init`     | Gets the folder ready: downloads providers (and modules), sets up state | Only `.terraform`  |
+| `terraform fmt`      | Rewrites `.tf` files in the standard layout                             | Your files' spaces |
+| `terraform validate` | Checks the code makes sense, without talking to Docker                  | No                 |
+| `terraform plan`     | Works out and shows what it would do                                    | No                 |
+| `terraform apply`    | Makes the changes, after you've read the plan and said `yes`            | Yes                |
+| `terraform destroy`  | Removes everything the state lists, after you've said `yes`             | Yes                |
+
+The first four are safe to run at any time, as often as you like. Only `apply` and `destroy` change real things, and both show you a plan and wait for `yes` first.
+</Step>
+
+<Step id="init-and-fmt" title="Init, then let fmt tidy the code">
+Run **`terraform init`** whenever you start in a folder, switch to a branch that adds a provider or module, or aren't sure. It's always safe. This time the lock file is already committed, so `init` installs exactly the version it lists and checks the download against its checksums.
+
+Someone wrote `orders.tf` in a hurry, and the spacing is all over the place:
+
+```hcl caption="Part of orders.tf at lesson-3-start, before formatting"
+resource "docker_volume" "orders" {
+  name="cafe-orders-data"
+}
+
+resource "docker_image" "redis" {
+  name = "redis:8.12.0-alpine"
+      keep_locally = true
+}
+```
+
+**`terraform fmt`** rewrites every `.tf` file in the folder in Terraform's standard layout: two spaces for each level of indent, a space each side of `=`, and the `=` signs lined up within a block. It prints the name of each file it changed, and only ever changes spaces and layout, never what the code means.
+
+Every Terraform project in the world looks the same once it's been through `fmt`, so you never argue about spaces in a review, and the differences you see are real ones. Commit formatting on its own, so it doesn't hide a real change. Later in the Course, CI runs `terraform fmt -check` to refuse code that isn't formatted.
+
+In this Terminal Lab you'll start Lesson 3, run `init` and `fmt`, see what changed, and commit it.
+
+<TerminalLab id="init-and-format" />
+</Step>
+
+<Step id="validate-plan-apply" title="Validate, plan, then apply exactly that plan">
+**`terraform validate`** checks that your code makes sense before anything else happens: every block is written correctly, every argument exists for its resource type, and every reference points at something real. It doesn't talk to Docker, so it's quick, and a typo such as `volume_nme` stops here, with the file and line number.
+
+**`terraform plan`** refreshes the state, compares your code with the real world, and prints what it would do. It changes nothing. Read every plan before you apply it, and read it from the bottom up:
+
+1. **The Plan line.** `Plan: 6 to add, 0 to change, 0 to destroy`. Does that match what you meant? Anything to destroy deserves a closer look.
+2. **Each resource's heading**, such as `# docker_volume.orders will be created`. Is every one something you expected?
+3. **The details**, where something surprises you.
+
+Add **`-out=tfplan`** to save the plan to a file. Then **`terraform apply tfplan`** applies exactly that saved plan, without planning again and without asking for `yes`, because reading it and choosing to apply it is your approval. If anything has changed since you saved it, Terraform refuses, and you plan again. That's how teams make sure what's applied is exactly what was reviewed. A plain `terraform apply` plans again from scratch, which is usually the same, but not guaranteed to be.
+
+Saved plans can contain secrets, so never commit them. The practice repository's `.gitignore` leaves out `tfplan`.
+
+In this Terminal Lab you'll validate the café's code, save a plan for all six resources, read it, and apply it.
+
+<TerminalLab id="validate-plan-apply" />
+</Step>
+
+<Step id="read-a-plan" title="Read the symbols in a plan">
+Every plan starts with a key to the symbols it uses, and marks every resource and attribute with one:
+
+| Symbol | Means                               | What happens to the real thing                                   |
+| ------ | ----------------------------------- | ---------------------------------------------------------------- |
+| `+`    | create                              | Something new is made                                            |
+| `~`    | update in place                     | It's changed, and keeps running with its data                    |
+| `-`    | destroy                             | It's removed                                                     |
+| `-/+`  | destroy and then create replacement | The old one is removed, and a new one made with the same address |
+
+Under each resource, `~` marks an attribute that changes, shown as `old -> new`. `(known after apply)` means a value the provider only decides when it makes the thing, such as a new container's id.
+
+The one to watch is **`-/+`**. Some attributes can't be changed on something that exists: Docker can't rename a volume, or move a running container to a different volume. When you change one of those, the only way to match your code is to destroy the thing and make a new one. The plan says so in three places:
+
+- the heading says **`must be replaced`** instead of `will be updated in-place`;
+- the attribute that causes it is marked **`# forces replacement`**;
+- the Plan line counts it twice: once in **add** and once in **destroy**.
+
+For a container that holds nothing, a replacement is a few seconds' wait. For a volume or a database, it can mean every bit of data in it is gone. So whenever a plan says "destroy" and you didn't mean to remove anything, stop and find out why.
+
+<PreferenceBlock for="listening" title="Say the Plan line out loud">
+
+Before you apply anything, read the Plan line aloud: "two to add, zero to change, two to destroy". Then say what you meant to do: "I only renamed something." If the two sentences don't match, don't type `yes`.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="spot-the-risky-change" title="Spot the risky change">
+A teammate, Sam, has suggested a tidy-up at the tag `lesson-3-risky`: rename the orders volume from `cafe-orders-data` to `cafe-orders-store`. In code, it's one line:
+
+```hcl caption="The one-line change at lesson-3-risky"
+resource "docker_volume" "orders" {
+  name = "cafe-orders-store"
+}
+```
+
+It looks harmless. It's still `docker_volume.orders`, still the same resource in the code. But Docker can't rename a volume, so the only way Terraform can give you a volume called `cafe-orders-store` is to destroy `cafe-orders-data`, with every order in it, and make a new, empty one. And because the `cafe-orders` container uses the volume by name, it has to be replaced too.
+
+None of that is in the one-line change. All of it is in the plan. That's why you read the plan, not just the code: the code says what you want, and the plan says what it will cost to get there.
+
+The safe ways to rename something like this are to leave the name alone, or to make the new volume alongside the old one and move the data across before you remove the old one. For a container with no data, a replacement is usually fine; for anything that holds data, it's never a tidy-up.
+
+In this Terminal Lab you'll look at Sam's change, then read its plan and find every sign of the risk. You won't apply it.
+
+<TerminalLab id="risky-rename" />
+</Step>
+
+<Step id="back-and-destroy" title="Back to safety, then destroy">
+Nothing from Sam's commit was applied, so the café is just as you made it. Switch back to your own branch and run `terraform plan` again: it should say **No changes**. An empty plan is the best sign that what's running is exactly what your code says.
+
+When you've finished with something, **`terraform destroy`** removes everything the state lists. It's the same as a plan where every resource is marked `-`, and it asks before it does anything:
+
+```text caption="The question terraform destroy asks before it removes anything"
+Do you really want to destroy all resources?
+  Terraform will destroy all your managed infrastructure, as shown above.
+  There is no undo. Only 'yes' will be accepted to confirm.
+
+  Enter a value:
+```
+
+Only the word `yes` goes ahead; anything else cancels. Read the Plan line before you type it: it should say `0 to add, 0 to change` and the number of things you expect to remove. `-auto-approve` skips the question, as in the last Lesson's Labs; in real work, leave it off for `destroy` above all.
+
+In this Terminal Lab you'll switch back, check the plan is empty, then destroy the whole café, typing `yes` yourself.
+
+<TerminalLab id="back-to-safety" />
+</Step>
+
+<KeyPoints>
+- The everyday loop is `init`, `fmt`, `validate`, `plan`, `apply`, and `destroy` when you've finished; only `apply` and `destroy` change real things, and both ask for `yes` first.
+- `terraform fmt` lays every `.tf` file out the standard way, and `terraform validate` checks the code makes sense without talking to the provider.
+- `terraform plan -out=tfplan` saves a plan, and `terraform apply tfplan` applies exactly that plan; never commit saved plans or state.
+- Read every plan from the Plan line up: `+` creates, `~` updates in place, `-` destroys, and `-/+` with "must be replaced" and `# forces replacement` destroys and recreates, which can delete data.
+- A small change in the code can make a big change in the plan, like renaming the orders volume, which would replace it and lose every order, so read the plan, not just the code.
+</KeyPoints>

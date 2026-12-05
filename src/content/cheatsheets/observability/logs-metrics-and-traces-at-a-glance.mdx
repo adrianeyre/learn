@@ -1,0 +1,102 @@
+---
+title: Logs, Metrics & Traces at a Glance
+description: The three signals of observability on one sheet. What logs, metrics and traces are, what each is good for and what it costs, the rules for structured logs, correlation and trace ids, counters, gauges and histograms, spans and traceparent, OpenTelemetry, and the Practice Repository's commands to see each one.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    OpenTelemetry SDK: '1.45.3'
+    Git: '2.54'
+---
+
+## What it is
+
+**Observability** is being able to ask a running system new questions, and get answers from what it records about itself. It records three **signals**. The café's examples are from `main` in the Practice Repository, after `python -m cafe up`, `python load.py` and `python -m cafe down`.
+
+![One failed café order, seen by the three signals. Logs, one line for each event, answer what happened and why: ticket failed, KeyError: 'blueberry muffin'. Lessons 2 and 3. Metrics, numbers over time, answer how many, how slow and how often: cafe.orders with outcome=failed is 2. Lessons 4 and 5. Traces, one request's journey, answer where the time went: a waterfall with POST /orders, take payment, and call kitchen, which fails. Lessons 6, 7 and 8. The trace id is on every log line and every span, so it joins them: grep the logs for it, or draw its waterfall with python -m cafe trace.](/cheatsheets/observability/one-order-three-signals.svg)
+
+| Signal | What it is | Good for | What it costs |
+| --- | --- | --- | --- |
+| **Logs** | One line for each event | The details of *one* thing: the error, and where | Grows with traffic: every line is stored and searched |
+| **Metrics** | Numbers, added up over time | Trends, dashboards and alerts: how many, how slow | Cheap and fixed size, until it has too many attribute values |
+| **Traces** | One request's journey, as spans | Where the time went, across services | One per request: costly at scale, so often **sampled** (only some kept) |
+
+## Structured logs
+
+- One **JSON object** per line, with fields you can filter on: `time`, `level`, `service`, `message`, then your own.
+- A short, fixed `message` (`"ticket failed"`); the details go in fields (`"order_id": 17`), never pasted into the text.
+- Log errors with the exception: the café adds `"error"` and `"where": "cafe/kitchen.py:86 in do"`.
+- Use levels: `ERROR` for failures someone must look at, `INFO` for normal events, `DEBUG` off in production.
+- **Never log** card numbers, passwords, tokens, keys, names, email or home addresses. Use a pseudonymous id, such as `C-1004`.
+
+## Correlation and trace ids
+
+A **correlation id** is one id for one request, put on every log line it makes and sent on to the next service (the café uses `X-Correlation-ID`). A **trace id** does the same job for traces: 32 hex characters, on every span, and on every log line from Lesson 7.
+
+```bash caption="Find every log line for one failed order (a trace id from our run), in both services"
+grep -h 9a91633b24a12a0efbee16bd8ae32b62 telemetry/*.log | grep -oE '"(service|message|error)": "[^"]*"'
+```
+
+```text caption="What it printed: the Kitchen's line, then Orders'"
+"service": "kitchen"
+"message": "ticket failed"
+"error": "KeyError: 'blueberry muffin'"
+"service": "orders"
+"message": "kitchen couldn't make the order"
+```
+
+## Metrics
+
+| Kind | What it does | In the café |
+| --- | --- | --- |
+| **Counter** | Only goes up: things that happened | `cafe.orders`, by `item` and `outcome` |
+| **Gauge** | A value now, up or down | `cafe.orders.in_progress` |
+| **Histogram** | Counts measurements into **buckets**, so you can read percentiles | `cafe.order.duration` (ms) |
+
+- Read **p95** and **p99** (95% or 99% were at or under this), not the mean: a flat white's mean was 286 ms, its slowest 443 ms.
+- **Cardinality** is how many different combinations of attribute values a metric has: each one is a **time series** to store. Use small, fixed sets, such as `item` from the menu. **Never** use customer, order or trace ids: those belong on spans and log lines.
+
+## Traces and spans
+
+- A **span** is one timed step, with a name, start, end, status and **attributes**. A **trace** is every span of one request, as a tree: each span has a **parent**, except the **root**.
+- The `traceparent` header carries the trace to the next service: `00-<trace id>-<parent span id>-01`, where `01` means **sampled**. Orders adds it with `propagate.inject(headers)`; the Kitchen reads it with `propagate.extract(self.headers)`.
+- Put the details you'll search by on spans: `cafe.customer`, `cafe.milk`.
+
+## OpenTelemetry
+
+**OpenTelemetry** (OTel) is the open standard most tools share. Its three parts:
+
+| Part | What it does | In the café |
+| --- | --- | --- |
+| **API** | What your code calls: `trace.get_tracer`, `metrics.get_meter` | Orders and Kitchen use only this |
+| **SDK** | Sets up providers, sampling, batching and the resource | Only `cafe/telemetry.py` |
+| **Exporter** | Sends telemetry somewhere: a file, the console, a backend | `ConsoleSpanExporter`, into `telemetry/` |
+
+**Semantic conventions** are agreed attribute names, so every tool understands them: `http.request.method`, `http.route`, `http.response.status_code`, `url.path`, `error.type`, `server.address`, and `service.name` and `service.version` on the resource. Add to the resource without code: `OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=laptop`.
+
+## See them in your own copy
+
+| To see | Run |
+| --- | --- |
+| Logs | `grep '"level": "ERROR"' telemetry/kitchen.log` |
+| Metrics | `python -m cafe metrics cafe.orders` (add `--buckets` for a histogram) |
+| Traces, slowest first | `python -m cafe trace --slowest --limit 3` |
+| One trace, with attributes | `python -m cafe trace <trace id> --attributes` |
+
+```bash caption="Draw one trace, keeping only the names and times so it fits the page (without the pipes, you see the bars)"
+python -m cafe trace 5969 | tail -n +4 | cut -c 1-29,74-
+```
+
+```text caption="The slowest order's spans (5969 is from our run: the first few characters of one of yours are enough)"
+orders   POST /orders         443 ms
+orders     take payment        13 ms
+orders     call kitchen       414 ms
+kitchen      POST /tickets    403 ms
+kitchen        grind beans     25 ms
+kitchen        pull shot       27 ms
+kitchen        fetch oat milk 310 ms
+kitchen        steam milk      40 ms
+orders     loyalty points      15 ms
+```
+
+Oat milk is fetched from the back room: that's where the time goes.

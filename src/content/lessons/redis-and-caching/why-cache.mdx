@@ -1,0 +1,206 @@
+---
+title: Why Cache?
+description: Measure how slow the Learn Café's menu service is, learn how a cache cuts latency and load, decide which data is safe to cache and where caches sit, then meet Redis, its licence history and Valkey, its open-source fork.
+estimatedMinutes: 25
+recommendedLessons:
+  - redis-and-caching/redis-basics
+  - http-and-curl/caching-conditional-requests
+  - docker/docker-compose
+  - http-and-curl/curl-in-depth
+  - redis-and-caching/caching-patterns
+  - redis-and-caching/redis-in-production
+relatedCheatsheets:
+  - caching-patterns-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Redis: '8.12.0'
+    Valkey: '9.2.1'
+    Python: '3.15.2'
+    redis-py: '8.2.0'
+    curl: '8.7.1'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+The Learn Café has a menu service: a small web API that the till, the website and the app all ask for the menu. It works, but it's slow. Every time anyone asks, it goes to the kitchen's database, which takes a whole second to answer. A second doesn't sound like much until a hundred people open the app at lunchtime, and the kitchen's database is answering the same question a hundred times.
+
+A **cache** fixes this. It keeps a copy of an answer somewhere fast, so the next person who asks gets the copy instead of waiting for the slow database. That makes each answer quicker (lower **latency**) and takes work off the database (lower **load**). But a copy can go out of date, so not everything is safe to cache, and knowing which is which is most of the skill.
+
+In this Lesson you'll build the café's Practice Repository, measure the slow menu for yourself, and count how often the kitchen is asked. You'll learn what a cache is, how to decide whether a piece of data is safe to cache, and the places a cache can sit, from your browser to a shared cache server. Then you'll meet **Redis**, the in-memory data store this Course uses, copy the menu into it by hand and see how much faster it answers.
+
+Finally, you'll learn Redis's licence history, why it changed in 2024, and what **Valkey**, the open-source fork of Redis, is. Everything in this Course works with either.
+</Overview>
+
+<Step id="slow-menu" title="The café's menu is slow">
+The café's **Practice Repository**, `learn-redis-practice`, runs on your own computer in Docker. It has two services:
+
+| Service | What it is                                                                                     |
+| ------- | ---------------------------------------------------------------------------------------------- |
+| `menu`  | The menu service: a small Python web API. You ask it for the menu with `curl`, on port 8090.   |
+| `redis` | Redis, the cache this Course is about. The menu service doesn't use it for the menu yet.       |
+
+Behind the menu service sits the **kitchen's database**. It's slow on purpose: every question takes a second, like a busy database on a computer far away. The menu service asks it every single time.
+
+```text caption="Where a request for the menu goes today"
+you ──curl──▶ menu service ──▶ kitchen database (1 second) ──▶ menu service ──▶ you
+```
+
+To see how slow it is, you'll use `curl` with two extra options. `-s -o /dev/null` hides the menu itself, and `-w '%{time_total}s\n'` prints how long the whole request took, in seconds.
+
+In this Terminal Lab you'll build the Practice Repository, start it, look at the menu and time it twice.
+
+<TerminalLab id="a-slow-menu" />
+
+<TryIt>
+
+```bash caption="Build the café's Practice Repository on your own computer, start it and time the menu"
+git clone https://github.com/adrianeyre/learn.git
+bash learn/src/practice/redis-practice/setup.sh
+cd learn-redis-practice
+docker compose up --detach --wait
+curl -s -o /dev/null -w '%{time_total}s\n' http://localhost:8090/menu
+```
+
+</TryIt>
+</Step>
+
+<Step id="latency-and-load" title="Latency and load">
+Two words describe what's wrong with the menu service.
+
+- **Latency** is how long one answer takes. The menu's latency is about 1 second, every time. People notice anything over about a tenth of a second, and a page that makes several slow requests feels broken.
+- **Load** is how much work something is being asked to do. Every request for the menu is one more question for the kitchen's database. Ten people asking means ten questions, all for the same answer.
+
+Latency hurts the person waiting. Load hurts everyone: a database has only so much time, and when it's busy answering the same question again and again, every other question waits too. At a busy lunchtime the kitchen's database could fall over, and then nobody gets a menu at all.
+
+The menu service keeps count. `curl localhost:8090/stats` says how many times it has asked the kitchen since it started, and `docker compose logs menu` shows a line for every request and every trip to the kitchen.
+
+In this Terminal Lab you'll read the logs, send ten requests at once, and watch the kitchen's count go up by ten.
+
+<TerminalLab id="count-the-kitchen-trips" />
+</Step>
+
+<Step id="what-a-cache-is" title="A cache keeps a copy close by">
+A **cache** (said "cash") is a store of copies of answers, kept somewhere faster than where they came from. Before doing the slow work, you look in the cache.
+
+- If the answer is there, that's a **cache hit**: you use the copy, quickly, and the slow database isn't asked at all.
+- If it isn't, that's a **cache miss**: you ask the database as usual, then put a copy in the cache for next time.
+
+Think of the café itself. Writing the menu on the board behind the counter is a cache. Nobody runs into the kitchen to ask the chef what's on today: they read the board. When the chef changes the menu, someone has to rub out the board and write it again, or customers order things that aren't there any more.
+
+That gives the two wins and the one risk of every cache:
+
+| What happens            | At the café                                                    |
+| ----------------------- | -------------------------------------------------------------- |
+| Lower latency           | A hit takes a millisecond or less, instead of a second         |
+| Lower load              | The kitchen answers once, not once for every customer          |
+| The risk: **stale** data | The board still says £3.20 after the price went up to £3.40   |
+
+The share of requests that are hits is the **hit ratio**. If 99 out of 100 requests for the menu are hits, the kitchen is asked once instead of 100 times, and 99 people get their menu almost instantly.
+
+<PreferenceBlock for="visual" title="Picture the board">
+
+Draw the counter, with the menu board behind it and a door to the kitchen. Draw a customer's question going to the board (a hit: an arrow that stops there) and another going through the door to the chef and back (a miss: a much longer arrow). Then write "£3.20" on the board and "£3.40" in the kitchen, and you've drawn stale data.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="what-is-cacheable" title="Is it safe to cache?">
+A cached copy is only useful if it's still right, or right enough, when someone reads it. Before you cache something, ask five questions:
+
+1. **Is it read much more often than it changes?** The menu is read thousands of times a day and changes a few times a week. Perfect.
+2. **Does it matter if it's a little out of date?** If the price shows the old value for a minute, is that a problem? Sometimes it's fine; sometimes it costs money.
+3. **Is it the same for everyone?** One copy of the menu serves every customer. A customer's own basket only serves them.
+4. **Is it slow or expensive to make?** Caching something that takes a microsecond to work out saves nothing.
+5. **Is it private?** A shared cache that might hand one customer's details to another is a serious bug.
+
+Here's how that works out for the café:
+
+| Data                                     | Cache it?                                                                                     |
+| ---------------------------------------- | --------------------------------------------------------------------------------------------- |
+| The menu and its prices                  | Yes. Read all the time, changes rarely. Clear the copy when a price changes.                  |
+| The café's opening hours                 | Yes, for a long time. It changes a few times a year.                                          |
+| How many croissants are left             | Only for a few seconds, if at all. It changes with every sale, and a wrong number disappoints people. |
+| A customer's loyalty points              | Carefully: one copy per customer, never shared, and short-lived.                              |
+| Whether a card payment went through      | No. It's read once, and getting it wrong means charging someone twice or giving coffee away.   |
+
+The rule of thumb: cache data that's **read often, changes rarely, and is fine to be a little old**. Be careful with anything that changes with every order, and never let a cache be the only place an important fact like a payment lives.
+
+<PreferenceBlock for="reading-writing" title="Sort your own app's data">
+
+Pick an app you use every day. Write down five things it shows you, and for each one answer the five questions above. Mark each "cache it", "cache briefly" or "don't cache". Compare with the café's table.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="where-caches-sit" title="Where caches sit">
+Caches can sit anywhere between the person asking and the slow database. Most real systems have several, one in front of another:
+
+| Where                         | Example                                                    | Shared by                       |
+| ----------------------------- | ---------------------------------------------------------- | ------------------------------- |
+| In the browser or app         | The browser keeps the café's logo after the first visit    | One person                      |
+| A CDN (content delivery network) | Servers near each customer keep copies of the website   | Everyone near that server       |
+| Inside the service            | A Python dictionary in the menu service's memory           | One copy of the service         |
+| A shared cache server         | **Redis**, next to the menu service                         | Every copy of every service     |
+| Inside the database           | The database keeps recently read data in memory            | Everyone using the database     |
+
+The closer to the person, the faster a hit, but the harder it is to clear a stale copy. You can't reach into a customer's phone and rub out an old price.
+
+A cache **inside the service**, such as a dictionary, is the simplest of all, but it has two problems. When the service restarts, the cache is empty. And when the café runs three copies of the menu service to cope with lunchtime, each has its own cache: three trips to the kitchen, and three copies that can disagree.
+
+A **shared cache server** fixes both. Every copy of the service asks the same cache, so there's one copy of the menu, and it survives a service restart. That's the job Redis does in this Course. The HTTP & curl Course covers the browser and CDN caches, which HTTP headers such as `Cache-Control` control.
+</Step>
+
+<Step id="meet-redis" title="Meet Redis">
+**Redis** (short for REmote DIctionary Server) is an **in-memory data store**. It keeps all its data in memory (RAM) rather than on disk, which is why it's so fast: reading from memory takes about a ten-thousandth of the time of a trip across a network to a busy database.
+
+Redis is a **key-value store**. Every piece of data has a name, its **key**, such as `menu:all`, and a **value**: the data itself. You ask for a key, and Redis gives you its value. Values can be plain text, but also lists, sets and other types you'll meet in the Data Types Lesson.
+
+Redis runs as a **server**, and programs connect to it as **clients**. The menu service will connect with **redis-py**, the Redis library for Python. You'll connect with **`redis-cli`**, Redis's own command-line client. In this Course it runs inside the `redis` container, so you don't install anything: `docker compose exec redis redis-cli` runs it there.
+
+Lots of teams use Redis for more than caching, which later Lessons cover: queues, counters and rate limits, messages between services, and leaderboards.
+
+In this Terminal Lab you'll check Redis is there, then be the cache yourself: copy the menu into Redis by hand, read it back, and ask Redis how long that took.
+
+<TerminalLab id="redis-by-hand" />
+</Step>
+
+<Step id="licence-and-valkey" title="Redis's licence and Valkey">
+For most of its life, Redis was **open source** under the BSD licence: anyone could use it, change it and offer it as a service, for free. Cloud providers did exactly that, selling "managed Redis" without paying the company that wrote most of it, Redis Ltd.
+
+In **2024**, Redis Ltd. changed the licence for new versions (from 7.4) to two **source-available** licences, RSALv2 and SSPLv1. You can still read the code and use Redis in your own app for free, but these licences stop others selling Redis as a cloud service, and they aren't open source as the Open Source Initiative defines it.
+
+Within weeks, a group of developers, backed by the Linux Foundation and companies including AWS, Google and Oracle, took the last open-source version, Redis 7.2.4, and carried on from there under the BSD licence. They called the **fork** (a copy that goes its own way) **Valkey**.
+
+In **2025**, Redis 8 added a third licence choice, the open-source **AGPLv3**, so Redis is open source again. Both projects are now active:
+
+|                  | Redis                                            | Valkey                                          |
+| ---------------- | ------------------------------------------------ | ----------------------------------------------- |
+| Made by          | Redis Ltd. and contributors                      | The Linux Foundation and contributors           |
+| Licence          | RSALv2, SSPLv1 or AGPLv3 (you choose)            | BSD 3-clause                                    |
+| Versions here    | 8.12.0                                           | 9.2.1                                           |
+| Commands         | The same core commands: `SET`, `GET`, `EXPIRE`…  | The same, and `redis-cli` is there too          |
+| Extras           | Search, JSON and time-series built in            | Its own speed and memory improvements           |
+
+For this Course, they're interchangeable: every command you learn works on both. The practice repository has a file, `valkey.yaml`, that swaps Redis for Valkey with the same commands. Valkey still reports `redis_version:7.2.4` to clients that ask, the version it forked from, so old client libraries keep working. You'll compare them properly in Redis in Production.
+
+<TryIt>
+
+```bash caption="Swap the café's Redis for Valkey, check it answers to the same commands, then swap back"
+docker compose -f compose.yaml -f valkey.yaml up --detach --wait
+docker compose exec redis redis-cli PING
+docker compose exec redis redis-cli INFO server
+docker compose up --detach --wait
+```
+
+</TryIt>
+</Step>
+
+<KeyPoints>
+- A cache keeps a copy of an answer somewhere fast. A hit uses the copy; a miss does the slow work and keeps a copy for next time. That cuts latency (how long one answer takes) and load (how much work the database does).
+- Cache data that is read often, changes rarely, and is fine to be a little out of date. Be careful with anything that changes on every order or is private, and never cache things like payment results.
+- Caches sit in the browser, in a CDN, inside a service, in a shared cache server such as Redis, and inside the database. A shared cache server serves every copy of every service and survives a service restart.
+- Redis is an in-memory key-value store that runs as a server; you talk to it with `redis-cli`, here through `docker compose exec redis redis-cli`.
+- Redis moved to source-available licences in 2024 and added the open-source AGPLv3 in 2025. Valkey is the BSD-licensed fork of Redis 7.2.4, and takes the same commands.
+</KeyPoints>

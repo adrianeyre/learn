@@ -1,0 +1,89 @@
+---
+title: DDD Building Blocks
+description: The tactical building blocks of Domain-Driven Design on one sheet. Value objects, entities, aggregates, repositories, domain services, domain events, ports and adapters, with Python examples from the Learn Café.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+## Start with the language
+
+Before any building block, agree on the words. Write the business's words in a **glossary** (the **Ubiquitous Language**) and use exactly those words in the code: `Customer`, not `user`; `Stamp`, not `point`; `place_order`, not `process`. If a word means two things, such as "order" for a Customer's order and for a delivery from the supplier, give each thing its own word (Order and Purchase Order) or split them into different bounded contexts.
+
+## The building blocks
+
+| Block | What it is | How to spot one | In the Learn Café |
+| --- | --- | --- | --- |
+| **Value object** | Known only by its value. Never changes; changing it makes a new one | Two with the same value can be swapped | `Money(320)`, `Quantity(250, "ml")`, `MenuItem` |
+| **Entity** | Known by an identity that stays the same while everything else changes | "Is this the same one?" matters | `Order` (by number), `LoyaltyCard` (by card number, such as C42) |
+| **Aggregate** | A cluster of objects changed only through its **root**, which keeps its rules (invariants) | Rules that span several objects | `Order` (root) with its `OrderLine`s |
+| **Repository** | Looks like a collection of whole aggregates: add one, get one back by id | Code that saves or loads aggregates | `OrderRepository`: `next_number()`, `add()`, `get()` |
+| **Domain service** | Domain logic that no single entity or value object should own. Has no state | A verb that needs several aggregates | `plan_restock(stockroom, catalogue)` |
+| **Domain event** | Something that happened that other parts care about. Named in the past tense | "When X happens, Y must also happen" | `OrderPlaced`, reacted to by Loyalty and Supplies |
+| **Factory** | Builds a complicated aggregate in one valid step | Constructors with many rules | `Till.place_order` builds and places a valid `Order` |
+
+## Value objects
+
+Make them immutable (`frozen=True`), compare them by value, and check their rules when they're made. Do sums in whole units, never floats: `3.20 + 2.60` is `5.800000000000001`.
+
+```python caption="cafe/ordering/money.py: Money, a value object"
+@dataclass(frozen=True)
+class Money:
+    pence: int
+
+    def __post_init__(self):
+        if not isinstance(self.pence, int):
+            raise TypeError(f"Money is a whole number of pence, such as Money(320), not {self.pence!r}")
+
+    def __add__(self, other):
+        return Money(self.pence + other.pence)
+```
+
+`Money(320) + Money(260)` is `Money(580)`, which prints as `£5.80`, and `Money(320) == Money(320)` is `True`.
+
+## Entities
+
+Give an entity an id, and base `__eq__` and `__hash__` on the id alone, so `LoyaltyCard("C42", stamps=3) == LoyaltyCard("C42", stamps=5)` is `True`. Two orders for one latte are still two different Orders.
+
+## Aggregates: rules for the root
+
+- Change the inside only through the root's methods (`order.add(...)`, `order.place()`). Hand out read-only views, such as a tuple of lines.
+- Keep the **invariants** true after every method: here, quantities from 1 to 20, no empty Order placed, no change once placed, and a total that is always the sum of its lines.
+- Keep aggregates small. Refer to other aggregates by id (`customer="C42"`), not by holding them.
+- Save one aggregate per transaction. Update other aggregates through domain events.
+
+```python caption="A placed Order refuses changes"
+>>> order.add("tea", MENU["tea"])
+cafe.ordering.order.OrderError: Order 7 has been placed, so it can't be changed
+```
+
+## Repositories
+
+One repository per aggregate root, never per table. The domain defines it as a port (a `Protocol`), and adapters outside the domain implement it: `InMemoryOrderRepository` for tests and `JsonFileOrderRepository` for real use. Run the same tests against every adapter.
+
+## Domain events
+
+The aggregate records the event and the application publishes it after saving. Events carry plain values, not the aggregate itself.
+
+```python caption="Order.place() records OrderPlaced; the Till publishes it"
+>>> order.pull_events()
+[OrderPlaced(order_number=7, customer='C42', menu_items=(('latte', 2),), drinks=2, total_pence=640)]
+```
+
+## Ports and adapters (hexagonal architecture)
+
+| Part | Where | Café example |
+| --- | --- | --- |
+| **Domain** (inside) | `cafe/ordering`, `cafe/loyalty`, `cafe/supplies`, `cafe/shared` | No `json`, `argparse`, `print` or `supplyco` |
+| **Driving adapter** | Calls into the domain | `cafe/adapters/cli.py`, and the tests |
+| **Driven port** | An interface the domain needs | `OrderRepository`, `Supplier` |
+| **Driven adapter** | Implements a driven port | `memory.py`, `json_file.py`, `supplyco.py` |
+
+A test can check the rule: `tests/test_hexagon.py` fails if the domain imports anything from the outside.
+
+## Is it worth it?
+
+Use the full set of building blocks in the **core** subdomain, where the rules are complicated and keep changing (the café's Ordering). Use a simple model for **supporting** subdomains, buy **generic** ones (card payments), and use a plain function where there's no domain to speak of (the market tea stall).

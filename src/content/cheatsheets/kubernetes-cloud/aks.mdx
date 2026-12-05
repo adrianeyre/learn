@@ -1,0 +1,138 @@
+---
+title: AKS
+description: The az and kubectl commands for running the café on Azure Kubernetes Service. Sign in, push to Azure Container Registry, create and change a cluster and its node pools, expose the café through a Gateway, use Microsoft Entra Workload ID and clean up.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Azure CLI: '2.94'
+    Docker Engine: '29.10'
+    kubectl: '1.36'
+    Kubernetes: '1.37'
+---
+
+## How AKS fits together
+
+Azure runs the control plane, free on the **Free tier**. Your Nodes are VMs in **node pools**. Everything goes in the **resource group** `learn-rg` in `uksouth`. AKS keeps the Nodes, disks and load balancer in a second group, `MC_learn-rg_learn_uksouth`. Everything else costs money until you delete it.
+
+
+## Set up
+
+| Command                                                | What it does                                        |
+| ------------------------------------------------------ | --------------------------------------------------- |
+| `az login`                                             | Sign in through your web browser                    |
+| `az account show --output table`                       | Show the subscription you're using                  |
+| `az account set --subscription NAME_OR_ID`             | Switch to another subscription                      |
+| `az group create --name learn-rg --location uksouth`   | Make the resource group                             |
+| `az config set defaults.group=learn-rg`                | Use `learn-rg` when no group is given               |
+| `az aks install-cli`                                   | Install kubectl and kubelogin                       |
+
+The tables below leave out `--resource-group learn-rg`, so set the default group first.
+
+## Push to Azure Container Registry
+
+```bash caption="Choose a unique name, make a Basic registry, sign Docker in, then build for x86-64 Nodes and push"
+ACR_NAME=learncafe$RANDOM$RANDOM
+az acr create --resource-group learn-rg --name $ACR_NAME --sku Basic
+az acr login --name $ACR_NAME
+docker build --platform linux/amd64 --tag $ACR_NAME.azurecr.io/learn-cafe:1.0 .
+docker push $ACR_NAME.azurecr.io/learn-cafe:1.0
+```
+
+| Command                                                | What it does                                        |
+| ------------------------------------------------------ | --------------------------------------------------- |
+| `az acr repository show-tags --name $ACR_NAME --repository learn-cafe --output table` | List an image's tags |
+| `az aks update --name learn --attach-acr $ACR_NAME`    | Give the Nodes **AcrPull** on the registry          |
+| `az aks check-acr --name learn --acr $ACR_NAME.azurecr.io` | Check the Nodes can pull from it                |
+
+## Create and connect
+
+```bash caption="Create a Free-tier cluster with two Nodes that can pull from your registry, then connect kubectl"
+az aks create --resource-group learn-rg --name learn --tier free --node-count 2 --node-vm-size Standard_D2s_v5 --attach-acr $ACR_NAME
+az aks get-credentials --resource-group learn-rg --name learn
+```
+
+| Command                                                | What it does                                        |
+| ------------------------------------------------------ | --------------------------------------------------- |
+| `az aks create --name learn --sku automatic`           | Or **AKS Automatic**: Azure manages the Nodes       |
+| `az aks list --output table`                           | List clusters                                       |
+| `NODE_RG=$(az aks show --name learn --query nodeResourceGroup --output tsv)` | Save the `MC_` group's name   |
+| `az aks update --name learn --tier standard`           | Standard tier: an uptime guarantee, ~$0.10 an hour  |
+| `az aks stop --name learn`                             | Stop the cluster to save money; `az aks start`      |
+
+The context is called `learn`.
+
+## Versions and upgrades
+
+| Command                                                | What it does                                        |
+| ------------------------------------------------------ | --------------------------------------------------- |
+| `az aks get-versions --location uksouth --output table` | Versions on offer, and their upgrades              |
+| `az aks get-upgrades --name learn --output table`      | Versions this cluster can move to                   |
+| `az aks upgrade --name learn --kubernetes-version 1.37` | Upgrade the control plane and every pool           |
+| `az aks update --name learn --auto-upgrade-channel stable` | Upgrade automatically (or `patch`, `rapid`, `none`) |
+
+## Node pools
+
+The first pool, `nodepool1`, is a **System** pool for the cluster's own helpers. Add **User** pools for apps.
+
+| Command                                                | What it does                                        |
+| ------------------------------------------------------ | --------------------------------------------------- |
+| `az aks nodepool list --cluster-name learn --output table` | List node pools                                 |
+| `az aks scale --name learn --nodepool-name nodepool1 --node-count 3` | Change a pool's Node count            |
+| `az aks nodepool add --cluster-name learn --name userpool --mode User --node-count 1 --node-vm-size Standard_D2s_v5` | Add a User pool |
+| `az aks nodepool update --cluster-name learn --name userpool --enable-cluster-autoscaler --min-count 1 --max-count 3` | Let AKS scale it |
+| `az aks nodepool upgrade --cluster-name learn --name userpool --kubernetes-version 1.37` | Upgrade one pool   |
+| `az aks nodepool delete --cluster-name learn --name userpool` | Delete a pool and its Nodes                  |
+
+## Deploy and expose the café
+
+```bash caption="From sample-app: one Pod that recreates (its disk fits one Node), the image from your registry, then a load balancer"
+kubectl apply -f k8s/configmap.yaml -f k8s/secret.yaml -f k8s/pvc.yaml -f k8s/deployment.yaml -f k8s/service.yaml
+kubectl scale deployment/cafe --replicas=1
+kubectl patch deployment cafe --patch '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}'
+kubectl set image deployment/cafe cafe=$ACR_NAME.azurecr.io/learn-cafe:1.0
+kubectl patch service cafe --patch '{"spec":{"type":"LoadBalancer"}}'
+EXTERNAL_IP=$(kubectl get service cafe --output jsonpath='{.status.loadBalancer.ingress[0].ip}')
+```
+
+The storage claim gets an Azure Disk from the default StorageClass, `managed-csi`. The Service gets its own public IP and rules on the shared `kubernetes` load balancer: see them with `az network lb list --resource-group $NODE_RG` and `az network public-ip list --resource-group $NODE_RG`.
+
+## Gateway API
+
+Add `--enable-gateway-api --enable-app-routing-istio` to `az aks create` or `az aks update`. Then use `gatewayClassName: approuting-istio`, and one address serves many apps. The NGINX Ingress add-on has been out of support since November 2026.
+
+```bash caption="With the café Service back to ClusterIP: apply cafe-gateway.yaml, wait for its address, then visit it"
+kubectl apply -f cafe-gateway.yaml
+kubectl wait --for=condition=Programmed gateways.gateway.networking.k8s.io/cafe --timeout=5m
+GATEWAY_IP=$(kubectl get gateways.gateway.networking.k8s.io cafe --output jsonpath='{.status.addresses[0].value}')
+curl --header 'Host: cafe.localtest.me' http://$GATEWAY_IP/
+```
+
+## Microsoft Entra Workload ID
+
+A **federated credential** makes a **managed identity** trust one ServiceAccount, so its Pods get Azure credentials with no key.
+
+```bash caption="Turn on Workload ID, create a managed identity and trust the ServiceAccount specials-reader"
+az aks update --resource-group learn-rg --name learn --enable-oidc-issuer --enable-workload-identity
+AKS_OIDC_ISSUER=$(az aks show --resource-group learn-rg --name learn --query oidcIssuerProfile.issuerUrl --output tsv)
+az identity create --resource-group learn-rg --name specials-reader
+az identity federated-credential create --name specials-reader --identity-name specials-reader --resource-group learn-rg --issuer $AKS_OIDC_ISSUER --subject system:serviceaccount:default:specials-reader --audience api://AzureADTokenExchange
+```
+
+Give the identity a role, such as Storage Blob Data Reader, with `az role assignment create`. Annotate the ServiceAccount with `azure.workload.identity/client-id` (from `az identity show --name specials-reader --query clientId`), and label the Pod `azure.workload.identity/use: "true"`.
+
+## Clean up
+
+Delete the Service and storage claim first, then the resource group. That deletes the registry, the cluster and the `MC_` group.
+
+```bash caption="Delete the Service and claim, then the resource group, the kubeconfig entries and the default group"
+kubectl delete service cafe
+kubectl delete -f k8s/deployment.yaml -f k8s/pvc.yaml
+az group delete --name learn-rg --yes --no-wait
+kubectl config delete-context learn
+kubectl config delete-cluster learn
+kubectl config delete-user clusterUser_learn-rg_learn
+az config unset defaults.group
+az group list --output table
+```
+
+Wait until neither `learn-rg` nor `MC_learn-rg_learn_uksouth` is listed.

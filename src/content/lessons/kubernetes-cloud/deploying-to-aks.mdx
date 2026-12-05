@@ -1,0 +1,260 @@
+---
+title: Deploying to AKS (Azure)
+description: Create a small AKS cluster on Microsoft Azure with the az command, run the café from your own Azure Container Registry, open it to the internet with a load balancer, then delete every resource you made.
+estimatedMinutes: 25
+recommendedLessons:
+  - kubernetes-fundamentals/services-and-networking
+  - kubernetes-fundamentals/configmaps-and-secrets
+  - docker/registries-and-tags
+  - kubernetes-cloud/container-registries
+  - kubernetes-cloud/managed-kubernetes-explained
+relatedCheatsheets:
+  - aks
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Azure CLI: '2.94'
+    Docker Engine: '29.10'
+    kubectl: '1.36'
+    kind: '0.33'
+    Kubernetes: '1.37'
+cloud: true
+---
+
+<CostCallout>
+
+This Lesson creates an AKS cluster with two Nodes, a container registry, a small disk and a public load balancer in Azure's UK South region. While it all exists, expect it to cost **about 25p an hour** (roughly £6 a day if you forget it):
+
+- **The control plane:** nothing. AKS's **Free tier** has no charge for running the cluster's brain, but it has no uptime guarantee.
+- **Two Nodes** (`Standard_D2s_v5` virtual machines) and their disks: about 22p an hour together. This is most of the cost.
+- **The load balancer and its public IP addresses:** about 3p an hour, plus a tiny amount for the data it carries.
+- **Azure Container Registry (Basic):** about 13p for each day it exists.
+
+The cluster takes several minutes to create, so set aside about 30 minutes in all, then do the Clean-up Step straight away. New Azure accounts usually come with free credit for their first 30 days, which covers this Lesson many times over. Prices are approximate (converted from US dollars) and change over time, so check the [AKS](https://azure.microsoft.com/en-gb/pricing/details/kubernetes-service/), [Virtual Machines](https://azure.microsoft.com/en-gb/pricing/details/virtual-machines/linux/), [Load Balancer](https://azure.microsoft.com/en-gb/pricing/details/load-balancer/) and [Container Registry](https://azure.microsoft.com/en-gb/pricing/details/container-registry/) pricing pages.
+
+</CostCallout>
+
+<Overview>
+**AKS** (Azure Kubernetes Service) is Microsoft's managed Kubernetes. You've run the Learn Café on kind, a practice cluster on your own laptop. A managed cluster is the real thing: Azure runs the control plane, gives you Nodes that are Azure virtual machines, and connects Kubernetes to its own disks, networks and load balancers. You still use the same `kubectl` and the same Sample App files.
+
+This is how many teams run their apps in production, especially companies that already use Microsoft Azure for their accounts, databases and other services. The skills here are the ones you'd use at work: keep an image in a private registry, create a cluster from the command line, connect `kubectl`, and give an app a public address. You'll also meet two things that catch people out when they leave kind behind: images built for the wrong kind of computer, and cloud disks that only plug into one Node at a time.
+
+This Lesson builds on Container Registries, where you met Azure Container Registry, and on Lessons 3 and 4, which did the same job on GKE and EKS. Comparing them is the point of the last Lesson. The next Lesson, Cloud Load Balancers & Ingress, starts from exactly the cluster you build here.
+
+There are two Terminal Labs. In the first you make a registry with `az acr create`, build and push the café image, create the cluster with `az aks create` and connect `kubectl`. In the second you deploy the café, make it safe for a cloud disk, open it to the internet and look at everything Azure made for you. The Labs are free. If you want to do it for real, type the same commands in your own terminal with your own Azure account, and finish with the Clean-up Step.
+</Overview>
+
+<Step id="the-plan" title="The plan: the café on AKS">
+In this Lesson you run the Learn Café on **AKS** (Azure Kubernetes Service), Microsoft's managed Kubernetes. Azure runs the control plane for you. You get Nodes, which are Azure **virtual machines** (VMs), and you talk to the cluster with the same `kubectl` as on kind.
+
+Everything you make goes in one **resource group**: Azure's folder for related resources. Yours is called `learn-rg`, in the `uksouth` region (London). At the end, deleting the folder deletes everything inside it.
+
+You need the **Azure CLI**, the `az` command, and an Azure account. Sign in with `az login`. It opens your web browser, then lists your **subscriptions** (the account that pays). If you have more than one, choose the one to use. Then check which one is active:
+
+```bash caption="Sign in to Azure, then show the subscription you're using"
+az login
+az account show --output table
+```
+
+The table shows your subscription's name and ID, and `IsDefault` set to `True`. If you see `Please run 'az login' to setup account.`, the sign-in didn't finish, so run `az login` again.
+</Step>
+
+<Step id="push-the-image" title="Push the café image to a new registry">
+Lesson 2 pushed the café to **Azure Container Registry** (ACR), then deleted it. So make a new one. A registry's name must be unique across the whole of Azure, so `$RANDOM` adds random numbers. Set the name once and use it in every command:
+
+```bash caption="Choose a registry name, then create the resource group and the registry"
+ACR_NAME=learncafe$RANDOM$RANDOM
+echo $ACR_NAME
+az group create --name learn-rg --location uksouth
+az acr create --resource-group learn-rg --name $ACR_NAME --sku Basic
+az acr login --name $ACR_NAME
+```
+
+If `az acr create` says the name is taken, set `ACR_NAME` again and retry. `az acr login` prints `Login Succeeded`. Keep this terminal open: if you open a new one, set `ACR_NAME` to the same value again.
+
+Now build the image and push it. AKS Nodes are **x86-64** computers, so build with `--platform linux/amd64`, as in Lesson 2. An image built for an Arm computer, such as a newer Mac, would fail on them with `exec format error`.
+
+```bash caption="Build the café for x86-64 Nodes, push it to your registry, then list its tags"
+cd learn/sample-app
+docker build --platform linux/amd64 --tag $ACR_NAME.azurecr.io/learn-cafe:1.0 .
+docker push $ACR_NAME.azurecr.io/learn-cafe:1.0
+az acr repository show-tags --name $ACR_NAME --repository learn-cafe --output table
+```
+
+The last command prints a small table with one tag, `1.0`. The image's full name is your registry's address, then `learn-cafe:1.0`.
+</Step>
+
+<Step id="create-the-cluster" title="Create the AKS cluster">
+Now ask Azure for a cluster. This is the slow part: it takes **several minutes**, often five to ten.
+
+```bash caption="Create a Free-tier AKS cluster with two Nodes that can pull from your registry"
+az aks create --resource-group learn-rg --name learn --tier free --node-count 2 --node-vm-size Standard_D2s_v5 --attach-acr $ACR_NAME
+```
+
+Here is what each part means:
+
+- `--name learn` names the cluster `learn`. It goes in `learn-rg` and in that group's region, `uksouth`.
+- `--tier free` chooses the **Free tier**: no control-plane charge and no uptime guarantee. That suits learning. Real apps use the **Standard tier**, which costs about 8p an hour.
+- `--node-count 2` gives two Nodes. Leave it out and you get three.
+- `--node-vm-size Standard_D2s_v5` picks a small VM: 2 virtual CPUs and 8 GB of memory. The first group of Nodes, the **system node pool**, also runs the cluster's own helpers, so AKS needs at least 2 CPUs and 4 GB there. It doesn't allow cheaper **B-series** VMs. If you leave the size out, Azure picks one for you, so always name it to know what you're paying for.
+- `--attach-acr` gives the Nodes permission to **pull** (download) images from your registry. Your account needs permission to hand out roles for this. If you made the subscription yourself, you have it.
+
+When it finishes, `az` prints a long block of JSON describing the cluster. Look for `"provisioningState": "Succeeded"`. If it fails with a **quota** error, your subscription can't run that many CPUs in this region: try `--node-count 1`.
+</Step>
+
+<Step id="connect-kubectl" title="Connect kubectl to the cluster">
+`az aks get-credentials` adds the cluster to `kubectl`'s settings file. It adds a **context** called `learn`, and switches to it:
+
+```bash caption="Fetch the cluster's credentials, then check the context and the Nodes"
+az aks get-credentials --resource-group learn-rg --name learn
+kubectl config current-context
+kubectl get nodes
+```
+
+`kubectl config current-context` prints `learn`. `kubectl get nodes` lists two Nodes with names like `aks-nodepool1-12345678-vmss000000`, each `Ready`. `vmss` stands for **VM scale set**: Azure's group of identical VMs, which AKS grows and shrinks for you.
+
+There's no control-plane Node in the list. The control plane runs on Microsoft's own machines, which you never see. That's the "managed" in managed Kubernetes. Every `kubectl` command from now on goes to Azure, not to kind.
+
+Now walk through everything so far, from checking your subscription to listing the Nodes, in the Terminal Lab. Each Step explains the command first, then you type it and see what Azure prints.
+
+<TerminalLab id="registry-and-cluster" />
+</Step>
+
+<Step id="deploy-the-cafe" title="Deploy the café, with one Pod">
+Apply the same Sample App files you used on kind. The Deployment names the image `learn-cafe:1.0`, which only exists on your computer, so point it at your registry's image with `kubectl set image`.
+
+There's one more thing to change, and it matters. The café keeps its orders on a **PersistentVolumeClaim**, and AKS makes a real **Azure Disk** for it. That disk is **ReadWriteOnce**: it can be plugged into **only one Node at a time**. On kind every Pod shared one Node, so two café Pods could share the disk. In the cloud, a second Pod might start on the other Node and get stuck with a **Multi-Attach error**. So make two changes:
+
+- `kubectl scale` runs **one** café Pod instead of two.
+- `kubectl patch` changes how the Deployment updates its Pods to **Recreate**. Normally it starts each new Pod **before** stopping the old one (a **rolling update**), so the new Pod could land on the other Node and wait for ever for a disk the old Pod still holds. Recreate stops the old Pod first, so it lets go of the disk, and then starts the new one. The cost is a short gap in service during each update.
+
+```bash caption="Apply the café's files, run one Pod, make it recreate on updates, and use the image from your registry"
+kubectl apply -f k8s/configmap.yaml -f k8s/secret.yaml -f k8s/pvc.yaml -f k8s/deployment.yaml -f k8s/service.yaml
+kubectl scale deployment/cafe --replicas=1
+kubectl patch deployment cafe --patch '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}'
+kubectl set image deployment/cafe cafe=$ACR_NAME.azurecr.io/learn-cafe:1.0
+kubectl rollout status deployment/cafe --timeout=10m
+kubectl get pods,pvc
+```
+
+`kubectl apply` prints a line for each object it creates, such as `deployment.apps/cafe created`. For a moment the first Pods show `ErrImagePull`, because they asked for `learn-cafe:1.0`. That's expected, and they're replaced once you set the image. The rollout takes a minute or two while the Node pulls the image and Azure makes the disk. It ends with `deployment "cafe" successfully rolled out`. Then the Pod is `Running` and `1/1` ready, and the claim `cafe-data` is `Bound`, with the storage class `managed-csi`.
+
+<PreferenceBlock for="hands-on" title="Use kubectl describe when a Pod is stuck">
+
+If the Pod isn't `Running` after a few minutes, look at its Events:
+
+```bash caption="Show the café Pod's details and recent Events"
+kubectl describe pod --selector app.kubernetes.io/name=learn-cafe
+```
+
+If the Pod using your registry's image shows `ErrImagePull` or `ImagePullBackOff`, the Node couldn't pull it: check the image name, and that you used `--attach-acr`. A `Multi-Attach error` means two Pods wanted the disk at once: check that you scaled to one Pod and switched to Recreate. `exec format error` in `kubectl logs deployment/cafe` means the image was built for the wrong kind of computer: rebuild with `--platform linux/amd64` and push again.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="expose-the-cafe" title="Open the café to the internet">
+The café's Service is `ClusterIP`, so only the cluster can reach it. Change it to a **`LoadBalancer`** Service. On kind, this type waits forever, because nothing can make a load balancer. On AKS, Azure's **cloud controller** sees it and gives the café a **public IP address** on an **Azure Load Balancer**:
+
+```bash caption="Change the café Service to a LoadBalancer, then watch for its public address"
+kubectl patch service cafe --patch '{"spec":{"type":"LoadBalancer"}}'
+kubectl get service cafe --watch
+```
+
+At first, `EXTERNAL-IP` says `<pending>`. Within a minute or two it changes to a real public IP address. Press **Ctrl+C** to stop watching. Then save the address and visit the café:
+
+```bash caption="Save the café's public address, then ask it for its welcome and place an order"
+EXTERNAL_IP=$(kubectl get service cafe --output jsonpath='{.status.loadBalancer.ingress[0].ip}')
+curl http://$EXTERNAL_IP/
+curl --request POST --header 'Content-Type: application/json' --data '{"item": "tea", "customer": "Sam"}' http://$EXTERNAL_IP/orders
+```
+
+The café answers with its menu and the message "Welcome to the Learn Café, now on Kubernetes!", just as on kind (JSON writes `é` as `\u00e9`). `served_by` names your one Pod. The order comes back with an `id`. You can also open `http://` and the address in your web browser. Anyone on the internet can now reach your café, which is one more reason to clean up when you finish.
+</Step>
+
+<Step id="what-azure-made" title="See what Azure made for you">
+You asked for a cluster, but Azure made much more. AKS puts the cluster's parts in a second resource group, the **node resource group**. Its name starts with `MC_`, followed by your group, cluster and region. Ask AKS for its name, then list what's inside:
+
+```bash caption="Find the node resource group, then list everything in it"
+NODE_RG=$(az aks show --resource-group learn-rg --name learn --query nodeResourceGroup --output tsv)
+echo $NODE_RG
+az resource list --resource-group $NODE_RG --output table
+```
+
+`echo` prints `MC_learn-rg_learn_uksouth`. The table lists, among other things:
+
+- a **virtual machine scale set**: your two Nodes;
+- a **virtual network** and a **network security group**: the cluster's private network and its firewall rules;
+- a **load balancer** called `kubernetes`, and **public IP addresses**: one for the café, and one the Nodes use to reach the internet;
+- a **disk** whose name starts with `pvc-`: the café's orders;
+- a **managed identity**: the Nodes' identity, which `--attach-acr` allowed to pull from your registry.
+
+AKS manages this group for you, so don't change things in it by hand. It's deleted with the cluster.
+
+<PreferenceBlock for="visual" title="Where the money goes">
+
+```text caption="Your resource group, the node resource group AKS made, and the control plane Microsoft runs"
++-- learn-rg (yours) --------------+     +-- Microsoft's machines ------+
+|  learncafe... registry  (~13p/d) |     |  AKS control plane           |
+|  learn cluster (a pointer) ------+---->|  Free tier: no charge        |
++----------------------------------+     +------------------------------+
+                 |
+                 v
++-- MC_learn-rg_learn_uksouth (made by AKS, charged by the hour) ------+
+|  2 Nodes (VM scale set) + their disks     ~22p/h                     |
+|  load balancer "kubernetes" + 2 public IPs ~3p/h                     |
+|  pvc-... disk (the café's orders), network, firewall, identity       |
++----------------------------------------------------------------------+
+```
+
+Almost all the cost is in the bottom box, the one you didn't ask for by name. Deleting `learn-rg` deletes the cluster, and the cluster takes the bottom box with it.
+
+</PreferenceBlock>
+
+Now do the whole deployment in the second Terminal Lab: apply the files, make the café safe for its disk, open it to the internet and list what Azure made.
+
+<TerminalLab id="deploy-and-expose" />
+</Step>
+
+<CleanUpStep id="clean-up" title="Clean up: delete everything">
+If you only did the Terminal Labs, nothing was created and there's nothing to delete. If you ran the commands for real, do this Step now.
+
+Delete things in the right order. First delete the café's Service, so AKS removes its load balancer rule and public IP address. Then delete the Deployment and the storage claim, so AKS deletes the disk. Last, delete the whole resource group. That deletes the registry, the cluster and, with the cluster, the `MC_` node resource group with its Nodes, network and anything else left in it.
+
+<TryIt>
+
+```bash caption="Delete the Service (and its address), the Deployment and the storage claim (and its disk), then the resource group"
+kubectl delete service cafe
+kubectl delete -f k8s/deployment.yaml -f k8s/pvc.yaml
+az group delete --name learn-rg --yes --no-wait
+```
+
+```bash caption="Remove the cluster from kubectl's settings, and the image and registry login from Docker"
+kubectl config delete-context learn
+kubectl config delete-cluster learn
+kubectl config delete-user clusterUser_learn-rg_learn
+docker image rm $ACR_NAME.azurecr.io/learn-cafe:1.0
+docker logout $ACR_NAME.azurecr.io
+```
+
+</TryIt>
+
+`--yes` skips the "are you sure?" question, and `--no-wait` gives you your prompt back while Azure deletes in the background. It takes several minutes. Then check nothing is left:
+
+<TryIt>
+
+```bash caption="List your resource groups"
+az group list --output table
+```
+
+</TryIt>
+
+Wait until neither `learn-rg` nor `MC_learn-rg_learn_uksouth` is listed. You might see a group called `NetworkWatcherRG`, which Azure makes by itself when you create a network. It's free, so you can leave it. Your kind cluster from Kubernetes Fundamentals is untouched: switch back to it with `kubectl config use-context kind-learn`.
+</CleanUpStep>
+
+<KeyPoints>
+- `az aks create` makes a managed cluster: Azure runs the control plane, and the Free tier charges nothing for it, but you pay for every Node, disk and load balancer.
+- `--attach-acr` lets the Nodes pull from your registry; build with `--platform linux/amd64` because the Nodes are x86-64.
+- The Sample App's manifests run unchanged apart from the image name, but a ReadWriteOnce disk plugs into one Node at a time, so the café runs one Pod with the Recreate strategy.
+- A `LoadBalancer` Service gets a public IP address on an Azure Load Balancer within a minute or two.
+- AKS keeps the cluster's parts in an `MC_` node resource group; `az group delete --name learn-rg` removes everything, including that group.
+</KeyPoints>

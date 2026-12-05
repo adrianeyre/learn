@@ -1,0 +1,124 @@
+---
+title: API Design Checklist
+description: What to check before you publish or change a web API, Lesson by Lesson. Resources and URLs, methods and status codes, shapes, errors, pagination, safe retries, versioning, contracts and choosing a style, each with what the Learn Café's ordering API does.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    FastAPI: '0.165.1'
+    pytest: '9.2.0'
+    curl: '8.7'
+    Git: '2.54'
+---
+
+## How to use it
+
+Go down the list before you publish an API, and again before every change. Each line is something a client developer will thank you for. The café's examples are from `main` in the practice repository, served with `python -m cafe serve`.
+
+![One order, checked against the checklist. The request: POST /v2/orders is a verb method and a noun URL; Content-Type: application/json says what the body is; an Idempotency-Key makes it safe to send again; the body with customer_id and lines is one shape, in snake_case. The answer: HTTP/1.1 201 Created is a status that tells the truth; location: /v2/orders/24 says where the new order is; the amount is a string with a currency, so money is never rounded; placed_at is in ISO 8601, in UTC. When it goes wrong: HTTP/1.1 422 Unprocessable Content is a 4xx code the client can fix; content-type: application/problem+json means Problem Details; a pointer names the field to fix.](/cheatsheets/api-design/anatomy-of-a-good-exchange.svg)
+
+## Resources and URLs
+
+| ✓ | Check | In the café |
+| --- | --- | --- |
+| ☐ | URLs name **things** (nouns); the method is the verb | `/v2/orders`, not `/createOrder` |
+| ☐ | A collection is plural; one item adds its id | `/v2/orders`, `/v2/orders/24` |
+| ☐ | Nest only to show who owns what, one level deep | `/v2/customers/C42/orders` |
+| ☐ | Lower case, with hyphens between words | `/v2/menu/flat-white` |
+| ☐ | Filters, sorting and pages go in the query string | `/v2/orders?status=brewing` |
+
+## Methods and status codes
+
+| ✓ | Check | In the café |
+| --- | --- | --- |
+| ☐ | `GET` only reads: it's **safe** to call any number of times | `GET /v2/menu` |
+| ☐ | `POST` makes something new: `201` and a `location` | `location: /v2/orders/24` |
+| ☐ | `PUT` replaces the whole thing; `PATCH` changes part of it | `PUT /v2/customers/C99`, `PATCH /v2/orders/20` |
+| ☐ | `DELETE` answers `204` with no body | `DELETE /v2/orders/21` |
+| ☐ | The status code tells the truth: never `200` with an error inside | `404`, `409`, `422` |
+
+## Request and response shapes
+
+| ✓ | Check | In the café |
+| --- | --- | --- |
+| ☐ | One naming style, used everywhere | `customer_id`, `placed_at` (snake_case) |
+| ☐ | Money is a string with a currency, never a float | `{"amount":"3.20","currency":"GBP"}` |
+| ☐ | Dates and times are ISO 8601, in UTC | `"2026-03-02T11:14:00Z"` |
+| ☐ | Lists are wrapped in an object, so fields can be added later | `{"items":[…],"next":…}` |
+| ☐ | Only public fields go out; unknown fields coming in are refused | No `cost_pence`; `"price"` gets `422` |
+
+## Errors that help
+
+| ✓ | Check | In the café |
+| --- | --- | --- |
+| ☐ | Every error is **Problem Details** (RFC 9457) | `content-type: application/problem+json` |
+| ☐ | It has `type`, `title`, `status`, `detail` and `instance` | `"type":"…/problems/order-not-found"` |
+| ☐ | `detail` says what to do next, in plain words | "Check the id, or list orders with GET /orders." |
+| ☐ | Field errors point at the field | `{"pointer":"#/lines/0/quantity"}` |
+| ☐ | No stack traces, SQL or server paths | Only the five fields (and `errors`) |
+
+## Pagination, filtering and sorting
+
+| ✓ | Check | In the café |
+| --- | --- | --- |
+| ☐ | Every list is paged, with a default and a maximum size | `limit` is 10, at most 50: `?limit=100` gets `422` |
+| ☐ | Pages use a **cursor**, so nothing is skipped or repeated | `"next":"/v2/orders?limit=2&cursor=…"` |
+| ☐ | `next` is a ready-made URL, `null` on the last page | Keeps `status` and `sort` |
+| ☐ | Filters and sorting are query parameters | `?status=ready&sort=placed_at` (`-placed_at` is newest first) |
+| ☐ | A bad cursor is the client's mistake | `400` `invalid-cursor` |
+
+## Idempotency and safe retries
+
+| ✓ | Check | In the café |
+| --- | --- | --- |
+| ☐ | `GET`, `PUT` and `DELETE` are idempotent: twice is the same as once | The second `PUT /v2/customers/C99` gets `200`, not `201` |
+| ☐ | `POST` accepts an `Idempotency-Key`; a retry gets the first answer back | `idempotent-replayed: true` |
+| ☐ | The same key with a different body is refused | `422` `idempotency-key-reused` |
+| ☐ | Clients retry only timeouts and 5xx, with a growing pause | Never a 4xx unchanged |
+
+```text caption="The same POST /v2/orders sent twice with Idempotency-Key: 7f3c9a2e (date, server and body trimmed)"
+HTTP/1.1 201 Created
+location: /v2/orders/24
+
+HTTP/1.1 201 Created
+location: /v2/orders/24
+idempotent-replayed: true
+```
+
+## Versioning and breaking changes
+
+| ✓ | Check | In the café |
+| --- | --- | --- |
+| ☐ | Adding (a URL, a field, an optional input) is safe | Clients ignore what they don't know |
+| ☐ | Removing, renaming or changing a type **breaks** clients: make a new version | `/v2` names the customer; `/v1` gives `customer_id` |
+| ☐ | Old and new versions run side by side, sharing the rules | `cafe/v2.py` reuses `cafe/v1.py` |
+| ☐ | The old version says when it ends and where to go | Below |
+| ☐ | Old URLs redirect with `308`, keeping the method | `/orders/1` → `/v1/orders/1` |
+
+```text caption="curl -i http://127.0.0.1:8000/v1/menu/latte (date, server and body trimmed)"
+HTTP/1.1 200 OK
+content-type: application/json
+deprecation: @1796083200
+sunset: Wed, 30 Jun 2027 23:59:59 GMT
+link: </v2>; rel="successor-version"
+```
+
+## Contracts with OpenAPI
+
+| ✓ | Check | In the café |
+| --- | --- | --- |
+| ☐ | The API is described in an OpenAPI document | `python -m cafe openapi`; `/docs` shows it |
+| ☐ | The published contract is kept in Git | `contract/openapi.json` |
+| ☐ | A test fails if the API breaks the contract | `tests/test_contract.py` |
+| ☐ | Fields have descriptions and examples | `Money.amount`: "as a string so it's never rounded" |
+
+On the `breaking-change` branch, `python -m pytest -q tests/test_contract.py` fails with `'Money.amount changed from string to number'`.
+
+## Choosing a style
+
+| ✓ | Check | In the café |
+| --- | --- | --- |
+| ☐ | **REST** for things clients read and change | `POST /v2/orders` |
+| ☐ | **RPC** for actions that aren't things (every answer is `200`) | `POST /rpc` with `"method":"placeOrder"` |
+| ☐ | **GraphQL** when clients must choose their own fields | `styles/place-order.graphql` (on paper) |
+| ☐ | **Events** when others react in their own time | `cafe.order.placed` in `events.jsonl` |

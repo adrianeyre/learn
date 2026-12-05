@@ -1,0 +1,201 @@
+# Terminal Labs for Building with LLMs › Validating What Comes Back
+labs:
+  - id: trusting-the-reply
+    title: Start Lesson 5 and see the till trust the model
+    intro: You're in the assistant's practice repository with its virtual environment active, on your `lesson-4` branch from the last Lesson. Start Lesson 5 and see what happens when the till believes whatever the model sends.
+    prompt: '(.venv) you@laptop:~/learn-llmapp-practice (lesson-4)$'
+    points: 30
+    steps:
+      - guide: '`git switch --create` makes a new branch from a tag and switches to it. `lesson-5-start` is the assistant exactly as Lesson 4 left it.'
+        task: Type `git switch --create lesson-5 lesson-5-start` and press Enter.
+        hint: '`-c` is the short form of `--create`. The branch name comes first, then the tag.'
+        accept:
+          - git switch --create lesson-5 lesson-5-start
+          - git switch -c lesson-5 lesson-5-start
+          - git checkout -b lesson-5 lesson-5-start
+        output: |
+          Switched to a new branch 'lesson-5'
+        prompt: '(.venv) you@laptop:~/learn-llmapp-practice (lesson-5)$'
+        explain: You're on your own `lesson-5` branch. If you already have one, use `--force-create` (or `-C`) to start it again.
+
+      - guide: Order the unicorn frappe again, with `--verbose` so you can see the model's reply before the till uses it.
+        task: 'Type `python -m cafe order --verbose "A large unicorn frappe and two scones"` and press Enter.'
+        hint: '`--verbose` goes after `order` and before the message in double quotes.'
+        accept:
+          - python -m cafe order --verbose "A large unicorn frappe and two scones"
+          - python3 -m cafe order --verbose "A large unicorn frappe and two scones"
+          - python -m cafe order "A large unicorn frappe and two scones" --verbose
+        output: |
+          {"items": [{"name": "unicorn frappe", "quantity": 1, "milk": null}, {"name": "scone", "quantity": 2, "milk": null}]}
+          error: KeyError: 'unicorn frappe'
+        explain: The same crash as at the end of the last Lesson. The reply matches the schema, but the till found out it was wrong only when it looked the item up, and the customer got a Python error.
+
+      - guide: 'A crash is at least loud. Now hand the till an order that matches the schema just as well, but makes no sense: minus three oat lattes. `python -c` runs one line of Python, and `describe` is the function that prices an order.'
+        task: 'Type `python -c ''from cafe.orders import describe; print(describe({"items": [{"name": "latte", "quantity": -3, "milk": "oat"}]}))''` and press Enter.'
+        hint: Single quotes around the Python code, and double quotes inside it around every name and value.
+        accept:
+          - 'python -c ''from cafe.orders import describe; print(describe({"items": [{"name": "latte", "quantity": -3, "milk": "oat"}]}))'''
+          - 'python3 -c ''from cafe.orders import describe; print(describe({"items": [{"name": "latte", "quantity": -3, "milk": "oat"}]}))'''
+        output: |
+          -3 x Latte (oat milk)             £-9.60
+          Total                             £-9.60
+        explain: "No error at all. `-3` is an integer, so the schema is happy, and the till cheerfully prices it: the café would owe the customer £9.60. A silent wrong answer is worse than a crash. The fix is to check every reply against the café's own rules before the till sees it."
+        featured: true
+
+  - id: validate-and-repair
+    title: Validate, repair and fall back
+    intro: You're on your `lesson-5` branch, where the till still trusts every reply. Take the finished code, read the validator and the repair loop, and watch them handle a fixable order and one that isn't.
+    prompt: '(.venv) you@laptop:~/learn-llmapp-practice (lesson-5)$'
+    points: 30
+    steps:
+      - guide: "`git merge lesson-5-done` brings this Lesson's finished code into your branch, as a fast-forward."
+        task: Type `git merge lesson-5-done` and press Enter.
+        hint: '`merge`, then the tag name, `lesson-5-done`.'
+        accept:
+          - git merge lesson-5-done
+          - git merge --ff-only lesson-5-done
+        output: |
+          Updating 2dc7d55..21b9e1f
+          Fast-forward
+           cafe/__main__.py     |  2 +-
+           cafe/orders.py       | 59 ++++++++++++++++++++++++++++++++++++++++++----------
+           cafe/prompts.py      |  1 +
+           cafe/validate.py     | 41 ++++++++++++++++++++++++++++++++++++
+           tests/test_orders.py | 54 ++++++++++++++++++++++++++++++++++-------------
+           5 files changed, 130 insertions(+), 27 deletions(-)
+           create mode 100644 cafe/validate.py
+        explain: "One new file, `cafe/validate.py`, holds the café's rules. `cafe/orders.py` gains the repair loop, the fallback and the `unavailable` field, and `cafe/prompts.py` gains one line telling the model where to put things the café doesn't sell."
+
+      - guide: Read the validator. Lines 9 to 41 of `cafe/validate.py` are the limit and the `validate_order` function.
+        task: "Type `sed -n '9,41p' cafe/validate.py` and press Enter."
+        hint: Single quotes around `9,41p`, and a lowercase p at the end.
+        accept:
+          - sed -n '9,41p' cafe/validate.py
+          - sed -n 9,41p cafe/validate.py
+        output: |
+          MAX_QUANTITY = 10  # bigger orders go to the counter
+
+
+          def validate_order(order: Any) -> list[str]:
+              """Every problem with the order, or an empty list if it's fine to use."""
+              if not isinstance(order, dict):
+                  return ["the order must be a JSON object"]
+              problems = []
+              if set(order) != {"items", "unavailable"}:
+                  problems.append('the order must have exactly two fields, "items" and "unavailable"')
+              items = order.get("items")
+              if not isinstance(items, list):
+                  return problems + ['"items" must be a list']
+              for i, line in enumerate(items):
+                  where = f"items[{i}]"
+                  if not isinstance(line, dict):
+                      problems.append(f"{where} must be an object")
+                      continue
+                  name, quantity, milk = line.get("name"), line.get("quantity"), line.get("milk")
+                  if name not in MENU:
+                      problems.append(f"{where}.name: {name!r} is not on the menu")
+                  if not isinstance(quantity, int) or isinstance(quantity, bool):
+                      problems.append(f"{where}.quantity: {quantity!r} is not a whole number")
+                  elif not 1 <= quantity <= MAX_QUANTITY:
+                      problems.append(f"{where}.quantity: {quantity} is not between 1 and {MAX_QUANTITY}")
+                  if name in MENU and MENU[name].milk_drink and milk not in MILKS:
+                      problems.append(f"{where}.milk: {milk!r} must be one of {', '.join(MILKS)}")
+                  if name in MENU and not MENU[name].milk_drink and milk is not None:
+                      problems.append(f"{where}.milk: {name} doesn't take milk, so milk must be null")
+              unavailable = order.get("unavailable")
+              if not isinstance(unavailable, list) or not all(isinstance(u, str) for u in unavailable):
+                  problems.append('"unavailable" must be a list of strings')
+              return problems
+        explain: "It checks the shape again (an object with exactly `items` and `unavailable`), the truth (every name is in `MENU`) and the café's business rules (1 to 10 of each, milk only on milk drinks). It collects every problem in a list, each saying where and what's wrong."
+
+      - guide: Give the validator the minus-three lattes from the last Lab, this time with the new `unavailable` field.
+        task: 'Type `python -c ''from cafe.validate import validate_order; print(validate_order({"items": [{"name": "latte", "quantity": -3, "milk": "oat"}], "unavailable": []}))''` and press Enter.'
+        hint: 'Single quotes around the Python code, and `"unavailable": []` after the items list.'
+        accept:
+          - 'python -c ''from cafe.validate import validate_order; print(validate_order({"items": [{"name": "latte", "quantity": -3, "milk": "oat"}], "unavailable": []}))'''
+          - 'python3 -c ''from cafe.validate import validate_order; print(validate_order({"items": [{"name": "latte", "quantity": -3, "milk": "oat"}], "unavailable": []}))'''
+        output: |
+          ['items[0].quantity: -3 is not between 1 and 10']
+        explain: One problem, saying exactly where (`items[0].quantity`) and what's wrong. The schema let `-3` through because it's an integer; the café's own rule catches it.
+
+      - guide: Lines 48 to 75 of `cafe/orders.py` are `take_order`, with its repair loop.
+        task: "Type `sed -n '48,75p' cafe/orders.py` and press Enter."
+        hint: The same `sed -n` command, with `48,75p`.
+        accept:
+          - sed -n '48,75p' cafe/orders.py
+          - sed -n 48,75p cafe/orders.py
+        output: |
+          def take_order(text: str, *, log: Any = None) -> Result:
+              """Ask the model for an order; if the reply isn't valid, show it the problems once and ask again."""
+              messages: list[dict[str, Any]] = order_messages(text)
+              result = Result(order=None)
+              for attempt in (1, 2):
+                  response = complete(messages, response_format=RESPONSE_FORMAT)
+                  result.attempts, result.prompt_tokens = attempt, result.prompt_tokens + response["usage"]["prompt_tokens"]
+                  reply = reply_text(response)
+                  try:
+                      order = json.loads(reply)
+                  except json.JSONDecodeError as error:
+                      problems = [f"the reply is not valid JSON: {error}"]
+                  else:
+                      problems = validate_order(order)
+                  if log:
+                      log(f"attempt {attempt}: {reply}")
+                      for problem in problems:
+                          log(f"  problem: {problem}")
+                  if not problems:
+                      result.order, result.problems = order, []
+                      return result
+                  result.problems = problems
+                  messages = messages + [
+                      {"role": "assistant", "content": reply},
+                      {"role": "user", "content": "That order has problems:\n" + "\n".join(f"- {p}" for p in problems)
+                       + "\nReply with the corrected order as JSON only. Put anything we don't sell in unavailable."},
+                  ]
+              return result
+        explain: 'Two attempts at most. Each one parses and validates the reply. With no problems, it returns the order. Otherwise it adds the model''s reply and a "That order has problems" message to the conversation, and asks again. After two failures, it returns with no order.'
+
+      - guide: Order the unicorn frappe once more. `--verbose` now shows each attempt and any problems with it.
+        task: 'Type `python -m cafe order --verbose "A large unicorn frappe and two scones"` and press Enter.'
+        hint: The same command as in the last Lab.
+        accept:
+          - python -m cafe order --verbose "A large unicorn frappe and two scones"
+          - python3 -m cafe order --verbose "A large unicorn frappe and two scones"
+          - python -m cafe order "A large unicorn frappe and two scones" --verbose
+        output: |
+          attempt 1: {"items": [{"name": "unicorn frappe", "quantity": 1, "milk": "whole"}, {"name": "scone", "quantity": 2, "milk": null}], "unavailable": []}
+            problem: items[0].name: 'unicorn frappe' is not on the menu
+          attempt 2: {"items": [{"name": "scone", "quantity": 2, "milk": null}], "unavailable": ["large unicorn frappe"]}
+          2 x Scone                          £5.00
+          Total                              £5.00
+          Sorry, we don't sell: large unicorn frappe
+        explain: "Attempt 1 still put the frappe in `items`, and the validator caught it before the till did. The model saw the problem and, on attempt 2, moved it to `unavailable`. That reply passed, so the till priced the scones and told the customer, politely, what it couldn't sell. No crash."
+        featured: true
+
+      - guide: Now an order the model can't fix, because the problem is in what the customer asked for.
+        task: 'Type `python -m cafe order --verbose "Fifty lattes for the office, please"` and press Enter.'
+        hint: '`--verbose`, then the message in double quotes.'
+        accept:
+          - python -m cafe order --verbose "Fifty lattes for the office, please"
+          - python3 -m cafe order --verbose "Fifty lattes for the office, please"
+          - python -m cafe order "Fifty lattes for the office, please" --verbose
+        output: |
+          attempt 1: {"items": [{"name": "latte", "quantity": 50, "milk": "whole"}], "unavailable": []}
+            problem: items[0].quantity: 50 is not between 1 and 10
+          attempt 2: {"items": [{"name": "latte", "quantity": 50, "milk": "whole"}], "unavailable": []}
+            problem: items[0].quantity: 50 is not between 1 and 10
+          Sorry, I couldn't take that order automatically. Please order at the counter.
+        explain: "Both attempts read the order correctly: the customer really did ask for 50. But the café's rule is 10 at most, so both fail, and `take_order` gives up after two tries. The customer gets the fallback: safe, honest and useful, and nothing is charged."
+
+      - guide: Finally, run the tests.
+        task: Type `python -m pytest -q` and press Enter.
+        hint: '`-q` is a lowercase q, for quiet.'
+        accept:
+          - python -m pytest -q
+          - python -m pytest --quiet
+          - pytest -q
+          - python -m pytest
+        output: |
+          ....................................                                     [100%]
+          36 passed in 0.15s
+        explain: 'All 36 pass. The new tests check a good order, the unicorn frappe repaired on attempt 2, the fifty lattes falling back, and each rule in `validate_order` (an unknown item, "two", `True` and `0` as quantities, goat milk, milk in a scone and a missing field). Your time will be a little different.'

@@ -1,0 +1,122 @@
+---
+title: Container Networking
+description: Publish a container's port so your computer can reach it, and put containers on a shared network so they can find each other by name.
+estimatedMinutes: 16
+recommendedLessons:
+  - docker/running-containers
+relatedCheatsheets:
+  - docker-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    curl: '8.23'
+---
+
+<Overview>
+A container is sealed off from the rest of your computer. That's one of its best features: an app inside can't see or touch what's outside. But a web app nobody can reach isn't much use, and most real apps are made of several containers that need to talk to each other. **Container networking** is how you decide who can reach what.
+
+You'll meet this every day in real work. A web app in one container needs to talk to a database in another. A browser on your laptop needs to reach a service in a container. And some containers, such as a database, should be reachable only by your app and nothing else. Docker gives you two tools for all of this: **published ports**, which let your computer in, and **networks**, which let containers find each other by name.
+
+In the Volumes & Bind Mounts Lesson you kept the café's orders safe outside its container. Now you'll connect the café to the outside world and to other containers. In the next Lesson, Docker Compose, you'll see Compose build exactly these networks for you from a single file.
+
+You'll do two Terminal Labs. In the first, you start the Learn Café, find out why your computer can't reach it, and publish its port. In the second, you make your own network, reach the café by name from another container, and see how separate networks keep containers apart.
+</Overview>
+
+<Step id="own-network" title="Every container has its own network">
+A container doesn't share your computer's network. It gets its own small network connection, with its own **IP address**: the number other machines use to send it messages, a bit like a house number.
+
+Unless you say otherwise, Docker plugs every new container into a network called the **default bridge**. A **bridge network** is a private network that lives inside Docker on your computer. Containers on it get addresses such as `172.17.0.2`, which mean nothing outside Docker. Docker makes three networks when it's installed, and `docker network ls` lists them:
+
+```text caption="Output of docker network ls on a fresh install"
+NETWORK ID     NAME      DRIVER    SCOPE
+dc97d538b0e5   bridge    bridge    local
+eef12916dcdc   host      host      local
+05f3fb708467   none      null      local
+```
+
+So if you start the café with a plain `docker run --detach --name cafe learn-cafe:1.0` and visit `http://localhost:8000/` from your browser, it fails. The café is running and listening on port 8000, but on **its own** network, not your computer's. Nothing connects the two yet.
+
+A common mistake is to think the `EXPOSE 8000` line in the café's Dockerfile opens the port. It doesn't. `EXPOSE` is only a note that says "this app listens on 8000". `docker ps` shows it as `8000/tcp` in the PORTS column, with no arrow, meaning nothing leads to it.
+</Step>
+
+<Step id="publish-a-port" title="Publish a port">
+To let your computer in, you **publish a port** when you start the container. Docker then passes anything that arrives at a port on your computer (the **host port**) to a port inside the container (the **container port**).
+
+```bash caption="Run the café with host port 8000 published to container port 8000"
+docker run --detach --name cafe --publish 8000:8000 learn-cafe:1.0
+```
+
+The host port always comes first and the container port second. So `--publish 8080:8000` means "port 8080 on my computer goes to port 8000 in the container". The container port is fixed by the app (the café always listens on 8000), but you can pick any free host port. That's handy when you want two copies of the café: one on 8000 and one on 8001, both going to port 8000 inside.
+
+By default Docker publishes on every address your computer has, shown as `0.0.0.0`. That means other computers on your Wi-Fi can reach the port too. Add an address in front, as in `--publish 127.0.0.1:8000:8000`, to accept visits only from your own computer. If a host port is already taken, `docker run` stops with `port is already allocated`: pick another host port or stop whatever is using it.
+
+<TerminalLab id="publish-the-cafe" />
+</Step>
+
+<Step id="user-defined-network" title="Make your own network and find containers by name">
+The default bridge has a catch: containers on it can only reach each other by IP address, and an IP address can change every time a container is replaced. Real apps need a name that stays the same.
+
+So create your own **user-defined bridge network** with `docker network create`, and start containers on it with `--network`. Every user-defined network has a built-in **DNS** server. DNS is the phone book of networks: it turns a name into an IP address. On your own network, each container's name is its phone-book entry, so the name `cafe` leads straight to the café.
+
+```bash caption="Make a network, run the café on it, and reach it by name from another container"
+docker network create cafe-net
+docker run --detach --name cafe --network cafe-net --publish 8000:8000 learn-cafe:1.0
+docker run --rm --network cafe-net curlimages/curl:8.23.0 --silent --show-error http://cafe:8000/healthz
+```
+
+The last command starts a short-lived container from the `curlimages/curl` image, which just runs `curl`. It prints `{"status":"ok"}`. Notice the port: containers on the same network talk to each other on the **container port** (8000) directly. They don't use published ports at all. Publishing is only for traffic from outside Docker.
+
+```text caption="Two ways into the café: a published port from your computer, and DNS by name on cafe-net"
+ your computer                     Docker
++---------------+        +--------------- cafe-net ----------------+
+|  browser or   |  8000  |   +-----------+         +-----------+   |
+|  curl         |------->|-->|   cafe    |<--------|   curl    |   |
+|  localhost    |publish |   |  :8000    |  "cafe" | container |   |
++---------------+        |   +-----------+  (DNS)  +-----------+   |
+                         +-----------------------------------------+
+```
+
+<PreferenceBlock for="hands-on" title="See who answered">
+
+On your own computer, ask the curl container for `http://cafe:8000/` instead of `/healthz`. The `served_by` field shows the café container's hostname, which is the first 12 characters of its container ID in `docker ps`.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="separate-networks" title="Different networks can't meet">
+Networks also keep containers apart. A container on a different network can't find the café by name, or reach it at all. Each network has its own DNS, and the café isn't in that network's phone book. From a container on another network, `curl` fails with `Could not resolve host: cafe`.
+
+This is a simple, strong safety tool. In a real app, a database might sit on a "back" network that only the app joins, while the app also joins a "front" network that the web server uses. The web server can reach the app, but never the database directly.
+
+A container can join more than one network. `docker network connect` plugs a running container into another network, and `docker network disconnect` unplugs it:
+
+```bash caption="Connect the running café to other-net, and disconnect it again"
+docker network connect other-net cafe
+docker network disconnect other-net cafe
+```
+
+The Lab walks through the whole story: a new network, a name lookup that works, one that fails, and connecting the café to fix it.
+
+<TerminalLab id="cafe-net" />
+</Step>
+
+<Step id="tidy-up" title="Look inside a network, and two special ones">
+`docker network inspect cafe-net` shows a network's details as JSON. Two parts are worth looking for: `Subnet`, the range of addresses the network hands out (such as `172.18.0.0/16`), and `Containers`, every running container on the network with its IP address. It's the first place to look when two containers can't talk.
+
+Two more built-in networks are worth knowing:
+
+- **host**: `--network host` drops the container's own network, so it shares your computer's. There are no ports to publish, because the app listens on your computer's ports directly. On Docker Desktop you must switch this on in the settings first.
+- **none**: `--network none` gives the container no network at all, for jobs that should never talk to anything, such as processing a file.
+
+When you tidy up, remove containers before their networks. Docker refuses to remove a network while a container is still connected, and says it "has active endpoints". `docker network prune` removes every network that no container is using.
+
+In the next Lesson, Docker Compose creates a network like `cafe-net` for you, so the services in it find each other by name straight away.
+</Step>
+
+<KeyPoints>
+- Every container gets its own network and IP address, and starts on the default bridge unless you choose another network.
+- `--publish HOST:CONTAINER` lets your computer reach a container; the host port comes first, and `EXPOSE` alone publishes nothing.
+- On a user-defined network, made with `docker network create`, containers find each other by name using Docker's built-in DNS, on the container port.
+- Containers on different networks can't reach each other unless you connect one to both with `docker network connect`.
+</KeyPoints>

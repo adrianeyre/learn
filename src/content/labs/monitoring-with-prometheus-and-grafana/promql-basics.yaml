@@ -1,0 +1,250 @@
+labs:
+  - id: pick-the-series
+    title: Pick series with selectors
+    intro: You're in the Sample App's `sample-app` folder. You'll start this Lesson's stack, then pick the café's request counters with label matchers and look back over a minute with a range vector.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 30
+    steps:
+      - guide: "`scripts/monitoring-lesson.sh 4` resets the stack and starts it from Lesson 4's starting point: Prometheus scrapes everything, and `monitoring/lessons/04-promql-basics.env` makes the kitchen 0.2 seconds slow and fail 1 ticket in 20."
+        task: Type `scripts/monitoring-lesson.sh 4` and press Enter.
+        hint: The script is in the `scripts` folder. Put a space before the 4.
+        accept:
+          - scripts/monitoring-lesson.sh 4
+          - ./scripts/monitoring-lesson.sh 4
+        output: |
+          › docker compose -f compose.monitoring.yaml down --volumes
+          › docker compose -f compose.monitoring.yaml --env-file monitoring/lessons/04-promql-basics.env up --detach --build --wait
+           Network learn-cafe-monitoring_default Created
+           Container learn-cafe-monitoring-cafe-1 Healthy
+           Container learn-cafe-monitoring-kitchen-1 Healthy
+           Container learn-cafe-monitoring-loki-1 Healthy
+           Container learn-cafe-monitoring-pager-1 Healthy
+           Container learn-cafe-monitoring-alertmanager-1 Healthy
+           Container learn-cafe-monitoring-tempo-1 Healthy
+           Container learn-cafe-monitoring-prometheus-1 Healthy
+           Container learn-cafe-monitoring-traffic-1 Healthy
+           Container learn-cafe-monitoring-otel-collector-1 Healthy
+           Container learn-cafe-monitoring-grafana-1 Healthy
+          ✓ Lesson 4 is ready: Grafana http://localhost:3000, Prometheus http://localhost:9090
+        explain: The stack is up, fresh, with the kitchen's fault switch set. Give it a couple of minutes so Prometheus has some history to query.
+
+      - guide: Set `COMPOSE_FILE` so the next `docker compose` commands use the monitoring stack's file.
+        task: Type `export COMPOSE_FILE=compose.monitoring.yaml`.
+        hint: No spaces around the `=`.
+        accept:
+          - export COMPOSE_FILE=compose.monitoring.yaml
+        output: ''
+        explain: Set.
+
+      - guide: 'A metric''s name with one matcher is an **instant vector**: every matching series, with its newest value. `{job="cafe"}` keeps only the café''s series. Put the query in single quotes.'
+        task: 'Type `docker compose run --rm promtool query instant http://prometheus:9090 ''http_requests_total{job="cafe"}''`.'
+        hint: The query goes in single quotes, with double quotes around `cafe`.
+        accept:
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''http_requests_total{job="cafe"}'''
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-4d8a2c6e1f93 Creating
+           Container learn-cafe-monitoring-promtool-run-4d8a2c6e1f93 Created
+          http_requests_total{instance="cafe:8000", job="cafe", method="POST", route="/orders", status="201"} => 83 @[1796331543.822]
+          http_requests_total{instance="cafe:8000", job="cafe", method="GET", route="/", status="200"} => 42 @[1796331543.822]
+          http_requests_total{instance="cafe:8000", job="cafe", method="GET", route="/api/menu/<item_id>", status="200"} => 14 @[1796331543.822]
+          http_requests_total{instance="cafe:8000", job="cafe", method="GET", route="/api/menu", status="200"} => 43 @[1796331543.822]
+          http_requests_total{instance="cafe:8000", job="cafe", method="GET", route="unmatched", status="404"} => 6 @[1796331543.822]
+          http_requests_total{instance="cafe:8000", job="cafe", method="POST", route="/orders", status="502"} => 4 @[1796331543.822]
+        explain: Six series, one for each combination of method, route and status. Four orders have already failed with a 502, because the kitchen failed their tickets.
+
+      - guide: '`=~` matches a regular expression. `"5.."` means a 5 then any two characters: every 5xx status.'
+        task: 'Type `docker compose run --rm promtool query instant http://prometheus:9090 ''http_requests_total{job="cafe", status=~"5.."}''`.'
+        hint: Add `, status=~"5.."` inside the curly brackets.
+        accept:
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''http_requests_total{job="cafe", status=~"5.."}'''
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''http_requests_total{job="cafe",status=~"5.."}'''
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-8b13f7d0a2c5 Creating
+           Container learn-cafe-monitoring-promtool-run-8b13f7d0a2c5 Created
+          http_requests_total{instance="cafe:8000", job="cafe", method="POST", route="/orders", status="502"} => 4 @[1796331543.822]
+        explain: Only the failures are left. Both matchers had to match, so this is "the café's 5xx requests".
+
+      - guide: '`!=` keeps series whose label is **not** that value. Leave out the orders to see everything else the café answers.'
+        task: 'Type `docker compose run --rm promtool query instant http://prometheus:9090 ''http_requests_total{job="cafe", route!="/orders"}''`.'
+        hint: '`!=` means "not equal".'
+        accept:
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''http_requests_total{job="cafe", route!="/orders"}'''
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''http_requests_total{job="cafe",route!="/orders"}'''
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-c27e95b4d1a8 Creating
+           Container learn-cafe-monitoring-promtool-run-c27e95b4d1a8 Created
+          http_requests_total{instance="cafe:8000", job="cafe", method="GET", route="/", status="200"} => 42 @[1796331545.526]
+          http_requests_total{instance="cafe:8000", job="cafe", method="GET", route="/api/menu/<item_id>", status="200"} => 14 @[1796331545.526]
+          http_requests_total{instance="cafe:8000", job="cafe", method="GET", route="/api/menu", status="200"} => 43 @[1796331545.526]
+          http_requests_total{instance="cafe:8000", job="cafe", method="GET", route="unmatched", status="404"} => 6 @[1796331545.526]
+        explain: The four `GET` routes. The 404s are customers asking for pages that don't exist; they're not the café failing.
+
+      - guide: Add `[1m]` after the selector to get a **range vector**. `promtool` then prints every sample in the last minute for each series, oldest first.
+        task: 'Type `docker compose run --rm promtool query instant http://prometheus:9090 ''http_requests_total{job="cafe", route="/orders", status="201"}[1m]''`.'
+        hint: The `[1m]` goes straight after the closing curly bracket, inside the quotes.
+        accept:
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''http_requests_total{job="cafe", route="/orders", status="201"}[1m]'''
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''http_requests_total{job="cafe",route="/orders",status="201"}[1m]'''
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-e90f4a1b7c36 Creating
+           Container learn-cafe-monitoring-promtool-run-e90f4a1b7c36 Created
+          http_requests_total{instance="cafe:8000", job="cafe", method="POST", route="/orders", status="201"} =>
+          39 @[1796331490.208]
+          49 @[1796331500.208]
+          55 @[1796331510.208]
+          65 @[1796331520.208]
+          74 @[1796331530.208]
+          83 @[1796331540.208]
+        explain: Six samples, exactly 10 seconds apart, one per scrape. The counter went from 39 to 83 in 50 seconds. A range vector can't be drawn on a graph by itself; it's what `rate()` reads.
+
+  - id: rates-by-route
+    title: Turn counters into rates, and add them up
+    intro: The Lesson 4 stack is running and `COMPOSE_FILE` is set. Turn the café's counters into rates, then add them up in total, by route and by menu item.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 30
+    steps:
+      - guide: '`rate(…[1m])` works out the average increase per second over the last minute. Use it on the range vector from the last Lab.'
+        task: 'Type `docker compose run --rm promtool query instant http://prometheus:9090 ''rate(http_requests_total{job="cafe", route="/orders", status="201"}[1m])''`.'
+        hint: Wrap the whole range vector in `rate( )`.
+        accept:
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''rate(http_requests_total{job="cafe", route="/orders", status="201"}[1m])'''
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''rate(http_requests_total{job="cafe",route="/orders",status="201"}[1m])'''
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-1f6b38d9e2a4 Creating
+           Container learn-cafe-monitoring-promtool-run-1f6b38d9e2a4 Created
+          {instance="cafe:8000", job="cafe", method="POST", route="/orders", status="201"} => 0.88 @[1796331547.518]
+        explain: 0.88 successful orders a second, the same as 44 ÷ 50 from the samples. The result has no metric name any more, because it isn't a count of requests now; it's a speed.
+
+      - guide: '`sum(…)` adds every series into one. Take the rate of every café request first, then add the rates up.'
+        task: 'Type `docker compose run --rm promtool query instant http://prometheus:9090 ''sum(rate(http_requests_total{job="cafe"}[1m]))''`.'
+        hint: '`rate` goes inside `sum`: rate first, then sum.'
+        accept:
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''sum(rate(http_requests_total{job="cafe"}[1m]))'''
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-5a0d7e2c9b81 Creating
+           Container learn-cafe-monitoring-promtool-run-5a0d7e2c9b81 Created
+          {} => 2 @[1796331548.155]
+        explain: 2 requests a second in total, exactly the `traffic` service's `TRAFFIC_RATE`. The `{}` means the answer has no labels left; `sum` dropped them all.
+
+      - guide: '`sum by (route)` adds the rates up separately for each route, and keeps only the `route` label.'
+        task: 'Type `docker compose run --rm promtool query instant http://prometheus:9090 ''sum by (route) (rate(http_requests_total{job="cafe"}[1m]))''`.'
+        hint: '`by (route)` goes between `sum` and its brackets.'
+        accept:
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''sum by (route) (rate(http_requests_total{job="cafe"}[1m]))'''
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''sum by(route) (rate(http_requests_total{job="cafe"}[1m]))'''
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''sum(rate(http_requests_total{job="cafe"}[1m])) by (route)'''
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-b84e1c03f7d2 Creating
+           Container learn-cafe-monitoring-promtool-run-b84e1c03f7d2 Created
+          {route="/orders"} => 0.92 @[1796331548.817]
+          {route="/"} => 0.44 @[1796331548.817]
+          {route="/api/menu/<item_id>"} => 0.06 @[1796331548.817]
+          {route="/api/menu"} => 0.52 @[1796331548.817]
+          {route="unmatched"} => 0.06 @[1796331548.817]
+        explain: "The 2 a second, split by route. `/orders` is 0.92: its 201s and its 502s added together, because `status` wasn't in the `by`. These add up to 2."
+
+      - guide: '`increase(…[5m])` is "how many in the last 5 minutes". Use it on the order counter, added up by menu item.'
+        task: "Type `docker compose run --rm promtool query instant http://prometheus:9090 'sum by (item) (increase(cafe_orders_total[5m]))'`."
+        hint: '`increase` works just like `rate`: give it a range vector.'
+        accept:
+          - "docker compose run --rm promtool query instant http://prometheus:9090 'sum by (item) (increase(cafe_orders_total[5m]))'"
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-0c9f5d4a3e17 Creating
+           Container learn-cafe-monitoring-promtool-run-0c9f5d4a3e17 Created
+          {item="hot chocolate"} => 18.52391111111111 @[1796331549.405]
+          {item="toast"} => 13.892933333333334 @[1796331549.405]
+          {item="tea"} => 25.470377777777777 @[1796331549.405]
+          {item="cake"} => 15.050677777777778 @[1796331549.405]
+          {item="coffee"} => 12.735188888888889 @[1796331549.405]
+        explain: Tea is the favourite so far. The numbers aren't whole, because `increase` estimates the change across the window from the samples it has, rather than counting exact orders. That's normal; round them in your head.
+
+  - id: red-for-the-cafe
+    title: RED for the café's API
+    intro: The Lesson 4 stack has been running for more than 5 minutes, so every 5-minute window is full. Build the Rate, Errors and Duration queries for the café and the kitchen, then narrow the problem down by route.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: '**Rate**: requests a second for each service. `job=~"cafe|kitchen"` picks both, and `sum by (job)` gives one answer for each.'
+        task: 'Type `docker compose run --rm promtool query instant http://prometheus:9090 ''sum by (job) (rate(http_requests_total{job=~"cafe|kitchen"}[5m]))''`.'
+        hint: Rate first, then `sum by (job)`.
+        accept:
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''sum by (job) (rate(http_requests_total{job=~"cafe|kitchen"}[5m]))'''
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-7e2c0a9f4b16 Creating
+           Container learn-cafe-monitoring-promtool-run-7e2c0a9f4b16 Created
+          {job="cafe"} => 2.0034076069443434 @[1796331770.494]
+          {job="kitchen"} => 0.8482700119309523 @[1796331770.494]
+        explain: The café answers 2 requests a second. The kitchen answers fewer, about 0.85, because it only gets the orders, not the menu and home page requests.
+
+      - guide: "**Errors**: the share of each service's requests that were 5xx. Divide the rate of 5xx requests by the rate of all requests, both `sum by (job)` so the labels match."
+        task: 'Type `docker compose run --rm promtool query instant http://prometheus:9090 ''sum by (job) (rate(http_requests_total{job=~"cafe|kitchen", status=~"5.."}[5m])) / sum by (job) (rate(http_requests_total{job=~"cafe|kitchen"}[5m]))''`.'
+        hint: The top has `status=~"5.."`; the bottom doesn't. Both are `sum by (job)`.
+        accept:
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''sum by (job) (rate(http_requests_total{job=~"cafe|kitchen", status=~"5.."}[5m])) / sum by (job) (rate(http_requests_total{job=~"cafe|kitchen"}[5m]))'''
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-2b5d81e6c0a9 Creating
+           Container learn-cafe-monitoring-promtool-run-2b5d81e6c0a9 Created
+          {job="kitchen"} => 0.04878048780487805 @[1796331771.05]
+          {job="cafe"} => 0.022375411551035458 @[1796331771.05]
+        explain: The kitchen fails about 5% of its tickets, as its fault switch says. The café fails about 2% of **all** its requests. That's lower only because most of its requests aren't orders and never reach the kitchen.
+
+      - guide: '**Duration**: the 95th percentile for each service. Rate the buckets, `sum by (job, le)` to keep the `le` label, then `histogram_quantile(0.95, …)`.'
+        task: 'Type `docker compose run --rm promtool query instant http://prometheus:9090 ''histogram_quantile(0.95, sum by (job, le) (rate(http_request_duration_seconds_bucket{job=~"cafe|kitchen"}[5m])))''`.'
+        hint: Keep `le` in the `by`, or `histogram_quantile` has nothing to work with.
+        accept:
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''histogram_quantile(0.95, sum by (job, le) (rate(http_request_duration_seconds_bucket{job=~"cafe|kitchen"}[5m])))'''
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''histogram_quantile(0.95, sum by (le, job) (rate(http_request_duration_seconds_bucket{job=~"cafe|kitchen"}[5m])))'''
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-9a4f2e7b3c58 Creating
+           Container learn-cafe-monitoring-promtool-run-9a4f2e7b3c58 Created
+          {job="cafe"} => 0.35475054754707397 @[1796331771.652]
+          {job="kitchen"} => 0.4384999999999999 @[1796331771.652]
+        explain: 95% of the kitchen's tickets took under about 0.44 seconds, and 95% of the café's requests under about 0.35. Both are slow next to a few milliseconds. But is 0.44 really right? Look at the buckets.
+
+      - guide: 'Look at the buckets `histogram_quantile` used for the kitchen: the rate of each `le` bucket, added up.'
+        task: 'Type `docker compose run --rm promtool query instant http://prometheus:9090 ''sum by (le) (rate(http_request_duration_seconds_bucket{job="kitchen"}[5m]))''`.'
+        hint: The same inside part as before, for the kitchen only, without `histogram_quantile`.
+        accept:
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''sum by (le) (rate(http_request_duration_seconds_bucket{job="kitchen"}[5m]))'''
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-d6c03b8a1e72 Creating
+           Container learn-cafe-monitoring-promtool-run-d6c03b8a1e72 Created
+          {le="0.01"} => 0 @[1796331772.248]
+          {le="0.025"} => 0 @[1796331772.248]
+          {le="0.05"} => 0 @[1796331772.248]
+          {le="0.1"} => 0 @[1796331772.248]
+          {le="0.25"} => 0.6930986682850464 @[1796331772.248]
+          {le="0.5"} => 0.865511272336053 @[1796331772.248]
+          {le="1.0"} => 0.865511272336053 @[1796331772.248]
+          {le="2.5"} => 0.865511272336053 @[1796331772.248]
+          {le="5.0"} => 0.865511272336053 @[1796331772.248]
+          {le="+Inf"} => 0.865511272336053 @[1796331772.248]
+        explain: 'No ticket took under 0.1 seconds: the 0.2-second delay sees to that. About 80% landed in the 0.25 bucket, and the other 20% just over 0.25. The 95th percentile falls in the wide 0.25–0.5 bucket, and Prometheus assumes tickets are spread evenly across it, so it estimated 0.44. The real slowest tickets were probably nearer 0.3. A percentile is only as precise as its buckets.'
+
+      - guide: Now narrow the café's errors down. Show the café's 5xx rate by route and status.
+        task: 'Type `docker compose run --rm promtool query instant http://prometheus:9090 ''sum by (route, status) (rate(http_requests_total{job="cafe", status=~"5.."}[5m]))''`.'
+        hint: '`by (route, status)` keeps both labels.'
+        accept:
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''sum by (route, status) (rate(http_requests_total{job="cafe", status=~"5.."}[5m]))'''
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''sum by (status, route) (rate(http_requests_total{job="cafe", status=~"5.."}[5m]))'''
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-5f8e1a0c9d34 Creating
+           Container learn-cafe-monitoring-promtool-run-5f8e1a0c9d34 Created
+          {route="/orders", status="502"} => 0.044827277053261706 @[1796331772.917]
+        explain: 'Every café error is a 502 on `/orders`, about 0.045 a second. 502 means "Bad Gateway": the café was fine, but the service behind it, the kitchen, failed.'
+
+      - guide: Finally, the café's 95th percentile duration by route. Keep `le` in the `by` along with `route`.
+        task: 'Type `docker compose run --rm promtool query instant http://prometheus:9090 ''histogram_quantile(0.95, sum by (route, le) (rate(http_request_duration_seconds_bucket{job="cafe"}[5m])))''`.'
+        hint: '`by (route, le)`.'
+        accept:
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''histogram_quantile(0.95, sum by (route, le) (rate(http_request_duration_seconds_bucket{job="cafe"}[5m])))'''
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''histogram_quantile(0.95, sum by (le, route) (rate(http_request_duration_seconds_bucket{job="cafe"}[5m])))'''
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-a1b7d4e9f203 Creating
+           Container learn-cafe-monitoring-promtool-run-a1b7d4e9f203 Created
+          {route="/orders"} => 0.4372498273826424 @[1796331773.529]
+          {route="/"} => 0.0095 @[1796331773.529]
+          {route="/api/menu/<item_id>"} => 0.009952380952380952 @[1796331773.529]
+          {route="/api/menu"} => 0.0095 @[1796331773.529]
+          {route="unmatched"} => 0.0095 @[1796331773.529]
+        explain: Every route takes under 10 ms except `/orders`, which is as slow as the kitchen, because each order waits for its ticket. The café as a whole looked slow, but only one route is, and the cause is one hop away.

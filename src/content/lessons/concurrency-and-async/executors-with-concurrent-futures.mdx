@@ -1,0 +1,230 @@
+---
+title: Executors with concurrent.futures
+description: Learn to run work on a pool of workers with concurrent.futures. Use ThreadPoolExecutor and ProcessPoolExecutor with submit, map and futures, handle an exception raised inside a worker, and swap a thread pool for a process pool by changing one line.
+estimatedMinutes: 30
+recommendedLessons:
+  - concurrency-and-async/threads
+  - concurrency-and-async/processes-and-the-gil
+  - functional-programming-concepts/pure-functions
+  - data-structures-and-algorithms/stacks-and-queues
+  - concurrency-and-async/producers-consumers-and-queues
+  - concurrency-and-async/async-and-await
+relatedCheatsheets:
+  - threads-vs-processes-vs-async
+  - concurrency-bugs-and-their-fixes
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+So far you've started every thread and process by hand: make a `Thread`, start it, join it, and find somewhere to put its result, because a thread can't hand one back. Then for processes, a different module with different methods. And when a thread's job failed in Lesson 2, the error was printed and lost: the thread that joined it never found out.
+
+The standard library's **`concurrent.futures`** module fixes all three. It gives you an **executor**: a pool of workers that you hand jobs to. The pool starts the workers, reuses them for job after job, and shuts them down when you're done. Every job you hand it comes back as a **future**, a placeholder that fills in with the job's result when it's ready, or with the exception if the job failed. And the same interface works for threads (`ThreadPoolExecutor`) and processes (`ProcessPoolExecutor`), so moving a job from one to the other is a one-line change.
+
+This is how most real Python code runs work concurrently. Web scrapers, test runners, data pipelines and build tools all reach for an executor rather than raw threads, because it's shorter and it doesn't lose errors.
+
+In four Terminal Labs you'll hand a pool your first job and watch its future fill in, run the morning rush on a pool of three baristas, see a worker's exception come back to you, and then move the tills from a thread pool to a process pool by changing one line, and measure the difference.
+</Overview>
+
+<Step id="why-a-pool" title="Why a pool of workers?">
+A café doesn't hire a new barista for every order and send them home after one drink. It has a team of three baristas, and each one takes the next order as soon as they're free. That team is a **pool** of workers.
+
+Starting a thread or a process for every job, as Lessons 2 and 6 did, has three problems:
+
+- **Starting workers costs time.** A thread is cheap, but a process takes tens of milliseconds to start. A pool starts its workers once and reuses them.
+- **No limit.** A thousand jobs would mean a thousand threads. A pool has a fixed number of workers, `max_workers`, and the other jobs wait in a queue until a worker is free.
+- **Lots of boilerplate.** Create, start, join, find a place for the result, check for errors. A pool does all of that.
+
+`concurrent.futures` has two kinds of pool, called **executors**, with exactly the same methods:
+
+| Executor              | Workers are | Use it for                                     |
+| --------------------- | ----------- | ---------------------------------------------- |
+| `ThreadPoolExecutor`  | Threads     | I/O-bound jobs: waiting on machines, network, disks |
+| `ProcessPoolExecutor` | Processes   | CPU-bound jobs: calculating, each with its own GIL |
+
+You always use an executor in a `with` block. When the block ends, it waits for every job to finish and then shuts the workers down, the same as joining every thread.
+
+```python caption="A pool of three worker threads, shut down when the with block ends"
+from concurrent.futures import ThreadPoolExecutor
+
+with ThreadPoolExecutor(max_workers=3) as pool:
+    ...  # hand the pool some jobs
+# here, every job has finished and the workers have stopped
+```
+</Step>
+
+<Step id="submit-and-futures" title="submit hands back a future">
+To hand a pool one job, call **`submit`** with the function and its arguments. It doesn't wait for the job: it puts the job in the pool's queue and **straight away** returns a **`Future`**.
+
+A future is like the ticket the café gives you when you order: a promise that a drink is coming. You can check on it, or wait for it:
+
+| Method               | What it does                                                                 |
+| -------------------- | ---------------------------------------------------------------------------- |
+| `future.done()`      | `True` once the job has finished (or failed); never waits                    |
+| `future.result()`    | Waits until the job finishes, then returns its result, or **raises** its exception |
+| `future.exception()` | Waits until the job finishes, then returns its exception, or `None`          |
+
+```python caption="Submit one job, check on the future, then wait for its result"
+pool = ThreadPoolExecutor()
+future = pool.submit(time.sleep, 1)  # returns at once: the job is queued or running
+print(future.done())    # False: still sleeping
+print(future.result())  # waits about a second; sleep returns None
+print(future.done())    # True
+```
+
+Unlike `threading.Thread`, the arguments are passed straight after the function, with no `args=(...)` tuple to get wrong, and the result comes back to you, with no shared slot needed.
+
+For a whole list of jobs that all run the same function, **`map`** is shorter. It works like Python's built-in `map`, but each call runs on a worker, and you get the results back **in the same order** as the inputs, whichever finishes first:
+
+```python caption="map runs the function on each item, on the pool's workers, and keeps the order"
+with ThreadPoolExecutor() as pool:
+    lengths = list(pool.map(len, ["latte", "tea", "mocha"]))  # [5, 3, 5]
+```
+
+In this Terminal Lab you'll submit a job and watch its future fill in, then try `map`.
+
+<TerminalLab id="first-future" />
+</Step>
+
+<Step id="the-pool-in-the-kitchen" title="The morning rush on a pool of three baristas">
+At `lesson-7-threads`, the kitchen has a new program, `kitchen/pool.py`. Its `orders` job makes the morning rush plus one more order, a milkshake, which the café doesn't make, on a pool of three baristas:
+
+```python caption="kitchen/pool.py: submit every order, then collect every future in order"
+def orders() -> None:
+    todays_orders = [*morning_rush(), Order(7, "milkshake")]
+    stock = Stock({"milk": 20})
+    with stopwatch(f"{len(todays_orders)} orders"):
+        with ThreadPoolExecutor(max_workers=BARISTAS) as pool:
+            # submit hands the pool one job and straight away returns a Future: a promise of its result.
+            futures = [pool.submit(make_drink, order, stock) for order in todays_orders]
+            for future in futures:
+                try:
+                    print(future.result())  # waits for this job; raises the job's exception, if it raised one
+                except ValueError as error:
+                    print(f"Sorry, {error}")
+    print(f"Milk left: {stock.left('milk')} (started with 20)")
+```
+
+Compare it with Lesson 2's `threaded.py`:
+
+- **No `Thread` objects, no `start`, no `join`.** `submit` queues each order, and the `with` block waits for them all.
+- **No shared `ready` list.** Each future carries its own drink back.
+- **Three workers for seven orders.** The first three orders start at once, and each barista takes the next order as soon as it's free.
+- **The results print in order**, because the loop asks for the futures in the order they were submitted. It waits for order 1, then order 2, and so on, even if order 3 finished first.
+
+It uses the same `make_drink` and the same locked `Stock` as the threaded kitchen, so the milk count comes out right.
+
+In this Terminal Lab you'll start Lesson 7, bring in the pool, read it and run it.
+
+<TerminalLab id="pool-of-baristas" />
+</Step>
+
+<Step id="exceptions-in-workers" title="When a worker's job fails">
+Order 7 is a milkshake, and `brew` raises `ValueError("order 7: we don't make milkshake")`. In Lesson 2, an exception inside a thread was printed by that thread and lost: the main thread's `join` carried on as if nothing had happened.
+
+A future doesn't lose it. When a job raises an exception, the worker catches it and stores it in the future. Nothing is printed, and the worker carries on with its next job. Then:
+
+- `future.exception()` returns the exception.
+- `future.result()` **raises it again**, in the thread that asked for the result.
+
+So you handle a worker's error exactly where you collect its result, with an ordinary `try` and `except`, as `pool.py` does:
+
+```python caption="Handle a worker's error where you collect its result"
+try:
+    print(future.result())
+except ValueError as error:
+    print(f"Sorry, {error}")
+```
+
+The milkshake becomes "Sorry, order 7: we don't make milkshake", and the other six drinks are made as normal. One failed job doesn't stop the pool.
+
+There's one trap. If you never call `result()` or `exception()` on a future, its exception is never seen, and it's lost just as it was with plain threads. Always collect every future you submit, or at least check its exception.
+
+In this Terminal Lab you'll submit the milkshake order to a pool yourself, read the stored exception, and then watch `result()` raise it.
+
+<TerminalLab id="worker-exceptions" />
+
+<PreferenceBlock for="reading-writing" title="Compare the two errors">
+
+Write two short paragraphs: what happened when Lesson 2's thread failed with `TypeError`, and what happens when the pool's milkshake job fails with `ValueError`. Who sees the error in each case, and when?
+
+</PreferenceBlock>
+</Step>
+
+<Step id="as-they-finish" title="Results as they finish, and waiting">
+Collecting futures in the order you submitted them is simple, but sometimes you'd rather deal with each result as soon as it's ready, for example to show progress. **`as_completed`** gives you the futures in the order they **finish**:
+
+```python caption="Handle each drink as soon as it's ready, whichever order that is"
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+with ThreadPoolExecutor(max_workers=3) as pool:
+    futures = [pool.submit(make_drink, order, stock) for order in orders]
+    for future in as_completed(futures):
+        print(future.result())  # the first one to finish comes first
+```
+
+A few more things you'll meet:
+
+| You want to                                    | Use                                                            |
+| ---------------------------------------------- | -------------------------------------------------------------- |
+| Results in the order you submitted the jobs    | Loop over your list of futures, or use `pool.map`              |
+| Results in the order they finish               | `as_completed(futures)`                                        |
+| Give up waiting after a while                  | `future.result(timeout=2)` raises `TimeoutError` if it isn't ready |
+| Cancel a job that hasn't started yet           | `future.cancel()` (a job that's already running can't be stopped) |
+| Stop early and drop the jobs still queued      | `pool.shutdown(cancel_futures=True)`                           |
+
+How many workers? If you leave out `max_workers`, `ThreadPoolExecutor` picks a few more than your CPU core count (up to 32), and `ProcessPoolExecutor` picks one per core. For processes that's usually right. For threads doing I/O, the right number is however many waits you want to overlap; measure it.
+</Step>
+
+<Step id="map-the-tills" title="The tills on a thread pool">
+`pool.py` has a second job, `sales`, which adds up the four tills with `map`:
+
+```python caption="kitchen/pool.py at lesson-7-threads: the tills on a thread pool"
+def sales() -> None:
+    with stopwatch(f"{len(TILLS)} tills"):
+        with ThreadPoolExecutor(max_workers=len(TILLS)) as pool:
+            totals = list(pool.map(till_total, TILLS))  # like map(), but each call runs on a worker
+```
+
+Compare it with Lesson 6's `with_threads`: no list of slots, no inner function, no `start` and `join` loops. One line does all of it.
+
+But you already know how this will go. Adding up the tills is CPU-bound, these workers are threads, and the threads share one GIL. A tidier way to use threads is still threads: it won't be any faster than one after another. You'll see that in the next Lab, and fix it in the next Step.
+</Step>
+
+<Step id="swap-for-processes" title="Swap the thread pool for a process pool">
+Because both executors have the same methods, moving the tills to processes means changing just one word, `ThreadPoolExecutor`, to `ProcessPoolExecutor`. That's exactly what `lesson-7-done` does:
+
+```diff caption="git diff lesson-7-threads lesson-7-done: the one changed line"
+-        with ThreadPoolExecutor(max_workers=len(TILLS)) as pool:
++        with ProcessPoolExecutor(max_workers=len(TILLS)) as pool:
+```
+
+Everything else stays the same: `map`, the order of the results, the `with` block. The rules from Lesson 6 still apply to a process pool, because its workers are separate Pythons:
+
+- The function must be **importable**, defined at the top level of a module. `till_total` is; a `lambda` wouldn't be.
+- The arguments and results must be things Python can **copy** between processes (pickle). Numbers, strings, lists and dictionaries are fine; an open file or a lock isn't.
+- The program must start the pool behind `if __name__ == "__main__":`.
+
+That's also why `orders` stays on threads. The baristas all share one `Stock` object with a lock in it, and processes can't share it. Brewing is waiting anyway, which threads handle well.
+
+In this Terminal Lab you'll time the thread pool, see the one-line difference, bring it in, and time the process pool.
+
+<TerminalLab id="swap-the-pool" />
+
+<PreferenceBlock for="hands-on" title="Swap the orders too, and see why not">
+
+On your `lesson-7` branch, change the `ThreadPoolExecutor` in `orders` to `ProcessPoolExecutor` and run `python -m kitchen.pool orders`. Read the error carefully: what couldn't Python copy into the worker processes? (The `Stock` holds a `threading.Lock`, which can't be pickled.) Put it back with `git restore kitchen/pool.py`.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- An executor from `concurrent.futures` is a pool of workers: `ThreadPoolExecutor` for I/O-bound jobs, `ProcessPoolExecutor` for CPU-bound ones. Use it in a `with` block, which waits for every job and shuts the workers down.
+- `pool.submit(function, *args)` returns a future straight away; `future.result()` waits for the job and returns its result. `pool.map(function, items)` runs a function on every item and returns the results in the same order.
+- A job's exception is stored in its future, and `future.result()` raises it again where you collect the result, so handle it there with `try` and `except`. Collect every future, or its errors are lost.
+- Both executors have the same methods, so moving CPU-bound work from threads to processes is a one-line change. Process pools need importable functions and arguments that can be copied.
+</KeyPoints>

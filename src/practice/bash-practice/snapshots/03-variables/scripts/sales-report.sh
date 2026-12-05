@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# The café's end-of-day sales report for one day's till export.
+# Usage: scripts/sales-report.sh [DAY]   e.g. scripts/sales-report.sh 2026-12-04 (DAY is 2026-12-05 if you leave it out)
+
+day="${1:-2026-12-05}"
+file="till/$day.csv"
+
+orders=$(($(wc -l <"$file") - 1))
+pence=$(awk -F, 'NR > 1 { total += $3 * $4 * 100 } END { printf "%.0f", total }' "$file")
+average=$((pence / orders))
+
+echo "Sales report for $day"
+echo "Orders:  $orders"
+echo "Takings: $((pence / 100)).$(printf '%02d' $((pence % 100)))"
+echo "Average: $((average / 100)).$(printf '%02d' $((average % 100)))"

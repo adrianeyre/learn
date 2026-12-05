@@ -1,0 +1,237 @@
+---
+title: Testing Your Infrastructure
+description: Test the café's synthesised template with Jest and aws-cdk-lib/assertions. Write fine-grained assertions with Template.fromStack, Match and Capture, count resources, keep and update snapshot tests, and catch a harmless-looking rename that would delete every order.
+estimatedMinutes: 25
+recommendedLessons:
+  - aws-cdk/dynamodb-permissions
+  - tdd/why-test-first
+  - tdd/naming-tests-and-arrange-act-assert
+  - terraform/plan-apply
+relatedCheatsheets:
+  - testing-cdk-apps
+lastVerified:
+  date: 2026-12-05
+  tools:
+    aws-cdk-lib: '2.278.0'
+    AWS CDK CLI: '2.1149.0'
+    Node.js: '26.14.0'
+    TypeScript: '7.0.2'
+    Jest: '30.5.2'
+    esbuild: '0.28.2'
+    Git: '2.54'
+---
+
+<Overview>
+A CDK app is ordinary TypeScript, and `cdk synth` turns it into a CloudFormation template: a plain JSON file. Give it the same code and it writes the same template, every time. That makes CDK infrastructure easy to test. A test can build the café's stack, read the template it makes, and check that the things that matter are there: that the menu bucket refuses plain HTTP, that the orders table is keyed on `orderId`, and that the place-order function can write orders but not read them. It takes a few seconds, on your own computer, with no AWS account.
+
+Tests matter most for the changes that look harmless. Rename one construct, and `cdk synth` still works. But CloudFormation sees a different name and decides it's a different table, so it would make a new, empty one and delete the old one, orders and all. A good test fails before anyone can deploy that.
+
+In this Lesson you'll use **Jest**, the test runner the CDK project comes with, and the CDK's **assertions** library, `aws-cdk-lib/assertions`. You'll write **fine-grained assertions**, which each check one thing, with `Template.fromStack`, `hasResourceProperties`, `resourceCountIs`, `Match` and `Capture`. You'll meet **snapshot tests**, which compare the whole template with a saved copy, and learn when they're the wrong tool.
+
+In the Terminal Labs you'll run the café's tests, read their snapshot, then switch to a teammate's branch that renames the orders table's construct. You'll see `cdk synth` succeed and three tests fail, and see why "just update the snapshot" would have let the rename through.
+</Overview>
+
+<Step id="why-test" title="Why test a template?">
+When you test ordinary code, you call a function and check what it returns. A CDK test does the same: it builds a stack and checks the **template** it synthesises. It never deploys anything, so it's quick, free and safe to run as often as you like.
+
+You don't need to test that the CDK works. AWS tests that. Test **your decisions**, the things that would hurt if they changed by accident:
+
+- **Security:** the menu bucket refuses requests that aren't over HTTPS; each function has only the permissions it needs.
+- **Data safety:** the orders table keeps its logical ID, so it's never replaced.
+- **Wiring:** the API has the routes the café's app calls; each function is told where its table is.
+
+At `lesson-7-done` the café has four files in `test/`, plus the saved snapshots in `test/__snapshots__/`:
+
+| File                  | What it tests                                                               |
+| --------------------- | --------------------------------------------------------------------------- |
+| `app.ts`              | Not a test: a helper that builds the café's stacks for the tests            |
+| `cafe-stack.test.ts`  | Fine-grained assertions about the café stack's template                      |
+| `snapshot.test.ts`    | Snapshot tests of both stacks' whole templates                              |
+| `place-order.test.ts` | The place-order function's own code, called directly with no AWS at all      |
+
+`npm test` runs them all with Jest. `npx jest` followed by a file name runs one file, and `--verbose` lists every test by name.
+</Step>
+
+<Step id="build-the-app" title="Build the app the way cdk synth does">
+A test needs the stack it's testing. `test/app.ts` builds the café's two stacks in a fresh `App`, exactly as `bin/learn-cdk-practice.ts` does:
+
+```ts caption="test/app.ts at lesson-7-done"
+import { readFileSync } from 'node:fs';
+import * as cdk from 'aws-cdk-lib/core';
+import { CafeStack } from '../lib/cafe-stack';
+import { MessagingStack } from '../lib/messaging-stack';
+
+// A new App in a test doesn't read cdk.json, so pass its context (the feature flags) in. Then the tests see the
+// same template that cdk synth writes.
+const { context } = JSON.parse(readFileSync('cdk.json', 'utf8'));
+
+// Builds the café's two stacks in a fresh App, exactly as bin/learn-cdk-practice.ts does.
+export function buildCafe(): { cafe: CafeStack; messaging: MessagingStack } {
+  const app = new cdk.App({ context });
+  const messaging = new MessagingStack(app, 'CafeMessaging');
+  const cafe = new CafeStack(app, 'Cafe', {
+    cafeName: 'Learn Café',
+    orderPlacedQueue: messaging.orderPlacedQueue,
+  });
+  return { cafe, messaging };
+}
+```
+
+The important part is `new cdk.App({ context })`. When you run `cdk synth`, the CDK CLI reads `cdk.json` and hands its `context` to the app. That context holds the **feature flags**: switches that turn on the CDK's newer, safer behaviour for new projects. A test runs the app with Jest, not with the CLI, so nobody reads `cdk.json` for it. Without those flags, the test's template would be different from the real one. For the café, it would be missing the functions' log groups and would have an extra API Gateway logging role. Your tests would pass or fail on a template you never deploy. Reading `cdk.json` and passing its context in keeps the two the same.
+
+Then **`Template.fromStack`** synthesises one stack and gives you a `Template` to ask questions about:
+
+```ts caption="The top of test/cafe-stack.test.ts at lesson-7-done"
+import { Capture, Match, Template } from 'aws-cdk-lib/assertions';
+import { buildCafe } from './app';
+
+const template = Template.fromStack(buildCafe().cafe);
+```
+</Step>
+
+<Step id="fine-grained-assertions" title="Fine-grained assertions">
+A **fine-grained assertion** checks one thing that matters, and ignores everything else in the template. The `Template` has a method for each kind of check:
+
+| Method                                  | Passes when…                                                                          |
+| --------------------------------------- | ------------------------------------------------------------------------------------- |
+| `hasResourceProperties(type, props)`    | At least one resource of that type has those `Properties` (others may have more)      |
+| `hasResource(type, props)`              | At least one resource matches, checking the whole resource, such as `DeletionPolicy`  |
+| `resourceCountIs(type, count)`          | There are exactly that many resources of that type                                    |
+| `findResources(type)`                   | Never fails: it returns the matching resources by logical ID, for your own `expect`   |
+
+Here's how the café tests its orders table:
+
+```ts caption="The orders table's tests, in test/cafe-stack.test.ts at lesson-7-done"
+describe('the orders table', () => {
+  test('is keyed on orderId, with on-demand billing', () => {
+    template.resourceCountIs('AWS::DynamoDB::GlobalTable', 1);
+    template.hasResourceProperties('AWS::DynamoDB::GlobalTable', {
+      KeySchema: [{ AttributeName: 'orderId', KeyType: 'HASH' }],
+      BillingMode: 'PAY_PER_REQUEST',
+    });
+  });
+
+  // Renaming or moving the table's construct changes its logical ID, and CloudFormation would then make a new,
+  // empty table and delete the old one, orders and all. This test fails before that can be deployed.
+  test('keeps its logical ID', () => {
+    expect(Object.keys(template.findResources('AWS::DynamoDB::GlobalTable'))).toEqual(['OrdersTable315BB997']);
+  });
+});
+```
+
+The first test doesn't mention `Replicas`, tags or anything else, so it still passes when those change. That's the point: it only fails when the key or the billing does. The second uses `findResources` to get the table's logical ID, and plain Jest's `expect` to check it.
+
+Write the test's name as a sentence about the café, such as "the orders table keeps its logical ID". When it fails, the name tells you what broke.
+
+<TerminalLab id="run-the-tests" />
+</Step>
+
+<Step id="match-and-capture" title="Match and Capture">
+By default, `hasResourceProperties` matches **objects loosely** (extra keys are fine) but **arrays exactly** (every item, in order). The **`Match`** helpers let you say exactly how loose to be:
+
+| Helper                          | Matches                                                       |
+| ------------------------------- | ------------------------------------------------------------- |
+| `Match.objectLike({ … })`       | An object with at least these keys                            |
+| `Match.arrayWith([ … ])`        | An array that contains these items, in this order, among others |
+| `Match.stringLikeRegexp('^Pl')` | A string matching a regular expression                        |
+| `Match.anyValue()`              | Anything, as long as it's there                               |
+| `Match.absent()`                | The key must not be there at all                              |
+| `Match.exact(…)`, `Match.not(…)` | Exactly this, with no extras; or anything but this           |
+
+The menu bucket's policy has several statements, and the test only cares that one of them denies plain HTTP:
+
+```ts caption="Match helpers, in test/cafe-stack.test.ts at lesson-7-done"
+test('refuses requests that are not made over HTTPS', () => {
+  template.hasResourceProperties('AWS::S3::BucketPolicy', {
+    PolicyDocument: {
+      Statement: Match.arrayWith([
+        Match.objectLike({ Effect: 'Deny', Condition: { Bool: { 'aws:SecureTransport': 'false' } } }),
+      ]),
+    },
+  });
+});
+```
+
+Sometimes you want the value itself, to check it with ordinary Jest matchers. A **`Capture`** goes where a value would go, and remembers what it matched:
+
+```ts caption="Capture, in test/cafe-stack.test.ts at lesson-7-done"
+test('may write orders but not read them', () => {
+  // Capture the policy's statements, then check them with ordinary Jest matchers.
+  const statements = new Capture();
+  template.hasResourceProperties('AWS::IAM::Policy', {
+    PolicyName: Match.stringLikeRegexp('^PlaceOrderFunction'),
+    PolicyDocument: { Statement: statements },
+  });
+  const actions = statements.asArray().flatMap((statement) => [statement.Action].flat());
+  expect(actions).toContain('dynamodb:PutItem');
+  expect(actions).not.toContain('dynamodb:Scan');
+  expect(actions).not.toContain('dynamodb:GetItem');
+});
+```
+
+This test protects the least privilege you set up in DynamoDB & Permissions. If someone changes `grantWriteData` to `grantReadWriteData`, it fails.
+</Step>
+
+<Step id="snapshot-tests" title="Snapshot tests">
+A **snapshot test** saves a copy of something the first time it runs, then checks that it's still the same every time after. Jest keeps the copy in a `__snapshots__` folder next to the test, and you commit it with your code:
+
+```ts caption="test/snapshot.test.ts at lesson-7-done"
+import { Template } from 'aws-cdk-lib/assertions';
+import { buildCafe } from './app';
+
+// Snapshot tests compare the whole template with the copy saved in test/__snapshots__. Any change at all fails
+// the test until you read the difference and accept it with: npm test -- -u
+test('the café stack matches its snapshot', () => {
+  expect(Template.fromStack(buildCafe().cafe).toJSON()).toMatchSnapshot();
+});
+```
+
+`.toJSON()` turns the template into a plain object, and `toMatchSnapshot()` compares it with the saved copy. Any difference at all, anywhere in the template, fails the test and prints the difference.
+
+When the change was on purpose, you **update** the snapshot: `npm test -- -u`. The `--` passes `-u` (short for `--updateSnapshot`) through `npm` to Jest, which saves the new template as the snapshot. Then the changed `.snap` file goes into your commit, so a reviewer sees the template's change too.
+
+In the Terminal Lab you'll change the orders API's description on purpose, read what the snapshot test shows, and accept it with `-u`. You'll find the difference holds a surprise or two, which is exactly why you read it first.
+
+<TerminalLab id="read-the-snapshot" />
+</Step>
+
+<Step id="when-snapshots-mislead" title="When a snapshot is the wrong tool">
+Snapshots are cheap to write and catch everything. That's also their problem.
+
+- **They fail for every change.** Upgrade `aws-cdk-lib`, change a function's code, or add a route, and the snapshot fails, even though nothing is wrong. Asset hashes, such as the `S3Key` of a function's code, change whenever the code does.
+- **So people stop reading them.** After the tenth harmless failure, `npm test -- -u` becomes a habit. Run it without reading the difference, and the snapshot happily accepts a dangerous change too.
+- **They don't say what matters.** A snapshot failing says "something changed". A fine-grained test failing says "the orders table would be replaced".
+
+So use them together. Fine-grained assertions protect the few things that must never change by accident. A snapshot is a safety net for everything else: it makes sure every change to the template is at least seen in review. Never update a snapshot without reading the difference, and never let a snapshot be the only test of something important.
+</Step>
+
+<Step id="catch-a-risky-change" title="Catch a risky change before it's deployed">
+A teammate's branch, `lesson-7-risky`, makes one small tidy-up. In `lib/cafe-stack.ts`, the orders table's construct id changes from `'OrdersTable'` to `'Orders'`.
+
+Every construct has an id, and the CDK builds each resource's **logical ID**, its name in the template, from the ids on its path plus a short hash. So `OrdersTable315BB997` becomes `OrdersA9B65338`. To CloudFormation, a new logical ID is a new resource. On the next deploy it would make a new, empty table called `OrdersA9B65338`, point both functions at it, and delete `OrdersTable315BB997`, with every order in it.
+
+`cdk synth` can't warn you, because the template is perfectly valid. The tests can. Three of them fail:
+
+- **keeps its logical ID** fails with a clear message: expected `OrdersTable315BB997`, received `OrdersA9B65338`.
+- **runs on Node.js 26 and is told where the table is** fails, because `TABLE_NAME` is now a `Ref` to the new logical ID.
+- **the café stack matches its snapshot** fails, showing the table removed under one name and added under another.
+
+In the Terminal Lab you'll see all three, then see what happens if someone "fixes" the tests with `npm test -- -u`: the snapshot gives in, but the two fine-grained tests still fail. That's why the café has both.
+
+The fix is to keep the old id, or, if the rename really is needed, to keep the old logical ID with `overrideLogicalId`. You'll do that in Refactoring & Importing.
+
+<TerminalLab id="catch-the-rename" />
+
+<PreferenceBlock for="hands-on" title="Write a test of your own">
+
+On your `lesson-7` branch, add a test to `test/cafe-stack.test.ts` that checks the list-orders function's policy, the same way as "may write orders but not read them": `PolicyName: Match.stringLikeRegexp('^ListOrdersFunction')`, then `expect(actions).toContain('dynamodb:Scan')` and `expect(actions).not.toContain('dynamodb:PutItem')`. Run `npx jest test/cafe-stack.test.ts --verbose` and watch it pass. Then change `grantReadData` to `grantReadWriteData` in `lib/cafe-stack.ts`, run it again and watch your test catch it. Put it back with `git restore lib/cafe-stack.ts`.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- `Template.fromStack` synthesises a stack in a test, with no AWS account; build it in a `new App({ context })` with `cdk.json`'s context, so the test sees the same template `cdk synth` writes.
+- Fine-grained assertions such as `hasResourceProperties`, `hasResource` and `resourceCountIs`, with `Match` and `Capture`, each check one thing that matters and ignore the rest.
+- A snapshot test compares the whole template with a saved copy; update it with `npm test -- -u` only after reading the difference, because it accepts any change you tell it to.
+- A renamed construct gets a new logical ID, which replaces the resource; `cdk synth` passes, so a test that pins the logical ID is what catches it before it's deployed.
+</KeyPoints>

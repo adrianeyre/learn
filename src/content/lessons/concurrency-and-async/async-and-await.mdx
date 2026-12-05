@@ -1,0 +1,265 @@
+---
+title: async and await
+description: Learn how asyncio runs many waiting jobs on a single thread. Write coroutines with async def and await, run them with asyncio.run, understand the event loop and cooperative multitasking, and see how one blocking time.sleep freezes the whole loop, and how to fix it.
+estimatedMinutes: 30
+recommendedLessons:
+  - concurrency-and-async/threads
+  - concurrency-and-async/executors-with-concurrent-futures
+  - concurrency-and-async/why-concurrency
+  - networking-for-developers/tcp-udp-ports
+  - concurrency-and-async/async-in-practice
+  - concurrency-and-async/race-conditions
+  - concurrency-and-async/choosing-a-concurrency-model
+relatedCheatsheets:
+  - threads-vs-processes-vs-async
+  - concurrency-bugs-and-their-fixes
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+Threads overlap waiting by giving every job its own worker, and letting the operating system switch between them whenever it likes. There's another way, and it's how a good barista works on their own: start a latte, and while the machine brews, start a flat white; while that brews, take the next order; go back to whichever drink is ready. One person, many drinks in progress, and they only switch at the moments they choose: when a drink is waiting.
+
+That's **`asyncio`**, Python's standard library for asynchronous code. You write each job as a **coroutine**, a function defined with `async def`, and mark every place it waits with **`await`**. A single **event loop**, on a single thread, runs all the coroutines, and switches to another one whenever the current one awaits. Because a coroutine only gives up control at an `await`, this is called **cooperative multitasking**: every coroutine has to play its part.
+
+It's the model behind most modern Python web servers and network clients, because it can juggle thousands of waiting connections on one thread, far more than you'd ever want threads for. But it comes with one rule you must never break: inside a coroutine, never call anything that waits without `await`. One ordinary `time.sleep` stops the whole loop, and every other coroutine with it.
+
+In three Terminal Labs you'll make and run your first coroutine, run an `asyncio` version of the morning rush that breaks that rule and watch the clock on the event loop stop ticking, and then fix it with one word and see the rush take 0.3 seconds on a single thread.
+</Overview>
+
+<Step id="one-barista-many-drinks" title="One barista, many drinks">
+So far, more drinks at once has meant more baristas: a thread each, or a process each. Each one makes one drink from start to finish, and most of the time it just stands there waiting on the machine.
+
+Now picture Sam, alone at the counter, making the six-order morning rush:
+
+1. Start the latte on the machine. It needs 0.2 seconds: don't watch it. Move on.
+2. Start the flat white. Move on. Start the cappuccino, the tea, the mocha, the hot chocolate.
+3. The latte's ready: pour its milk and hand it over. Then the next one that's ready.
+
+All six drinks are in progress at once, and the whole rush takes about as long as one drink, with only one person working. That's **concurrency without threads**. It works because Sam **chooses** when to switch: only at a moment when a drink is waiting, and never halfway through pouring.
+
+| Threads (Lessons 2 to 7)                             | `asyncio` (this Lesson)                                  |
+| ---------------------------------------------------- | -------------------------------------------------------- |
+| A barista per drink                                  | One barista juggling every drink                         |
+| The operating system switches between threads, at any moment | The code switches only where it says `await`     |
+| **Pre-emptive** multitasking: you can be interrupted anywhere | **Cooperative** multitasking: you give up control on purpose |
+| Each thread costs memory; hundreds is a lot          | Each coroutine is cheap; thousands are fine              |
+
+The price of cooperation: if Sam ever stands and stares at one drink, every other drink waits too. Hold on to that; it's the bug this Lesson is about.
+</Step>
+
+<Step id="coroutines" title="Coroutines: async def and await">
+A **coroutine function** is a function defined with `async def` instead of `def`. Inside it, **`await`** marks a place where it waits for something else to finish, and lets other coroutines run in the meantime.
+
+```python caption="A coroutine function that waits on the machine without blocking anyone"
+import asyncio
+
+
+async def brew(drink: str) -> str:
+    await asyncio.sleep(0.2)  # wait on the machine; the event loop runs something else meanwhile
+    return f"{drink} is ready"
+```
+
+Three things are different from an ordinary function:
+
+1. **Calling it doesn't run it.** `brew("latte")` doesn't brew anything: it returns a **coroutine object**, a paused job waiting to be run. Forget to run it, and Python warns you that it was "never awaited".
+2. **`await` runs a coroutine and waits for its result,** and while it waits, the event loop is free to run other coroutines. You can only use `await` inside an `async def`.
+3. **Something has to start the event loop.** In a program, that's **`asyncio.run(main())`**: it starts a new event loop, runs the `main()` coroutine until it finishes, returns its result, and closes the loop. You call it once, at the top of the program.
+
+```python caption="Start the event loop once, from ordinary code"
+async def main() -> None:
+    print(await brew("latte"))
+
+
+asyncio.run(main())  # prints "latte is ready" after 0.2 seconds
+```
+
+`asyncio.sleep` is itself a coroutine function, so it's an easy one to experiment with: `asyncio.sleep(1, result="done")` waits a second and returns `"done"`. In this Terminal Lab you'll call it without running it, then run it properly.
+
+<TerminalLab id="first-coroutine" />
+</Step>
+
+<Step id="the-event-loop" title="The event loop">
+The **event loop** is the barista: one loop, on one thread, that keeps a list of coroutines that are ready to run, and runs them one at a time. Its whole job, over and over:
+
+1. Take the next coroutine that's ready and run it, until it reaches an `await` on something that isn't ready yet (or finishes).
+2. Put it to one side, and note what it's waiting for: a timer, a network reply.
+3. When that thing is ready, mark the coroutine as ready again.
+
+So a coroutine runs **uninterrupted** from one `await` to the next. Nothing can cut in halfway between two lines that have no `await` between them.
+
+To have several coroutines in progress at once, you wrap them in **tasks**. A task is a coroutine that the loop has been asked to run on its own schedule:
+
+```python caption="Two ways to run coroutines at the same time"
+# Run several coroutines at once, and wait for all their results, in order:
+drinks = await asyncio.gather(brew("latte"), brew("tea"), brew("mocha"))
+
+# Start one in the background, and carry on:
+task = asyncio.create_task(brew("latte"))
+...
+drink = await task  # collect it later
+```
+
+`gather` turns each coroutine into a task, waits for all of them, and returns their results in the same order you passed them in, like `pool.map` in Lesson 7. Three brews that each wait 0.2 seconds take 0.2 seconds in total, not 0.6, because the three waits overlap.
+
+<PreferenceBlock for="visual" title="Draw the loop">
+
+Draw a circle: the event loop. Around it, draw six coroutines as cups. Shade a cup when it's running, and draw a little clock next to it when it's awaiting the machine. At any instant, only one cup is shaded, but most of them have clocks, and they're all waiting at the same time.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="the-async-kitchen" title="The async kitchen">
+At `lesson-8-start`, the kitchen has a new program, `kitchen/async_kitchen.py`. It makes the morning rush with a coroutine for each order, all run with `gather` on one event loop:
+
+```python caption="kitchen/async_kitchen.py at lesson-8-start: coroutines, but something's wrong"
+async def make_drink(order: Order, stock: dict[str, int]) -> str:
+    if order.drink not in DRINKS:
+        raise ValueError(f"order {order.number}: we don't make {order.drink}")
+    time.sleep(brew_seconds(order.drink))  # wait on the machine
+    time.sleep(POUR_SECONDS)  # pour the milk
+    stock["milk"] -= 1
+    return f"order {order.number}: {order.drink}"
+
+
+async def main() -> None:
+    orders = morning_rush()
+    stock = {"milk": 20}
+    ticks: list[float] = []
+    ticking = asyncio.create_task(clock(ticks))
+    with stopwatch(f"{len(orders)} orders"):
+        drinks = await asyncio.gather(*(make_drink(order, stock) for order in orders))
+    ...
+```
+
+It also starts one more coroutine in the background, a **clock**, which should tick every 0.05 seconds. It's a stand-in for everything else a real program's event loop has to keep doing: answering other customers, sending heartbeats, updating a screen. At the end, the program prints the longest gap between two ticks:
+
+```python caption="kitchen/async_kitchen.py: a clock that ticks on the event loop"
+async def clock(ticks: list[float]) -> None:
+    while True:
+        ticks.append(time.perf_counter())
+        await asyncio.sleep(TICK_SECONDS)
+```
+
+If the loop is free, the clock ticks every 0.05 seconds, and the longest gap rounds down to 0.0 seconds. If something stops the loop, the clock can't tick, and the gap shows for how long.
+
+Look closely at `make_drink`. It's an `async def`, and it's run with `gather`, but where is its `await`? Predict the time before you run it. In this Terminal Lab you'll start Lesson 8, run the async kitchen, and find the problem.
+
+<TerminalLab id="blocking-the-loop" />
+</Step>
+
+<Step id="blocking-freezes-the-loop" title="One blocking call freezes the loop">
+The async kitchen took 1.8 seconds, exactly as long as one barista making one drink after another, and the clock didn't tick for 1.8 seconds. `async def` and `gather` didn't help at all. Why?
+
+**`time.sleep` blocks the thread.** It's an ordinary function, not a coroutine, so it can't be awaited, and it doesn't know the event loop exists. It just stops the thread for 0.2 seconds. The event loop runs on that same thread, so the loop stops too. Nothing else can run: not the other orders, not the clock.
+
+Here's what the loop actually did:
+
+1. Start the clock: tick once, then `await asyncio.sleep(0.05)`, handing control back.
+2. Start order 1's `make_drink`. It calls `time.sleep(0.2)`, then `time.sleep(0.1)`: the whole thread stops for 0.3 seconds. There's no `await`, so the coroutine runs straight to the end before the loop gets control back.
+3. Order 2, the same. Then 3, 4, 5, 6. Six times 0.3 seconds is 1.8 seconds, one after another.
+4. Only now does the loop get control back, and the clock ticks again: 1.8 seconds after its first tick.
+
+This is the most common `asyncio` bug, and it's easy to make, because nothing warns you. The code looks asynchronous, and it runs, and the answer's right: the milk count is 14. It's just as slow as the sequential kitchen, and, much worse in a server, nobody else gets served while it blocks.
+
+**Anything that waits without `await` blocks the loop.** The usual suspects:
+
+| Blocking call                                      | The `asyncio`-friendly version                                    |
+| -------------------------------------------------- | ----------------------------------------------------------------- |
+| `time.sleep(0.2)`                                  | `await asyncio.sleep(0.2)`                                        |
+| A network library without `async` (most older ones) | An async library, or `asyncio`'s own streams (Lesson 9)          |
+| Reading a big file, or a slow function you can't change | `await asyncio.to_thread(function, arguments)`: runs it on a thread, so the loop stays free |
+| Heavy calculation (adding up the tills)            | A process pool (Lesson 7), because CPU work holds the thread just as `time.sleep` does |
+</Step>
+
+<Step id="await-the-machine" title="The fix: await the machine">
+The fix is to wait the `asyncio` way: `await asyncio.sleep(...)` instead of `time.sleep(...)`. That's exactly what `lesson-8-done` changes:
+
+```diff caption="git diff lesson-8-start lesson-8-done -- kitchen/async_kitchen.py: the fix"
+-    time.sleep(brew_seconds(order.drink))  # wait on the machine
+-    time.sleep(POUR_SECONDS)  # pour the milk
++    await asyncio.sleep(brew_seconds(order.drink))  # wait on the machine, and let the loop run something else
++    await asyncio.sleep(POUR_SECONDS)  # pour the milk, the same
++    # No lock: only one coroutine runs at a time, and nothing awaits between reading and writing the count.
+```
+
+Now, when order 1 reaches `await asyncio.sleep(0.2)`, it tells the event loop "wake me in 0.2 seconds" and hands control back. The loop starts order 2, which does the same, and order 3, and so on, and the clock gets its tick in between. All six brews wait at the same time, then all six pours, and the rush takes 0.3 seconds: the time of one drink.
+
+The clock gets to tick throughout, so the longest gap stays under a tenth of a second. Same answer, same single thread, six times faster, and the loop is free the whole time.
+
+In this Terminal Lab you'll bring in the fix, run the kitchen again, and run the tests.
+
+<TerminalLab id="await-the-machine" />
+
+<PreferenceBlock for="hands-on" title="Break one drink">
+
+On your `lesson-8` branch, change just the pour line back to `time.sleep(POUR_SECONDS)` (leave the brew as `await asyncio.sleep(...)`). Predict the time and the longest gap, then run `python -m kitchen.async_kitchen`. (The brews still overlap, but the six pours now block one after another: about 0.8 seconds on the clock, and the clock stops for about 0.6.) Put it back with `git restore kitchen/async_kitchen.py`.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="sharing-without-locks" title="Sharing data on one thread">
+Look at the comment in the fix: "No lock". In Lesson 2, six threads changing the milk count lost five updates, and Lesson 4 needed a lock. Why is the async kitchen safe without one?
+
+Because only one coroutine runs at a time, and it can only be switched out at an `await`. This line has no `await` in it:
+
+```python caption="Safe in asyncio: nothing can cut in, because there's no await"
+stock["milk"] -= 1
+```
+
+So reading the count and writing it back always happen together. No other coroutine can run in between. That's one of the nicest things about `asyncio`: you can see exactly where a switch might happen, because it's written down as `await`.
+
+But the rule cuts both ways. Put an `await` **between** a read and a write, and you've made Lesson 2's race again:
+
+```python caption="A race in asyncio: another coroutine can run during the await"
+left = stock["milk"]          # read
+await asyncio.sleep(0.1)      # pour: the loop runs other coroutines here, and they read the same count
+stock["milk"] = left - 1      # write: overwrites their updates
+```
+
+When you really do need to wait in the middle of an update, `asyncio.Lock` works like `threading.Lock`, but with `async with`, so it awaits instead of blocking the thread. The simplest fix, as in the kitchen, is to keep the read and the write together, with no `await` in between.
+</Step>
+
+<Step id="when-to-use-async" title="When to reach for async">
+`asyncio` is the right tool when a program spends its time waiting on **lots** of things at once, and the things it waits on have async versions:
+
+- Web servers and APIs handling many connections at once.
+- Clients that call many web services or databases at the same time.
+- Chat servers, game servers, anything that keeps many connections open.
+
+It's the wrong tool when:
+
+- **The work is calculating, not waiting.** A coroutine doing heavy maths holds the thread just as `time.sleep` does. Use processes.
+- **The libraries you need only block.** Wrap the odd call in `asyncio.to_thread`, but if everything blocks, plain threads are simpler.
+- **The program is small and does one thing at a time.** Ordinary sequential code is easier to read.
+
+A few habits keep async code healthy:
+
+| Habit                                                         | Why                                                  |
+| ------------------------------------------------------------- | ---------------------------------------------------- |
+| Call `asyncio.run` once, at the top of the program            | It starts and closes the event loop                  |
+| `await` every coroutine you call                              | Otherwise it never runs, and Python warns you        |
+| Never call `time.sleep`, or any blocking function, in a coroutine | It freezes the whole loop                        |
+| Keep each read-change-write together with no `await` between  | Then coroutines can't race on it                     |
+| Use `gather` (or Lesson 9's `TaskGroup`) to run things at once | One `await` after another runs them one at a time   |
+
+The next Lesson builds on this with a tiny kitchen **server** on `asyncio` streams, a client that orders every drink at once, and timeouts for drinks that take too long.
+
+<PreferenceBlock for="listening" title="Narrate the loop">
+
+Read `make_drink` from the fixed kitchen out loud as if you were Sam, saying "hand back" at every `await`: "Check the menu. Start the machine, hand back. Pour, hand back. Write the count. Hand over the drink." Then do the same for the broken version, and notice that Sam never hands back at all.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- `asyncio` runs many coroutines on one thread. A single event loop runs one at a time and switches to another only at an `await`: cooperative multitasking.
+- Define a coroutine with `async def`. Calling it only creates a coroutine object; `await` runs it, `asyncio.gather` runs several at once, and `asyncio.run(main())` starts the event loop.
+- A blocking call such as `time.sleep` inside a coroutine freezes the whole loop: the async kitchen took 1.8 seconds and the clock stopped for 1.8 seconds.
+- The fix is to await instead of block: `await asyncio.sleep(...)` makes the rush take 0.3 seconds on one thread, with the loop free throughout. Use `asyncio.to_thread` for blocking calls you can't change, and processes for CPU work.
+- Coroutines can only be switched out at an `await`, so a read-change-write with no `await` inside is safe without a lock; an `await` in the middle brings races back.
+</KeyPoints>

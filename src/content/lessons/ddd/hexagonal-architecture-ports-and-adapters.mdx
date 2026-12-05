@@ -1,0 +1,144 @@
+---
+title: Hexagonal Architecture (Ports & Adapters)
+description: Keep the café's domain in the middle and push the command line and storage out to adapters that plug into ports, so Orders can be kept in memory or in a JSON file without changing a line of the domain.
+estimatedMinutes: 20
+recommendedLessons:
+  - ddd/repositories-and-domain-services
+  - ddd/domain-events
+  - solid/dependency-inversion
+  - tdd/test-doubles-stubs-mocks-and-fakes
+relatedCheatsheets:
+  - ddd-building-blocks
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+The café's code now has a good **domain**: Ordering, Loyalty and Supplies, with their value objects, aggregates and events. But the domain still shares its home with things that have nothing to do with coffee: reading what you typed in the terminal, printing results, and deciding where Orders are kept. At the start of this Lesson, Orders are kept in memory only, so every time you run the café, Order 1 starts again. Keeping them in a file would mean changing code inside Ordering.
+
+**Hexagonal Architecture**, also called **Ports & Adapters**, is a way to keep the domain in the middle and everything else outside. The domain declares **ports**: the sockets in its sides, saying what it offers and what it needs. The outside world plugs in through **adapters**: a command line, a test, a JSON file or, one day, a database. Swap one adapter for another and the domain doesn't change. You'll meet this shape in most well-kept codebases, often under other names such as "clean architecture" or "onion architecture".
+
+This Lesson builds on the repository from Lesson 6, which was already a port in all but name, and the Dependency Inversion Principle from the SOLID Course. The next Lesson, Anti-Corruption Layers, uses the same idea to keep a supplier's clunky code outside the hexagon.
+
+In the first Terminal Lab you'll see Orders forgotten between runs and find where the store is wired in. In the second you'll switch to the finished Lesson, read the port and keep Orders in a JSON file between runs. In the third you'll break the rule on purpose and watch a test catch it.
+</Overview>
+
+<Step id="inside-and-outside" title="What's inside the café, and what isn't">
+Some of the café's code is about the café: what an Order is, how Stamps add up, when to restock croissants. That's the **domain**. A barista would recognise every rule in it.
+
+Other code is about machinery: reading `--customer C42` from the terminal, printing `Total: £5.80`, keeping Orders in a Python `dict`. None of that is about coffee. A barista wouldn't care whether Orders live in memory, in a file or in a database, as long as Order numbers don't repeat.
+
+At `lesson-8-start` the two are mixed together:
+
+- `cafe/__main__.py` reads the command line with `argparse` and prints with `print`. That's fine, but it builds the café itself, so there's no way to choose a different store.
+- `InMemoryOrderRepository` lives inside Ordering, in `cafe/ordering/repository.py`, beside the Order.
+- `Cafe()` always makes an `InMemoryOrderRepository`. There's nowhere to pass in a different one.
+
+So every run starts with an empty store, and Order 1 comes round again. To keep Orders in a file, you'd have to change Ordering, even though nothing about ordering has changed.
+
+In this Terminal Lab you'll start the Lesson, see Orders forgotten between runs, and find where the in-memory store is wired in.
+
+<TerminalLab id="stuck-in-memory" />
+</Step>
+
+<Step id="the-hexagon" title="Draw the domain as a hexagon">
+Hexagonal Architecture was named by Alistair Cockburn. Draw the domain as a shape in the middle: Ordering, Loyalty, Supplies and the Shared Kernel's event bus. Everything that talks to the outside world, such as terminals, files, networks and databases, goes **outside** the shape.
+
+Why a hexagon? Only because it has several flat sides, and none of them is special. In a "layered" drawing, the user interface sits on top and the database at the bottom, which makes them look like different kinds of thing. In a hexagon, a test, a command line and a file are all just things plugged into one side or another.
+
+There's one rule, and it's the whole idea:
+
+- **The inside never depends on the outside.** Code in the domain never imports a terminal, file or database library, and never prints. The outside depends on the inside, never the other way round.
+
+That's the Dependency Inversion Principle from the SOLID Course, applied to the whole domain. Because the inside doesn't know what's plugged in, you can plug in something else, such as a test that drives the café without a terminal.
+</Step>
+
+<Step id="ports" title="Ports: the sockets in the sides">
+A **port** is a socket in the side of the hexagon: a description, in the domain's own words, of a way in or a way out. There are two kinds.
+
+A **driving port** is what the outside can ask the domain to do. For Ordering, it's `Till.place_order(customer, menu_items)`. Whatever drives the café, a terminal today or a test, calls this.
+
+A **driven port** is what the domain needs from the outside, described by the domain. Ordering needs somewhere to keep Orders. It says so with a `Protocol`: a Python type that lists the methods something must have, without saying how they work.
+
+```python caption="The OrderRepository driven port at lesson-8-done, in cafe/ordering/ports.py"
+class OrderRepository(Protocol):
+    """A driven port: every Order, as if they were all in one collection.
+
+    The Till asks for whole Orders (aggregates) by number and hands whole Orders back. Adapters outside the hexagon,
+    in cafe/adapters/, decide how and where they're kept: in memory, in a JSON file or in a database.
+    """
+
+    def next_number(self) -> int: ...
+
+    def add(self, order: Order) -> None: ...
+
+    def get(self, number: int) -> Order: ...
+```
+
+This is the same repository interface you met in Lesson 6. The change is where things live. The port stays **inside** Ordering, because Ordering decides what it needs. The in-memory store that used to sit beside it moves **out**, because how Orders are kept isn't Ordering's business.
+</Step>
+
+<Step id="adapters" title="Adapters: plugs that fit the sockets">
+An **adapter** is the code that connects one outside thing to one port. It translates in both directions. At `lesson-8-done`, every adapter lives in `cafe/adapters/`:
+
+| Adapter | Kind | What it plugs in |
+| --- | --- | --- |
+| `cli.py` | Driving | The command line: it reads what you type, calls the Till, and prints the results |
+| `memory.py` | Driven | Orders kept in a `dict` for as long as the program runs |
+| `json_file.py` | Driven | Orders kept in `orders.json`, so they're still there next time |
+
+A **driving** adapter calls into the domain. A **driven** adapter is called by the domain, through a port. The JSON adapter does the translating: it turns an Order into plain JSON when it saves it, and builds a real `Order` back from the JSON when it loads it.
+
+Something has to choose which adapters to plug in. That's the command line adapter, which picks the store from a new `--store` option and hands it to the café:
+
+```python caption="Choosing an Order store at lesson-8-done, in cafe/adapters/cli.py"
+    orders = JsonFileOrderRepository("orders.json") if args.store == "json" else InMemoryOrderRepository()
+    cafe = Cafe(orders)
+```
+
+`Cafe` no longer makes its own store; it's given one. Passing in what an object needs, instead of letting it build it, is called **dependency injection**. The place where the adapters are chosen and plugged in, at the very edge of the program, is sometimes called the **composition root**.
+
+In this Terminal Lab you'll switch to the finished Lesson, read the port, and keep Orders in a JSON file between runs.
+
+<TerminalLab id="plug-in-a-json-file" />
+
+<PreferenceBlock for="visual" title="Sketch the café's hexagon">
+
+Draw a hexagon and write Ordering, Loyalty, Supplies and Shared inside it. On the left sides, draw the driving adapters: the command line and the tests. On the right sides, draw the driven adapters: the in-memory store and the JSON file. Draw an arrow from each adapter towards the hexagon. Every arrow points in: the inside never points out.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="keep-the-outside-out" title="Keep the outside out, with tests">
+A rule that nobody checks gets broken. The café checks its hexagon with two kinds of test.
+
+**`tests/test_hexagon.py`** reads every file inside the hexagon and fails if any of them imports something from the outside, such as `json`, `pathlib`, `sqlite3` or `cafe.adapters`, or calls `print`. It's the same idea as the front-door test from Lesson 3, but for the hexagon's edge.
+
+**`tests/test_order_stores.py`** runs the **same** tests against **every** adapter that plugs into the `OrderRepository` port. A pytest **fixture** with two `params`, `"memory"` and `"json"`, runs each test twice, once with each store. A test like this, which checks that every adapter keeps the port's promises, is called a **contract test**. If you add a database adapter later, you add it to the fixture and get every test for free.
+
+```python caption="The fixture that runs each test against both adapters, in tests/test_order_stores.py"
+@pytest.fixture(params=["memory", "json"])
+def orders(request, tmp_path):
+    if request.param == "json":
+        return JsonFileOrderRepository(tmp_path / "orders.json")
+    return InMemoryOrderRepository()
+```
+
+The practice repository has a side branch, `json-in-the-domain`, where someone took a shortcut: the Till saves a receipt to a file and prints a message itself. It works, but now Ordering can't run without a file system and a terminal. The hexagon test catches it straight away.
+
+Hexagonal Architecture costs a little: more files, and a port to design before each new kind of outside thing. It pays off when the domain matters and the outside world changes, which is most real business software. For a short script, it's too much; Lesson 10, When DDD Is Overkill, looks at that.
+
+<TerminalLab id="json-in-the-domain" />
+</Step>
+
+<KeyPoints>
+- Hexagonal Architecture keeps the domain in the middle; terminals, files, databases and tests stay outside it.
+- The one rule: the inside never depends on the outside, so the domain never imports `json` or `argparse`, and never prints.
+- Ports are sockets the domain declares in its own words: driving ports such as `Till.place_order`, and driven ports such as the `OrderRepository` protocol.
+- Adapters plug outside things into ports, such as `cli.py`, `memory.py` and `json_file.py`, and are chosen at the edge and passed in.
+- Tests guard the shape: `test_hexagon.py` keeps the outside out, and `test_order_stores.py` runs the same contract tests against every adapter.
+</KeyPoints>

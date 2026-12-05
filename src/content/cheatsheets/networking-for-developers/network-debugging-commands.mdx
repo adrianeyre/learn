@@ -1,0 +1,140 @@
+---
+title: Network Debugging Commands
+description: What ping, dig, nc, ss, traceroute, curl -v and openssl s_client each tell you, the options you'll use most, and what their answers and errors mean, run against the Learn Café's network.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    iputils ping: '20250605'
+    DiG: '9.20.30'
+    OpenBSD netcat: '1.234.1'
+    iproute2 (ss): '7.0.0'
+    BusyBox traceroute: '1.37.0'
+    curl: '8.23.0'
+    OpenSSL: '3.5.9'
+    Docker Compose: '5.8.1'
+---
+
+## Where to run them
+
+Every example runs in the Learn Café's **toolbox**, a computer inside the café's network with all seven tools, so the output is the same on every laptop. From `learn-networking-practice`, `docker compose exec toolbox bash` opens a shell there (the prompt is `toolbox:~#`); `exit` leaves it. To run one command without the shell: `docker compose exec toolbox dig learn-cafe.test`.
+
+## Which command answers which question
+
+Work from the bottom up: each step only matters if the one before it worked.
+
+| Question                           | Command, and the good answer                                 |
+| ---------------------------------- | ------------------------------------------------------------ |
+| 1. Does the name have an address?  | `dig +short orders` prints `172.30.80.20`                     |
+| 2. Can I reach that computer?      | `ping -c 3 orders`: `0% packet loss`                          |
+| 3. Is anything listening on the port? | `nc -zv orders 8002`: `succeeded!`                        |
+| 4. What does the server listen on? | `ss -ltn`, run on the server: the port is listed              |
+| 5. Which way do my packets go?     | `traceroute menu-1`: the last hop is the one you asked for   |
+| 6. Is the certificate right?       | `openssl s_client`: `Verify return code: 0 (ok)`              |
+| 7. What did the server say?        | `curl -v`: a status such as `HTTP/1.1 200 OK`                 |
+
+`ping` can fail on a computer that's fine: many firewalls block it. If `ping` fails but `nc` succeeds, the computer is up.
+
+## ping: is it there?
+
+`ping menu-1` sends an ICMP echo once a second until you press **Ctrl+C**. `-c 3` sends 3, then stops and prints a summary; `-W 1` waits at most 1 second for each answer.
+
+```text caption="ping -c 3 menu-1: three answers, the time each took, then the summary"
+64 bytes from learn-cafe-menu-1-1.learn-cafe_cafe (172.30.80.11): icmp_seq=1 ttl=64 time=0.374 ms
+…
+3 packets transmitted, 3 received, 0% packet loss, time 2052ms
+rtt min/avg/max/mdev = 0.048/0.170/0.374/0.145 ms
+```
+
+It tells you the address the name turned into, whether answers came back and how long they took (`time`). `100% packet loss` means nothing answered; `Name does not resolve` means DNS failed first.
+
+## dig: what does DNS say?
+
+| Command                          | What it does                                          |
+| -------------------------------- | ----------------------------------------------------- |
+| `dig learn-cafe.test`            | Ask for the A record, with the full answer            |
+| `dig +short learn-cafe.test`     | Just the answer: `172.30.80.10`                       |
+| `dig learn-cafe.test MX`         | Ask for another record type (`AAAA`, `CNAME`, `TXT`, `NS`) |
+| `dig +noall +answer www.learn-cafe.test` | Only the answer lines, with their TTLs       |
+| `dig @dns learn-cafe.test`       | Ask one DNS server directly (`@172.30.80.53` works too) |
+| `dig -x 172.30.80.10`            | Reverse lookup: which name has this address?          |
+
+In the full answer, look at `status:` (`NOERROR`, or `NXDOMAIN` for "no such name"), the **ANSWER SECTION** (name, TTL in seconds, type, value) and `SERVER:`, the DNS server that answered. `dig` asks DNS only and skips `/etc/hosts`; `getent hosts NAME` looks a name up the way programs do.
+
+## nc: is the port open?
+
+| Command                          | What it does                                             |
+| -------------------------------- | -------------------------------------------------------- |
+| `nc -zv orders 8002`             | Try a TCP connection and close it at once (`-z`), saying what happened (`-v`) |
+| `nc -zv -w 2 orders 8001`        | Give up after 2 seconds                                   |
+| `nc -zvu dns 53`                 | Try a UDP port (UDP has no handshake, so "succeeded" only means nothing said no) |
+
+```text caption="nc -zv: a listening port, a closed port and no answer at all"
+Connection to orders (172.30.80.20) 8002 port [tcp/*] succeeded!
+nc: connect to orders (172.30.80.20) port 8001 (tcp) failed: Connection refused
+nc: connect to 10.255.255.1 port 80 (tcp) timed out: Operation in progress
+```
+
+**Refused** means the computer answered "nothing here": wrong port, or the service isn't running. **Timed out** means nothing answered at all: a firewall dropped it, or the address is wrong.
+
+## ss: what is listening here?
+
+`ss` shows sockets **on the computer you run it on**, so run it on the server. The café runs it in the proxy's network with `docker compose run --rm --no-deps proxy-tools ss -ltn`.
+
+| Command   | What it does                                                       |
+| --------- | ------------------------------------------------------------------ |
+| `ss -ltn` | **L**istening **T**CP sockets, with port **n**umbers, not names     |
+| `ss -lun` | Listening **U**DP sockets                                          |
+| `ss -tn`  | TCP connections, open or closing (`ESTAB`, `TIME-WAIT`)            |
+| `ss -ltnp` | Add the **p**rocess that owns each socket (needs root)            |
+
+In the proxy, `ss -ltn` lists `LISTEN 0 511 0.0.0.0:80 0.0.0.0:*` and the same for `0.0.0.0:443`: nginx listens on 80 and 443 (it also lists `127.0.0.11`, Docker's own DNS helper, on a port that differs each time). The **Local Address:Port** column is what matters: `0.0.0.0:80` (or `*:80`) accepts connections on every address. `127.0.0.1:80` accepts them only from the same computer: from anywhere else it's refused.
+
+## traceroute: which way?
+
+`traceroute menu-1` lists each **hop** (router) on the way, with three timings. `-n` shows addresses without looking up names; `-m 5` stops after 5 hops. Inside the café everything is one hop away: `1  learn-cafe-menu-1-1.learn-cafe_cafe (172.30.80.11)  0.008 ms  0.001 ms  0.002 ms`. A line of `*  *  *` is a hop that didn't answer; if every line after one hop is stars, the trouble is at or just after it.
+
+## curl -v: what was said?
+
+`-v` prints the conversation: `*` lines are curl's notes, `>` lines are what you sent and `<` lines are what came back.
+
+```text caption="curl -v http://learn-cafe.test/menu/ (the lines that matter)"
+* IPv4: 172.30.80.10
+* Established connection to learn-cafe.test (172.30.80.10 port 80) from 172.30.80.100 port 41966
+> GET /menu/ HTTP/1.1
+> Host: learn-cafe.test
+< HTTP/1.1 200 OK
+< Server: nginx/1.30.8
+< X-Served-By: menu-2
+```
+
+| Option                     | What it does                                                |
+| -------------------------- | ----------------------------------------------------------- |
+| `-s` / `-sS`               | Hide the progress meter / but still show errors              |
+| `-o /dev/null -w '%{http_code}\n'` | Print only the status code, such as `200`          |
+| `--cacert certs/learn-cafe-ca.crt` | Trust the café's own CA (in the toolbox: `/certs/…`) |
+| `-k`                       | Skip the certificate check: only to look, never to fix       |
+
+## openssl s_client: the TLS handshake
+
+`openssl s_client -connect learn-cafe.test:443 -servername learn-cafe.test </dev/null` connects, prints the certificate chain and the result, then quits (`</dev/null` stops it waiting for you to type).
+
+```text caption="The chain and the verdict, without the café's CA (add -CAfile /certs/learn-cafe-ca.crt and the code is 0 (ok))"
+ 0 s:O=Learn Cafe, CN=learn-cafe.test
+   i:O=Learn Cafe, CN=Learn Cafe Practice CA
+ 1 s:O=Learn Cafe, CN=Learn Cafe Practice CA
+   i:O=Learn Cafe, CN=Learn Cafe Practice CA
+Protocol: TLSv1.3
+Verify return code: 19 (self-signed certificate in certificate chain)
+```
+
+`s:` is who the certificate is for (the **subject**) and `i:` is who signed it (the **issuer**). Pipe it into `openssl x509 -noout -subject -issuer -dates -ext subjectAltName` to see the names it covers and when it expires.
+
+## What the errors mean
+
+| You see                          | It means, and where to look next                                   |
+| -------------------------------- | ------------------------------------------------------------------ |
+| `curl: (6)`, `NXDOMAIN`          | DNS has no such name: check the spelling with `dig`                |
+| `curl: (7)`, `Connection refused` | Nothing listens on that port: `nc`, then `ss -ltn` on the server  |
+| `curl: (28)`, `timed out`        | Nothing answered, a firewall or a wrong address: `ping`, `traceroute` |
+| `curl: (60)`                     | The certificate isn't trusted, or is for another name: `openssl s_client` |
+| `502 Bad Gateway`                | The proxy is up but can't reach the service behind it: its logs, then `nc` to the service |

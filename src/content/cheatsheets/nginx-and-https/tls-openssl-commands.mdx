@@ -1,0 +1,105 @@
+---
+title: TLS & openssl Commands
+description: Make a local certificate authority and a certificate with openssl, read a certificate and a live TLS connection with openssl x509, openssl s_client and curl --cacert, the Nginx TLS settings that matter, HSTS, and what ACME and certbot do to get and renew a real certificate.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    OpenSSL: '3.5.9'
+    curl: '8.23.0'
+    nginx: '1.30.8'
+    Docker Compose: '5.8.1'
+---
+
+## Where to run them
+
+In `sample-app`, `docker compose -f compose.nginx.yaml run --rm tools` opens a shell with OpenSSL 3.5.9 and curl 8.23.0, in `nginx/`: `certs/` is Nginx's `/etc/nginx/certs/`, and `localhost:8443` is Nginx. (macOS's own `openssl` is LibreSSL, with different options.)
+
+## Make a CA and a certificate
+
+```bash caption="A local CA, then a certificate for localhost signed by it (what make-certs.sh does)"
+openssl req -x509 -newkey rsa:2048 -noenc -keyout certs/ca.key -out certs/ca.crt -days 365 -utf8 -subj "/CN=Learn Café Local CA" -quiet
+openssl req -new -newkey rsa:2048 -noenc -keyout certs/server.key -out certs/server.csr -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" -quiet
+openssl x509 -req -in certs/server.csr -CA certs/ca.crt -CAkey certs/ca.key -out certs/server.crt -days 90 -copy_extensions copy
+openssl verify -CAfile certs/ca.crt certs/server.crt
+```
+
+`ca.key` signs certificates: keep it secret. `ca.crt` goes to clients (`curl --cacert`, `openssl -CAfile`). `server.crt` and `server.key` go to Nginx (`ssl_certificate`, `ssl_certificate_key`); the key never leaves the server. `server.csr` (public key and names) is what you'd send a real CA. Trust a local CA one command at a time: never in your computer's trust store, and never `curl -k`.
+
+## Read a certificate
+
+`openssl x509 -in certs/server.crt -noout` and then:
+
+| Option                | Prints                                                       |
+| --------------------- | ------------------------------------------------------------ |
+| `-subject -issuer`    | Who it's for, who signed it                                  |
+| `-dates`              | `notBefore`, `notAfter`                                      |
+| `-ext subjectAltName` | The names (SANs) clients check                               |
+| `-checkend 2592000`   | `will not expire` (exit 0) or `will expire` (1) in 30 days   |
+
+```text caption="The café's certificate: for localhost, signed by the local CA, 90 days"
+a10455c40062:/work# openssl x509 -in certs/server.crt -noout -subject -issuer -dates -ext subjectAltName
+subject=CN=localhost
+issuer=CN=Learn Café Local CA
+notBefore=Dec  4 14:57:49 2026 GMT
+notAfter=Mar  4 14:57:49 2027 GMT
+X509v3 Subject Alternative Name:
+    DNS:localhost, IP Address:127.0.0.1
+```
+
+## Check a live connection
+
+`curl --cacert certs/ca.crt https://localhost:8443/` checks the chain, the name and the dates, as a browser would. `openssl s_client -connect localhost:8443 -CAfile certs/ca.crt < /dev/null` does only the handshake, and reports problems instead of stopping. Add:
+
+| Option                                       | To                                                |
+| -------------------------------------------- | ------------------------------------------------- |
+| `-brief`                                     | Get version, cipher, certificate, `Verification`  |
+| `-tls1_2`, `-tls1_3`                         | Offer only that version                           |
+| `2>/dev/null \| openssl x509 -noout -dates`  | Read the certificate the server really sends      |
+
+| You see                                          | It means                                 |
+| ------------------------------------------------ | ---------------------------------------- |
+| curl error 60, `verify error:num=20`             | The CA that signed it isn't trusted      |
+| `Verification: OK`, `Verify return code: 0 (ok)` | Chain, name and dates all good           |
+| `tlsv1 alert protocol version` (alert 70)        | The server refused that TLS version      |
+| curl error 35, `no protocols available`          | Your own client refused an old version   |
+
+## Nginx TLS settings
+
+```nginx caption="Redirect plain HTTP, serve HTTPS with modern TLS and HSTS (production: 80 and 443, no port in the redirect)"
+server {
+    listen 8080;
+    location /.well-known/acme-challenge/ { root /var/www/acme; default_type text/plain; }
+    location / { return 301 https://$host:8443$request_uri; }
+}
+server {
+    listen 8443 ssl;
+    http2 on;
+    ssl_certificate /etc/nginx/certs/server.crt;
+    ssl_certificate_key /etc/nginx/certs/server.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:TLS:10m;
+    ssl_session_timeout 1d;
+    add_header Strict-Transport-Security "max-age=300" always;
+}
+```
+
+With Let's Encrypt, use `/etc/letsencrypt/live/<name>/fullchain.pem` and `privkey.pem`. SSL 3, TLS 1.0 and 1.1 have known weaknesses; every cipher left is strong, so the client picks. A new certificate isn't sent until `nginx -s reload`.
+
+## HSTS
+
+`Strict-Transport-Security: max-age=N`: use only HTTPS here for `N` seconds, even for the first request. Browsers ignore it over HTTP, or with an untrusted certificate. It can't be taken back: if HTTPS breaks, visitors can't get past the error. Start at `max-age=300`, raise to a year (`31536000`) once HTTPS works everywhere, then `includeSubDomains`, and last `preload` (months to undo).
+
+## ACME and certbot
+
+A public CA such as Let's Encrypt signs only after an ACME challenge proves you control the domain; only the CSR is sent. **HTTP-01**: a file at `/.well-known/acme-challenge/<token>`, fetched over `http://` on port 80. **DNS-01**: a TXT record at `_acme-challenge.<domain>`; needed for wildcards, and for servers the CA can't reach.
+
+| certbot (needs a public domain)                | Does                                                 |
+| ---------------------------------------------- | ---------------------------------------------------- |
+| `certonly --webroot -w /var/www/acme -d D`     | Gets a certificate into `/etc/letsencrypt/live/D/`   |
+| `--nginx -d D`                                 | Also edits Nginx: `# managed by Certbot`             |
+| `certificates`                                 | Lists them: domains, `Expiry Date`, `VALID: 89 days` |
+| `renew --dry-run`                              | A practice renewal on the staging server             |
+| `renew --deploy-hook "systemctl reload nginx"` | Renews what's due, then reloads Nginx                |
+
+Certificates last 90 days (47 by 2029), so renewal must be automatic (certbot's scheduled task) and watched with `-checkend`.

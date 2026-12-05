@@ -1,0 +1,523 @@
+# Terminal Labs for Helm & GitOps › Rollbacks & Drift. See docs/templates/labs.yaml.
+# Output captured from real runs on a kind cluster prepared with `bash learn/sample-app/helm/start.sh 10`, using the
+# practice Git server; its URLs are shown as GitHub's (https://github.com/your-user/cafe-gitops). Times are
+# normalised; the output of `argocd app sync` is trimmed to its final summary.
+labs:
+  - id: bad-release
+    title: Push a bad release
+    intro: "Dev and prod both run learn-cafe:1.1, and you're logged in to Argo CD. Push a change to dev that asks for image 1.2, which CI never built, and watch what Argo CD and Kubernetes do."
+    prompt: 'you@laptop:~/cafe-gitops$'
+    points: 30
+    steps:
+      - guide: Start by looking at the last few commits on main.
+        task: 'Type `git log --oneline -3` and press Enter.'
+        hint: git log --oneline -3.
+        accept:
+          - git log --oneline -3
+          - git log --oneline -n 3
+        output: |
+          d6639fb Merge pull request #2 from promote-1.1-prod
+          6f071c9 prod: learn-cafe 1.1
+          dd76f1d Merge pull request #1 from dev-cafe-1.1
+        explain: The two promotions from the last Lesson. Both environments run 1.1.
+
+      - guide: "In your editor, change `tag: '1.1'` to `tag: '1.2'` in `charts/learn-cafe/values-dev.yaml`, and save. Check the change."
+        task: 'Type `git diff` and press Enter.'
+        hint: git diff.
+        accept:
+          - git diff
+        output: |
+          diff --git a/charts/learn-cafe/values-dev.yaml b/charts/learn-cafe/values-dev.yaml
+          index 9e2d749..56dc361 100644
+          --- a/charts/learn-cafe/values-dev.yaml
+          +++ b/charts/learn-cafe/values-dev.yaml
+          @@ -2,7 +2,7 @@
+           replicaCount: 1
+
+           image:
+          -  tag: '1.1'
+          +  tag: '1.2'
+
+           cafe:
+             greeting: Welcome to the Learn Café (dev)!
+        explain: One line. It looks harmless, and nothing checks that learn-cafe:1.2 exists.
+
+      - guide: Commit it straight on main, skipping the pull request, as somebody in a hurry might.
+        task: 'Type `git commit -am "dev: learn-cafe 1.2"` and press Enter.'
+        hint: 'git commit -am "dev: learn-cafe 1.2".'
+        accept:
+          - 'git commit -am "dev: learn-cafe 1.2"'
+          - 'git commit -a -m "dev: learn-cafe 1.2"'
+        output: |
+          [main 9568ae6] dev: learn-cafe 1.2
+           1 file changed, 1 insertion(+), 1 deletion(-)
+        explain: A commit on main, so Argo CD will deploy it as soon as it's pushed.
+
+      - guide: Push main.
+        task: 'Type `git push origin main` and press Enter.'
+        hint: git push origin main.
+        accept:
+          - git push origin main
+        output: |
+          To https://github.com/your-user/cafe-gitops.git
+             d6639fb..9568ae6  main -> main
+        explain: The bad release is in Git.
+
+      - guide: Ask Argo CD to look at Git now.
+        task: 'Type `argocd app get cafe-dev --refresh` and press Enter.'
+        hint: argocd app get cafe-dev --refresh.
+        accept:
+          - argocd app get cafe-dev --refresh
+        output: |
+          Name:               argocd/cafe-dev
+          Project:            default
+          Server:             https://kubernetes.default.svc
+          Namespace:          cafe-dev
+          URL:                https://localhost:8443/applications/cafe-dev
+          Source:
+          - Repo:             https://github.com/your-user/cafe-gitops.git
+            Target:           main
+            Path:             charts/learn-cafe
+            Helm Values:      values-dev.yaml
+          SyncWindow:         Sync Allowed
+          Sync Policy:        Automated (Prune)
+          Sync Status:        OutOfSync from main (9568ae6)
+          Health Status:      Healthy
+
+          GROUP  KIND                   NAMESPACE  NAME         STATUS     HEALTH   HOOK  MESSAGE
+                 ConfigMap              cafe-dev   cafe-config  Synced
+                 PersistentVolumeClaim  cafe-dev   cafe-data    Synced     Healthy
+                 Secret                 cafe-dev   cafe-secret  Synced
+                 Service                cafe-dev   cafe         Synced     Healthy
+          apps   Deployment             cafe-dev   cafe         OutOfSync  Healthy
+        explain: Argo CD has found the new commit, and automated sync starts deploying it.
+
+      - guide: Wait a few seconds, then look at dev's Pods.
+        task: 'Type `kubectl get pods -n cafe-dev` and press Enter.'
+        hint: kubectl get pods -n cafe-dev.
+        accept:
+          - kubectl get pods -n cafe-dev
+          - kubectl get pod -n cafe-dev
+          - kubectl get pods --namespace cafe-dev
+        output: |
+          NAME                    READY   STATUS         RESTARTS   AGE
+          cafe-74d9d4bc7d-6n9wx   0/1     ErrImagePull   0          15s
+          cafe-85bd95cb7-n9r2w    1/1     Running        0          28m
+        explain: "A new Pod for 1.2 can't pull its image: ErrImagePull. The old 1.1 Pod is still Running, because the rolling update won't stop it until a new Pod is ready. Dev still serves customers."
+
+      - guide: Ask Argo CD again.
+        task: 'Type `argocd app get cafe-dev` and press Enter.'
+        hint: argocd app get cafe-dev.
+        accept:
+          - argocd app get cafe-dev
+        output: |
+          Name:               argocd/cafe-dev
+          Project:            default
+          Server:             https://kubernetes.default.svc
+          Namespace:          cafe-dev
+          URL:                https://localhost:8443/applications/cafe-dev
+          Source:
+          - Repo:             https://github.com/your-user/cafe-gitops.git
+            Target:           main
+            Path:             charts/learn-cafe
+            Helm Values:      values-dev.yaml
+          SyncWindow:         Sync Allowed
+          Sync Policy:        Automated (Prune)
+          Sync Status:        Synced to main (9568ae6)
+          Health Status:      Progressing
+
+          GROUP  KIND                   NAMESPACE  NAME         STATUS  HEALTH       HOOK  MESSAGE
+                 Secret                 cafe-dev   cafe-secret  Synced                     secret/cafe-secret configured
+                 ConfigMap              cafe-dev   cafe-config  Synced                     configmap/cafe-config unchanged
+                 PersistentVolumeClaim  cafe-dev   cafe-data    Synced  Healthy            persistentvolumeclaim/cafe-data unchanged
+                 Service                cafe-dev   cafe         Synced  Healthy            service/cafe unchanged
+          apps   Deployment             cafe-dev   cafe         Synced  Progressing        deployment.apps/cafe configured
+        explain: 'Synced: the cluster does what Git says. But the Deployment is still Progressing, and the sync is waiting for it before it runs the smoke test.'
+
+      - guide: Wait two minutes, the chart's progress deadline, then look again.
+        task: 'Type `argocd app get cafe-dev` and press Enter.'
+        hint: The same command.
+        accept:
+          - argocd app get cafe-dev
+        output: |
+          Name:               argocd/cafe-dev
+          Project:            default
+          Server:             https://kubernetes.default.svc
+          Namespace:          cafe-dev
+          URL:                https://localhost:8443/applications/cafe-dev
+          Source:
+          - Repo:             https://github.com/your-user/cafe-gitops.git
+            Target:           main
+            Path:             charts/learn-cafe
+            Helm Values:      values-dev.yaml
+          SyncWindow:         Sync Allowed
+          Sync Policy:        Automated (Prune)
+          Sync Status:        Synced to main (9568ae6)
+          Health Status:      Degraded
+
+          GROUP  KIND                   NAMESPACE  NAME         STATUS  HEALTH    HOOK  MESSAGE
+                 Secret                 cafe-dev   cafe-secret  Synced                  secret/cafe-secret configured
+                 ConfigMap              cafe-dev   cafe-config  Synced                  configmap/cafe-config unchanged
+                 PersistentVolumeClaim  cafe-dev   cafe-data    Synced  Healthy         persistentvolumeclaim/cafe-data unchanged
+                 Service                cafe-dev   cafe         Synced  Healthy         service/cafe unchanged
+          apps   Deployment             cafe-dev   cafe         Synced  Degraded        Deployment "cafe" exceeded its progress deadline
+        explain: 'Synced but Degraded: Git says the wrong thing, and the cluster is faithfully doing it. The rollout passed its 2-minute deadline.'
+
+      - guide: Look at the Pods once more.
+        task: 'Type `kubectl get pods -n cafe-dev` and press Enter.'
+        hint: kubectl get pods -n cafe-dev.
+        accept:
+          - kubectl get pods -n cafe-dev
+          - kubectl get pod -n cafe-dev
+          - kubectl get pods --namespace cafe-dev
+        output: |
+          NAME                    READY   STATUS             RESTARTS   AGE
+          cafe-74d9d4bc7d-6n9wx   0/1     ImagePullBackOff   0          2m30s
+          cafe-85bd95cb7-n9r2w    1/1     Running            0          30m
+        explain: ImagePullBackOff means Kubernetes keeps trying, waiting longer each time. It will never work, because the image doesn't exist. Time to roll back.
+
+  - id: revert-bad-release
+    title: Roll back with git revert, and unstick the sync
+    intro: Dev is Degraded on the bad commit. Revert it in Git, find out why Argo CD doesn't deploy the revert, and clear the way with terminate-op.
+    prompt: 'you@laptop:~/cafe-gitops$'
+    points: 40
+    steps:
+      - guide: '`git revert HEAD` makes a new commit that undoes the latest one. `--no-edit` keeps the message Git suggests.'
+        task: 'Type `git revert HEAD --no-edit` and press Enter.'
+        hint: git revert HEAD --no-edit.
+        accept:
+          - git revert HEAD --no-edit
+          - git revert --no-edit HEAD
+        output: |
+          [main a952e9f] Revert "dev: learn-cafe 1.2"
+           Date: Thu Dec 3 23:21:05 2026 +0000
+           1 file changed, 1 insertion(+), 1 deletion(-)
+        explain: A new commit, a952e9f, puts tag 1.1 back. The bad commit stays in the history, so everyone can see what happened.
+
+      - guide: Push it.
+        task: 'Type `git push origin main` and press Enter.'
+        hint: git push origin main.
+        accept:
+          - git push origin main
+        output: |
+          To https://github.com/your-user/cafe-gitops.git
+             9568ae6..a952e9f  main -> main
+        explain: Git says 1.1 again. Argo CD should deploy it now.
+
+      - guide: Ask Argo CD to read Git.
+        task: 'Type `argocd app get cafe-dev --refresh` and press Enter.'
+        hint: argocd app get cafe-dev --refresh.
+        accept:
+          - argocd app get cafe-dev --refresh
+        output: |
+          Name:               argocd/cafe-dev
+          Project:            default
+          Server:             https://kubernetes.default.svc
+          Namespace:          cafe-dev
+          URL:                https://localhost:8443/applications/cafe-dev
+          Source:
+          - Repo:             https://github.com/your-user/cafe-gitops.git
+            Target:           main
+            Path:             charts/learn-cafe
+            Helm Values:      values-dev.yaml
+          SyncWindow:         Sync Allowed
+          Sync Policy:        Automated (Prune)
+          Sync Status:        OutOfSync from main (a952e9f)
+          Health Status:      Degraded
+
+          GROUP  KIND                   NAMESPACE  NAME         STATUS     HEALTH    HOOK  MESSAGE
+                 Secret                 cafe-dev   cafe-secret  Synced                     secret/cafe-secret configured
+                 ConfigMap              cafe-dev   cafe-config  Synced                     configmap/cafe-config unchanged
+                 PersistentVolumeClaim  cafe-dev   cafe-data    Synced     Healthy         persistentvolumeclaim/cafe-data unchanged
+                 Service                cafe-dev   cafe         Synced     Healthy         service/cafe unchanged
+          apps   Deployment             cafe-dev   cafe         OutOfSync  Degraded        Deployment "cafe" exceeded its progress deadline
+        explain: "Argo CD has seen your revert, a952e9f, and knows the Deployment is OutOfSync with it. But it isn't syncing: it's still running, and retrying, the sync of the bad commit. Wait as long as you like; nothing changes."
+
+      - guide: "`argocd app terminate-op` stops the operation that's running for an Application."
+        task: 'Type `argocd app terminate-op cafe-dev` and press Enter.'
+        hint: argocd app terminate-op cafe-dev.
+        accept:
+          - argocd app terminate-op cafe-dev
+        output: |
+          Application 'cafe-dev' operation terminating
+        explain: The stuck sync is stopped. Nothing in the cluster was deleted.
+
+      - guide: Give it a few seconds, then look again.
+        task: 'Type `argocd app get cafe-dev` and press Enter.'
+        hint: argocd app get cafe-dev.
+        accept:
+          - argocd app get cafe-dev
+        output: |
+          Name:               argocd/cafe-dev
+          Project:            default
+          Server:             https://kubernetes.default.svc
+          Namespace:          cafe-dev
+          URL:                https://localhost:8443/applications/cafe-dev
+          Source:
+          - Repo:             https://github.com/your-user/cafe-gitops.git
+            Target:           main
+            Path:             charts/learn-cafe
+            Helm Values:      values-dev.yaml
+          SyncWindow:         Sync Allowed
+          Sync Policy:        Automated (Prune)
+          Sync Status:        Synced to main (a952e9f)
+          Health Status:      Healthy
+
+          GROUP  KIND                   NAMESPACE  NAME             STATUS   HEALTH   HOOK      MESSAGE
+                 Secret                 cafe-dev   cafe-secret      Synced                      secret/cafe-secret configured
+                 ConfigMap              cafe-dev   cafe-config      Synced                      configmap/cafe-config unchanged
+                 PersistentVolumeClaim  cafe-dev   cafe-data        Synced   Healthy            persistentvolumeclaim/cafe-data unchanged
+                 Service                cafe-dev   cafe             Synced   Healthy            service/cafe unchanged
+          apps   Deployment             cafe-dev   cafe             Synced   Healthy            deployment.apps/cafe configured
+          batch  Job                    cafe-dev   cafe-smoke-test  Running  Synced   PostSync  job.batch/cafe-smoke-test created
+        explain: As soon as the old operation stopped, automated sync deployed your revert. The Deployment is Synced and Healthy, and the smoke test is running.
+
+      - guide: Check the Pods.
+        task: 'Type `kubectl get pods -n cafe-dev` and press Enter.'
+        hint: kubectl get pods -n cafe-dev.
+        accept:
+          - kubectl get pods -n cafe-dev
+          - kubectl get pod -n cafe-dev
+          - kubectl get pods --namespace cafe-dev
+        output: |
+          NAME                    READY   STATUS      RESTARTS   AGE
+          cafe-85bd95cb7-n9r2w    1/1     Running     0          37m
+          cafe-smoke-test-7msjd   0/1     Completed   0          2s
+        explain: The 1.2 Pod is gone, and the 1.1 Pod that kept serving all along is still there. The smoke test Completed, so the café answers.
+
+  - id: detect-and-heal-drift
+    title: Drift dev and prod by hand
+    intro: Both environments are Synced and Healthy. Scale each one by hand, as somebody might on a busy day, and see what Argo CD does.
+    prompt: 'you@laptop:~/cafe-gitops$'
+    points: 40
+    steps:
+      - guide: Scale dev's Deployment to 4 Pods, behind Git's back.
+        task: 'Type `kubectl scale deployment cafe -n cafe-dev --replicas=4` and press Enter.'
+        hint: kubectl scale deployment cafe -n cafe-dev, then --replicas=4.
+        accept:
+          - kubectl scale deployment cafe -n cafe-dev --replicas=4
+          - kubectl scale deploy cafe -n cafe-dev --replicas=4
+          - kubectl scale deployment/cafe -n cafe-dev --replicas=4
+        output: |
+          deployment.apps/cafe scaled
+        explain: kubectl did what you asked. Git still says 1.
+
+      - guide: Look at the Deployment straight away.
+        task: 'Type `kubectl get deployment cafe -n cafe-dev` and press Enter.'
+        hint: kubectl get deployment cafe -n cafe-dev.
+        accept:
+          - kubectl get deployment cafe -n cafe-dev
+          - kubectl get deploy cafe -n cafe-dev
+        output: |
+          NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+          cafe   1/4     4            1           40m
+        explain: It wants 4 Pods, and 3 new ones are starting.
+
+      - guide: Wait five seconds, and look again.
+        task: 'Type `kubectl get deployment cafe -n cafe-dev` and press Enter.'
+        hint: The same command.
+        accept:
+          - kubectl get deployment cafe -n cafe-dev
+          - kubectl get deploy cafe -n cafe-dev
+        output: |
+          NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+          cafe   1/1     1            1           40m
+        explain: Back to 1. Dev has selfHeal true, so Argo CD saw the drift and synced Git's version again within seconds.
+
+      - guide: Now prod, which doesn't self-heal. Scale it to 5.
+        task: 'Type `kubectl scale deployment cafe -n cafe-prod --replicas=5` and press Enter.'
+        hint: kubectl scale deployment cafe -n cafe-prod --replicas=5.
+        accept:
+          - kubectl scale deployment cafe -n cafe-prod --replicas=5
+          - kubectl scale deploy cafe -n cafe-prod --replicas=5
+          - kubectl scale deployment/cafe -n cafe-prod --replicas=5
+        output: |
+          deployment.apps/cafe scaled
+        explain: Git says 3.
+
+      - guide: Ask Argo CD about prod.
+        task: 'Type `argocd app get cafe-prod --refresh` and press Enter.'
+        hint: argocd app get cafe-prod --refresh.
+        accept:
+          - argocd app get cafe-prod --refresh
+          - argocd app get cafe-prod
+        output: |
+          Name:               argocd/cafe-prod
+          Project:            default
+          Server:             https://kubernetes.default.svc
+          Namespace:          cafe-prod
+          URL:                https://localhost:8443/applications/cafe-prod
+          Source:
+          - Repo:             https://github.com/your-user/cafe-gitops.git
+            Target:           main
+            Path:             charts/learn-cafe
+            Helm Values:      values-prod.yaml
+          SyncWindow:         Sync Allowed
+          Sync Policy:        Automated (Prune)
+          Sync Status:        OutOfSync from main (a952e9f)
+          Health Status:      Progressing
+
+          GROUP  KIND                   NAMESPACE  NAME                 STATUS     HEALTH       HOOK      MESSAGE
+                 Secret                 cafe-prod  cafe-redis           Synced                            secret/cafe-redis unchanged
+                 Secret                 cafe-prod  cafe-secret          Synced                            secret/cafe-secret configured
+                 ConfigMap              cafe-prod  cafe-redis-config    Synced                            configmap/cafe-redis-config unchanged
+                 ConfigMap              cafe-prod  cafe-config          Synced                            configmap/cafe-config unchanged
+                 PersistentVolumeClaim  cafe-prod  cafe-data            Synced     Healthy                persistentvolumeclaim/cafe-data unchanged
+                 Service                cafe-prod  cafe-redis-headless  Synced     Healthy                service/cafe-redis-headless unchanged
+                 Service                cafe-prod  cafe                 Synced     Healthy                service/cafe unchanged
+                 Service                cafe-prod  cafe-redis           Synced     Healthy                service/cafe-redis unchanged
+          apps   Deployment             cafe-prod  cafe                 OutOfSync  Progressing            deployment.apps/cafe configured
+          apps   StatefulSet            cafe-prod  cafe-redis           Synced     Healthy                statefulset rolling update complete 1 pods at revision cafe-redis-545644659...
+          batch  Job                    cafe-prod  cafe-smoke-test      Succeeded  Synced       PostSync  Reached expected number of succeeded pods
+        explain: "Prod is OutOfSync, and the Deployment is the object that drifted. It's Progressing while the 2 extra Pods start. Argo CD has noticed, but without self-heal it does nothing more."
+
+      - guide: "`argocd app diff` shows exactly what's different. Lines starting `<` are the live state; `>` is what Git says."
+        task: 'Type `argocd app diff cafe-prod` and press Enter.'
+        hint: argocd app diff cafe-prod.
+        accept:
+          - argocd app diff cafe-prod
+        output: |
+          ===== apps/Deployment cafe-prod/cafe ======
+          207c207
+          <   replicas: 5
+          ---
+          >   replicas: 3
+        explain: "One line: the cluster has 5 replicas, Git says 3. That's the whole drift."
+
+      - guide: Check the Deployment. Has anything put it back?
+        task: 'Type `kubectl get deployment cafe -n cafe-prod` and press Enter.'
+        hint: kubectl get deployment cafe -n cafe-prod.
+        accept:
+          - kubectl get deployment cafe -n cafe-prod
+          - kubectl get deploy cafe -n cafe-prod
+        output: |
+          NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+          cafe   5/5     5            5           50m
+        explain: No. Prod runs 5 Pods and will stay that way until somebody acts.
+
+      - guide: '`argocd app list` shows the drift at a glance, next to every other Application.'
+        task: 'Type `argocd app list` and press Enter.'
+        hint: argocd app list.
+        accept:
+          - argocd app list
+          - argocd app ls
+        output: |
+          NAME              CLUSTER                         NAMESPACE  PROJECT  STATUS     HEALTH   SYNCPOLICY  CONDITIONS  REPO                                           PATH               TARGET
+          argocd/cafe-dev   https://kubernetes.default.svc  cafe-dev   default  Synced     Healthy  Auto-Prune  <none>      https://github.com/your-user/cafe-gitops.git  charts/learn-cafe  main
+          argocd/cafe-prod  https://kubernetes.default.svc  cafe-prod  default  OutOfSync  Healthy  Auto-Prune  <none>      https://github.com/your-user/cafe-gitops.git  charts/learn-cafe  main
+        explain: Dev healed itself; prod is OutOfSync and waiting for you.
+
+      - guide: The extra Pods weren't put in Git, so heal the drift. `argocd app sync` applies what Git says.
+        task: 'Type `argocd app sync cafe-prod` and press Enter.'
+        hint: argocd app sync cafe-prod.
+        accept:
+          - argocd app sync cafe-prod
+        output: |
+          Name:               argocd/cafe-prod
+          Project:            default
+          Server:             https://kubernetes.default.svc
+          Namespace:          cafe-prod
+          URL:                https://localhost:8443/applications/cafe-prod
+          Source:
+          - Repo:             https://github.com/your-user/cafe-gitops.git
+            Target:           main
+            Path:             charts/learn-cafe
+            Helm Values:      values-prod.yaml
+          SyncWindow:         Sync Allowed
+          Sync Policy:        Automated (Prune)
+          Sync Status:        Synced to main (a952e9f)
+          Health Status:      Healthy
+
+          Operation:          Sync
+          Sync Revision:      a952e9f8cf2c7a224bb80e87217e85e853fb0719
+          Phase:              Succeeded
+          Start:              2026-12-03 23:35:27 +0000 GMT
+          Finished:           2026-12-03 23:35:37 +0000 GMT
+          Duration:           10s
+          Message:            successfully synced (no more tasks)
+
+          GROUP  KIND                   NAMESPACE  NAME                 STATUS     HEALTH   HOOK      MESSAGE
+                 Secret                 cafe-prod  cafe-redis           Synced                        secret/cafe-redis unchanged
+                 Secret                 cafe-prod  cafe-secret          Synced                        secret/cafe-secret configured
+                 ConfigMap              cafe-prod  cafe-config          Synced                        configmap/cafe-config unchanged
+                 ConfigMap              cafe-prod  cafe-redis-config    Synced                        configmap/cafe-redis-config unchanged
+                 PersistentVolumeClaim  cafe-prod  cafe-data            Synced     Healthy            persistentvolumeclaim/cafe-data unchanged
+                 Service                cafe-prod  cafe                 Synced     Healthy            service/cafe unchanged
+                 Service                cafe-prod  cafe-redis           Synced     Healthy            service/cafe-redis unchanged
+                 Service                cafe-prod  cafe-redis-headless  Synced     Healthy            service/cafe-redis-headless unchanged
+          apps   Deployment             cafe-prod  cafe                 Synced     Healthy            deployment.apps/cafe configured
+          apps   StatefulSet            cafe-prod  cafe-redis           Synced     Healthy            statefulset rolling update complete 1 pods at revision cafe-redis-545644659...
+          batch  Job                    cafe-prod  cafe-smoke-test      Succeeded  Synced   PostSync  Reached expected number of succeeded pods
+        explain: "Synced and Healthy. The Deployment was configured back to Git's 3 replicas, and the smoke test passed again."
+
+      - guide: Check the Deployment one last time.
+        task: 'Type `kubectl get deployment cafe -n cafe-prod` and press Enter.'
+        hint: kubectl get deployment cafe -n cafe-prod.
+        accept:
+          - kubectl get deployment cafe -n cafe-prod
+          - kubectl get deploy cafe -n cafe-prod
+        output: |
+          NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+          cafe   3/3     3            3           52m
+        explain: Three Pods, as Git says. If the team had wanted 5, the right fix was a pull request changing replicaCount in values-prod.yaml.
+
+  - id: which-history
+    title: Which history can you roll back with?
+    intro: Dev was deployed by Argo CD, not by helm install. Find out which tools have a history of it, and which rollback works.
+    prompt: 'you@laptop:~/cafe-gitops$'
+    points: 30
+    steps:
+      - guide: '`helm list` shows the Helm releases in a namespace.'
+        task: 'Type `helm list -n cafe-dev` and press Enter.'
+        hint: helm list -n cafe-dev.
+        accept:
+          - helm list -n cafe-dev
+          - helm ls -n cafe-dev
+          - helm list --namespace cafe-dev
+        output: |
+          NAME	NAMESPACE	REVISION	UPDATED	STATUS	CHART	APP VERSION
+        explain: Only the headings. Argo CD fills in the chart itself and applies the YAML, so there's no Helm release in cafe-dev.
+
+      - guide: Try Helm's history of the release `cafe` anyway.
+        task: 'Type `helm history cafe -n cafe-dev` and press Enter.'
+        hint: helm history cafe -n cafe-dev.
+        accept:
+          - helm history cafe -n cafe-dev
+          - helm history cafe --namespace cafe-dev
+        output: |
+          Error: release: not found
+        explain: No release, so no revisions, so nothing for helm rollback to go back to.
+
+      - guide: Argo CD keeps its own history of each sync.
+        task: 'Type `argocd app history cafe-dev` and press Enter.'
+        hint: argocd app history cafe-dev.
+        accept:
+          - argocd app history cafe-dev
+        output: |
+          SOURCE  https://github.com/your-user/cafe-gitops.git
+          ID      DATE                           REVISION
+          0       2026-12-03 22:58:41 +0000 GMT  main (d6639fb)
+          1       2026-12-03 23:21:37 +0000 GMT  main (a952e9f)
+        explain: Sync 0 deployed the start of this Lesson; sync 1 deployed your revert. The bad commit, 9568ae6, isn't here, because its sync never finished.
+
+      - guide: Argo CD can redeploy an older sync with `argocd app rollback`. Try going back to sync 0.
+        task: 'Type `argocd app rollback cafe-dev 0` and press Enter.'
+        hint: argocd app rollback cafe-dev 0.
+        accept:
+          - argocd app rollback cafe-dev 0
+        output: |
+          {"level":"fatal","msg":"rpc error: code = FailedPrecondition desc = rollback cannot be initiated when auto-sync is enabled","time":"2026-12-03T23:36:42Z"}
+        explain: Refused. With automated sync, the next sync would undo the rollback straight away, so Argo CD won't do it. For the café, Git is the only way back.
+
+      - guide: Git's history is the one that counts.
+        task: 'Type `git log --oneline -4` and press Enter.'
+        hint: git log --oneline -4.
+        accept:
+          - git log --oneline -4
+          - git log --oneline -n 4
+        output: |
+          a952e9f Revert "dev: learn-cafe 1.2"
+          9568ae6 dev: learn-cafe 1.2
+          d6639fb Merge pull request #2 from promote-1.1-prod
+          6f071c9 prod: learn-cafe 1.1
+        explain: The bad release and its revert, in order, for everyone to see. With GitOps, git revert is the rollback.

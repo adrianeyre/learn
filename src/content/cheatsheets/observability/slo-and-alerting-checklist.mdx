@@ -1,0 +1,124 @@
+---
+title: SLO & Alerting Checklist
+description: How to set objectives that matter to customers and alerts worth waking up for. SLIs, SLOs and SLAs, choosing what to measure with the Golden Signals, RED and USE, writing an SLO, error budgets with the arithmetic, burn-rate alerts, alerting on symptoms not causes, and a checklist for a good alert, with the Learn Café's slos.json and python -m cafe slo.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    OpenTelemetry SDK: '1.45.3'
+    Git: '2.54'
+---
+
+## What it is
+
+| Term | What it is | In the café |
+| --- | --- | --- |
+| **SLI**, service level indicator | A measurement of how well the service is doing for its users, usually **good events ÷ all events** | Orders placed, out of all orders |
+| **SLO**, service level objective | The target for an SLI, over a window of time | 99% of orders are placed |
+| **SLA**, service level agreement | A promise to a customer, with a penalty if it's broken. Set it looser than the SLO | The café has none |
+
+The café's examples are from `main` in the Practice Repository (Lesson 9 adds `slos.json`).
+
+![From an SLI to an alert, with the café's orders, in four steps. 1, the SLI, what you measure: good events divided by all events; in the café, orders placed out of all orders. 2, the SLO, the target: 99% over 30 days; in the café, 99% of orders are placed. 3, the error budget, what may fail: 1 minus 0.99 is 1%; in the café, 0.2 of 20 orders may fail, 2 did, so 1000% of the budget is used. 4, the alert, when to wake someone: when the budget burns too fast, such as 14.4 times too fast for an hour, and with a runbook link.](/cheatsheets/observability/from-sli-to-alert.svg)
+
+## Choosing SLIs
+
+Measure what users feel, at the edge they use (Orders, not the Kitchen's oven).
+
+| Method | Measure | Use it for |
+| --- | --- | --- |
+| **Golden Signals** | Latency, traffic, errors, **saturation** (how full it is) | Any service |
+| **RED** | **R**ate, **E**rrors, **D**uration of requests | Request-driven services: the Kitchen's `kitchen.tickets` and `kitchen.ticket.duration` |
+| **USE** | **U**tilisation, **S**aturation, **E**rrors of a resource | Things that fill up: the oven's `kitchen.oven.busy_time` and `kitchen.oven.wait` |
+
+Good SLIs are **availability** (did it work?) and **latency** (was it fast enough?), counted as events, from a histogram or counter.
+
+## Writing an SLO
+
+| ✓ | Check |
+| --- | --- |
+| ☐ | It names a user journey in plain words: "Orders are ready within 500 ms" |
+| ☐ | It says what a **good** event is, and what isn't counted at all: the café leaves out orders `turned away` (`400`) for something not on the menu |
+| ☐ | Latency uses a threshold that's a histogram bucket bound, such as 500 ms |
+| ☐ | The target isn't 100%: nothing is, and 100% leaves no room to change anything |
+| ☐ | It has a window (often 30 days) and someone who owns it |
+
+```json caption="slos.json at main (the same JSON, laid out to fit the page): one objective for failures, one for speed"
+{
+  "objectives": [
+    { "name": "Orders are placed", "service": "orders",
+      "kind": "outcome", "metric": "cafe.orders",
+      "good": { "outcome": "placed" },
+      "exclude": { "outcome": "turned away" },
+      "target": 0.99 },
+    { "name": "Orders are ready within 500 ms",
+      "service": "orders", "kind": "latency",
+      "metric": "cafe.order.duration",
+      "threshold_ms": 500, "target": 0.95 }
+  ]
+}
+```
+
+## Error budgets
+
+The **error budget** is how much may go wrong: **1 − target**. While there's budget left, ship; when it's spent, make things reliable first.
+
+| Target | Budget | Over 30 days (43,200 minutes) |
+| --- | --- | --- |
+| 99% | 1 in 100 | 432 minutes, about 7 h 12 min |
+| 99.9% | 1 in 1,000 | about 43 minutes |
+| 99.99% | 1 in 10,000 | about 4 minutes |
+
+**Budget used** = bad events ÷ (budget × all events). In the café: 20 orders × 1% = 0.2 may fail; 2 failed, so 2 ÷ 0.2 = **1000%**.
+
+## Burn-rate alerts
+
+**Burn rate** = the error rate now ÷ the budget. A burn rate of 1 spends the budget in exactly 30 days; the café's 10% failures at a 99% target is 10% ÷ 1% = **10**, which spends it in 3 days. Alert on how fast the budget burns, not on each error:
+
+| Burn rate | Over (and a short check) | Spends | Then |
+| --- | --- | --- | --- |
+| 14.4 | 1 hour (5 minutes) | 2% of the budget | Page someone |
+| 6 | 6 hours (30 minutes) | 5% | Page someone |
+| 1 | 3 days (6 hours) | 10% | Open a ticket |
+
+The short check stops the alert as soon as things are better again.
+
+## Symptoms, not causes
+
+Alert on what customers feel (a **symptom**). Put causes on a dashboard, to look at once you're paged.
+
+| Alert on (symptom) | Not on (cause) |
+| --- | --- |
+| Orders failing faster than the budget allows | One Kitchen error in the log |
+| Orders slower than 500 ms for too many people | CPU at 90%, or the oven busy |
+| Customers can't order at all | A disk 80% full (a ticket, unless it fills tonight) |
+
+## A good alert
+
+| ✓ | Check |
+| --- | --- |
+| ☐ | **Actionable**: there's something the person paged can do now |
+| ☐ | **Urgent**: it can't wait until morning (if it can, it's a ticket) |
+| ☐ | Based on an SLO and a user-facing symptom, with a burn rate |
+| ☐ | Says what's wrong, for whom, and how bad, in plain words |
+| ☐ | Has a **runbook** link: what to check first, and how to fix it |
+| ☐ | Links to the dashboard, and a query for example traces |
+| ☐ | Has an owner, and has been tested (it really fires) |
+| ☐ | Rarely fires falsely: delete or fix an alert people ignore |
+
+## Check the SLOs
+
+After `python -m cafe up`, `python load.py` and `python -m cafe down`:
+
+```bash caption="Check slos.json against the metrics, then print the exit code"
+python -m cafe slo; echo $?
+```
+
+```text caption="At main: the blueberry muffins miss the first objective, so it exits with 1"
+OBJECTIVE                            TARGET   MEASURED        GOOD  BUDGET USED
+Orders are placed                    99.0%     90.0%    18 of 20       1000%  MISSED
+Orders are ready within 500 ms       95.0%    100.0%    20 of 20          0%
+1
+```
+
+The exit code of 1 lets a script or a CI job fail when an objective is missed.

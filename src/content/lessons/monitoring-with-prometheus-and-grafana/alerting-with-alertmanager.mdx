@@ -1,0 +1,229 @@
+---
+title: Alerting with Alertmanager
+description: Write a Prometheus alerting rule for the Learn Café's kitchen and prove it works with promtool, watch it go from pending to firing, then use Alertmanager to route, group and silence the alerts so the right team hears about each problem once.
+estimatedMinutes: 30
+recommendedLessons:
+  - monitoring-with-prometheus-and-grafana/from-principles-to-a-stack
+  - observability/alerts-that-matter
+  - monitoring-with-prometheus-and-grafana/metrics-prometheus
+  - monitoring-with-prometheus-and-grafana/promql-basics
+  - monitoring-with-prometheus-and-grafana/slos-burn-rate-alerts-in-practice
+relatedCheatsheets:
+  - grafana-stack-at-a-glance
+  - promql-essentials
+  - slo-worksheet
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    Docker Compose: '5.8'
+    Prometheus: '3.16.0'
+    promtool: '3.16.0'
+    Alertmanager: '0.35.1'
+    amtool: '0.35.1'
+    curl: '8.23.0'
+cloud: false
+hrCallout: false
+---
+
+<Overview>
+A dashboard only helps when someone is looking at it. Nobody watches the café's graphs at three in the morning, so the stack has to **tell** people when something goes wrong. In the Grafana stack that job is split in two. **Prometheus** decides _whether_ something is wrong, by checking **alerting rules** every few seconds. **Alertmanager** decides _who_ hears about it, _how_ and _how often_.
+
+Getting this right matters as much as collecting the data. An alert that never fires lets customers find the problem first. An alert that fires for every blip, or sends the same news ten times, teaches people to ignore it. The Observability Course explained what a good alert is. This Lesson shows you how to build one, and how to **test** it before it ever wakes anyone up.
+
+You'll write an alerting rule that fires when the kitchen is slow, check it with `promtool` and run unit tests that feed it made-up data. Then you'll load it into Prometheus, make the kitchen slow with its fault switch, and watch the alert go from **pending** to **firing** and arrive at the café's pretend pager. Finally you'll give Alertmanager a routing tree, so the kitchen's alerts go to the kitchen team, see how it **groups** alerts into one message, and **silence** an alert while someone fixes the problem.
+
+The Lesson's starting point has no alerting rules, and Alertmanager sends everything to one receiver. By the end, both are set up the way a real team would want them.
+</Overview>
+
+<Step id="alerting-rules" title="An alerting rule is a question Prometheus keeps asking">
+An **alerting rule** is a PromQL query with a name. Prometheus runs it every **evaluation interval** (10 seconds in the café's stack). If the query returns any result, something is wrong; if it returns nothing, all is well.
+
+Here is the rule you'll use for the kitchen:
+
+```yaml caption="monitoring/lessons/06-alerting-with-alertmanager/examples/kitchen-slow.yml"
+groups:
+  - name: kitchen
+    rules:
+      - alert: KitchenSlow
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(http_request_duration_seconds_bucket{job="kitchen", route="/tickets"}[2m]))
+          ) > 0.5
+        for: 2m
+        labels:
+          severity: ticket
+          team: kitchen
+          service: kitchen
+        annotations:
+          summary: The kitchen is slow
+          description: '95% of tickets took up to {{ $value | humanizeDuration }} over the last 2 minutes (goal: 0.5s).'
+```
+
+Each part has one job:
+
+- **`alert`** is the alert's name. It becomes the `alertname` label.
+- **`expr`** is the question. This one works out how long 95% of the kitchen's tickets took over the last 2 minutes, and keeps the answer only if it's more than 0.5 seconds.
+- **`for`** says how long the answer must stay true before anyone is told. One slow moment shouldn't wake anyone.
+- **`labels`** are added to the alert. Alertmanager uses them to decide where it goes, so they say how serious it is (`severity`) and whose it is (`team`).
+- **`annotations`** are the words a person reads. `{{ $value }}` is the query's answer, and `humanizeDuration` turns `0.975` into `975ms`.
+
+Rules live in **groups**, in YAML files that Prometheus reads from its `rule_files` setting. The café's Prometheus reads every `.yml` file in `/etc/prometheus/rules/`, which in this Lesson is the folder `monitoring/lessons/06-alerting-with-alertmanager/rules/`.
+</Step>
+
+<Step id="pending-and-firing" title="Inactive, pending, firing">
+Each time Prometheus evaluates a rule, the alert is in one of three states:
+
+1. **Inactive**: the query returned nothing. All is well.
+2. **Pending**: the query returned something, but not for as long as `for` yet. Prometheus is waiting to see if it lasts.
+3. **Firing**: it has been true for the whole `for` time. Now Prometheus sends the alert to Alertmanager, again and again, until the query stops returning it.
+
+When the problem goes away, the alert goes back to inactive, and Prometheus tells Alertmanager it's **resolved**.
+
+Without `for`, a rule fires the first time the query matches. That sounds quick, but it means one slow request at the wrong moment pages someone. With `for: 2m`, the kitchen has to be slow for 2 minutes in a row. Pick a `for` that is long enough to ignore blips and short enough that customers aren't suffering for long before you hear.
+
+Prometheus also keeps a series called **`ALERTS`**, with one sample for every pending or firing alert. Its `alertstate` label says which. You can query it like any other metric, which is handy for checking your rules.
+
+<PreferenceBlock for="visual" title="Picture a smoke alarm with a delay">
+
+A smoke alarm that went off every time you made toast would soon have its battery taken out. Imagine one that waits: it notices smoke (pending), and only rings if the smoke is still there two minutes later (firing). Burnt toast clears in time and nobody is woken; a real fire keeps it ringing.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="test-with-promtool" title="Check and test rules with promtool">
+A broken rule is worse than none, because you think you're covered. **`promtool`**, the tool that comes with Prometheus, catches mistakes before Prometheus loads the rule:
+
+- **`promtool check rules <file>`** checks the file is valid YAML, every query is valid PromQL and every rule has what it needs.
+- **`promtool test rules <test file>`** runs **unit tests**: you write some made-up series, say when to evaluate the rule, and list the alerts you expect. promtool runs the rule against your data and tells you if it got something else.
+
+```yaml caption="Part of monitoring/lessons/06-alerting-with-alertmanager/examples/kitchen-slow.test.yml"
+rule_files:
+  - kitchen-slow.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      # Every minute, 10 more tickets: none under 0.5 s, all under 1 s.
+      - series: 'http_request_duration_seconds_bucket{job="kitchen", route="/tickets", le="0.5"}'
+        values: '0+0x10'
+      - series: 'http_request_duration_seconds_bucket{job="kitchen", route="/tickets", le="1.0"}'
+        values: '0+10x10'
+      - series: 'http_request_duration_seconds_bucket{job="kitchen", route="/tickets", le="+Inf"}'
+        values: '0+10x10'
+    alert_rule_test:
+      - eval_time: 2m # slow, but only pending: nothing firing yet
+        alertname: KitchenSlow
+        exp_alerts: []
+      - eval_time: 5m # slow for long enough: it fires
+        alertname: KitchenSlow
+        exp_alerts:
+          - exp_labels: { severity: ticket, team: kitchen, service: kitchen }
+```
+
+`'0+10x10'` is a short way to write a counter: start at 0 and add 10, ten times. A test checks both sides: the alert fires when it should, **and** stays quiet when it shouldn't. The full file has a second test where every ticket is fast and nothing must fire.
+
+In the Lab you'll start Lesson 6, check and test the rule, run a test that fails on purpose, and then load the rule into Prometheus.
+
+<TerminalLab id="write-and-test-a-rule" />
+
+The rule passed its tests, so it's loaded and Prometheus is asking its question every 10 seconds. Right now the answer is about 0.09 seconds, well under the line.
+</Step>
+
+<Step id="fire-an-alert" title="Make the kitchen slow and watch the alert fire">
+Unit tests prove the logic. It's still worth seeing a real alert travel through the stack once, so you know every link works: Prometheus evaluates the rule, sends the firing alert to Alertmanager, and Alertmanager sends a **notification** to a **receiver**.
+
+The café's receivers are all one pretend **pager** service. Alertmanager posts each notification to it with a **webhook** (an HTTP request), and the pager prints one line per alert, such as `[cafe-pager] FIRING KitchenSlow …`. A real team would point the receiver at a chat tool, an email address or an on-call service instead; the idea is the same.
+
+You'll use the kitchen's **fault switch** to add 0.8 seconds to every ticket, then watch `ALERTS` go from pending to firing.
+
+<TerminalLab id="fire-an-alert" />
+
+Notice which receiver got it: `cafe-pager`. The Lesson's starting point sends **every** alert there, even a kitchen ticket. That's what you'll fix next.
+</Step>
+
+<Step id="routing" title="Route each alert to the right team">
+Alertmanager's **routing tree** decides which receiver gets each alert. It's a tree of **routes**, each with **matchers** on the alert's labels:
+
+```yaml caption="The route in monitoring/alertmanager/alertmanager.yml, the finished file"
+route:
+  receiver: cafe-pager # the default: anything no route below matches
+  group_by: [alertname, service]
+  routes:
+    - matchers: ['team="kitchen"']
+      receiver: kitchen-pager
+    - matchers: ['severity="ticket"']
+      receiver: cafe-tickets
+      repeat_interval: 24h
+```
+
+Alertmanager starts at the top and checks each child route in order. The **first** one whose matchers all match wins, and the alert goes to its receiver. If none match, the top route's own receiver gets it. So:
+
+- `KitchenSlow` has `team="kitchen"`: the first route matches, so it goes to **kitchen-pager**. The second route is never checked.
+- A café alert with `severity="ticket"` skips the first route and goes to **cafe-tickets**.
+- A café alert with `severity="page"` matches neither, so it goes to **cafe-pager**.
+
+Order matters. Put the most specific routes first. A child route can also set its own timings, like `repeat_interval: 24h` above, so tickets nag less often than pages. (A route with `continue: true` lets the alert carry on to the next route as well, for when two teams both need to know.)
+
+**`amtool`**, Alertmanager's command-line tool, can check a config with `amtool check-config`, draw its tree with `amtool config routes show`, and tell you where an alert with some labels would go with `amtool config routes test`. That last one lets you test routing without firing a real alert.
+</Step>
+
+<Step id="grouping" title="Group alerts so one problem is one message">
+When the kitchen falls over, lots of alerts may fire at once: slow tickets, failed orders, the café's errors. Ten pages for one problem don't help anyone. Alertmanager **groups** alerts, and sends each group as **one notification**.
+
+Four settings on a route control this:
+
+- **`group_by`**: the labels that make two alerts belong together. The café uses `[alertname, service]`, so every `KitchenSlow` for the kitchen is one group, however many copies of the kitchen are slow.
+- **`group_wait`** (10 seconds here): how long to wait after a group's first alert before sending, so others that fire at the same moment join it.
+- **`group_interval`** (1 minute): how long to wait before telling a group about **new** alerts that joined it.
+- **`repeat_interval`** (4 hours): how often to send a reminder about a group that is still firing.
+
+Alertmanager also **de-duplicates**. Prometheus resends a firing alert every evaluation, but Alertmanager knows it's the same alert (same labels) and won't notify again until `repeat_interval` has passed.
+
+One more tool cuts the noise: an **inhibit rule** mutes some alerts while another is firing. The finished config says that while `TargetDown` fires for a service, its other alerts stay quiet. If the kitchen is down, of course it's also slow and failing; the person paged only needs to hear "the kitchen is down".
+</Step>
+
+<Step id="silences" title="Silence an alert while you fix it">
+Once someone is working on the problem, more notifications only distract them. A **silence** tells Alertmanager to stay quiet about alerts that match some labels, for a set time. Alerts still fire in Prometheus, and Alertmanager still shows them, but it sends no notifications.
+
+```bash caption="Silence the kitchen's slow alert for 1 hour, with a reason"
+amtool silence add alertname=KitchenSlow --duration=1h --comment="Mei is replacing the slow oven"
+```
+
+Every silence has an **author**, a **comment** and an **end time**, so the team can see who silenced what, and why, and it can't be forgotten forever. You can list them with `amtool silence query` and end one early with `amtool silence expire <id>`. Silences are also great for **planned work**: silence the kitchen before you restart it, so the restart doesn't page anyone.
+
+In the Lab you'll copy the finished routing config in, test where alerts go, watch two alerts with the same name and service arrive as one group, and silence one.
+
+<TerminalLab id="route-group-and-silence" />
+
+The kitchen's alerts now go to the kitchen team, related alerts arrive together, and a silence keeps the pager quiet while someone fixes the kitchen.
+</Step>
+
+<Step id="alerts-in-grafana" title="Alerts in Grafana, and what makes a good one">
+You don't need the command line to see alerts. Open Grafana at [http://localhost:3000](http://localhost:3000) and choose **Alerting**, then **Alert rules**. The **Prometheus** data source shows the rules Prometheus has loaded and each one's state. The **Alertmanager** data source shows what Alertmanager is holding, grouped as it groups them, along with the silences. You can add and expire silences there too.
+
+Alertmanager is also at [http://localhost:9093](http://localhost:9093), with its own simple page of alerts and silences.
+
+Whatever tool you use, the rules from the Observability Course still apply:
+
+- **Alert on symptoms customers feel**, such as slow or failed orders, more than on causes, such as high CPU.
+- **Every page needs an action.** If nobody needs to do anything right now, make it a ticket (`severity: ticket`) or a dashboard, not a page.
+- **Write the annotation for someone half asleep**: what's wrong, how bad it is, and where to look.
+- **Test every rule** with `promtool`, and keep the tests next to the rules, so a change that breaks one fails the build.
+
+<PreferenceBlock for="hands-on" title="Find the alert in Grafana">
+
+With the kitchen still slow, open **Alerting › Alert rules** in Grafana and find `KitchenSlow` under the Prometheus data source. Then choose **Alerting › Silences**, pick the **Alertmanager** data source, and find the silence you made in the Lab.
+
+</PreferenceBlock>
+
+When you're done, clear the fault with `docker compose run --rm tools curl -s -X DELETE http://kitchen:8000/faults`, then stop the stack with `docker compose down --volumes` or start the next Lesson with `scripts/monitoring-lesson.sh 7`. To start this Lesson again from the beginning, restore its files with `git restore monitoring/lessons/06-alerting-with-alertmanager` and delete the rule you copied into `rules/`.
+</Step>
+
+<KeyPoints>
+- An **alerting rule** is a named PromQL query with a `for` time, labels and annotations. Prometheus evaluates it every few seconds: **inactive**, **pending** while it waits out `for`, then **firing**.
+- **`promtool check rules`** catches broken rules, and **`promtool test rules`** runs unit tests that feed made-up series to a rule and check exactly which alerts fire, and when.
+- Prometheus sends firing alerts to **Alertmanager**, whose **routing tree** sends each one to the receiver of the first route whose matchers fit its labels.
+- Alertmanager **groups** related alerts (`group_by`, `group_wait`, `group_interval`), de-duplicates them and repeats only every `repeat_interval`; **inhibit rules** mute alerts a bigger one explains.
+- A **silence** mutes matching alerts for a set time, with an author and a comment, while someone fixes the problem or does planned work.
+</KeyPoints>

@@ -1,0 +1,317 @@
+---
+title: Triggers & Events
+description: Choose exactly when the Learn Café's workflow runs, with the push, pull_request, workflow_dispatch and schedule events, and filter pushes by branch and by path so a change to the README doesn't start a run.
+estimatedMinutes: 30
+recommendedLessons:
+  - ci-cd-with-github-actions/workflows-jobs-steps
+  - git/branches
+  - git/pull-requests-and-collaboration
+  - command-line/environment-variables-path
+  - ci-cd-with-github-actions/securing-your-pipelines
+relatedCheatsheets:
+  - workflow-syntax
+  - common-workflow-recipes
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Git: '2.47'
+    GitHub CLI: '2.103.3'
+    actions/checkout: 'v7.0.1'
+    actions/setup-python: 'v7.1.0'
+    Python: '3.15.2'
+---
+
+<Overview>
+The café's Hello workflow says `on: push`, so it runs on **every** push, to **any** branch, whatever changed. That was fine for a first workflow, but it's wasteful: fixing a typo in the README starts a run, and so does every push to a half-finished branch. In this Lesson you'll choose exactly when it runs.
+
+Something that starts a workflow is called an **event**, and the `on` key lists the events a workflow listens for. You'll meet the four you'll use most. **`push`** runs when commits arrive on a branch. **`pull_request`** runs when someone opens a pull request, or pushes more commits to one, so a change is checked **before** it's merged. **`workflow_dispatch`** adds a **Run workflow** button, and a `gh workflow run` command, so you can start a run by hand and even type in some inputs. **`schedule`** runs on a timetable, such as 07:00 every Monday.
+
+Then you'll add **filters**, which narrow an event down. A **branch filter** says which branches count, such as only `main`. A **path filter** says which files count, so a push that only changes Markdown files can be ignored. Getting this right matters: a pipeline that runs when it should keeps you safe, and one that doesn't run when it shouldn't keeps it quick and saves your free minutes.
+
+In two Terminal Labs you'll give the Hello workflow all four events, push it, and start a run by hand with an input. Then you'll test the filters: push a README change and see that nothing runs, then open a pull request from a new branch and watch the `pull_request` event start the workflow instead.
+</Overview>
+
+<Step id="events-start-workflows" title="Events start workflows">
+At the Learn Café, different things make the staff do different jobs. A delivery arriving means "check the order". A customer at the till means "take their order". The clock striking seven means "open up". Each of these is an **event**, and each starts a job.
+
+GitHub works the same way. An **event** is something that happens in or to your repository, and a workflow's **`on`** key says which events start it. You've already used the simplest form:
+
+```yaml caption="One event, written as a single word"
+on: push
+```
+
+`on` can also take a **list** of events, or a **map**, where each event can have settings of its own:
+
+```yaml caption="Two events as a list, then the same two as a map with settings"
+on: [push, pull_request]
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+```
+
+You'll use the map form from now on, because it lets you add **filters** underneath each event. A workflow file has only one `on` key; the two examples above are alternatives, not one file.
+
+GitHub has dozens of events, but four cover almost everything a pipeline needs:
+
+| Event | When it fires | Learn Café example |
+| ----- | ------------- | ------------------ |
+| `push` | Commits are pushed to a branch (or a tag) | Check every change that lands on `main` |
+| `pull_request` | A pull request is opened, or gets new commits, or is reopened | Check Sam's change before it's merged |
+| `workflow_dispatch` | Someone presses **Run workflow**, or runs `gh workflow run` | Re-run the checks by hand, with a greeting you type in |
+| `schedule` | A time you set, like a timer | Check the café every Monday morning, even if nobody pushed |
+
+Inside a run, the expression `${{ github.event_name }}` tells a step which event started it, such as `push` or `schedule`. You'll print it in the Labs.
+</Step>
+
+<Step id="push-and-branch-filters" title="push, and choosing branches">
+A plain `push` trigger fires for pushes to **every** branch. For the café, the pushes that matter most are the ones to `main`, because `main` is what you'll release. Say so with a **branch filter**:
+
+```yaml caption="Run on pushes to main only"
+on:
+  push:
+    branches: [main]
+```
+
+Now a push to a branch called `try-triggers` doesn't start a run, but a push to `main` does. (Changes on other branches still get checked: by the `pull_request` event, in a later Step.)
+
+Branch names in a filter are **patterns**, so one line can match many branches:
+
+| Pattern | Matches | Doesn't match |
+| ------- | ------- | ------------- |
+| `main` | `main` | `main-old`, `feature/main` |
+| `release/*` | `release/1.0`, `release/june` | `release/1.0/hotfix` (`*` stops at a `/`) |
+| `release/**` | `release/1.0`, `release/1.0/hotfix` (`**` crosses `/`) | `releases/1.0` |
+| `'*'` | Every branch without a `/` in its name | `feature/menu` |
+
+Quote a pattern that **starts** with `*`, such as `'*'` or `'**.md'`. In YAML, a value starting with `*` means something else, and the file won't load.
+
+There's also **`branches-ignore`**, the opposite: run for every branch **except** the ones listed. You can use `branches` or `branches-ignore` for an event, but not both. To mix "these, but not those", use `branches` with a `!` in front of the ones to leave out:
+
+```yaml caption="Every release branch except the beta ones"
+on:
+  push:
+    branches:
+      - 'release/**'
+      - '!release/**-beta'
+```
+
+Order matters with `!`: a later pattern overrides an earlier one, so the exclusion goes after the pattern it narrows. `push` also has `tags` and `tags-ignore`, which work the same way for tags such as `v1.0.0`. A push of a tag on its own doesn't match a `branches` filter.
+</Step>
+
+<Step id="path-filters" title="Path filters: skip runs that don't matter">
+A **path filter** looks at which **files** a push changed. The café's README is for people, not for the code, so a push that only changes it doesn't need the tests. **`paths-ignore`** skips those pushes:
+
+```yaml caption="Run on pushes to main, unless every changed file is a Markdown file"
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md']
+```
+
+`'**.md'` means "any file ending in `.md`, in any folder". The rule is: if **every** file the push changed matches `paths-ignore`, the workflow doesn't run. If even one changed file doesn't match, it runs as normal. So a push that changes `README.md` **and** `app/main.py` still runs.
+
+**`paths`** is the opposite: run **only** if at least one changed file matches. It suits a workflow that only cares about one part of the repository:
+
+```yaml caption="Run only when the café's code, tests or requirements change"
+on:
+  push:
+    paths:
+      - 'app/**'
+      - 'tests/**'
+      - 'requirements*.txt'
+```
+
+As with branches, use `paths` or `paths-ignore` for an event, not both; `!` works inside `paths`. When an event has a branch filter **and** a path filter, **both** must match for the workflow to run.
+
+| The push to `main` changes | `paths-ignore: ['**.md']` | `paths: ['app/**']` |
+| -------------------------- | ------------------------- | ------------------- |
+| `README.md` | Doesn't run | Doesn't run |
+| `app/main.py` | Runs | Runs |
+| `README.md` and `app/main.py` | Runs | Runs |
+| `tests/test_app.py` | Runs | Doesn't run |
+
+Use path filters with care on checks you rely on. A workflow that's skipped by a path filter doesn't report anything, so in the next Lesson, where a pull request must wait for its checks to pass, the café's CI workflow has **no** path filter. A skipped check would leave the pull request waiting forever.
+</Step>
+
+<Step id="pull-request" title="pull_request: check a change before it merges">
+A **pull request** asks to merge one branch into another, such as `try-triggers` into `main`. The **`pull_request`** event runs your workflow on it, so the checks finish **before** anyone presses **Merge**:
+
+```yaml caption="Run on pull requests into main"
+on:
+  pull_request:
+    branches: [main]
+```
+
+Two details make `pull_request` different from `push`:
+
+- **The branch filter is the target.** `branches: [main]` here means "pull requests **into** `main`", whichever branch they come from. For `push`, it was the branch pushed **to**.
+- **It tests the merge.** GitHub makes a temporary commit that merges the pull request into `main`, and the run checks out **that**. So the run tests what `main` **would** look like after merging, not just the branch on its own.
+
+By default, `pull_request` fires when a pull request is **opened**, when new commits are pushed to it (GitHub calls this **synchronize**), and when it's **reopened**. That's usually what you want: every new version of the change is checked. `types` chooses other activities, such as `types: [opened, labeled]`.
+
+Inside a run, `${{ github.head_ref }}` is the pull request's own branch, such as `try-triggers`. It's empty for every other event, which is why the café's workflow prints the branch with this expression:
+
+```yaml caption="The branch a run is for, whatever started it"
+BRANCH: ${{ github.head_ref || github.ref_name }}
+```
+
+`||` means "or": use `head_ref` if it has a value, otherwise use `ref_name`, which is the branch a push or a button press was for.
+
+<PreferenceBlock for="visual" title="Picture a dress rehearsal">
+
+Picture `push` as checking the stage **after** the new scenery is in place, and `pull_request` as a dress rehearsal **before** it goes in: GitHub builds a copy of the stage with the new scenery added, and checks that copy. If the rehearsal goes wrong, the real stage is untouched.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="workflow-dispatch" title="workflow_dispatch: a Run workflow button">
+Sometimes you want a run **now**, without pushing anything: to check something on GitHub's runners, or to re-run the checks after a service the café uses was down. **`workflow_dispatch`** adds a **Run workflow** button to the workflow's page in the **Actions** tab. It can also ask for **inputs**, which the person starting the run fills in:
+
+```yaml caption="A Run workflow button with one input, a greeting"
+on:
+  workflow_dispatch:
+    inputs:
+      greeting:
+        description: Who to say hello to
+        type: string
+        default: Learn Café
+```
+
+| Part | What it does |
+| ---- | ------------ |
+| `greeting` | The input's name, used as `${{ inputs.greeting }}` in the workflow |
+| `description` | The label shown next to the box on the button's form |
+| `type` | What kind of value: `string`, `boolean`, `number`, `choice` (a list to pick from) or `environment` |
+| `default` | The value used if nobody types one in |
+
+From the terminal, `gh workflow run` presses the button for you, and `-f` (short for `--raw-field`) fills in an input:
+
+```bash caption="Start the Hello workflow by hand, saying hello to Sam"
+gh workflow run hello.yml -f greeting=Sam
+```
+
+Only runs started this way have inputs. In a run started by `push` or `schedule`, `inputs.greeting` is empty, so the café's workflow falls back to a default with `||`:
+
+```yaml caption="Use the input if there is one, or Learn Café if not"
+GREETING: ${{ inputs.greeting || 'Learn Café' }}
+```
+
+One rule catches people out: the button only appears once the workflow file, with `workflow_dispatch` in it, is on the repository's **default branch** (for the café, `main`). Add `--ref BRANCH` to `gh workflow run` to run the workflow file from another branch.
+</Step>
+
+<Step id="schedule" title="schedule: run on a timetable">
+**`schedule`** runs a workflow at set times, even if nobody has pushed anything. That catches problems that come from **outside** your code: a package the café depends on releases a broken version, or a website the tests use goes away. The café checks itself every Monday morning:
+
+```yaml caption="Run at 07:00 UTC every Monday"
+on:
+  schedule:
+    - cron: '0 7 * * 1'
+```
+
+The timetable is written in **cron** format: five fields, separated by spaces.
+
+| Field | Allowed values | `0 7 * * 1` |
+| ----- | -------------- | ----------- |
+| Minute | 0–59 | `0`: on the hour |
+| Hour | 0–23 | `7`: 7 o'clock |
+| Day of the month | 1–31 | `*`: any day |
+| Month | 1–12 | `*`: any month |
+| Day of the week | 0–6, where 0 is Sunday | `1`: Monday |
+
+`*` means "every". A few more examples: `'30 6 * * *'` is 06:30 every day, `'0 */6 * * *'` is every six hours, and `'0 9 1 * *'` is 09:00 on the first of each month. Quote the whole value, because it starts with `*` more often than not.
+
+Scheduled runs have some rules of their own:
+
+- **Times are in UTC**, not your local time. 07:00 UTC is 08:00 in London in summer.
+- They run the workflow file on the **default branch**, using its latest commit.
+- The shortest gap is **every 5 minutes**, and a run can start a little late when GitHub is busy, especially on the hour. Choose an odd minute, such as `17 7 * * 1`, if the exact time doesn't matter.
+- In a public repository, GitHub **turns scheduled workflows off** after 60 days with no activity in the repository. `gh workflow enable hello.yml` turns one back on.
+
+You can't make a scheduled run happen on demand, which is one more reason to add `workflow_dispatch` alongside it: the button runs the same workflow whenever you like.
+</Step>
+
+<Step id="choose-the-triggers" title="Choose the café's triggers">
+Here's the Hello workflow with all four events. The jobs are the same as in the last Lesson, except that the `Say hello` step now prints who it's greeting, which event started the run, and which branch it's for:
+
+```yaml caption=".github/workflows/hello.yml: the top of the file, with four events and their filters"
+# The Hello workflow with its triggers chosen on purpose (CI/CD with GitHub Actions › Triggers & Events).
+name: Hello
+
+on:
+  # A push to main, unless it only changes Markdown files.
+  push:
+    branches: [main]
+    paths-ignore: ['**.md']
+  # A pull request into main (opened, or new commits pushed to it).
+  pull_request:
+    branches: [main]
+  # A button in the Actions tab, or `gh workflow run hello.yml -f greeting=Sam`.
+  workflow_dispatch:
+    inputs:
+      greeting:
+        description: Who to say hello to
+        type: string
+        default: Learn Café
+  # On a timetable, in UTC: 07:00 every Monday.
+  schedule:
+    - cron: '0 7 * * 1'
+```
+
+```yaml caption="The greet job's new Say hello step, which reads the event's details"
+      - name: Say hello
+        env:
+          # A scheduled or pushed run has no inputs, so fall back to the default.
+          GREETING: ${{ inputs.greeting || 'Learn Café' }}
+          EVENT: ${{ github.event_name }}
+          # A pull request's own branch is head_ref; every other event's is ref_name.
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: echo "Hello, $GREETING! This run was started by a $EVENT event on $BRANCH."
+```
+
+`env` sets **environment variables** for the step, and the `run` command reads them as `$GREETING`, `$EVENT` and `$BRANCH`. Passing the values through `env`, rather than writing `${{ ... }}` straight into the command, is a good habit: Lesson 10 shows why it's safer.
+
+In this Terminal Lab you've already saved the new `hello.yml` in your editor. Check the change, commit it and push it, then start a run by hand with a greeting of your own. (To start from here instead, run `start-lesson.sh 3` on your copy, then save the file as above.)
+
+<TerminalLab id="choose-the-triggers" />
+</Step>
+
+<Step id="test-the-filters" title="Test the filters">
+A filter you haven't tested is a guess. The quickest way to test one is to make a change it **should** ignore, and a change it **should** catch, and look at `gh run list` after each.
+
+Two Git tricks help:
+
+| Command | What it does |
+| ------- | ------------ |
+| `git switch -c try-triggers` | Makes a new branch called `try-triggers` and moves onto it |
+| `git commit --allow-empty -m "..."` | Makes a commit that changes no files. Handy for starting a workflow without editing anything |
+
+And two `gh` commands for pull requests:
+
+| Command | What it does |
+| ------- | ------------ |
+| `gh pr create --fill` | Opens a pull request from your branch into `main`, using your commit's message as its title |
+| `gh pr close 1 --delete-branch` | Closes pull request 1 without merging it, deletes its branch, and moves you back to `main` |
+
+In this Terminal Lab, first push a README change to `main` and check that **no** run starts. Then push an empty commit to a new branch (still no run, because of the branch filter), and open a pull request from it, which starts one.
+
+<TerminalLab id="test-the-filters" />
+
+<TryIt>
+
+```bash caption="See the button's form in your browser: open the Hello workflow's page, then choose Run workflow"
+gh workflow view hello.yml --web
+```
+
+</TryIt>
+</Step>
+
+<KeyPoints>
+- An event starts a workflow, and `on` lists the events it listens for: `push` (commits pushed), `pull_request` (a pull request opened or updated), `workflow_dispatch` (a button or `gh workflow run`) and `schedule` (a cron timetable).
+- `branches` filters which branches count: for `push`, the branch pushed to; for `pull_request`, the branch it merges into. Patterns use `*` (stops at `/`), `**` (crosses `/`) and `!` to leave some out.
+- `paths-ignore: ['**.md']` skips a push if every changed file matches; `paths` runs only if at least one changed file matches. With branch and path filters together, both must match.
+- `workflow_dispatch` can take `inputs`, read as `${{ inputs.NAME }}`, and `gh workflow run hello.yml -f greeting=Sam` starts it from the terminal; the button needs the workflow on the default branch.
+- `schedule` uses five cron fields (minute, hour, day, month, weekday) in UTC, runs on the default branch, and can't run more often than every 5 minutes.
+</KeyPoints>

@@ -1,0 +1,476 @@
+# Terminal Labs for HTTP & curl › Cookies & Sessions.
+# Every output was captured from a real run against the Sample App's /api/ (sample-app/compose.http.yaml) with
+# curl 8.23.0, after POST /api/reset. Session ids are the same on every fresh café (see sample-app/README.md). Only the
+# Date and cookie Expires headers, the expiry time in the cookie jar, and the local port in curl -v's "Established
+# connection" line change between runs.
+labs:
+  - id: read-set-cookie
+    title: Read the Set-Cookie header
+    intro: Reset the café, sign Sam in to the loyalty scheme, and read the cookie the café hands back. Then try a wrong PIN, sign in again, and send the first ticket back by hand.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 30
+    steps:
+      - guide: Start from an empty café, with no orders and no one signed in, so your session ids match the ones in this Lab.
+        task: Type `curl -X POST http://localhost:8000/api/reset` and press Enter.
+        hint: '`-X POST` and the `/api/reset` address.'
+        accept:
+          - curl -X POST http://localhost:8000/api/reset
+          - curl --request POST http://localhost:8000/api/reset
+          - curl -X POST localhost:8000/api/reset
+        output: ''
+        explain: Nothing printed, because the café answered `204 No Content`. Every session is forgotten.
+
+      - guide: "Sign Sam in. `--json` sends the member name and PIN as JSON, and `-i` shows the answer's headers above the body. Look for the `Set-Cookie` line."
+        task: 'Type `curl -i --json ''{"member": "sam", "pin": "1234"}'' http://localhost:8000/api/loyalty/sign-in` and press Enter.'
+        hint: Single quotes around the JSON, double quotes inside it.
+        accept:
+          - 'curl -i --json ''{"member": "sam", "pin": "1234"}'' http://localhost:8000/api/loyalty/sign-in'
+          - curl -i --json '{"member":"sam","pin":"1234"}' http://localhost:8000/api/loyalty/sign-in
+          - 'curl --json ''{"member": "sam", "pin": "1234"}'' -i http://localhost:8000/api/loyalty/sign-in'
+          - 'curl --include --json ''{"member": "sam", "pin": "1234"}'' http://localhost:8000/api/loyalty/sign-in'
+        output: |
+          HTTP/1.1 200 OK
+          Server: gunicorn
+          Date: Thu, 03 Dec 2026 18:34:17 GMT
+          Connection: close
+          Content-Type: application/json
+          Content-Length: 43
+          Cache-Control: no-store
+          Set-Cookie: cafe_session=5647b9d1efb6ef3631d90a3234ac71a6; Expires=Thu, 03 Dec 2026 19:34:17 GMT; Max-Age=3600; Secure; HttpOnly; Path=/api; SameSite=Lax
+          Vary: Origin
+
+          {
+            "member": "Sam",
+            "signed_in": true
+          }
+        explain: "Before the first `;` is the cookie: its name, `cafe_session`, and its value, the session id. After it come the attributes: keep it for an hour (`Expires` and `Max-Age=3600`), send it only to `/api` addresses (`Path`), only over a secure connection (`Secure`), hide it from page scripts (`HttpOnly`) and don't send it on other sites' requests (`SameSite=Lax`). Your `Date` and `Expires` will be different."
+
+      - guide: Now get the PIN wrong. Watch which headers come back this time.
+        task: 'Type `curl -i --json ''{"member": "sam", "pin": "9999"}'' http://localhost:8000/api/loyalty/sign-in` and press Enter.'
+        hint: The same command as before, with `9999` as the PIN.
+        accept:
+          - 'curl -i --json ''{"member": "sam", "pin": "9999"}'' http://localhost:8000/api/loyalty/sign-in'
+          - curl -i --json '{"member":"sam","pin":"9999"}' http://localhost:8000/api/loyalty/sign-in
+          - 'curl --include --json ''{"member": "sam", "pin": "9999"}'' http://localhost:8000/api/loyalty/sign-in'
+        output: |
+          HTTP/1.1 401 UNAUTHORIZED
+          Server: gunicorn
+          Date: Thu, 03 Dec 2026 18:34:17 GMT
+          Connection: close
+          WWW-Authenticate: Cookie realm="Learn Cafe loyalty", form-action="/api/loyalty/sign-in", cookie-name="cafe_session"
+          Content-Type: application/json
+          Content-Length: 96
+          Cache-Control: no-store
+          Vary: Origin
+
+          {
+            "status": 401,
+            "error": "Unauthorized",
+            "message": "That member and PIN don't match."
+          }
+        explain: 'No `Set-Cookie` this time: no sign-in, no ticket. `401` says "I don''t know who you are", and the `WWW-Authenticate` header points to the sign-in address. The message doesn''t say whether the name or the PIN was wrong, so it gives a guesser nothing.'
+
+      - guide: Sign Sam in again, and this time show only the `Set-Cookie` header. `-s -o /dev/null -D -` prints the headers and throws the body away, as in the last Lesson, and `grep -i` picks out one header.
+        task: 'Type `curl -s -o /dev/null -D - --json ''{"member": "sam", "pin": "1234"}'' http://localhost:8000/api/loyalty/sign-in | grep -i set-cookie` and press Enter.'
+        hint: The sign-in command, with `-s -o /dev/null -D -` instead of `-i`, then `| grep -i set-cookie`.
+        accept:
+          - 'curl -s -o /dev/null -D - --json ''{"member": "sam", "pin": "1234"}'' http://localhost:8000/api/loyalty/sign-in | grep -i set-cookie'
+          - 'curl -s -D - -o /dev/null --json ''{"member": "sam", "pin": "1234"}'' http://localhost:8000/api/loyalty/sign-in | grep -i set-cookie'
+          - 'curl -sD - -o /dev/null --json ''{"member": "sam", "pin": "1234"}'' http://localhost:8000/api/loyalty/sign-in | grep -i set-cookie'
+          - curl -s -o /dev/null -D - --json '{"member":"sam","pin":"1234"}' http://localhost:8000/api/loyalty/sign-in | grep -i set-cookie
+        output: |
+          Set-Cookie: cafe_session=60bde8c4db5646e0be907b35158c1b50; Expires=Thu, 03 Dec 2026 19:34:17 GMT; Max-Age=3600; Secure; HttpOnly; Path=/api; SameSite=Lax
+        explain: 'A different session id, `60bde8c4…`. Every sign-in starts a new session with a new id, even for the same member. The café now has two sessions for Sam, one for each ticket.'
+
+      - guide: 'A client sends a cookie back in the `Cookie` request header. `-b` (for "cookie"; `-c` was already taken) with `name=value` sends exactly that. Send Sam''s first ticket back, with `-v` to see the request.'
+        task: Type `curl -v -b cafe_session=5647b9d1efb6ef3631d90a3234ac71a6 http://localhost:8000/api/loyalty/me` and press Enter.
+        hint: '`-b`, a space, then `cafe_session=` and the first id, with no spaces inside.'
+        accept:
+          - curl -v -b cafe_session=5647b9d1efb6ef3631d90a3234ac71a6 http://localhost:8000/api/loyalty/me
+          - curl -v -b 'cafe_session=5647b9d1efb6ef3631d90a3234ac71a6' http://localhost:8000/api/loyalty/me
+          - curl -v --cookie cafe_session=5647b9d1efb6ef3631d90a3234ac71a6 http://localhost:8000/api/loyalty/me
+          - curl -b cafe_session=5647b9d1efb6ef3631d90a3234ac71a6 -v http://localhost:8000/api/loyalty/me
+        output: |
+          * Host localhost:8000 was resolved.
+          * IPv6: ::1
+          * IPv4: 127.0.0.1
+          *   Trying 127.0.0.1:8000...
+          * Established connection to localhost (127.0.0.1 port 8000) from 127.0.0.1 port 52122
+          * using HTTP/1.x
+          > GET /api/loyalty/me HTTP/1.1
+          > Host: localhost:8000
+          > User-Agent: curl/8.23.0
+          > Accept: */*
+          > Cookie: cafe_session=5647b9d1efb6ef3631d90a3234ac71a6
+          >
+          * Request completely sent off
+          < HTTP/1.1 200 OK
+          < Server: gunicorn
+          < Date: Thu, 03 Dec 2026 18:34:17 GMT
+          < Connection: close
+          < Content-Type: application/json
+          < Content-Length: 43
+          < Cache-Control: no-store
+          < Vary: Origin
+          <
+          {
+            "member": "Sam",
+            "signed_in": true
+          }
+          * shutting down connection #0
+        explain: "The `Cookie` header carries only `name=value`: none of the attributes go back. The café looked the id up in its session list and found Sam. The first session still works, because signing in again didn't end it."
+
+    extras:
+      - accept:
+          - curl -b cafe_session=0000 http://localhost:8000/api/loyalty/me
+        output: |
+          {
+            "status": 401,
+            "error": "Unauthorized",
+            "message": "Sign in first: POST /api/loyalty/sign-in."
+          }
+
+  - id: keep-a-session
+    title: Keep a session in a cookie jar
+    intro: Reset the café, then sign Sam in with a cookie jar. Look inside the jar, and fill Sam's basket without ever typing the session id.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: Start from an empty café again, so Sam's session id is the same as before.
+        task: Type `curl -X POST http://localhost:8000/api/reset` and press Enter.
+        hint: '`-X POST` and the `/api/reset` address.'
+        accept:
+          - curl -X POST http://localhost:8000/api/reset
+          - curl --request POST http://localhost:8000/api/reset
+          - curl -X POST localhost:8000/api/reset
+        output: ''
+        explain: '`204 No Content`: the café is empty and no one is signed in.'
+
+      - guide: '`-c cookies.txt` (for "cookie jar") tells curl to save every cookie it gets into a file called `cookies.txt` when the request is done. curl makes the file if it isn''t there.'
+        task: 'Type `curl -c cookies.txt --json ''{"member": "sam", "pin": "1234"}'' http://localhost:8000/api/loyalty/sign-in` and press Enter.'
+        hint: '`-c cookies.txt` goes before `--json`.'
+        accept:
+          - 'curl -c cookies.txt --json ''{"member": "sam", "pin": "1234"}'' http://localhost:8000/api/loyalty/sign-in'
+          - curl -c cookies.txt --json '{"member":"sam","pin":"1234"}' http://localhost:8000/api/loyalty/sign-in
+          - 'curl --cookie-jar cookies.txt --json ''{"member": "sam", "pin": "1234"}'' http://localhost:8000/api/loyalty/sign-in'
+          - 'curl --json ''{"member": "sam", "pin": "1234"}'' -c cookies.txt http://localhost:8000/api/loyalty/sign-in'
+        output: |
+          {
+            "member": "Sam",
+            "signed_in": true
+          }
+        explain: Sam is signed in. You didn't use `-i`, so the `Set-Cookie` header wasn't shown, but curl read it and saved the cookie to `cookies.txt`.
+
+      - guide: The cookie jar is a plain text file. Look inside it with `cat`.
+        task: Type `cat cookies.txt` and press Enter.
+        hint: '`cat`, a space, then the file name.'
+        accept:
+          - cat cookies.txt
+          - cat ./cookies.txt
+        output: |
+          # Netscape HTTP Cookie File
+          # https://curl.se/docs/http-cookies.html
+          # This file was generated by libcurl! Edit at your own risk.
+
+          #HttpOnly_localhost	FALSE	/api	TRUE	1796326458	cafe_session	5647b9d1efb6ef3631d90a3234ac71a6
+        explain: 'One cookie per line, seven fields separated by tabs: the host (with `#HttpOnly_` in front because of `HttpOnly`), `FALSE` for no sub-domains, the path `/api`, `TRUE` for `Secure`, the expiry in seconds since 1970 (an hour from now), the name and the value. Your expiry number will be different.'
+
+      - guide: '`-b cookies.txt` reads the jar before the request and sends every cookie that matches the address. Ask the café who you are.'
+        task: Type `curl -b cookies.txt http://localhost:8000/api/loyalty/me` and press Enter.
+        hint: '`-b` this time, for sending, with the same file name.'
+        accept:
+          - curl -b cookies.txt http://localhost:8000/api/loyalty/me
+          - curl --cookie cookies.txt http://localhost:8000/api/loyalty/me
+          - curl -b cookies.txt localhost:8000/api/loyalty/me
+        output: |
+          {
+            "member": "Sam",
+            "signed_in": true
+          }
+        explain: The café knows it's Sam. You never typed the session id; curl found it in the jar.
+        featured: true
+
+      - guide: Add two croissants to Sam's basket. The jar goes with every request in the session.
+        task: 'Type `curl -b cookies.txt --json ''{"item": "croissant", "quantity": 2}'' http://localhost:8000/api/basket` and press Enter.'
+        hint: '`-b cookies.txt`, then `--json` with the item and quantity.'
+        accept:
+          - 'curl -b cookies.txt --json ''{"item": "croissant", "quantity": 2}'' http://localhost:8000/api/basket'
+          - curl -b cookies.txt --json '{"item":"croissant","quantity":2}' http://localhost:8000/api/basket
+          - 'curl --cookie cookies.txt --json ''{"item": "croissant", "quantity": 2}'' http://localhost:8000/api/basket'
+        output: |
+          {
+            "member": "Sam",
+            "items": [
+              {
+                "item": "croissant",
+                "quantity": 2
+              }
+            ],
+            "total_pence": 560
+          }
+        explain: Two croissants at £2.80 each, £5.60. The basket is stored on the café's side, under Sam's name; the cookie only says whose basket to use.
+
+      - guide: Add a flat white. With no `quantity`, the café adds one.
+        task: 'Type `curl -b cookies.txt --json ''{"item": "flat-white"}'' http://localhost:8000/api/basket` and press Enter.'
+        hint: Just the item this time.
+        accept:
+          - 'curl -b cookies.txt --json ''{"item": "flat-white"}'' http://localhost:8000/api/basket'
+          - curl -b cookies.txt --json '{"item":"flat-white"}' http://localhost:8000/api/basket
+          - 'curl --cookie cookies.txt --json ''{"item": "flat-white"}'' http://localhost:8000/api/basket'
+        output: |
+          {
+            "member": "Sam",
+            "items": [
+              {
+                "item": "croissant",
+                "quantity": 2
+              },
+              {
+                "item": "flat-white",
+                "quantity": 1
+              }
+            ],
+            "total_pence": 880
+          }
+        explain: Three separate requests, and the café kept the basket going across all of them. That's a session on top of stateless HTTP.
+
+      - guide: Look at the basket with `-v`, to see the header curl added from the jar.
+        task: Type `curl -v -b cookies.txt http://localhost:8000/api/basket` and press Enter.
+        hint: '`-v` and `-b cookies.txt`, then the basket address.'
+        accept:
+          - curl -v -b cookies.txt http://localhost:8000/api/basket
+          - curl -b cookies.txt -v http://localhost:8000/api/basket
+          - curl -v --cookie cookies.txt http://localhost:8000/api/basket
+        output: |
+          * Host localhost:8000 was resolved.
+          * IPv6: ::1
+          * IPv4: 127.0.0.1
+          *   Trying 127.0.0.1:8000...
+          * Established connection to localhost (127.0.0.1 port 8000) from 127.0.0.1 port 52180
+          * using HTTP/1.x
+          > GET /api/basket HTTP/1.1
+          > Host: localhost:8000
+          > User-Agent: curl/8.23.0
+          > Accept: */*
+          > Cookie: cafe_session=5647b9d1efb6ef3631d90a3234ac71a6
+          >
+          * Request completely sent off
+          < HTTP/1.1 200 OK
+          < Server: gunicorn
+          < Date: Thu, 03 Dec 2026 18:34:18 GMT
+          < Connection: close
+          < Content-Type: application/json
+          < Content-Length: 182
+          < Cache-Control: no-store
+          < Vary: Origin
+          <
+          {
+            "member": "Sam",
+            "items": [
+              {
+                "item": "croissant",
+                "quantity": 2
+              },
+              {
+                "item": "flat-white",
+                "quantity": 1
+              }
+            ],
+            "total_pence": 880
+          }
+          * shutting down connection #0
+        explain: "curl added `Cookie: cafe_session=…` from the jar, exactly the header you typed by hand in the last Lab. The answer's `Cache-Control: no-store` tells every cache never to keep Sam's basket: the next Lesson explains why."
+
+      - guide: Finally, ask for the basket without the jar. Each `curl` command is a new client with no memory.
+        task: Type `curl http://localhost:8000/api/basket` and press Enter.
+        hint: Just the address, with no `-b`.
+        accept:
+          - curl http://localhost:8000/api/basket
+          - curl localhost:8000/api/basket
+          - curl -s http://localhost:8000/api/basket
+        output: |
+          {
+            "status": 401,
+            "error": "Unauthorized",
+            "message": "Sign in first: POST /api/loyalty/sign-in."
+          }
+        explain: Without the cookie, the request is anonymous and the café can't tell whose basket you want. The session lives in the jar and in the café's session list, never in the connection.
+
+    extras:
+      - accept:
+          - ls
+        output: |
+          cookies.txt
+      - accept:
+          - curl -s -b cookies.txt http://localhost:8000/api/basket | jq .total_pence
+        output: |
+          880
+
+  - id: end-a-session
+    title: Path, two members and signing out
+    intro: Reset the café and sign in both Sam and Ali, each with their own jar. Check which addresses get Sam's cookie, then sign Sam out and prove the old ticket no longer works, while Ali stays signed in.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: Start from an empty café.
+        task: Type `curl -X POST http://localhost:8000/api/reset` and press Enter.
+        hint: '`-X POST` and the `/api/reset` address.'
+        accept:
+          - curl -X POST http://localhost:8000/api/reset
+          - curl --request POST http://localhost:8000/api/reset
+          - curl -X POST localhost:8000/api/reset
+        output: ''
+        explain: '`204 No Content`: every session is gone, and any old jar you have now holds a ticket the café has forgotten.'
+
+      - guide: Sign Sam in, saving the cookie to `cookies.txt`. This overwrites the jar from the last Lab.
+        task: 'Type `curl -c cookies.txt --json ''{"member": "sam", "pin": "1234"}'' http://localhost:8000/api/loyalty/sign-in` and press Enter.'
+        hint: '`-c cookies.txt`, then the sign-in JSON.'
+        accept:
+          - 'curl -c cookies.txt --json ''{"member": "sam", "pin": "1234"}'' http://localhost:8000/api/loyalty/sign-in'
+          - curl -c cookies.txt --json '{"member":"sam","pin":"1234"}' http://localhost:8000/api/loyalty/sign-in
+          - 'curl --cookie-jar cookies.txt --json ''{"member": "sam", "pin": "1234"}'' http://localhost:8000/api/loyalty/sign-in'
+        output: |
+          {
+            "member": "Sam",
+            "signed_in": true
+          }
+        explain: Sam's session id, `5647b9d1…`, is in `cookies.txt`.
+
+      - guide: "Sign Ali in too, into a jar of her own, `ali.txt`. Two jars are like two separate browsers. Ali's PIN is `2468`."
+        task: 'Type `curl -c ali.txt --json ''{"member": "ali", "pin": "2468"}'' http://localhost:8000/api/loyalty/sign-in` and press Enter.'
+        hint: '`-c ali.txt`, and `ali` with `2468` in the JSON.'
+        accept:
+          - 'curl -c ali.txt --json ''{"member": "ali", "pin": "2468"}'' http://localhost:8000/api/loyalty/sign-in'
+          - curl -c ali.txt --json '{"member":"ali","pin":"2468"}' http://localhost:8000/api/loyalty/sign-in
+          - 'curl --cookie-jar ali.txt --json ''{"member": "ali", "pin": "2468"}'' http://localhost:8000/api/loyalty/sign-in'
+        output: |
+          {
+            "member": "Ali",
+            "signed_in": true
+          }
+        explain: The café now has two sessions in its list, one for Sam and one for Ali, each with its own id.
+
+      - guide: Check Ali's jar works.
+        task: Type `curl -b ali.txt http://localhost:8000/api/loyalty/me` and press Enter.
+        hint: '`-b ali.txt` and the `/api/loyalty/me` address.'
+        accept:
+          - curl -b ali.txt http://localhost:8000/api/loyalty/me
+          - curl --cookie ali.txt http://localhost:8000/api/loyalty/me
+        output: |
+          {
+            "member": "Ali",
+            "signed_in": true
+          }
+        explain: Same address as Sam would use, but a different cookie, so a different member.
+
+      - guide: "Sam's cookie has `Path=/api`. The café's health check lives at `/healthz`, outside `/api`. Send the jar there with `-v` and look for a `Cookie` header."
+        task: Type `curl -v -b cookies.txt http://localhost:8000/healthz` and press Enter.
+        hint: '`-v -b cookies.txt`, then `/healthz` with a `z`.'
+        accept:
+          - curl -v -b cookies.txt http://localhost:8000/healthz
+          - curl -b cookies.txt -v http://localhost:8000/healthz
+          - curl -v --cookie cookies.txt http://localhost:8000/healthz
+        output: |
+          * Host localhost:8000 was resolved.
+          * IPv6: ::1
+          * IPv4: 127.0.0.1
+          *   Trying 127.0.0.1:8000...
+          * Established connection to localhost (127.0.0.1 port 8000) from 127.0.0.1 port 52234
+          * using HTTP/1.x
+          > GET /healthz HTTP/1.1
+          > Host: localhost:8000
+          > User-Agent: curl/8.23.0
+          > Accept: */*
+          >
+          * Request completely sent off
+          < HTTP/1.1 200 OK
+          < Server: gunicorn
+          < Date: Thu, 03 Dec 2026 18:34:18 GMT
+          < Connection: close
+          < Content-Type: application/json
+          < Content-Length: 16
+          <
+          {"status":"ok"}
+          * shutting down connection #0
+        explain: "No `Cookie` line. curl read the jar, saw the cookie is only for paths starting `/api`, and left it off, just as a browser would. The session cookie goes only where it's needed."
+
+      - guide: 'Sign Sam out. The café will send a `Set-Cookie` that clears the cookie, so use the jar both ways: `-b cookies.txt` sends the cookie, and `-c cookies.txt` saves the jar again afterwards. Signing out is a `POST` with no body, so use `-X POST`, and `-i` to see the headers.'
+        task: Type `curl -i -b cookies.txt -c cookies.txt -X POST http://localhost:8000/api/loyalty/sign-out` and press Enter.
+        hint: '`-i`, then `-b cookies.txt -c cookies.txt`, then `-X POST` and the sign-out address.'
+        accept:
+          - curl -i -b cookies.txt -c cookies.txt -X POST http://localhost:8000/api/loyalty/sign-out
+          - curl -i -c cookies.txt -b cookies.txt -X POST http://localhost:8000/api/loyalty/sign-out
+          - curl -i -X POST -b cookies.txt -c cookies.txt http://localhost:8000/api/loyalty/sign-out
+          - curl -i --cookie cookies.txt --cookie-jar cookies.txt -X POST http://localhost:8000/api/loyalty/sign-out
+        output: |
+          HTTP/1.1 204 NO CONTENT
+          Server: gunicorn
+          Date: Thu, 03 Dec 2026 18:34:18 GMT
+          Connection: close
+          Cache-Control: no-store
+          Set-Cookie: cafe_session=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; Secure; HttpOnly; Path=/api; SameSite=Lax
+          Vary: Origin
+
+        explain: "`204 No Content`, and a `Set-Cookie` for the same name and `Path`, with an empty value, `Max-Age=0` and a date in 1970. That's how a server deletes a cookie: it sets it again, already expired. The café has also deleted Sam's session from its list."
+
+      - guide: Look in the jar again.
+        task: Type `cat cookies.txt` and press Enter.
+        hint: '`cat cookies.txt`.'
+        accept:
+          - cat cookies.txt
+          - cat ./cookies.txt
+        output: |
+          # Netscape HTTP Cookie File
+          # https://curl.se/docs/http-cookies.html
+          # This file was generated by libcurl! Edit at your own risk.
+
+        explain: Only the comment lines are left. curl saw the cookie had expired, dropped it, and saved the jar without it.
+
+      - guide: Try Sam's basket with the jar.
+        task: Type `curl -b cookies.txt http://localhost:8000/api/basket` and press Enter.
+        hint: '`-b cookies.txt` and the basket address.'
+        accept:
+          - curl -b cookies.txt http://localhost:8000/api/basket
+          - curl --cookie cookies.txt http://localhost:8000/api/basket
+        output: |
+          {
+            "status": 401,
+            "error": "Unauthorized",
+            "message": "Sign in first: POST /api/loyalty/sign-in."
+          }
+        explain: The jar is empty, so no cookie was sent, and the café asks Sam to sign in.
+
+      - guide: "Now pretend someone copied Sam's session id before Sam signed out. Send the old id by hand with `-b`. If the café had only cleared the cookie, this would still work."
+        task: Type `curl -b cafe_session=5647b9d1efb6ef3631d90a3234ac71a6 http://localhost:8000/api/basket` and press Enter.
+        hint: "`-b cafe_session=` and Sam's old id."
+        accept:
+          - curl -b cafe_session=5647b9d1efb6ef3631d90a3234ac71a6 http://localhost:8000/api/basket
+          - curl -b 'cafe_session=5647b9d1efb6ef3631d90a3234ac71a6' http://localhost:8000/api/basket
+          - curl --cookie cafe_session=5647b9d1efb6ef3631d90a3234ac71a6 http://localhost:8000/api/basket
+        output: |
+          {
+            "status": 401,
+            "error": "Unauthorized",
+            "message": "Sign in first: POST /api/loyalty/sign-in."
+          }
+        explain: The cookie reached the café this time, but the id isn't in its session list any more, so it means nothing. That's a real sign-out.
+
+      - guide: Last, check Ali is still signed in.
+        task: Type `curl -b ali.txt http://localhost:8000/api/loyalty/me` and press Enter.
+        hint: '`-b ali.txt` and `/api/loyalty/me`.'
+        accept:
+          - curl -b ali.txt http://localhost:8000/api/loyalty/me
+          - curl --cookie ali.txt http://localhost:8000/api/loyalty/me
+        output: |
+          {
+            "member": "Ali",
+            "signed_in": true
+          }
+        explain: Signing Sam out only ended Sam's session. Ali's ticket is still in her jar and in the café's list. When you've finished, sign Ali out too, and delete both jars with `rm cookies.txt ali.txt`.
+
+    extras:
+      - accept:
+          - ls
+        output: |
+          ali.txt
+          cookies.txt

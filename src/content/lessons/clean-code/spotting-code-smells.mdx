@@ -1,0 +1,278 @@
+---
+title: Spotting Code Smells
+description: Learn to spot the smells that make lines and functions hard to read, including long functions, long parameter lists, magic numbers, deep nesting, flag arguments, duplication, dead code and primitive obsession, and fix each one with a small, safe change while the café's tests stay green. Structural smells point on to SOLID.
+estimatedMinutes: 30
+recommendedLessons:
+  - clean-code/handling-errors-cleanly
+  - clean-code/names-that-explain
+  - solid/refactoring-with-solid
+  - solid/single-responsibility
+  - tdd/red-green-refactor
+  - ddd/entities-and-value-objects
+  - clean-code/small-focused-functions
+  - clean-code/keep-it-simple
+relatedCheatsheets:
+  - clean-code-checklist
+  - python-naming-and-style-quick-reference
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    ruff: '0.17.6'
+    mypy: '2.4.1'
+    Git: '2.54'
+---
+
+<Overview>
+A **code smell** is a sign in the code that something might be wrong: not a bug, and not a rule broken, but a hint that the code will be hard to read or risky to change. Like a smell in a kitchen, it tells you where to look. Sometimes you find a real problem; sometimes it's fine. Either way, you only find out if you notice it.
+
+By now the café's code has good names, small functions, honest comments, tidy formatting, type hints and clear errors. It still has a handful of smells at the level of **lines and functions**: `main()` is 35 lines doing four jobs, the numbers `10`, `25` and `6` appear with no names, `discount_for` and `redeem_free_drink` are nested three to five levels deep, `make_receipt` takes a `kitchen=True` **flag** that makes it do something completely different, and the code that lays out a line of the receipt is copied six times. This Lesson teaches you to recognise each of these smells, and a few others such as long parameter lists, dead code and primitive obsession, and to fix each one with a **small, safe change**: one smell, one change, run the tests, commit.
+
+Some smells live higher up, in how classes and modules fit together: a class that does everything, or a long `if`/`elif` that grows with every new kind of discount. Those are structural, and the SOLID Principles Course fixes them. This Lesson points you there rather than teaching them twice.
+
+In four Terminal Labs you'll let `ruff` sniff out smells it can measure, name a magic number and flatten a nested function in two small commits, remove a flag argument and catch the caller you nearly missed, and compare your work with the finished code at `lesson-8-done`.
+</Overview>
+
+<Step id="what-a-smell-is" title="A smell is a hint, not a bug">
+The café's code works, and all 18 tests pass. So what's wrong with it? Nothing is **broken**. But some parts make a reader slow down, and some make the next change riskier than it needs to be. Kent Beck and Martin Fowler called these warning signs **code smells**, and gave them names, so developers could point at them in a review: "this function has a flag argument" says a lot in five words.
+
+These are the smells this Lesson covers, all at the level of a line or a function:
+
+| Smell                     | What you notice                                               | The usual small fix                              |
+| ------------------------- | ------------------------------------------------------------- | ------------------------------------------------ |
+| **Long function**         | You scroll to read it, and it does several jobs               | Extract each job into a function with a good name |
+| **Long parameter list**   | Five, six or more arguments, some rarely used                 | Remove unused ones; group ones that travel together |
+| **Magic number**          | An unexplained number, such as `25` or `6`                    | Give it a name as a constant                      |
+| **Deep nesting**          | `if` inside `if` inside `for`, drifting right                 | Guard clauses that return early                   |
+| **Flag argument**         | A `True`/`False` argument that switches what a function does  | Two functions, and the caller picks one           |
+| **Duplication**           | The same few lines copied in several places                   | One small helper function                         |
+| **Dead code**             | Code nothing calls, or arguments nothing reads                | Delete it (Git remembers it)                      |
+| **Primitive obsession**   | Plain strings, numbers and tuples standing in for café ideas  | Notice it; the fix is structural                  |
+
+A smell isn't proof. A function with six arguments might be fine; a `10` in a test might be the clearest way to say "ten". The smell tells you to **look**, and you decide.
+
+The way to fix a smell is the same loop the whole Course uses: run the tests, make **one small change** that removes one smell and changes nothing else, run the tests again, and commit. Small steps keep every change easy to check, and easy to undo.
+</Step>
+
+<Step id="long-functions" title="Long functions and long parameter lists">
+A **long function** makes the reader hold too much in their head at once. Length alone isn't the problem; the problem is that a long function nearly always does **several jobs**. Here is the café's `main()` at `lesson-8-start`, all 35 lines of it, from line 10 to line 44:
+
+```python caption="main() in cafe/__main__.py at lesson-8-start, shortened: four jobs in one function"
+def main() -> None:
+    parser = argparse.ArgumentParser(...)        # job 1: describe the command line
+    parser.add_argument("items", ...)
+    ...
+    args = parser.parse_args()
+    order: dict[str, int] = {}                   # job 2: turn "latte=2" into an order
+    for word in args.items:
+        if "=" in word:
+            ...
+    sams_card = loyalty.new_card("LC-0001", "Sam")   # job 3: set up Sam's card
+    ...
+    if args.card is not None:                    # job 4: find the card and stamp it
+        ...
+```
+
+The fix is to **extract** each job into a function whose name says what it does, so `main()` reads like a list of steps:
+
+```python caption="main() at lesson-8-done, after extracting each job"
+def main() -> None:
+    parser = _argument_parser()
+    args = parser.parse_args()
+    _give_sam_a_card()
+    try:
+        order = parse_order(args.items)
+        if args.kitchen:
+            print(kitchen_ticket(order))
+            return
+        card = _stamp_card(args.card, order)
+        print(make_receipt(order, args.discount, card))
+    except CafeError as error:
+        parser.error(str(error))
+```
+
+A bonus: `parse_order` is now a function on its own, so it can be tested on its own. `lesson-8-done` adds `tests/test_command_line.py`, with four tests for it.
+
+A **long parameter list** is the same smell for a function's arguments. `make_receipt` takes six: `order`, `discount_code`, `card`, `kitchen`, `save_to` and `lang`. Two of those, `save_to` and `lang`, are never read at all (that's dead code, later in this Lesson), and `kitchen` is a flag (also later). Fix those, and the list shrinks to the three things a receipt really needs.
+
+`ruff` can measure some of this. Its rule `C901` counts a function's **complexity**, roughly the number of paths through it, and `PLR0913` counts arguments. In this Terminal Lab you'll start Lesson 8 and let `ruff` sniff the café's code.
+
+<TerminalLab id="sniff-the-code" />
+</Step>
+
+<Step id="magic-numbers" title="Magic numbers">
+A **magic number** is a number in the code whose meaning you have to guess. The café has four:
+
+```python caption="Magic numbers in cafe/receipts.py and cafe/loyalty.py at lesson-8-start"
+            return subtotal * 10 // 100        # 10: the student discount, in %
+                return subtotal * 25 // 100    # 25: the staff discount, in %
+    vat = total // 6                           # 6: VAT at 20% is 20/120, or 1/6, of the price
+                    if card.stamps == 10:      # 10: stamps for a free drink
+```
+
+The comments on the right are ours, to show what each number means; the code doesn't say. Worse, the two `10`s mean completely different things. Someone who searches for `10` to change the student discount finds the stamps too. And if VAT changed, would anyone know that `6` was VAT at all?
+
+The fix is to give each number a **name**: a constant in `UPPER_CASE` at the top of the module, as PEP 8 suggests, so the meaning is written once and every use points to it:
+
+```python caption="The named numbers at lesson-8-done"
+DISCOUNT_PERCENTAGES = {"STUDENT": 10, "STAFF": 25}
+VAT_RATE_PERCENT = 20
+STAMPS_FOR_A_FREE_DRINK = 10
+```
+
+Notice `VAT_RATE_PERCENT` is `20`, not `6`. Name the number people actually talk about, and let the code work out the rest: `_vat_in(total)` returns `total * VAT_RATE_PERCENT // (100 + VAT_RATE_PERCENT)`, which is the same as `total // 6`, but says why. The receipt prints `Stamps 0 of 10` using the same constant, so the rule and the receipt can't disagree.
+
+Not every number is magic. `0` and `1` in a loop, `100` in "per cent", and an expected value in a test (`assert card.stamps == 3`) are usually clearer as they are.
+</Step>
+
+<Step id="deep-nesting" title="Deep nesting and guard clauses">
+**Deep nesting** is code that keeps stepping right: an `if` inside an `if` inside a `for`. To understand the innermost line, the reader has to keep every condition above it in mind. Here is `redeem_free_drink` at `lesson-8-start`:
+
+```python caption="redeem_free_drink in cafe/loyalty.py at lesson-8-start"
+    if card is not None:
+        if card.free_drinks > 0:
+            card.free_drinks = card.free_drinks - 1
+            return True
+        else:
+            return False
+    else:
+        return False
+```
+
+Three ways out, two of them the same, and the one line that does the work buried two levels in. The fix is a **guard clause**, which you met in Lesson 7: deal with the cases that stop early **first**, at the top, and return. Then the rest of the function is the normal case, with no nesting at all:
+
+```python caption="redeem_free_drink after a guard clause"
+    if card is None or card.free_drinks == 0:
+        return False
+    card.free_drinks -= 1
+    return True
+```
+
+`discount_for` gets the same treatment, and loses its nested `else`s. `add_stamps` is nested five deep (a `for`, a `for`, an `if`, a `for` and an `if`); at `lesson-8-done` its innermost part becomes a small function, `_add_one_stamp`, which uses a guard clause of its own.
+
+In this Terminal Lab you'll fix two smells, each as its own small, safe change: name the magic `10` in `loyalty.py`, and flatten `redeem_free_drink` with a guard clause. You'll make the edits in your editor; the Lab shows what the terminal tells you along the way.
+
+<TerminalLab id="two-small-fixes" />
+
+<PreferenceBlock for="visual" title="Look at the shape">
+
+Zoom out until you can't read the code, and look only at its shape. Deeply nested code looks like an arrow pointing right, or a staircase. Code with guard clauses is a short, flat block on the left. You can spot nesting from across the room, before you've read a word.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="flag-arguments" title="Flag arguments">
+A **flag argument** is a `True`/`False` argument that makes a function do something different. The café's `make_receipt` has one:
+
+```python caption="make_receipt at lesson-8-start: kitchen=True makes it return a kitchen ticket instead"
+def make_receipt(
+    order: dict[str, int],
+    discount_code: str | None = None,
+    card: LoyaltyCard | None = None,
+    kitchen: bool = False,
+    save_to: str | None = None,
+    lang: str = "en",
+) -> str:
+    ...
+    if kitchen:
+        return kitchen_ticket(order)
+```
+
+A flag is a sign the function does **two jobs**, and the name only describes one. A reader who sees `make_receipt(order, None, None, True)` can't tell that the result is a kitchen ticket, not a receipt. The fix is to let the caller call the right function: `kitchen_ticket(order)`, which already exists. Then the flag, and the `if` inside, can go.
+
+`ruff` has rules for this smell, called the **boolean trap** (`FBT`). But removing an argument is a change to a **promise**, like a rename in Lesson 2: every caller must change too. In this Terminal Lab you'll remove the flag, see the tests and `mypy` both pass, and then find out what they missed.
+
+<TerminalLab id="remove-the-flag" />
+</Step>
+
+<Step id="duplication" title="Duplication">
+**Duplication** is the same logic written out in more than one place. In the café, every line of the receipt is laid out with the same recipe: format the price with the currency sign, then pad the label so the price lines up on the right. Here it is in `_total_lines` alone, three times over:
+
+```python caption="Part of _total_lines in cafe/receipts.py at lesson-8-start"
+    shown_price = CURRENCY + "%.2f" % (subtotal / 100)
+    lines.append("Subtotal".ljust(WIDTH - len(shown_price)) + shown_price)
+    if discount > 0:
+        shown_price = "-" + CURRENCY + "%.2f" % (discount / 100)
+        lines.append("Discount".ljust(WIDTH - len(shown_price)) + shown_price)
+    total = subtotal - discount
+    shown_price = CURRENCY + "%.2f" % (total / 100)
+    lines.append("Total".ljust(WIDTH - len(shown_price)) + shown_price)
+```
+
+Across the module the `ljust` recipe appears six times. If the café wanted a wider receipt, or euros, someone would have to change every copy, and the one they missed would print a crooked line. The fix is to write the recipe **once**, as small helpers with names:
+
+```python caption="The two helpers at lesson-8-done, and the same lines using them"
+def _format_price(pence: int) -> str:
+    return f"{CURRENCY}{pence / 100:.2f}"
+
+
+def _line(label: str, value: str) -> str:
+    """Lay out one line of a receipt: the label on the left and the value on the right."""
+    return label.ljust(WIDTH - len(value)) + value
+
+...
+    lines = [_line("Subtotal", _format_price(subtotal))]
+    if discount > 0:
+        lines.append(_line("Discount", "-" + _format_price(discount)))
+    lines.append(_line("Total", _format_price(total)))
+```
+
+Be careful not to over-do it. Two pieces of code that **look** alike but change for different reasons aren't true duplication, and joining them makes both harder to change. A common rule of thumb is the **rule of three**: copy once if you must, and pull out a helper when the third copy appears. Lesson 9, Keep It Simple, looks at this balance as **DRY** (Don't Repeat Yourself).
+</Step>
+
+<Step id="dead-code-and-primitives" title="Dead code, primitive obsession, and when to call in SOLID">
+Two more smells are worth recognising now, even though their fixes come later.
+
+**Dead code** is code that nothing uses: a function nobody calls, an argument nobody reads, a class kept "in case". `make_receipt`'s `save_to` and `lang` are dead, and so are `RewardRule`, `hooks`, `tier` and `history` in `loyalty.py`. Dead code costs every reader time, because they can't tell it's dead without searching. Delete it: Git keeps every old version if you ever need it back. Lesson 9 removes all of the café's dead code at once, as an example of **YAGNI** ("You Aren't Gonna Need It").
+
+**Primitive obsession** is using plain strings, numbers, tuples and dictionaries for ideas that have rules of their own. Glance at the café: a card number is a `str`, so nothing stops `"banana"` being one; prices are bare `int`s of pence, so nothing stops someone adding pounds to pence; and `_priced_items` returns tuples like `("latte", 2, 640)`, where you must remember which number is which. Spot it, and note it. The fix, a small class such as a `Money` or `CardNumber` type, is a **structural** change to how the code is organised, not a line-level one.
+
+That's the line this Course draws. When a smell is about **lines and functions**, fix it here with a small change. When it's about **classes and how they fit together**, such as a class that does everything, a growing `if`/`elif` for each kind of discount, or a subclass that breaks its parent's promise, it belongs to the [SOLID Principles Course](/courses/solid/). Its Cheatsheet, [Code Smells & the Principle That Fixes Them](/courses/solid/cheatsheets/code-smells-and-fixes/), lists each structural smell next to the principle that fixes it.
+
+| Smell                       | Level            | Where it's fixed                                     |
+| --------------------------- | ---------------- | ---------------------------------------------------- |
+| Magic number, deep nesting  | Line             | This Lesson                                          |
+| Long function, flag argument, duplication | Function | This Lesson                                    |
+| Dead code                   | Line or function | Lesson 9, Keep It Simple                             |
+| Primitive obsession         | Structure        | Value objects, in Domain-Driven Design               |
+| God class, growing `if`/`elif` | Structure     | SOLID: Single Responsibility, Open/Closed             |
+
+<PreferenceBlock for="reading-writing" title="Write a smell list for your own code">
+
+Open a file you wrote recently, at work or for fun. Write down every smell from this Lesson you can find, with its line number. Then pick the smallest one and write the one-sentence commit message you'd use to fix it. If you can't describe the fix in one sentence, it's probably not one small change.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="compare-with-lesson-8-done" title="Check your fixes against lesson-8-done">
+By now you've made three small commits on your `lesson-8` branch: a named number, a guard clause and a flag removed. `lesson-8-done` has all of this Lesson's fixes, in one commit:
+
+| Smell at `lesson-8-start`                         | Fix at `lesson-8-done`                                            |
+| ------------------------------------------------- | ----------------------------------------------------------------- |
+| `main()` is 35 lines doing four jobs              | `_argument_parser`, `_give_sam_a_card`, `parse_order`, `_stamp_card` |
+| `10`, `25`, `6` and `10`                          | `DISCOUNT_PERCENTAGES`, `VAT_RATE_PERCENT`, `STAMPS_FOR_A_FREE_DRINK` |
+| `discount_for`, `add_stamps`, `redeem_free_drink` nest 3 to 5 deep | Guard clauses, and `_add_one_stamp`                 |
+| `make_receipt(..., kitchen=True)`                 | `main()` calls `kitchen_ticket(order)` directly                   |
+| The price layout copied six times                 | `_format_price` and `_line`                                       |
+
+Throughout, the receipt stays exactly the same. That's what makes these changes **refactorings**: they change how the code reads, never what it does. The tests prove it, and `lesson-8-done` adds four more for `parse_order`, so there are 22.
+
+In this Terminal Lab you'll list your own commits, see how much duplication is left, and visit `lesson-8-done` to check its tests, its smells and its receipt.
+
+<TerminalLab id="compare-with-lesson-8-done" />
+
+<PreferenceBlock for="hands-on" title="Fix the duplication yourself">
+
+Back on your `lesson-8` branch, write `_format_price` and `_line` in `cafe/receipts.py` and use them in `_item_lines`, `_total_lines` and `_stamp_lines`, one function at a time, running `python -m pytest -q` after each. When `git grep -n ljust -- cafe` finds only the line inside `_line`, commit. Compare your version with `git show lesson-8-done:cafe/receipts.py`.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A code smell is a hint that code will be hard to read or change, not a bug; it tells you where to look, and you decide whether to fix it.
+- At line and function level, look for long functions and parameter lists, magic numbers, deep nesting, flag arguments, duplication, dead code and primitive obsession.
+- Fix each smell with one small, safe change: extract a function, name a constant, add a guard clause, split a flagged function, or write a helper once, then run the tests and commit.
+- Tools such as `ruff` measure some smells (`C901`, `PLR0913`, `PLR2004`, `FBT`), but passing tests and checks can still miss a caller: search for every use before changing a function's arguments.
+- Class-level and structural smells, such as a class that does everything or a growing `if`/`elif`, are fixed by the SOLID Principles; its Cheatsheet matches each smell to the principle that fixes it.
+</KeyPoints>

@@ -1,0 +1,143 @@
+---
+title: Functional Python at a Glance
+description: Every idea from the Functional Programming Concepts Course on two pages, with the Python for each. Pure functions and hypothesis, immutable values, functions as values and lambda, map, filter and reduce, comprehensions and generators, closures and partial, pipelines, lazy itertools, and a functional core with an imperative shell.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    hypothesis: '6.170.27'
+---
+
+## The core ideas (Lessons 1 and 2)
+
+| Idea | What it means | In Python |
+| --- | --- | --- |
+| **Pure function** | Same arguments, same answer; changes nothing outside itself | `def money(pence): return f"£{pence / 100:.2f}"` |
+| **Immutability** | Make a new value instead of changing an old one | tuples, frozen dataclasses, `replace` |
+| **Functions as values** | Store, pass and return functions like any value | `DISCOUNTS["STAFF"]`, `key=`, `map(f, xs)` |
+| **Functional core, imperative shell** | Pure logic in the middle; all I/O in a thin layer round it | `cafe/report.py` and `cafe/shell.py` |
+
+```python caption="A property-based test with hypothesis: a rule checked against 100 made-up inputs"
+from hypothesis import given, strategies as st
+
+
+@given(st.integers(1, 1000), st.integers(1, 20), st.integers(1, 20))
+def test_a_total_is_the_sum_of_its_lines(price, a, b):
+    assert line_price(price, a + b, "") == line_price(price, a, "") + line_price(price, b, "")
+```
+
+## Immutable values (Lesson 3)
+
+```python caption="A frozen dataclass, and dataclasses.replace to make a changed copy"
+from dataclasses import dataclass, replace
+
+
+@dataclass(frozen=True)
+class Sale:
+    receipt: str
+    item: str
+    quantity: int
+
+
+latte = Sale("R001", " Latte", 1)
+tidy = replace(latte, item=latte.item.strip().lower())  # Sale(receipt='R001', item='latte', quantity=1)
+# latte.quantity = 2 raises FrozenInstanceError; latte is unchanged
+```
+
+| Change in place (avoid) | Make a new value (prefer) |
+| --- | --- |
+| `sales.sort(key=...)` | `sorted(sales, key=...)` |
+| `totals[item] += cost` | `{**totals, item: totals.get(item, 0) + cost}` |
+| `def load(path, sales=[])`: one list shared by every call | `def load(path)`, returning a new `tuple(...)` |
+
+## Functions as values and lambda (Lesson 4)
+
+```python caption="A dict of functions instead of an if/elif chain"
+DISCOUNTS = {"": lambda price, n: price * n, "TWOFORONE": lambda price, n: price * (n - n // 2)}
+DISCOUNTS["TWOFORONE"](250, 3)  # 500
+sold = {"latte": 6, "croissant": 7}
+max(sold, key=sold.get)  # 'croissant'
+```
+
+Use `lambda` for a short expression used once; give it a name with `def` when it needs a docstring, a test or more than one line.
+
+## Higher-order functions (Lesson 5) and comprehensions (Lesson 6)
+
+| Job | Higher-order function | Comprehension |
+| --- | --- | --- |
+| Change each value | `map(money, costs)` | `[money(c) for c in costs]` |
+| Keep some values | `filter(is_discounted, sales)` | `[s for s in sales if s.discount]` |
+| Fold into one value | `reduce(add, [640, 500], 0)` is `1140` | (none: use `sum`, `max` or `reduce`) |
+| A set or a dict | `set(map(...))` | `{s.receipt for s in sales}`, `{k: v for ...}` |
+| One at a time, lazily | `map` and `filter` are already lazy | `(money(c) for c in costs)` |
+
+A generator function uses `yield` to hand out one value each time it's asked, so nothing is read until it's needed.
+
+## Closures and partial (Lesson 7)
+
+```python caption="A closure remembers a value from where it was made; partial pre-fills arguments"
+from functools import partial
+
+
+def take_percent_off(percent, unit_price, quantity):
+    cost = unit_price * quantity
+    return cost - cost * percent // 100
+
+
+def percent_off(percent):
+    def discount(unit_price, quantity):
+        return take_percent_off(percent, unit_price, quantity)  # percent is captured
+
+    return discount
+
+
+staff = percent_off(25)
+student = partial(take_percent_off, 10)
+staff(350, 1), student(320, 2)  # (263, 576)
+```
+
+## Composition and pipelines (Lesson 8)
+
+```python caption="pipe runs a value through each step; compose makes one function from the steps"
+from functools import reduce
+
+
+def pipe(value, *steps):
+    return reduce(lambda result, step: step(result), steps, value)
+
+
+def compose(*steps):
+    return lambda value: pipe(value, *steps)
+
+
+pipe(3, lambda n: n + 1, lambda n: n * 10)  # 40
+report_lines = compose(summarise, format_report)  # priced sales in, lines out
+```
+
+Keep each step small, pure and tested; name a pipeline once it has more than three or four steps.
+
+## Lazy evaluation with itertools (Lesson 9)
+
+| Tool | What it does | Example |
+| --- | --- | --- |
+| `count(1)` | 1, 2, 3, … for ever | Receipt numbers |
+| `cycle(xs)`, `repeat(x, n)` | `xs` again and again; `x`, `n` times | `cycle(["latte", "tea"])` |
+| `islice(it, n)` | The first `n` values, even of an endless iterator | `islice(read_sales(path), 3)` |
+| `chain(a, b)`, `chain.from_iterable(xs)` | One stream after another | Read several sales files as one |
+| `groupby(it, key)` | Runs of neighbours with the same key | One group per receipt |
+| `accumulate(it)` | Every running total | `[640, 1140, 1338]` |
+
+```python caption="Lazy tools on a stream: an iterator can only be read once"
+from itertools import accumulate, count, groupby, islice
+
+list(islice(count(1), 5))  # [1, 2, 3, 4, 5]
+list(accumulate([640, 500, 198]))  # [640, 1140, 1338]
+[key for key, _ in groupby("AABAA")]  # ['A', 'B', 'A']: only neighbours are grouped
+lines = iter([1, 2, 3])
+len(list(lines)), len(list(lines))  # (3, 0): used up after one read
+```
+
+## Functional core, imperative shell (Lesson 10)
+
+The café's shell, `main(paths, audit_file=AUDIT_FILE, now=datetime.now)`, reads the prices and sales, calls the pure core, appends the audit lines and prints the report; the clock is passed in. Pass in what you'd read (prices, sales, the time); return what you'd write (report lines, audit lines). Test the core with values and `hypothesis`, with no mocks; test the thin shell with a few real files in `tmp_path`.

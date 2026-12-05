@@ -1,0 +1,116 @@
+---
+title: Producer & Consumer Settings
+description: The Kafka client settings that matter most, with their defaults. How producers trade speed for safety, how consumers track their place, and the settings the Sample App's till and kitchen use.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Apache Kafka: '4.4'
+    confluent-kafka: '2.16'
+    Docker Compose: '5.8'
+---
+
+## How to read this sheet
+
+Every client takes settings as `name: value` pairs. The defaults below are the Java client's, from Apache Kafka 4.4: the one Kafka's own tools use. The Sample App uses **confluent-kafka** for Python, built on librdkafka. Same names, but some defaults differ: in confluent-kafka 2.16, `enable.idempotence` is `false` and `isolation.level` is `read_committed`. So set the settings you rely on, as the till does.
+
+
+```python caption="The till's producer settings (events/producer.py)"
+Producer({
+    "bootstrap.servers": "localhost:9094",  # any broker
+    "client.id": "cafe-till",               # shown in logs
+    "acks": "all",                          # all in-sync replicas
+    "enable.idempotence": True,             # no duplicates
+})
+```
+
+## Producer: safety
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `acks` | `all` | `0`: don't wait. `1`: wait for the leader. `all`: wait for every in-sync replica |
+| `enable.idempotence` | `true` | Retries can't write a record twice or out of order. Needs `acks=all` |
+| `retries` | 2147483647 | How many times to retry a failed send |
+| `delivery.timeout.ms` | 120000 | Give up on a record after 2 minutes, retries included |
+| `request.timeout.ms` | 30000 | How long to wait for one reply from a broker |
+| `max.in.flight.requests.per.connection` | 5 | Requests sent before replies come back; at most 5 with idempotence |
+| `transactional.id` | (none) | Set it to write to many partitions **all or nothing** |
+
+With `acks=all`, a write also needs at least `min.insync.replicas` copies in sync: a topic setting, default 1. With fewer, the broker refuses it with `NOT_ENOUGH_REPLICAS`, and the producer keeps retrying until `delivery.timeout.ms`.
+
+## Producer: speed
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `linger.ms` | 5 | Wait up to 5 ms for more records to fill a batch |
+| `batch.size` | 16384 | Most bytes in one partition's batch |
+| `compression.type` | `none` | Shrink batches: `gzip`, `snappy`, `lz4` or `zstd` |
+| `buffer.memory` | 33554432 | Memory for records waiting to be sent |
+| `max.request.size` | 1048576 | Largest request, so roughly the largest record |
+
+Bigger batches and a longer `linger.ms` mean fewer, larger requests: more throughput, a little more delay.
+
+## Keys and partitions
+
+A record with a **key** always goes to the same partition (a hash of the key), so one customer's orders stay in order. A record with no key goes to a partition the producer picks to fill batches well. Set `partitioner.ignore.keys=true` to spread keyed records too.
+
+## Consumer: the group
+
+```python caption="The kitchen's consumer settings (events/consumer.py)"
+Consumer({
+    "bootstrap.servers": "localhost:9094",
+    "group.id": "kitchen",            # members share partitions
+    "auto.offset.reset": "earliest",  # new group: oldest first
+})
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `group.id` | (none) | The consumer group; needed to commit offsets |
+| `auto.offset.reset` | `latest` | Where to start with no committed offset: `earliest`, `latest` or `none` (fail) |
+| `enable.auto.commit` | `true` | Commit offsets in the background |
+| `auto.commit.interval.ms` | 5000 | How often to commit them |
+| `isolation.level` | `read_uncommitted` | `read_committed` skips aborted transactions |
+| `group.instance.id` | (none) | A fixed name, so a quick restart doesn't cause a rebalance |
+| `group.protocol` | `classic` | `consumer` uses the newer rebalance protocol (KIP-848) |
+| `partition.assignment.strategy` | Range, then CooperativeSticky | How the classic protocol shares partitions |
+
+Commit **after** processing for at-least-once: a crash means some events are read again, never lost. Turn off `enable.auto.commit` and commit yourself to control exactly when.
+
+## Consumer: staying in the group
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `session.timeout.ms` | 45000 | No heartbeat for 45 s: the consumer is out, and its partitions move |
+| `heartbeat.interval.ms` | 3000 | How often to say "still here" |
+| `max.poll.interval.ms` | 300000 | Longest gap between polls before it leaves the group |
+| `max.poll.records` | 500 | Most records one poll returns (Java client) |
+
+If processing a batch is slow, poll fewer records, or raise `max.poll.interval.ms`.
+
+## Consumer: fetching
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `fetch.min.bytes` | 1 | Smallest reply the broker sends |
+| `fetch.max.wait.ms` | 500 | Longest the broker waits to reach `fetch.min.bytes` |
+| `max.partition.fetch.bytes` | 1048576 | Most bytes per partition in one fetch |
+| `fetch.max.bytes` | 52428800 | Most bytes in one fetch |
+
+## Common combinations
+
+| You want | Producer | Consumer |
+| --- | --- | --- |
+| No lost events | `acks=all`, `enable.idempotence=true` | Commit after processing |
+| Exactly once, Kafka to Kafka | A `transactional.id` | `isolation.level=read_committed` |
+| Most throughput | Higher `linger.ms` and `batch.size`, `compression.type=lz4` | Higher `fetch.min.bytes` |
+| Lowest delay | `linger.ms=0` | `fetch.max.wait.ms` lower |
+
+## Try a setting from the command line
+
+```bash caption="Send with acks=1 and no idempotence from the console producer"
+docker compose exec kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic orders-placed --command-property acks=1 --command-property enable.idempotence=false
+```
+
+```bash caption="Read only committed events, as the practice group"
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic orders-placed --group practice --from-beginning --command-property isolation.level=read_committed
+```

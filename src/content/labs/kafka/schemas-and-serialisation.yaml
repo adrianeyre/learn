@@ -1,0 +1,171 @@
+labs:
+  - id: avro-orders
+    title: Register a schema and send an Avro order
+    intro: The café's stack and the schema registry are running, and `COMPOSE_FILE` is set, so `docker compose` uses both files. You'll register the order schema, send Ali's order as Avro and look inside its bytes.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: The registry answers web requests on port 8081. `curl` sends one, and `--silent` hides curl's progress bar. A `GET` to `/subjects` lists every subject the registry knows.
+        task: Type `curl --silent http://localhost:8081/subjects` and press Enter.
+        hint: 'Check the port: 8081 is the registry. (8083 is Kafka Connect, in the next Lesson.)'
+        accept:
+          - curl --silent http://localhost:8081/subjects
+          - curl -s http://localhost:8081/subjects
+        output: |
+          []
+        explain: An empty JSON list. The registry is running, but nothing has been registered yet.
+
+      - guide: 'A `POST` to `/subjects/orders-placed-avro-value/versions` registers a new version. `--variable schema@schemas/order_placed.avsc` reads the file into a variable called `schema`, `--expand-data` builds the JSON message with it (`:json` escapes the quotes), and `--header` says the message is JSON. Sending data makes curl use `POST` by itself.'
+        task: 'Type `curl --silent --variable schema@schemas/order_placed.avsc --expand-data ''{"schema": "{{schema:json}}"}'' --header ''Content-Type: application/json'' http://localhost:8081/subjects/orders-placed-avro-value/versions`.'
+        hint: Keep the single quotes around the `--expand-data` message and around the header, so your shell passes them through as they are.
+        accept:
+          - 'curl --silent --variable schema@schemas/order_placed.avsc --expand-data ''{"schema": "{{schema:json}}"}'' --header ''Content-Type: application/json'' http://localhost:8081/subjects/orders-placed-avro-value/versions'
+          - 'curl -s --variable schema@schemas/order_placed.avsc --expand-data ''{"schema": "{{schema:json}}"}'' -H ''Content-Type: application/json'' http://localhost:8081/subjects/orders-placed-avro-value/versions'
+        output: |
+          {"id":1,"version":1,"guid":"42979886-b4cc-52a2-5ef2-b5c6a38c386e","schemaType":"AVRO","schema":"{\"type\":\"record\",\"name\":\"OrderPlaced\",\"namespace\":\"cafe.learn\",\"doc\":\"A customer placed an order at the Learn Café's till (Kafka › Schemas & Serialisation).\",\"fields\":[{\"name\":\"order_id\",\"type\":\"string\"},{\"name\":\"customer\",\"type\":\"string\"},{\"name\":\"item\",\"type\":\"string\"},{\"name\":\"quantity\",\"type\":\"int\"},{\"name\":\"placed_at\",\"type\":\"string\"}]}"}
+        explain: The schema is **version 1** of its subject, with **id 1**. The id is what every record will carry. The registry also echoes the schema back, squashed onto one line.
+
+      - guide: A `GET` to a subject's `versions` address lists its version numbers.
+        task: Type `curl --silent http://localhost:8081/subjects/orders-placed-avro-value/versions`.
+        hint: It's the address from the last Step, without any data.
+        accept:
+          - curl --silent http://localhost:8081/subjects/orders-placed-avro-value/versions
+          - curl -s http://localhost:8081/subjects/orders-placed-avro-value/versions
+        output: |
+          [1]
+        explain: One version so far. When the café changes the order in the next Lab, version 2 will join it.
+
+      - guide: The Avro orders get their own topic, so they don't mix with the till's JSON orders. `kafka-topics.sh --create` makes it, and `--partitions 1` keeps it simple.
+        task: Type `docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic orders-placed-avro --partitions 1`.
+        hint: Check the topic name ends in `-avro`.
+        accept:
+          - docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic orders-placed-avro --partitions 1
+          - docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --partitions 1 --topic orders-placed-avro
+        output: |
+          Created topic orders-placed-avro.
+        explain: The topic's name plus `-value` is exactly the subject you registered, so the serialiser will find schema 1 under it.
+
+      - guide: "`echo` prints Ali's order as JSON, and `|` pipes it into the Avro console producer in the registry's container (`exec -T` because there's no keyboard to attach). `schema.registry.url` says where the registry is, and `value.schema.file` which schema to use. The producer checks the order against the schema and serialises it as Avro."
+        task: 'Type `echo ''{"order_id":"a1b2c3","customer":"Ali","item":"coffee","quantity":2,"placed_at":"2026-12-02T09:30:00+00:00"}'' | docker compose exec -T schema-registry kafka-avro-console-producer --bootstrap-server kafka:9092 --topic orders-placed-avro --reader-property schema.registry.url=http://localhost:8081 --reader-property value.schema.file=/schemas/order_placed.avsc`.'
+        hint: Inside the container, Kafka is at `kafka:9092` and the registry is at `localhost:8081`. Don't forget `-T` after `exec`.
+        accept:
+          - 'echo ''{"order_id":"a1b2c3","customer":"Ali","item":"coffee","quantity":2,"placed_at":"2026-12-02T09:30:00+00:00"}'' | docker compose exec -T schema-registry kafka-avro-console-producer --bootstrap-server kafka:9092 --topic orders-placed-avro --reader-property schema.registry.url=http://localhost:8081 --reader-property value.schema.file=/schemas/order_placed.avsc'
+        output: |
+          WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
+          WARNING: sun.misc.Unsafe::objectFieldOffset has been called by com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper (file:/usr/share/java/schema-registry/guava-32.0.1-jre.jar)
+          WARNING: Please consider reporting this to the maintainers of class com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper
+          WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
+        explain: Those four warnings are a note from Java about a library inside the tool; you can ignore them. No error means the order matched the schema and was sent.
+
+      - guide: Read the record back with Kafka's plain console consumer, which doesn't decode anything, and pipe it into `xxd` to see the raw bytes. `sh -c '...'` runs the whole pipe inside the `kafka` container, and `2>/dev/null` hides the consumer's notes.
+        task: Type `docker compose exec kafka sh -c '/opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic orders-placed-avro --from-beginning --max-messages 1 2>/dev/null | xxd'`.
+        hint: The single quotes wrap everything after `sh -c`, including `| xxd`.
+        accept:
+          - docker compose exec kafka sh -c '/opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic orders-placed-avro --from-beginning --max-messages 1 2>/dev/null | xxd'
+        output: |
+          00000000: 0000 0000 010c 6131 6232 6333 0641 6c69  ......a1b2c3.Ali
+          00000010: 0c63 6f66 6665 6504 3232 3032 362d 3132  .coffee.22026-12
+          00000020: 2d30 3254 3039 3a33 303a 3030 2b30 303a  -02T09:30:00+00:
+          00000030: 3030 0a                                  00.
+        explain: '`00` is the magic byte, then `0000 0001` is schema id 1. After that come only the values: `0c` says "6 letters follow" (`a1b2c3`), `06` says 3 (`Ali`), and `04` is the quantity 2. The last `0a` is the console consumer''s new line. No field names anywhere: 50 bytes against JSON''s 143.'
+
+      - guide: The Avro console consumer does the reverse. It reads the id from each record, fetches that schema from the registry, and turns the bytes back into JSON. `print.schema.ids=true` adds the schema id after each order.
+        task: Type `docker compose exec schema-registry kafka-avro-console-consumer --bootstrap-server kafka:9092 --topic orders-placed-avro --from-beginning --max-messages 1 --formatter-property schema.registry.url=http://localhost:8081 --formatter-property print.schema.ids=true`.
+        hint: This one runs in the `schema-registry` container, like the producer, so Kafka is `kafka:9092`.
+        accept:
+          - docker compose exec schema-registry kafka-avro-console-consumer --bootstrap-server kafka:9092 --topic orders-placed-avro --from-beginning --max-messages 1 --formatter-property schema.registry.url=http://localhost:8081 --formatter-property print.schema.ids=true
+          - docker compose exec schema-registry kafka-avro-console-consumer --bootstrap-server kafka:9092 --topic orders-placed-avro --from-beginning --max-messages 1 --formatter-property print.schema.ids=true --formatter-property schema.registry.url=http://localhost:8081
+        output: |
+          WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
+          WARNING: sun.misc.Unsafe::objectFieldOffset has been called by com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper (file:/usr/share/java/schema-registry/guava-32.0.1-jre.jar)
+          WARNING: Please consider reporting this to the maintainers of class com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper
+          WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
+          The consumer rebalance protocol (KIP-848) is production-ready! Set group.protocol=consumer to try it out. See https://kafka.apache.org/documentation/#consumer_rebalance_protocol
+          {"order_id":"a1b2c3","customer":"Ali","item":"coffee","quantity":2,"placed_at":"2026-12-02T09:30:00+00:00"}	1
+          Processed a total of 1 messages
+        explain: Ali's order is back, exactly as sent, with `1` after it, the schema id it was written with. The consumer never needed the schema file; the id in the record was enough.
+
+  - id: evolve-the-order
+    title: Add takeaway without breaking the kitchen
+    intro: Schema 1 is registered and Ali's order is in `orders-placed-avro`. The café wants a `takeaway` field. You'll ask the registry about two possible version 2s, register the safe one and send a takeaway order.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: "`/config` holds the registry's compatibility rule, used for every subject that doesn't have its own."
+        task: Type `curl --silent http://localhost:8081/config`.
+        hint: Port 8081, then `/config`.
+        accept:
+          - curl --silent http://localhost:8081/config
+          - curl -s http://localhost:8081/config
+        output: |
+          {"compatibilityLevel":"BACKWARD"}
+        explain: BACKWARD, the default. A consumer with the new schema must be able to read records written with the old one.
+
+      - guide: 'Sending a schema to `/compatibility/subjects/<subject>/versions/latest` asks "would this be allowed?" without registering anything. It''s the same curl options as registering, with a different address. Start with the good version 2, which gives `takeaway` a default.'
+        task: 'Type `curl --silent --variable schema@schemas/order_placed-v2.avsc --expand-data ''{"schema": "{{schema:json}}"}'' --header ''Content-Type: application/json'' http://localhost:8081/compatibility/subjects/orders-placed-avro-value/versions/latest`.'
+        hint: The file is `order_placed-v2.avsc`, and the address starts with `/compatibility`.
+        accept:
+          - 'curl --silent --variable schema@schemas/order_placed-v2.avsc --expand-data ''{"schema": "{{schema:json}}"}'' --header ''Content-Type: application/json'' http://localhost:8081/compatibility/subjects/orders-placed-avro-value/versions/latest'
+          - 'curl -s --variable schema@schemas/order_placed-v2.avsc --expand-data ''{"schema": "{{schema:json}}"}'' -H ''Content-Type: application/json'' http://localhost:8081/compatibility/subjects/orders-placed-avro-value/versions/latest'
+        output: |
+          {"is_compatible":true}
+        explain: Allowed. A kitchen using version 2 can read Ali's old order by filling in the default, `false`.
+
+      - guide: Now try the broken version 2, which has no default. Adding `?verbose=true` to the address asks the registry to explain its answer. Put the address in quotes, because `?` means something to your shell.
+        task: 'Type `curl --silent --variable schema@schemas/order_placed-v2-no-default.avsc --expand-data ''{"schema": "{{schema:json}}"}'' --header ''Content-Type: application/json'' ''http://localhost:8081/compatibility/subjects/orders-placed-avro-value/versions/latest?verbose=true''`.'
+        hint: The file is `order_placed-v2-no-default.avsc`, and the whole address is in single quotes.
+        accept:
+          - 'curl --silent --variable schema@schemas/order_placed-v2-no-default.avsc --expand-data ''{"schema": "{{schema:json}}"}'' --header ''Content-Type: application/json'' ''http://localhost:8081/compatibility/subjects/orders-placed-avro-value/versions/latest?verbose=true'''
+          - 'curl -s --variable schema@schemas/order_placed-v2-no-default.avsc --expand-data ''{"schema": "{{schema:json}}"}'' -H ''Content-Type: application/json'' ''http://localhost:8081/compatibility/subjects/orders-placed-avro-value/versions/latest?verbose=true'''
+        output: |
+          {"is_compatible":false,"messages":["{errorType:\"READER_FIELD_MISSING_DEFAULT_VALUE\", description:\"The field 'takeaway' at path '/fields/5' in the new schema has no default value and is missing in the old schema\", additionalInfo:\"takeaway\"}","{oldSchemaVersion: 1}","{oldSchema: '{\"type\":\"record\",\"name\":\"OrderPlaced\",\"namespace\":\"cafe.learn\",\"doc\":\"A customer placed an order at the Learn Café's till (Kafka › Schemas & Serialisation).\",\"fields\":[{\"name\":\"order_id\",\"type\":\"string\"},{\"name\":\"customer\",\"type\":\"string\"},{\"name\":\"item\",\"type\":\"string\"},{\"name\":\"quantity\",\"type\":\"int\"},{\"name\":\"placed_at\",\"type\":\"string\"}]}'}","{validateFields: 'false', compatibility: 'BACKWARD'}"]}
+        explain: "Not allowed. The reason is `READER_FIELD_MISSING_DEFAULT_VALUE`: `takeaway` has no default and isn't in version 1, so a new kitchen reading Ali's order would have nothing to put there. The rest names the old version and the rule."
+
+      - guide: The good version 2 passed, so register it. It's the same `POST` you used for version 1, with the v2 file.
+        task: 'Type `curl --silent --variable schema@schemas/order_placed-v2.avsc --expand-data ''{"schema": "{{schema:json}}"}'' --header ''Content-Type: application/json'' http://localhost:8081/subjects/orders-placed-avro-value/versions`.'
+        hint: This time the address starts with `/subjects`, not `/compatibility`.
+        accept:
+          - 'curl --silent --variable schema@schemas/order_placed-v2.avsc --expand-data ''{"schema": "{{schema:json}}"}'' --header ''Content-Type: application/json'' http://localhost:8081/subjects/orders-placed-avro-value/versions'
+          - 'curl -s --variable schema@schemas/order_placed-v2.avsc --expand-data ''{"schema": "{{schema:json}}"}'' -H ''Content-Type: application/json'' http://localhost:8081/subjects/orders-placed-avro-value/versions'
+        output: |
+          {"id":2,"version":2,"guid":"5599db10-1928-924a-cfa3-085a4b734d3c","schemaType":"AVRO","schema":"{\"type\":\"record\",\"name\":\"OrderPlaced\",\"namespace\":\"cafe.learn\",\"doc\":\"Version 2: adds takeaway, with a default, so old orders can still be read.\",\"fields\":[{\"name\":\"order_id\",\"type\":\"string\"},{\"name\":\"customer\",\"type\":\"string\"},{\"name\":\"item\",\"type\":\"string\"},{\"name\":\"quantity\",\"type\":\"int\"},{\"name\":\"placed_at\",\"type\":\"string\"},{\"name\":\"takeaway\",\"type\":\"boolean\",\"default\":false}]}"}
+        explain: Version 2 of the subject, with a new id, 2. Ids are unique across the whole registry; version numbers count up within one subject.
+
+      - guide: List the subject's versions again, the same way as in the first Lab.
+        task: Type `curl --silent http://localhost:8081/subjects/orders-placed-avro-value/versions`.
+        hint: A plain `GET`, no data.
+        accept:
+          - curl --silent http://localhost:8081/subjects/orders-placed-avro-value/versions
+          - curl -s http://localhost:8081/subjects/orders-placed-avro-value/versions
+        output: |
+          [1,2]
+        explain: Both versions are kept. Old records still point at schema 1, so the registry must never forget it.
+
+      - guide: Send Bea's takeaway order with the Avro console producer, as before, but point `value.schema.file` at the v2 file and include `"takeaway":true`.
+        task: 'Type `echo ''{"order_id":"d4e5f6","customer":"Bea","item":"tea","quantity":1,"placed_at":"2026-12-02T09:35:00+00:00","takeaway":true}'' | docker compose exec -T schema-registry kafka-avro-console-producer --bootstrap-server kafka:9092 --topic orders-placed-avro --reader-property schema.registry.url=http://localhost:8081 --reader-property value.schema.file=/schemas/order_placed-v2.avsc`.'
+        hint: Only the order and the schema file change from the first Lab.
+        accept:
+          - 'echo ''{"order_id":"d4e5f6","customer":"Bea","item":"tea","quantity":1,"placed_at":"2026-12-02T09:35:00+00:00","takeaway":true}'' | docker compose exec -T schema-registry kafka-avro-console-producer --bootstrap-server kafka:9092 --topic orders-placed-avro --reader-property schema.registry.url=http://localhost:8081 --reader-property value.schema.file=/schemas/order_placed-v2.avsc'
+        output: |
+          WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
+          WARNING: sun.misc.Unsafe::objectFieldOffset has been called by com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper (file:/usr/share/java/schema-registry/guava-32.0.1-jre.jar)
+          WARNING: Please consider reporting this to the maintainers of class com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper
+          WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
+        explain: Just Java's warnings again. The serialiser found the v2 schema in the registry as id 2 and wrote Bea's order with `0000 0002` in its header.
+
+      - guide: Read both orders with the Avro console consumer, showing schema ids, as in the first Lab. `--max-messages 2` stops after two.
+        task: Type `docker compose exec schema-registry kafka-avro-console-consumer --bootstrap-server kafka:9092 --topic orders-placed-avro --from-beginning --max-messages 2 --formatter-property schema.registry.url=http://localhost:8081 --formatter-property print.schema.ids=true`.
+        hint: The same as the last command of the first Lab, with `--max-messages 2`.
+        accept:
+          - docker compose exec schema-registry kafka-avro-console-consumer --bootstrap-server kafka:9092 --topic orders-placed-avro --from-beginning --max-messages 2 --formatter-property schema.registry.url=http://localhost:8081 --formatter-property print.schema.ids=true
+          - docker compose exec schema-registry kafka-avro-console-consumer --bootstrap-server kafka:9092 --topic orders-placed-avro --from-beginning --max-messages 2 --formatter-property print.schema.ids=true --formatter-property schema.registry.url=http://localhost:8081
+        output: |
+          WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
+          WARNING: sun.misc.Unsafe::objectFieldOffset has been called by com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper (file:/usr/share/java/schema-registry/guava-32.0.1-jre.jar)
+          WARNING: Please consider reporting this to the maintainers of class com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper
+          WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
+          The consumer rebalance protocol (KIP-848) is production-ready! Set group.protocol=consumer to try it out. See https://kafka.apache.org/documentation/#consumer_rebalance_protocol
+          {"order_id":"a1b2c3","customer":"Ali","item":"coffee","quantity":2,"placed_at":"2026-12-02T09:30:00+00:00"}	1
+          {"order_id":"d4e5f6","customer":"Bea","item":"tea","quantity":1,"placed_at":"2026-12-02T09:35:00+00:00","takeaway":true}	2
+          Processed a total of 2 messages
+        explain: 'Old and new orders side by side, each with its own schema id. This tool shows each order with the schema it was written with. A kitchen built with version 2 would read Ali''s order as `"takeaway": false`, the default.'

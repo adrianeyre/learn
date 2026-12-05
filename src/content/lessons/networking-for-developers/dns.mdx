@@ -1,0 +1,258 @@
+---
+title: DNS
+description: Find out how a name such as learn-cafe.test becomes an IP address. Learn what resolvers and caches do, read A, AAAA, CNAME, MX and TXT records with dig, see how long an answer may be kept (its TTL), and override a name with /etc/hosts.
+estimatedMinutes: 25
+recommendedLessons:
+  - docker/container-networking
+  - command-line/pipes-redirection
+  - networking-for-developers/ip-addresses-subnets
+lastVerified:
+  date: 2026-12-05
+  tools:
+    DiG: '9.20.30'
+    CoreDNS: '1.15.0'
+    curl: '8.23.0'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+relatedCheatsheets:
+  - dns-records-at-a-glance
+  - network-debugging-commands
+---
+
+<Overview>
+Computers find each other by **IP address**, a number such as `172.30.80.10`. People would much rather type a name, such as `learn-cafe.test`. **DNS**, the Domain Name System, is the internet's phone book: it turns names into addresses. Every time your code calls an API, your browser opens a website or a container talks to a database by name, a DNS lookup happens first, usually in a few milliseconds and without you noticing.
+
+You only notice DNS when it goes wrong, and then it's confusing. A name that works on your laptop but not in a container, a change that "hasn't spread yet", or a test server you can't reach: these are DNS problems, and developers joke that "it's always DNS" because it so often is. Knowing how a lookup works, and how to ask DNS a question yourself, turns those mysteries into a two-minute check.
+
+This Lesson follows one name from start to finish. You'll learn who answers a DNS question (**resolvers** and **authoritative servers**), the five record types you'll meet most (**A**, **AAAA**, **CNAME**, **MX** and **TXT**), and why answers are **cached** for a set time called the **TTL**. You'll ask questions with `dig`, the tool developers use for DNS, and you'll override a name on one computer with the `/etc/hosts` file.
+
+Everything happens on the Learn Café's own network, which has its own DNS server for `learn-cafe.test` names. In three Terminal Labs you'll trace a lookup through the café's resolvers, look up every kind of record the café has, and point a name somewhere else with `/etc/hosts`. Start the café at this Lesson's starting point, from the folder above `learn-networking-practice`: `bash learn/src/practice/networking-practice/setup.sh --force --lesson 4`.
+</Overview>
+
+<Step id="names-to-addresses" title="Names are for people, addresses are for computers">
+When your laptop sends anything across a network, every packet needs the **IP address** of the computer it's going to. Names don't travel in packets. So before your browser, `curl` or your code can talk to `learn-cafe.test`, something has to answer the question: "what is the address of `learn-cafe.test`?" That question and its answer are a **DNS lookup**.
+
+The Learn Café's website is its proxy, at `172.30.80.10`. Ask DNS for the café's name with `dig`, and `+short` asks for just the answer:
+
+```text caption="Ask DNS for the café's address, from the toolbox"
+toolbox:~# dig +short learn-cafe.test
+172.30.80.10
+```
+
+Why not just use the address? Because addresses change. The café might move its website to a bigger server, or run it on three servers in a cloud. If everyone uses the name, the café changes one DNS record and every customer follows it. Names also say what something is: `learn-cafe.test` means far more to a person than `172.30.80.10`.
+
+A name is read from right to left, from the most general part to the most specific. In `www.learn-cafe.test`, `test` is the **top-level domain** (like `com` or `uk`), `learn-cafe` is the café's **domain**, and `www` is a name inside it. The `.test` ending is reserved for testing, so the café's names can never clash with a real website.
+
+<PreferenceBlock for="visual" title="Picture a phone book">
+
+Picture the café's DNS server as a small phone book. On the left of each line is a name, such as `learn-cafe.test`. On the right is what it maps to, such as `172.30.80.10`. A DNS lookup is opening the book at the right name and reading across.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="resolving-a-name" title="How a name is resolved">
+Turning a name into an address is called **resolving** it. Your laptop doesn't know every name in the world, so it asks other computers, in a chain:
+
+1. **Your computer** looks in its own `/etc/hosts` file and its cache first. The part of your computer that does this is the **stub resolver**: it doesn't find answers itself, it asks someone who does.
+2. If it doesn't know, it asks a **recursive resolver**. At home that's usually your broadband router or your internet provider; at work it's your company's DNS server; or it might be a public one such as `1.1.1.1`. The file `/etc/resolv.conf` says which one to ask.
+3. The recursive resolver does the legwork. For a name it hasn't seen, it asks a **root server** "who looks after `.test`?", then asks that server "who looks after `learn-cafe.test`?", and finally asks that domain's **authoritative server**, the one that holds the real records.
+4. The authoritative server answers, and the answer travels back down the chain. Every resolver on the way keeps a copy for a while, so the next lookup is quick.
+
+The café's network has a shorter chain. Inside the toolbox, `/etc/resolv.conf` points at Docker's built-in DNS server, `127.0.0.11`. Docker answers container names such as `menu-1` itself, and passes every other name on to the café's own DNS server, the `dns` container at `172.30.80.53`. That server is **authoritative** for `learn-cafe.test`: it holds the café's records in a file, `dns/learn-cafe.test.db`.
+
+```text caption="Who the toolbox asks: Docker's DNS, which passes names on to the café's DNS server"
+toolbox:~# cat /etc/resolv.conf
+# Generated by Docker Engine.
+# This file can be edited; Docker Engine will not make further changes once it
+# has been modified.
+
+nameserver 127.0.0.11
+options ndots:0
+
+# Based on host file: '/etc/resolv.conf' (internal resolver)
+# ExtServers: [172.30.80.53]
+# Overrides: [nameservers]
+# Option ndots from: internal
+```
+
+`nameserver 127.0.0.11` is the resolver the toolbox asks. `ExtServers: [172.30.80.53]` is where Docker sends the names it doesn't know itself: the café's DNS server.
+
+<PreferenceBlock for="reading-writing" title="Write the chain down">
+
+Write the chain for one lookup as a list of "who asks whom": the toolbox asks `127.0.0.11`, which asks `172.30.80.53`, which looks in its zone file. Then write the same list for your own laptop looking up a real website: your laptop, your router or company resolver, a root server, the `.com` servers, the website's own DNS server.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="reading-dig" title="Ask DNS yourself with dig">
+`dig` sends one DNS question and prints the whole answer. It's on macOS and Linux (on Windows, use WSL), and it's in the café's toolbox, so every Learner sees the same output. Run it with just a name and it asks for that name's address:
+
+```text caption="dig's full answer for learn-cafe.test"
+toolbox:~# dig learn-cafe.test
+
+; <<>> DiG 9.20.30 <<>> learn-cafe.test
+;; global options: +cmd
+;; Got answer:
+;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 63093
+;; flags: qr aa rd; QUERY: 1, ANSWER: 1, AUTHORITY: 1, ADDITIONAL: 1
+;; WARNING: recursion requested but not available
+
+;; OPT PSEUDOSECTION:
+; EDNS: version: 0, flags:; udp: 1232
+;; QUESTION SECTION:
+;learn-cafe.test.		IN	A
+
+;; ANSWER SECTION:
+learn-cafe.test.	60	IN	A	172.30.80.10
+
+;; AUTHORITY SECTION:
+learn-cafe.test.	60	IN	NS	ns.learn-cafe.test.
+
+;; Query time: 1 msec
+;; SERVER: 127.0.0.11#53(127.0.0.11) (UDP)
+;; WHEN: Thu Dec 03 17:40:57 UTC 2026
+;; MSG SIZE  rcvd: 77
+```
+
+It looks busy, but you only need a few lines:
+
+| Line                 | What it tells you                                                                                       |
+| -------------------- | ------------------------------------------------------------------------------------------------------- |
+| `status: NOERROR`    | The name exists. `NXDOMAIN` would mean "no such name".                                                  |
+| `flags: … aa …`      | **Authoritative answer**: it came from the server that owns the name, not from a cache.                 |
+| `QUESTION SECTION`   | What you asked: the `A` (address) record for `learn-cafe.test.`                                         |
+| `ANSWER SECTION`     | The answer: name, **TTL** (60 seconds), class `IN` (internet), record type `A`, and the address.        |
+| `SERVER`             | Which resolver answered: `127.0.0.11`, Docker's DNS, on port 53 over UDP.                               |
+
+The `WARNING` line is harmless here. The café's DNS server answers for its own names from its zone file and doesn't offer to look up other names for you, so it doesn't set the "recursion available" flag. Notice the dot at the end of `learn-cafe.test.` too: that's the **root**, the very top of every name, which you normally leave out.
+
+`dig @server name` asks a particular server instead of the usual one. `dig @dns learn-cafe.test` skips Docker's DNS and asks the café's DNS server directly. Comparing two servers' answers is a quick way to find out which one is wrong.
+
+In this Terminal Lab you'll open a shell in the toolbox, see which resolver it uses, and ask both servers for the café's address.
+
+<TerminalLab id="ask-the-cafe-dns" />
+</Step>
+
+<Step id="a-and-aaaa" title="A and AAAA: address records">
+A DNS server holds **records**. Each record has a name, a **type**, a TTL and a value. The type says what kind of answer it is. The two you'll use most are the address records:
+
+- An **A record** maps a name to an **IPv4** address, the four-number kind such as `172.30.80.10`. `learn-cafe.test` has one, pointing at the café's proxy.
+- An **AAAA record** (say "quad A") maps a name to an **IPv6** address, the longer kind such as `fd00:cafe::10`. It's four As because an IPv6 address is four times as long as an IPv4 one.
+
+Here are the café's address records, in its zone file `dns/learn-cafe.test.db`:
+
+```text caption="The café's address records in its zone file"
+@        IN  A      172.30.80.10
+ipv6     IN  AAAA   fd00:cafe::10
+```
+
+`@` means the domain itself, `learn-cafe.test`. The café's network only uses IPv4, so its main name has no AAAA record; the AAAA record is on a name of its own, `ipv6.learn-cafe.test`, for you to look at.
+
+`dig` asks for an A record unless you name another type after the name:
+
+```text caption="Ask for an AAAA record, and ask for one that doesn't exist"
+toolbox:~# dig ipv6.learn-cafe.test AAAA +short
+fd00:cafe::10
+toolbox:~# dig learn-cafe.test AAAA +short
+toolbox:~#
+```
+
+The second answer is empty, but that's not an error. The name exists; it just has no record of that type. A full `dig` would say `status: NOERROR` with `ANSWER: 0`. Compare that with a name that doesn't exist at all, which gets `status: NXDOMAIN`. Telling these two apart is useful when you're debugging: "no such name" usually means a typo or a missing record, while "no record of that type" might be fine.
+
+Most computers ask for both A and AAAA at once, and use IPv6 if they get an answer and can reach it. That's why `curl` prints both `IPv6:` and `IPv4:` lines when it looks up a name.
+</Step>
+
+<Step id="cname-mx-txt" title="CNAME, MX and TXT: aliases, mail and notes">
+Three more record types do jobs other than giving an address:
+
+| Type      | What it's for                                                     | The café's record                                 |
+| --------- | ----------------------------------------------------------------- | ------------------------------------------------- |
+| **CNAME** | An **alias**: "this name is another name for that one"            | `www.learn-cafe.test` → `learn-cafe.test.`        |
+| **MX**    | **Mail exchanger**: which server receives email for the domain    | `10 mail.learn-cafe.test.`                        |
+| **TXT**   | Any **text** a domain wants to publish                            | `"v=spf1 mx -all"`, `"opening-hours=07:00-18:00"` |
+
+A **CNAME** saves you repeating an address. `www.learn-cafe.test` points at the name `learn-cafe.test`, so if the café's address changes, only one A record needs updating. When you look up `www`, the resolver follows the alias and gives you both: the CNAME and then the A record at the end of it. A name with a CNAME can't have any other records, so the domain's own name, which always has NS and SOA records, uses an A record instead.
+
+```text caption="Looking up www follows the CNAME to the café's A record"
+toolbox:~# dig www.learn-cafe.test +short
+learn-cafe.test.
+172.30.80.10
+```
+
+An **MX** record tells other mail servers where to deliver email for `@learn-cafe.test`. It points at a name, never straight at an address, and has a **preference** number: `10`. If a domain has several MX records, senders try the lowest number first. (The café has no real mail server; the record is there to look at.)
+
+A **TXT** record holds any text. Two uses you'll see all the time are **SPF**, which lists the servers allowed to send a domain's email (`v=spf1 mx -all` means "only our MX servers; reject anything else"), and **domain verification**, where a service such as a cloud provider asks you to add a TXT record with a code in it to prove that you own the domain. The café also publishes its opening hours, just for fun.
+
+You'll also meet two record types that every domain has. An **NS** record names the domain's authoritative DNS servers (`ns.learn-cafe.test.`), and the **SOA** (start of authority) record holds settings for the whole domain.
+
+In this Terminal Lab you'll ask for every kind of record the café has, and see what happens when you ask for a name that doesn't exist.
+
+<TerminalLab id="look-up-records" />
+</Step>
+
+<Step id="ttl-and-caching" title="TTL: how long an answer may be kept">
+Asking the authoritative server every time would be slow, and the busiest servers would be swamped. So resolvers **cache** answers: they keep a copy and reuse it. Every record has a **TTL** (time to live), a number of seconds that says how long anyone may keep that copy. Your browser, your operating system and the recursive resolver may all cache an answer, each for no longer than its TTL.
+
+Every record in the café's zone has a TTL of 60 seconds. It's the number after the name:
+
+```text caption="The TTL is the second column: 60 seconds"
+toolbox:~# dig learn-cafe.test +noall +answer
+learn-cafe.test.	60	IN	A	172.30.80.10
+```
+
+`+noall +answer` hides everything except the answer section. When an answer comes from a cache, the TTL you see is the time left, and it counts down: ask a caching resolver again 20 seconds later and you'd see `40`. When it reaches 0, the resolver throws the copy away and asks again. (The café's resolvers pass the question on each time instead of caching it, so here you'll always see the full 60.)
+
+The TTL is a trade-off, and you'll make it for real services:
+
+| TTL                    | Good for                                                   | The catch                                                    |
+| ---------------------- | ---------------------------------------------------------- | ------------------------------------------------------------ |
+| Short (60 seconds)     | Names you're about to change, such as during a move        | More lookups, so a little slower and more load on the server |
+| Long (a day or more)   | Names that rarely change                                   | A change can take that long to reach everyone                |
+
+This is what people mean when they say a DNS change "hasn't propagated yet". Nothing is spreading: the old answer is sitting in caches until its TTL runs out. Teams moving a service to a new address lower the TTL a day before the move, so that on the day, old answers vanish within a minute.
+
+"No such name" is cached too. The last number in the café's SOA record, `60`, says how long a resolver may remember an `NXDOMAIN`. So if you look up a name, find it missing, then add it, you might wait up to a minute before everyone sees it.
+
+```text caption="The SOA record: the last number is how long 'no such name' may be cached"
+toolbox:~# dig learn-cafe.test SOA +short
+ns.learn-cafe.test. hostmaster.learn-cafe.test. 2026120301 3600 600 86400 60
+```
+
+<PreferenceBlock for="listening" title="Say it as a sell-by date">
+
+Think of a TTL as a sell-by date on a carton of milk. Each resolver writes "use within 60 seconds" on its copy. Until then it pours from the carton it has. After that it throws the carton away and fetches a fresh one from the authoritative server.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="etc-hosts" title="Override a name with /etc/hosts">
+Before your computer asks any DNS server, it checks a small file called **`/etc/hosts`** (on Windows, `C:\Windows\System32\drivers\etc\hosts`). Each line is an address followed by one or more names. If a name is in the file, your computer uses that address and never asks DNS.
+
+That makes `/etc/hosts` a handy override on one computer:
+
+- **Testing a new server** before you change DNS for everyone: point the name at the new server's address on your laptop only.
+- **Local development**: give `myapp.test` the address `127.0.0.1`.
+- **Blocking** a name by pointing it at an address that goes nowhere.
+
+There's a catch that trips people up. `dig` talks to DNS servers directly, so it **ignores `/etc/hosts`**. Your browser, `curl`, `ping` and your code use the operating system's resolver, which reads `/etc/hosts` first. So `dig` and `curl` can give different answers for the same name. `getent hosts name` asks the same way your apps do, so it's the tool for checking what an app will really get.
+
+The toolbox's `/etc/hosts` already has a line for its own name. In this Terminal Lab you'll add a line that points `learn-cafe.test` straight at the `menu-1` service, `172.30.80.11`, instead of the proxy. You'll see `getent` and `curl` follow it while `dig` doesn't, then restart the toolbox to get the original file back.
+
+<TerminalLab id="override-with-hosts" />
+
+On your own laptop, `/etc/hosts` belongs to the administrator, so you edit it with `sudo` and an editor, for example `sudo nano /etc/hosts`. Always remove your override when you've finished: a forgotten line in `/etc/hosts` is a classic reason for "it works for everyone except me".
+
+<PreferenceBlock for="hands-on" title="Ask the café's DNS server from your laptop">
+
+The café's DNS server is also published on your laptop, on port 8053 instead of the usual 53. If you have `dig` installed (it comes with macOS and most Linux systems), run `dig @127.0.0.1 -p 8053 learn-cafe.test MX` on your laptop. `@127.0.0.1` says which server to ask and `-p 8053` which port. You'll get the same MX record as in the toolbox.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- DNS turns names into IP addresses. Your computer checks `/etc/hosts` and its cache, then asks a recursive resolver, which finds the domain's authoritative server and passes the answer back.
+- A and AAAA records give IPv4 and IPv6 addresses; CNAME is an alias for another name; MX says where a domain's email goes; TXT holds text such as SPF rules and verification codes.
+- Every record has a TTL: how many seconds resolvers may cache it. A DNS change "propagates" as old cached copies run out.
+- `dig name type` asks DNS directly and shows the status, answer, TTL and which server replied; `NXDOMAIN` means no such name.
+- `/etc/hosts` overrides a name on one computer. Apps and `getent` follow it, but `dig` doesn't, because it only asks DNS servers.
+</KeyPoints>

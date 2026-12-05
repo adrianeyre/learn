@@ -1,0 +1,239 @@
+---
+title: Writing Your First Chart
+description: Make the café's own Helm chart. Create a chart with helm create, learn what each file in it is for, swap the starter templates for the café's Kubernetes manifests, check the chart with helm lint, render it with helm template, and install it.
+estimatedMinutes: 30
+recommendedLessons:
+  - helm-and-gitops/charts-releases-repositories
+  - helm-and-gitops/installing-upgrading-releases
+  - kubernetes-fundamentals/configmaps-and-secrets
+  - git/commits-and-the-three-areas
+  - helm-and-gitops/what-is-gitops
+relatedCheatsheets:
+  - helm-cli-essentials
+  - chart-template-reference
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Helm: '4.3.2'
+    kind: '0.33.0'
+    Kubernetes: '1.37.0'
+    kubectl: '1.36.1'
+    Git: '2.54'
+---
+
+<Overview>
+So far you've installed charts that somebody else wrote. In this Lesson you write the café's own. You'll start a **chart** with `helm create`, which makes a working example chart for a generic web app, and find out what each of its files is for. Then you'll swap its starter templates for the café's real Kubernetes manifests, the same seven files you ran in the Kubernetes Fundamentals Course.
+
+That's how most teams write their first chart: they already have YAML that works, and they put it inside a chart so that Helm can install, upgrade and roll it back as one release. You don't change a single line of the manifests yet. Making them flexible, with templates and values, is the next Lesson.
+
+Along the way you'll meet `helm lint`, which checks a chart for mistakes before it goes anywhere near a cluster, and you'll use it to find a real one. You'll also render the chart with `helm template`, to read every manifest Helm would send.
+
+The chart lives in **cafe-gitops**, the Git repository you'll build for the rest of this Course; in Lesson 8, Argo CD deploys from it. In three Terminal Labs you'll create the chart, move the café's manifests into it and lint it, then install it, see what it can't do yet, and commit it.
+</Overview>
+
+<Step id="helm-create" title="Create a chart with helm create">
+You could make a chart by hand: it's only a folder with a `Chart.yaml` file and a `templates/` folder. But `helm create` makes a complete, working chart in one command, with good habits already built in, so it's the usual place to start:
+
+```bash caption="Make a new chart called learn-cafe, in the charts folder"
+mkdir charts
+helm create charts/learn-cafe
+```
+
+The last part of the path, `learn-cafe`, becomes the chart's **name**. The folder above it must already exist, which is why you make `charts` first. The café keeps its chart in `charts/` so that the repository has room for other things later, such as Argo CD's files in `apps/`.
+
+The new chart installs **nginx**, a small web server, as an example: a Deployment, a Service, a ServiceAccount and a test. It's a template for "a typical web app", and it's useful to read, because it shows how a well-written chart does things. But it isn't the café, so most of it will go.
+
+Before you start, set up the repository. `start.sh 4` builds `cafe-gitops` at the tag `lesson-4-start`: a README and a `.gitignore`, nothing else.
+
+```bash caption="Get Lesson 4's starting point, and go into the repository"
+bash learn/sample-app/helm/start.sh 4
+cd cafe-gitops
+```
+</Step>
+
+<Step id="chart-layout" title="What helm create made">
+Here's every file `helm create` made, and what each one is for:
+
+```text caption="The layout of a new chart"
+charts/learn-cafe/
+├── .helmignore           files to leave out when the chart is packed, like .gitignore
+├── Chart.yaml            the chart's name, description and versions
+├── values.yaml           the default values, with a comment on each
+├── charts/               other charts this one depends on (empty for now)
+└── templates/
+    ├── _helpers.tpl      shared pieces of template, such as names and labels
+    ├── NOTES.txt         the message printed after install and upgrade
+    ├── deployment.yaml   the starter app's objects ...
+    ├── service.yaml
+    ├── serviceaccount.yaml
+    ├── hpa.yaml          ... some only made when a value turns them on
+    ├── ingress.yaml
+    ├── httproute.yaml
+    └── tests/
+        └── test-connection.yaml   a Pod that helm test runs
+```
+
+Three rules from that layout are worth remembering:
+
+- Every file in `templates/` that ends `.yaml` becomes a manifest Helm sends to the cluster.
+- A file whose name starts with an underscore, such as `_helpers.tpl`, makes nothing by itself. It holds pieces that other templates use.
+- `NOTES.txt` isn't sent to the cluster. It's the friendly message `helm install` prints at the end.
+
+In this Terminal Lab you'll make the chart, look inside, and see what the starter chart would install.
+
+<TerminalLab id="create-the-chart" />
+</Step>
+
+<Step id="chart-yaml" title="Make Chart.yaml the café's">
+`helm create` fills in `Chart.yaml` with a placeholder description and a long comment on each line. The café's is short. Open it in your editor and replace it with this:
+
+```yaml caption="charts/learn-cafe/Chart.yaml"
+apiVersion: v2
+name: learn-cafe
+description: The Learn Café, a small web service that takes orders. The Sample App for Learn's Courses.
+type: application
+# The chart's own version: bump it whenever the chart changes.
+version: 0.1.0
+# The version of the café itself.
+appVersion: '1.0'
+```
+
+| Field         | Means                                                                                           |
+| ------------- | ----------------------------------------------------------------------------------------------- |
+| `apiVersion`  | `v2` is the format for every chart made since Helm 3                                            |
+| `name`        | Must match the chart's folder name                                                              |
+| `type`        | `application` installs something. A `library` chart only shares helpers with other charts      |
+| `version`     | The **chart's** version, `0.1.0` for a first draft                                              |
+| `appVersion`  | The **café's** version, `1.0`, the same as its image tag. Quote it, or YAML reads `1.0` as a number |
+
+The starter said `appVersion: "1.16.0"`, nginx's version. Leaving placeholders like that in is a common mistake: `helm list` would tell everyone the café is at version 1.16.0.
+</Step>
+
+<Step id="bring-in-manifests" title="Swap the starter templates for the café's manifests">
+The café's manifests are in the Learn repository, in `sample-app/k8s`. They make seven objects: a ConfigMap, a Secret, a PersistentVolumeClaim, a Deployment, a Service, a HorizontalPodAutoscaler and an Ingress. Moving them into the chart takes three moves.
+
+**1. Delete the starter's app.** Go into the chart's `templates` folder and remove the starter's manifests and its test, but keep `_helpers.tpl` and `NOTES.txt`. You'll use the helpers in the next Lesson.
+
+**2. Copy the café's manifests in.** Copy every `.yaml` file from the Learn repository (here it's in your home folder, `~/learn`), then delete `kustomization.yaml`. That file belongs to a different tool, Kustomize, which `kubectl apply -k` uses. It isn't a Kubernetes object, and Helm would try to send it to the cluster.
+
+```bash caption="Swap the starter's templates for the café's manifests"
+cd charts/learn-cafe/templates
+rm -r tests deployment.yaml hpa.yaml httproute.yaml ingress.yaml service.yaml serviceaccount.yaml
+cp ~/learn/sample-app/k8s/*.yaml .
+rm kustomization.yaml
+cd ~/cafe-gitops
+```
+
+A plain manifest is a perfectly good template: it just has no gaps to fill in. Helm sends it to the cluster exactly as it is.
+
+**3. Empty `values.yaml`.** The starter's values are all for nginx, and none of the café's manifests use values yet. Replace the whole file with a comment that says so:
+
+```yaml caption="charts/learn-cafe/values.yaml"
+# Settings for the learn-cafe chart. Empty for now: the templates are the café's manifests, copied as they are.
+# Templates & Values (Lesson 5) moves the parts that change between environments in here.
+```
+
+Leaving a values file full of settings that nothing uses would mislead the next person who reads it.
+</Step>
+
+<Step id="helm-lint" title="Check it with helm lint">
+`helm lint` reads a chart and reports anything wrong with it, without a cluster. It checks that `Chart.yaml` is valid, renders every template with the chart's values, and checks that what comes out is valid YAML.
+
+```bash caption="Lint the chart"
+helm lint charts/learn-cafe
+```
+
+It reports three levels of message:
+
+| Level       | Means                                                       | Fails the lint? |
+| ----------- | ----------------------------------------------------------- | --------------- |
+| `[INFO]`    | A suggestion, such as "icon is recommended"                 | No              |
+| `[WARNING]` | Probably a mistake, such as a value that's never used       | Only with `--strict` |
+| `[ERROR]`   | The chart can't be rendered or installed                    | Yes             |
+
+The last line sums up: `1 chart(s) linted, 0 chart(s) failed` means it passed. Teams run `helm lint` before every commit and in their CI pipeline, often with `--strict`, so a broken chart never reaches a cluster.
+
+After step 3 above, lint finds a real error. The starter's `NOTES.txt` still mentions values such as `.Values.httpRoute.enabled`, which you've just removed from `values.yaml`. Reading a setting inside a value that doesn't exist is an error in a template. The fix is to replace `NOTES.txt` with the café's own, which only uses facts about the release:
+
+```text caption="charts/learn-cafe/templates/NOTES.txt"
+The Learn Café is on its way: release {{ .Release.Name }} in namespace {{ .Release.Namespace }}.
+
+To visit it on http://localhost:8080/, run:
+  kubectl --namespace {{ .Release.Namespace }} port-forward service/cafe 8080:80
+```
+
+`{{ .Release.Name }}` is a gap that Helm fills in with the release's name. You'll write plenty of those in the next Lesson.
+
+In this Terminal Lab you'll move the manifests in, find the error with `helm lint`, and fix it.
+
+<TerminalLab id="move-the-cafe-in" />
+</Step>
+
+<Step id="render-before-install" title="See what Helm will send: helm template">
+`helm template` renders a chart on your computer and prints the finished YAML, without installing anything. It's the quickest way to check what a chart will really do:
+
+```bash caption="Render the chart as the release cafe, and list the kinds of object"
+helm template cafe charts/learn-cafe | grep '^kind:'
+```
+
+Each manifest starts with a comment saying which template it came from, such as `# Source: learn-cafe/templates/configmap.yaml`, so you can trace any line back to its file. Right now the output is the café's manifests, exactly as you copied them, because they have no gaps.
+
+| Command         | Needs a cluster? | Does                                                           |
+| --------------- | ---------------- | -------------------------------------------------------------- |
+| `helm lint`     | No               | Checks the chart for mistakes                                  |
+| `helm template` | No               | Prints the YAML the chart would make                           |
+| `helm install --dry-run=server` | Yes | Asks the cluster to check the YAML too, without installing |
+| `helm install`  | Yes              | Installs it as a release                                       |
+
+Lint, then template, then install: each step catches a different kind of mistake, and the first two are free.
+</Step>
+
+<Step id="install-your-chart" title="Install your own chart">
+Installing a chart from a folder works exactly like installing one from a repository: give the folder instead of `repo/chart`, and there's no `--version`, because the folder **is** the version.
+
+```bash caption="Install the café's chart in cafe-dev"
+helm install cafe charts/learn-cafe -n cafe-dev --create-namespace --wait
+```
+
+Helm now looks after the café: `helm list` shows the release with chart `learn-cafe-0.1.0` and app version `1.0`, and `helm upgrade` and `helm rollback` work just as they did for podinfo.
+
+But the chart can do only one thing. Every name in it is fixed: the Deployment is always `cafe`, the ConfigMap always `cafe-config`. So you can't install it twice in one namespace, because the second release would try to take over objects the first one owns, and Helm refuses. And there's nothing to change: no values, so dev and prod would be identical. Both problems are what templates and values fix, in the next Lesson.
+
+The chart is a good first version, so commit it. The tag `lesson-4-done` is how this Lesson should end, so `git diff` against it should print nothing.
+
+In this Terminal Lab you'll install the chart, try to install it a second time, and commit your work.
+
+<TerminalLab id="install-the-first-chart" />
+</Step>
+
+<Step id="how-it-fits" title="How it fits together">
+Here's the whole path from a folder of YAML to a release:
+
+1. **Create** a chart with `helm create charts/learn-cafe`, and make `Chart.yaml` describe the café.
+2. **Move in** the manifests: delete the starter's templates, copy the café's in, and leave out anything that isn't a Kubernetes object.
+3. **Lint** it with `helm lint`, and fix every `[ERROR]`.
+4. **Render** it with `helm template` and read what it makes.
+5. **Install** it with `helm install`, then commit the chart to Git.
+
+| File                   | Is                                                  | You changed it to                            |
+| ---------------------- | --------------------------------------------------- | -------------------------------------------- |
+| `Chart.yaml`           | The chart's label                                   | The café's name, description and versions    |
+| `values.yaml`          | The defaults                                        | Empty, for now                               |
+| `templates/*.yaml`     | The manifests Helm sends                            | The café's seven manifests                   |
+| `templates/_helpers.tpl` | Shared pieces                                     | Kept as it was, for the next Lesson          |
+| `templates/NOTES.txt`  | The message after install                           | The café's own                               |
+
+<PreferenceBlock for="reading-writing" title="Read a well-made chart">
+
+The starter chart from `helm create` is worth reading once, slowly, before you delete it. Run `helm create /tmp/starter` and open `templates/deployment.yaml` and `_helpers.tpl`: nearly every chart on Artifact Hub follows the same patterns, and you'll write them yourself in the next Lesson.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- `helm create` makes a working starter chart; the folder's name becomes the chart's name, and its parent folder must already exist.
+- A chart is `Chart.yaml`, `values.yaml` and `templates/`; files in `templates/` starting with `_` make nothing by themselves, and `NOTES.txt` is printed after install.
+- Plain manifests are valid templates: copy them into `templates/`, and leave out anything that isn't a Kubernetes object, such as `kustomization.yaml`.
+- `helm lint` checks a chart without a cluster; `[ERROR]`s fail it, and `--strict` fails on `[WARNING]`s too.
+- `helm template` prints the YAML a chart makes. A chart with fixed names and no values installs once per namespace and can't differ between environments.
+</KeyPoints>

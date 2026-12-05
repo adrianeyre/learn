@@ -1,0 +1,273 @@
+---
+title: Print Debugging & Logging
+description: See the values inside a program as it runs. Place print calls where they answer a question, label them with f-string = debugging, follow a wrong discount back through the café's order pipeline, then move to Python's logging module, with levels, a format and a --debug switch, so the debug lines stay in the code, switched off, and exceptions are logged with their tracebacks.
+estimatedMinutes: 30
+recommendedLessons:
+  - debugging-and-troubleshooting/reproducing-the-bug
+  - debugging-and-troubleshooting/reading-error-messages-and-stack-traces
+  - command-line/pipes-redirection
+  - secure-coding/secrets-and-configuration
+  - event-driven-architecture/observing-and-debugging-event-driven-systems
+  - debugging-and-troubleshooting/stepping-through-with-pdb
+relatedCheatsheets:
+  - debugging-checklist
+  - pdb-commands-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.47'
+---
+
+<Overview>
+A traceback shows you **where** a program stopped, but many bugs never stop anything. The program runs to the end and prints a wrong answer, and the code looks fine when you read it. What you need then is to see the **values**: what each variable really held, at each stage, while the program ran. The quickest way to see them is to print them.
+
+**Print debugging** gets a bad name, but done well it's one of the fastest tools you have. This Lesson shows you how to do it well: put a `print` where it answers a question, label every value with Python's f-string `=` trick, and follow a wrong value back, stage by stage, to where it first went wrong. Then it shows you print's limits, and the tool that fixes them: Python's **`logging`** module. Logging has **levels**, so you can leave debug lines in the code, switched off, and switch them on with a `--debug` option when you need them. It writes to a separate stream from the program's real output, adds a format so every line says where it came from, and can record an exception with its whole traceback.
+
+The bug in this Lesson's practice repository is a bill that's too cheap. Order 1004, three coffees, a cinnamon bun and a student voucher, comes to £10.17 when it should be £10.62. The receipt shows all the discounts as one line, so you can't see which step of the bill went wrong.
+
+In the Terminal Labs you'll work the bill out by hand, add two well-placed prints that find the bug in a few minutes (and a second victim of it in the day's orders), take them out again, try logging's levels, and bring in the fix, which keeps two `log.debug` lines behind a new `--debug` option.
+</Overview>
+
+<Step id="the-wrong-bill" title="A bill that's too cheap">
+The till works out every bill as a **pipeline**: a series of stages, each one taking the result of the one before. For the café, there are four:
+
+| Stage | Function in `cafe/till.py` | The rule |
+| --- | --- | --- |
+| 1. Subtotal | `subtotal` | Add up every line: price × quantity |
+| 2. Meal deal | `meal_deal` | 50p off for each coffee and pastry **pair** |
+| 3. Happy hour | `happy_hour` | 30% off drinks from 3pm to 5pm, café time |
+| 4. Voucher | `voucher_discount` | `STUDENT10` takes 10% off what's left after the other discounts |
+
+`checkout` runs the stages in order and returns a `Bill`. The receipt shows the subtotal, then **all** the discounts added together on one line, then the total. That's good for customers, but bad for debugging: if the total is wrong, the receipt can't tell you which stage made it wrong.
+
+Order 1004 is 2 flat whites (£3.20 each), an americano (£2.80) and a cinnamon bun (£3.10), with a `STUDENT10` voucher, at 12:20, outside happy hour. Before running any code, work out what it **should** cost, stage by stage:
+
+| Stage | Working | Expected |
+| --- | --- | --- |
+| Subtotal | 640 + 280 + 310 | 1230p, £12.30 |
+| Meal deal | 3 coffees and 1 pastry make **1** pair | 50p |
+| Happy hour | 12:20 isn't between 3pm and 5pm | 0p |
+| Voucher | 10% of 1230 − 50 = 1180 | 118p |
+| Total | 1230 − 50 − 0 − 118 | 1062p, £10.62 |
+
+The till says the discounts are £2.13 and the total is £10.17: 45p too cheap. The expected values in this table are what you'll compare against. When you print the real values, each one will either match or not, and the first stage that doesn't match is where to look.
+
+In this Terminal Lab you'll start Lesson 4, print order 1004's receipt, and read the order and the menu prices.
+
+<TerminalLab id="see-the-wrong-bill" />
+</Step>
+
+<Step id="print-it-well" title="Print debugging, done well">
+**Print debugging** means adding `print` calls to a program to show the values inside it while it runs, then running it again. It needs no tools and no set-up, and it works in any language. Done badly, it's a screen full of numbers you can't match to anything. Done well, it answers one question at a time.
+
+Three habits make the difference:
+
+| Habit | Why | Example |
+| --- | --- | --- |
+| **Print to answer a question** | Each print should tell you something you're unsure of | "Which stage of the bill is wrong?": print each stage's result |
+| **Label every value** | `1230 100 0 113` is a puzzle; `before=1230 deal=100` isn't | Use the f-string `=` trick, below |
+| **Say which item it's about** | In a loop over 24 orders, a value is useless if you can't tell which order it came from | Print `order.number` too |
+
+Python's **f-strings** have a trick made for this. Put `=` after a name inside the curly brackets, and Python prints the name, an equals sign and the value's **repr**: the form you'd type in code, with quotes around text. It works on whole expressions too:
+
+```text caption="f-string = debugging labels each value, and shows text with its quotes"
+(.venv) you@laptop:~/learn-debug-practice (lesson-4)$ python -c "card = 'lc-0042 '; print(card); print(f'{card=}')"
+lc-0042 
+card='lc-0042 '
+(.venv) you@laptop:~/learn-debug-practice (lesson-4)$ python -c "coffees, pastries = 3, 1; print(f'{coffees + pastries = }'); print(f'{(coffees + pastries) // 2 = }')"
+coffees + pastries = 4
+(coffees + pastries) // 2 = 2
+```
+
+Look at the first one. Printed plainly, the card's trailing space is invisible. With `=`, the quotes show it straight away. Quotes also tell `'2'` (text) from `2` (a number), which is exactly the kind of difference that causes bugs. Spaces around the `=` are kept in the output, so `{coffees + pastries = }` reads nicely.
+
+**Where** you print matters as much as what. Good places are the **boundaries between stages**: just before a function returns, or just after a value arrives. There, a value is either right or wrong, and you can compare it with the table you worked out by hand. Start wide, with one print that shows every stage's result, then move inside the first stage that's wrong.
+</Step>
+
+<Step id="print-the-pipeline" title="Follow the wrong value back through the pipeline">
+With the expected values in hand, debugging the bill is a search: find the **first** stage whose value doesn't match. Everything after it may be wrong too, but only because it was handed a wrong number.
+
+One print at the end of `checkout`, just before it returns the `Bill`, shows all four stages at once:
+
+```python caption="One print in checkout, in cafe/till.py, shows every stage of the bill"
+def checkout(order: Order) -> Bill:
+    """The order's bill: the subtotal, then the meal deal, happy hour and voucher discounts, in that order."""
+    before = subtotal(order.lines)
+    deal = meal_deal(order.lines)
+    happy = happy_hour(order)
+    voucher = voucher_discount(order.voucher, before - deal - happy)
+    print(f"{order.number=} {before=} {deal=} {happy=} {voucher=}")
+    return Bill(before, deal, happy, voucher)
+```
+
+For order 1004 it prints `before=1230 deal=100 happy=0 voucher=113`. Compare it with the table: the subtotal is right, the meal deal is **100**, not 50, and the voucher is 113 instead of 118. The meal deal is the first stage that's wrong. The voucher is wrong too, but only because it was worked out on 1130 instead of 1180, so fixing the meal deal should fix both.
+
+The same print runs for **every** bill, which turns it into a survey. Running the whole day's report with it in place and keeping only the lines with `deal=100` finds other orders with the same discount, and one of them, order 1102, has four coffees and **no pastry at all**. That's a second victim of the bug, and a useful clue: whatever the meal deal is counting, it isn't pairs.
+
+Now move inside the stage that's wrong. A print in `meal_deal`, just before it returns, shows `coffees=3 pastries=1 pairs=2`. The counts are right; the pairs aren't. One line up is the cause: `pairs = (coffees + pastries) // 2`, which adds the coffees and pastries together and halves them. Its own docstring says "3 coffees and 1 pastry make 1 pair". The fix is `pairs = min(coffees, pastries)`: you can only make as many pairs as you have of the rarer item.
+
+When you've found the bug, **take the prints out**. `git diff` shows every line you added, so none are left behind, and `git restore` throws them all away at once.
+
+In this Terminal Lab you'll add the two prints, follow the wrong value from the bill into the meal deal, survey a whole day for the same problem, and clean up.
+
+<TerminalLab id="print-the-pipeline" />
+
+<PreferenceBlock for="hands-on" title="Try your own prints">
+
+On your own copy of `lesson-4-start`, put a print inside the loop of a different function, such as `subtotal`, and run the receipt for order 1004 again. Is it easier or harder to read than a print at the end of a stage? Try it with and without the `=`. Run `git restore cafe/till.py` when you've finished.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="trouble-with-print" title="The trouble with print">
+The prints found the bug quickly, and that's what they're for. But they have problems that grow as a program does, and you saw most of them in the Lab:
+
+| Problem | What happened with the café's till |
+| --- | --- |
+| **They mix with the real output** | The debug line came out above the receipt, as if it were part of it. A program that writes a file or talks to another program would be broken by it |
+| **They're all or nothing** | The print ran for every one of the day's 24 orders. You can't turn it down or off without editing the code |
+| **They get forgotten** | A print left in by mistake ships to customers. The tests won't notice: pytest hides printed output from passing tests |
+| **They say nothing about where they are** | `before=1230` doesn't say which file or function printed it |
+| **They're deleted when you're done** | Next time the bill goes wrong, you start again from nothing |
+
+That last one is the biggest. The places you chose for your prints were good ones: the end of each stage, with the order number. That knowledge is worth keeping. What you want is a way to leave those lines in the code, **switched off**, and turn them on when you need them.
+
+That's what **logging** is: messages a program writes about what it's doing, kept separate from its real output, that you can turn up or down without changing the code. Python has a `logging` module built in, in the standard library, so there's nothing to install.
+
+Two **streams** matter here. Every program has **standard output** (stdout), where its real results go, and **standard error** (stderr), for messages about how it's running. Both show in your terminal, but the shell can send them to different places: `>` redirects stdout and `2>` redirects stderr. `print` writes to stdout; logging writes to stderr by default. The Command Line Course's Pipes & Redirection Lesson covers both streams.
+</Step>
+
+<Step id="logging-levels" title="Logging levels: how much do you want to see?">
+Every log message has a **level** that says how important it is. You choose a level for each message when you write it, and a level for the whole program when you run it. Only messages **at or above** the program's level are shown.
+
+| Level | Use it for | A café example |
+| --- | --- | --- |
+| `DEBUG` | Detail for finding bugs: values, decisions, each step | `meal deal: coffees=3 pastries=1 pairs=1` |
+| `INFO` | Normal things worth recording | `order 1004 paid` |
+| `WARNING` | Something odd that the program can cope with | `milk is running low` |
+| `ERROR` | Something failed: this order, request or file couldn't be handled | `can't find 'Mocha' on the menu` |
+| `CRITICAL` | The whole program can't go on | `can't open the till's database` |
+
+If you don't configure anything, Python shows `WARNING` and above. So the `DEBUG` lines you leave in the code stay **switched off** until you ask for them, which is exactly what you want.
+
+A program sets logging up once, near its start, with `logging.basicConfig`. Its two most useful settings are `level`, the lowest level to show, and `format`, what each line looks like:
+
+```python caption="Configure logging once, when the program starts"
+import logging
+
+logging.basicConfig(
+    level=logging.DEBUG,  # show everything from DEBUG up
+    format="%(levelname)s %(name)s: %(message)s",  # DEBUG cafe.till: meal deal: ...
+)
+```
+
+In the format, `%(levelname)s` is the level, `%(name)s` is the **logger's** name and `%(message)s` is the message. `%(asctime)s` adds the date and time, which matters when you're reading a log from yesterday: `2026-12-03 19:16:27,069 DEBUG cafe.stock: milk left: 4000 ml`.
+
+Each module gets its own **logger** with `log = logging.getLogger(__name__)`. `__name__` is the module's own name, such as `cafe.till`, so every line says where it came from, and you can turn the till's logging up without turning on everyone else's.
+
+Write the message with `%d` or `%s` placeholders and pass the values after it, as in `log.debug("pairs=%d", pairs)`, rather than building an f-string yourself. Logging only fills the values in if the message is going to be shown, so switched-off debug lines cost almost nothing.
+
+In this Terminal Lab you'll see the default level hide a message, change the level, and give a named logger a format.
+
+<TerminalLab id="logging-levels" />
+</Step>
+
+<Step id="keep-the-logging" title="Keep the debug lines, switched off">
+The fix in `lesson-4-done` does two things. It mends the meal deal with `pairs = min(coffees, pastries)`, and it turns the two prints you found useful into **log messages that stay in the code**:
+
+```python caption="The fixed meal_deal in cafe/till.py at lesson-4-done, with a debug line where the print was"
+log = logging.getLogger(__name__)
+
+
+def meal_deal(lines: tuple[Line, ...]) -> int:
+    """50p off for each coffee and pastry pair: 3 coffees and 1 pastry make 1 pair."""
+    coffees = sum(line.qty for line in lines if find(line.item).section == "coffee")
+    pastries = sum(line.qty for line in lines if find(line.item).section == "pastry")
+    pairs = min(coffees, pastries)
+    log.debug("meal deal: coffees=%d pastries=%d pairs=%d", coffees, pastries, pairs)
+    return pairs * MEAL_DEAL
+```
+
+`checkout` gets a second `log.debug` line with the order number and every stage of the bill, just like the print. Then the café's command line, `cafe/__main__.py`, gets a `--debug` option and sets logging up once:
+
+```python caption="The command line at lesson-4-done chooses the level from --debug"
+logging.basicConfig(
+    level=logging.DEBUG if args.debug else logging.WARNING,
+    format="%(levelname)s %(name)s: %(message)s",
+)
+```
+
+Now there are two ways to run the till. Without `--debug`, the level is `WARNING`, so the debug lines are skipped and the receipt is exactly as before. With `--debug`, the bill's working appears, labelled with its level and logger, on **stderr**. Send stderr to a file with `2> debug.log` and the receipt on the screen is untouched.
+
+Next time a bill looks wrong, nobody has to remember where to put the prints, or put them back. They run `python -m cafe --debug receipt …` and the till explains itself. This is how most real programs work: their debug logging is written once, by the people who know the code best, and switched on when someone needs it, sometimes on a live server, where you couldn't add a print at all.
+
+In this Terminal Lab you'll bring in the fix, look at what changed, and run the receipt and a whole day with and without `--debug`.
+
+<TerminalLab id="keep-the-logging" />
+</Step>
+
+<Step id="logging-exceptions" title="Log exceptions with their tracebacks">
+When a program catches an exception so that it can carry on, it should **log** it, not hide it. A bare `except: pass`, or a `print("Something went wrong")`, throws away the traceback and every clue in it. Lesson 2 showed how much a traceback tells you; logging can keep it.
+
+Inside an `except` block, `log.exception(...)` logs a message at the `ERROR` level **and** the full traceback of the exception being handled. Here's a small script that looks two items up on the café's menu, and carries on if one is missing:
+
+```python caption="check_menu.py: log.exception records the traceback and the program carries on"
+import logging
+
+from cafe.menu import find
+
+logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("cafe.kiosk")
+
+for name in ["Latte", "Mocha"]:
+    try:
+        log.info("%s costs %d", name, find(name).price)
+    except KeyError:
+        log.exception("can't find %r on the menu", name)
+log.info("carried on to the end")
+```
+
+<TryIt>
+
+```text caption="Running check_menu.py from the practice repository's folder"
+(.venv) you@laptop:~/learn-debug-practice (lesson-4)$ python check_menu.py
+INFO cafe.kiosk: Latte costs 330
+ERROR cafe.kiosk: can't find 'Mocha' on the menu
+Traceback (most recent call last):
+  File "/home/you/learn-debug-practice/check_menu.py", line 10, in <module>
+    log.info("%s costs %d", name, find(name).price)
+                                  ~~~~^^^^^^
+  File "/home/you/learn-debug-practice/cafe/menu.py", line 37, in find
+    return MENU[name]
+           ~~~~^^^^^^
+KeyError: 'Mocha'
+INFO cafe.kiosk: carried on to the end
+```
+
+</TryIt>
+
+The message says what the program was trying to do, with `%r` showing the name in quotes, and the traceback underneath is the same one Python would have printed if the program had crashed. You can read it bottom up, exactly as in Lesson 2. If you want the traceback at another level, `log.warning("…", exc_info=True)` adds it to any message.
+
+A few rules keep logs useful, and safe:
+
+- **Log, then decide.** Catch only the exceptions you can deal with, log them with their traceback, and let the rest crash loudly.
+- **Say what was being done, to what.** "can't find 'Mocha' on the menu" beats "error".
+- **Never log secrets.** Passwords, card numbers and API keys don't belong in a log file, which many people can read. The Secure Coding Course's Secrets & Configuration Lesson explains why.
+- **Don't log everything at `INFO` or above.** If every bill writes ten lines, nobody will find the one that matters. Detail belongs at `DEBUG`.
+
+<PreferenceBlock for="visual" title="Picture the pipeline lighting up">
+
+Picture the café's bill as four boxes in a row, subtotal, meal deal, happy hour and voucher, with a number passing from one to the next. Each `log.debug` line is a lamp above a box. With `--debug` off the lamps are dark; switch it on and each one lights up with its value, and the meal deal's lamp shows 100 where it should show 50. The clip at the top of this Lesson shows the same pipeline lighting up.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Print debugging works when each print answers a question: put it at the boundary between stages, and label every value with an f-string `=`, such as `print(f"{before=} {deal=}")`.
+- Work out the expected value at each stage first, then follow the wrong value back to the first stage that doesn't match; the stages after it are often only victims.
+- Prints mix with real output, can't be switched off and get forgotten, so take them out with `git diff` and `git restore` when you've finished.
+- The `logging` module has levels (DEBUG, INFO, WARNING, ERROR, CRITICAL), a format and a logger per module, so debug lines can stay in the code, switched off, and be turned on with an option such as `--debug`.
+- Inside an `except` block, `log.exception` records the error with its full traceback, so a program can carry on without throwing the clues away.
+</KeyPoints>

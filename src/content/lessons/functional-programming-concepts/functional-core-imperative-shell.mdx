@@ -1,0 +1,263 @@
+---
+title: Functional Core, Imperative Shell
+description: Learn the functional core, imperative shell pattern, the shape every Lesson in this Course has been heading towards. Move every file read, file write, print and clock reading in the café's report into one thin shell around a pure core, then test the core with plain values and hypothesis properties, without a single mock.
+estimatedMinutes: 30
+recommendedLessons:
+  - functional-programming-concepts/what-is-functional-programming
+  - functional-programming-concepts/pure-functions
+  - functional-programming-concepts/lazy-evaluation-with-itertools
+  - tdd/test-doubles-stubs-mocks-and-fakes
+  - tdd/testing-at-the-edges-time-randomness-and-files
+  - ddd/hexagonal-architecture-ports-and-adapters
+  - solid/dependency-inversion
+  - functional-programming-concepts/immutability
+  - functional-programming-concepts/composition-and-pipelines
+relatedCheatsheets:
+  - functional-python-at-a-glance
+  - pure-or-not-side-effects-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    hypothesis: '6.170.27'
+    Git: '2.54'
+---
+
+<Overview>
+Every useful program has side effects: it reads files, saves things, prints and looks at the clock. Functional programming doesn't ask you to get rid of them. It asks you to **put them in one place**. The **functional core, imperative shell** pattern splits a program in two: a **core** of pure functions that makes every decision, and a thin **shell** around it that does all the reading and writing. The shell gathers what the core needs, hands it over as plain values, and does whatever the core's answer says.
+
+It matters because it puts the tricky code and the I/O at opposite ends. The core holds all the logic, the sums, the rules and the formatting, and because it's pure, you test it the way you've tested pure functions all Course: values in, check the values out. No files, no captured output, no fake clocks and no mocks. The shell holds all the I/O, and because it makes no decisions, it's so simple that a couple of tests with real files are enough.
+
+This Lesson brings the Course together. Pure functions, immutable values, functions passed as values, pipelines and lazy streams are the building blocks of the core. You'll see how to turn each kind of side effect into a value: pass in what you would have read, and return what you would have written. Then you'll test the whole core with example tests and with `hypothesis` properties that describe the report for every possible day of sales.
+
+In three Terminal Labs you'll find every piece of I/O left in the café's report and see what it costs the tests, move it all into a new `cafe/shell.py` and check that nothing else reads, writes, prints or looks at the clock, then test the pure core with values and properties, and run the shell with a clock you choose.
+</Overview>
+
+<Step id="the-pattern" title="Functional core, imperative shell">
+Think of how the café's kitchen works. The chef decides what goes on each plate, following the recipes. The waiter takes the order from the customer, hands it to the chef, and carries the plate back out. The chef never walks to a table, and the waiter never changes a recipe.
+
+A program built as a **functional core** with an **imperative shell** works the same way:
+
+| Part                 | Its job                                                                        | In the café                                              |
+| -------------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------- |
+| **Functional core**  | Every decision and calculation, as pure functions: values in, values out      | Price each line, add up the day, lay out the report      |
+| **Imperative shell** | All I/O: read inputs, hand them to the core, do what the core's answer says   | Read the price list and sales files, print, write the log, read the clock |
+
+The name comes from a talk by Gary Bernhardt in 2012, but the idea is older than that, and you've been building towards it all Course. The rule is simple: **the core never calls the shell**. The core doesn't know files or screens exist. It's given a price list as a dictionary and a day's sales as a stream of `Sale` values, and it returns the report as lines of text. Only the shell knows where the sales came from and where the lines go.
+
+The shell should be **thin**: it reads, calls the core, and writes, with as few `if`s and loops as possible. Any decision you find in the shell, such as "skip this line" or "round this price", is logic that belongs in the core, where it can be tested easily.
+
+<PreferenceBlock for="visual" title="Picture a sealed core in a thin shell">
+
+Picture a violet sphere, the core, sealed so that nothing goes in or out except values. Around it, a thin grey shell with doors: one where files come in, one where the printed report goes out, one for the log and one for the clock. Every door is in the shell; the core has none.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="find-the-io" title="Find the I/O in the report">
+After nine Lessons, most of the café's report is pure. But at `lesson-10-start` the I/O is still spread out over three files:
+
+| Where                    | What it does                                        |
+| ------------------------ | --------------------------------------------------- |
+| `menu.load_prices`       | Reads `data/prices.csv`                             |
+| `sales.read_file`        | Reads a sales file                                  |
+| `report.write_audit`     | Appends a line to `audit.log` for every sale        |
+| `report.daily_report`    | Prints the report, and reads the clock for its last line |
+
+Every one of those makes something harder to test. The report's tests have to run `daily_report` with the real files in place, capture what it prints with pytest's `capsys`, and cut off the last line, because the time it was printed changes every minute:
+
+```python caption="tests/test_report.py at lesson-10-start: the whole report can only be tested through its I/O"
+def report_without_the_time(capsys):
+    """Run the report and return what it printed, without the last line: the time it was printed."""
+    report.daily_report("data/sales.csv")
+    return capsys.readouterr().out.splitlines()[:-1]
+```
+
+And because `daily_report` always writes to `audit.log`, every run of the tests adds lines to the café's real log.
+
+In this Terminal Lab you'll start Lesson 10, list every place in `cafe` that opens a file, prints or reads the clock, and count the lines the tests write to `audit.log`.
+
+<TerminalLab id="find-the-io" />
+</Step>
+
+<Step id="effects-as-values" title="Turn every effect into a value">
+To move I/O out of a function without losing what it does, you turn each effect into a value. You met the first two moves in Lesson 2; now you use them on the whole program.
+
+1. **Pass in what you'd read.** Instead of reading the clock, `format_report` takes `printed_at`, a `datetime`, as an argument. Instead of reading the price list, the core takes `prices`, a dictionary.
+2. **Return what you'd write.** Instead of printing, the core returns the report as a tuple of lines. Instead of appending to `audit.log`, `audit_lines` returns the lines to append.
+3. **Parse in the core, read in the shell.** Reading a file has two parts: getting the text, which is I/O, and making sense of it, which is pure. `parse_sale(row)` turns one row of the CSV into a `Sale`, and `parse_prices(rows)` turns rows into a price dictionary. Only the reading of the rows stays in the shell.
+
+```python caption="cafe/report.py at lesson-10-done: the time and the log become values"
+def report_lines(priced, printed_at):
+    """The whole report, from priced sales and the time it's printed: the pure core in one function."""
+    return pipe(priced, summarise, partial(format_report, printed_at=printed_at))
+
+
+def audit_lines(priced):
+    """A line for the audit log for every priced line of a receipt."""
+    return (f"{sale.item},{sale.quantity},{sale.discount},{cost}" for sale, cost in priced)
+```
+
+```python caption="cafe/sales.py and cafe/menu.py at lesson-10-done: parsing, with no files in sight"
+def parse_sale(row):
+    """A tidy sale from one row of a sales file."""
+    return tidy(Sale(row["receipt"], row["time"], row["item"], int(row["quantity"]), row["discount"]))
+
+
+def parse_prices(rows):
+    """Each item's price, in pence, from the rows of the price list."""
+    return {row["item"]: int(row["price"]) for row in rows}
+```
+
+`parse_prices` takes any iterable of dictionaries. In the shell, they come from a CSV file. In a test, they're a list you type in: `parse_prices([{"item": "latte", "price": "320"}])`. The function can't tell the difference, and that's the point.
+</Step>
+
+<Step id="a-thin-shell" title="A thin shell">
+Everything that's left, the reading and the writing, goes into one new module, `cafe/shell.py`. It's the only file in `cafe` that imports `csv` or `datetime`, opens a file or prints:
+
+```python caption="cafe/shell.py at lesson-10-done: main reads, calls the core twice, and writes"
+def main(paths, audit_file=AUDIT_FILE, now=datetime.now):
+    """Print the sales report for one or more sales files, and add their lines to the audit log."""
+    prices = read_prices()
+    append_lines(audit_file, audit_lines(price_all(prices, read_sales(*paths))))
+    for line in report_lines(price_all(prices, read_sales(*paths)), now()):
+        print(line)
+```
+
+Read it as a story: read the prices; read the sales, price them, turn them into audit lines and append them; read the sales again, price them, make the report with the time it is now, and print each line. Each step either reads, writes, or calls the core. There are no decisions about money, no `if`s and nothing to get wrong that a quick look wouldn't spot.
+
+Two arguments, `audit_file` and `now`, have defaults that do the real thing: the café's `audit.log`, and `datetime.now`, the function itself, not the time it returns. Passing a function as a value (Lesson 4) means a test or a curious Learner can hand in a different one, such as `lambda: datetime(2026, 12, 1, 21, 0)`, without changing a line of the shell. `python -m cafe` now just calls `main`.
+
+In this Terminal Lab you'll copy the finished split into your branch, read the shell, check that no other file in `cafe` does any I/O, and run the report.
+
+<TerminalLab id="move-io-to-the-shell" />
+
+<PreferenceBlock for="hands-on" title="Move one effect at a time">
+
+Before you run the Lab's `git restore`, try moving the clock yourself: give `format_report` a `printed_at` argument, add the `Printed` line to what it returns, and pass `datetime.now()` in from `daily_report`. Run `python -m pytest -q` after each change. Then do the same for the audit log, and use `git diff lesson-10-done` to compare yours with ours.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="test-without-mocks" title="Test the core with values, not mocks">
+When code reads the clock or writes a file inside a calculation, the usual way to test it is a **mock**: a fake stand-in, put in place with a tool such as `unittest.mock.patch`, that pretends to be the clock or the file and records how it was called. Mocks work, but they have costs. The test has to know how the code does its job, not just what answer it gives, so it breaks when you rearrange the code. And a mock can drift away from the real thing it pretends to be, so the tests pass while the program fails.
+
+A pure core needs none of that. The test for the whole report is now a value in and a value out, with a fixed time made with `datetime(...)`:
+
+```python caption="tests/test_report.py at lesson-10-done: the whole report, tested with plain values"
+NINE_O_CLOCK = datetime(2026, 12, 1, 21, 0)
+
+
+def test_the_report_is_plain_lines_of_text():
+    assert report.report_lines(PRICED, NINE_O_CLOCK) == (
+        "LEARN CAFE DAILY SALES",
+        "First sale                 07:32",
+        "Receipts                       2",
+        # … one line for each item, the total and the rest …
+        "Biggest order      R001 scone x3",
+        "Printed 2026-12-01 21:00",
+    )
+```
+
+Compare it with the test at `lesson-10-start`. That one needed the real files, captured what was printed, threw the last line away and wrote to the real `audit.log`. This one checks **every** line of the report, including the time, and touches nothing. None of the tests in `tests/test_report.py` uses `capsys`, `monkeypatch` or a mock.
+</Step>
+
+<Step id="properties-for-the-core" title="Properties for the whole core">
+In Lesson 2 you used `hypothesis` on one small function. Because the whole core is now pure, you can do the same for the whole report. `hypothesis` makes up a day's sales, and the test checks a rule that should hold for **every** day.
+
+First you describe what a made-up day looks like. `st.builds(Sale, ...)` makes a `Sale` from a strategy for each field, and `st.lists(...)` makes a list of them:
+
+```python caption="A strategy for made-up days of sales, in tests/test_report.py"
+sales = st.builds(
+    Sale,
+    receipt=st.sampled_from(["R001", "R002", "R003"]),
+    time=st.just("09:00"),
+    item=st.sampled_from(sorted(PRICES)),
+    quantity=st.integers(min_value=1, max_value=10),
+    discount=st.sampled_from(sorted(DISCOUNTS)),
+)
+days = st.lists(sales, min_size=1, max_size=30)
+```
+
+Then you write the rules, each as a sentence that starts "for every day":
+
+```python caption="Three properties of the pure core"
+@given(days)
+def test_the_total_is_always_the_sum_of_the_item_takings(day):
+    summary = report.summarise(report.price_all(PRICES, day))
+    assert summary.total == sum(summary.takings.values())
+
+
+@given(days)
+def test_the_items_sold_always_add_up_to_every_line(day):
+    summary = report.summarise(report.price_all(PRICES, day))
+    assert sum(summary.sold.values()) == sum(sale.quantity for sale in day)
+
+
+@given(days)
+def test_the_same_sales_always_give_the_same_report(day):
+    priced = tuple(report.price_all(PRICES, day))
+    assert report.report_lines(priced, NINE_O_CLOCK) == report.report_lines(priced, NINE_O_CLOCK)
+```
+
+The third property is purity itself, written as a test: the same day and the same time always give the same report. At `lesson-10-start` you couldn't even write it, because the report read the clock. Each property runs 100 made-up days, so these three tests check 300 days in a fraction of a second.
+
+In this Terminal Lab you'll call the pure core straight from Python with one made-up sale, run the core's tests and see what `hypothesis` tried, run the shell with a clock you choose, then run every test and commit.
+
+<TerminalLab id="test-the-core" />
+</Step>
+
+<Step id="test-the-shell" title="Testing the thin shell">
+The shell still needs testing, but not much. It makes no decisions, so there's little to go wrong: a wrong file name, a missing newline, the steps in the wrong order. A few tests that use **real** files catch those, and pytest's `tmp_path` gives each test a fresh, empty folder to write in:
+
+```python caption="tests/test_shell.py at lesson-10-done: a real file, a clock passed in, and no mocks"
+def test_main_prints_the_report_and_writes_the_audit(capsys, tmp_path):
+    audit = tmp_path / "audit.log"
+    main(["data/sales.csv"], audit_file=audit, now=lambda: datetime(2026, 12, 1, 21, 0))
+    printed = capsys.readouterr().out.splitlines()
+    assert printed[0] == "LEARN CAFE DAILY SALES"
+    assert "Total                     £92.86" in printed
+    assert printed[-1] == "Printed 2026-12-01 21:00"
+    assert len(audit.read_text().splitlines()) == 19
+```
+
+This test does use `capsys`, because printing is the shell's job and that's what it's checking. But it doesn't mock anything: the audit file is a real file in a temporary folder, and the clock is a real function that happens to always say nine o'clock. It writes nothing to the café's own `audit.log`.
+
+The café now has the shape you want in most programs: many fast tests of the core, written with values and properties, and a few slower tests of the shell, written with real files. The table sums it up:
+
+|                  | Core (`report.py`, `pricing.py`, `sales.py`, `menu.py`) | Shell (`shell.py`)                       |
+| ---------------- | ------------------------------------------------------- | ---------------------------------------- |
+| Does             | Every decision and calculation                          | Reads, writes, prints, reads the clock   |
+| Tested with      | Plain values and `hypothesis` properties                | A few tests with real files in `tmp_path` |
+| Number of tests  | 26                                                      | 4                                        |
+| Mocks            | None                                                    | None                                     |
+</Step>
+
+<Step id="beyond-the-cafe" title="The pattern beyond the café">
+The same split works far beyond a sales report:
+
+- **A web app**: the shell reads the request and the database, the core decides what the response should be, and the shell sends it and saves any changes the core asked for.
+- **A command-line tool**: the shell reads the arguments and files, the core works out the result, and the shell prints it and sets the exit code.
+- **A game**: the shell reads the keyboard and the clock, the core works out the next state of the game from the last one, and the shell draws it.
+
+You may meet the same idea under other names, such as **hexagonal architecture** or **ports and adapters**, where the core is surrounded by adapters for each kind of I/O.
+
+Not everything splits cleanly. Sometimes the core needs to decide what to read next, such as "if the customer has a loyalty card, look up their points". Then the shell runs a loop: ask the core what it needs, fetch it, hand it back, and repeat. Or the core returns a description of what to do, "look up card 42", and the shell does it. Either way, the decisions stay in the core and the I/O stays in the shell.
+
+That's the whole Course in one shape. Pure functions make the core easy to test. Immutable values mean nothing in the core changes under anyone's feet. Functions as values, closures and `partial` let you build behaviour from small parts, such as the discount rules. Pipelines and lazy streams carry the data through. And the shell keeps the messy, necessary world of files, screens and clocks in one thin, honest layer at the edge.
+
+<PreferenceBlock for="reading-writing" title="Draw your own core and shell">
+
+Pick a program you know, or one you've written. Write two lists: everything it reads or writes (files, screens, the network, a database, the clock, random numbers), and every decision it makes. The first list is its shell. The second is the core it could have. Which decision is most tangled up with I/O today, and what would you pass in, and return, to pull it out?
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Functional core, imperative shell splits a program into a pure core that makes every decision and a thin shell that does all the I/O: it reads, calls the core, and does what the core's answer says.
+- Turn effects into values: pass in what you'd read, such as prices, sales or the time, and return what you'd write, such as the report's lines or the audit lines.
+- Keep the shell thin, with no decisions in it; any rule you find in the shell belongs in the core, where it's easy to test.
+- A pure core is tested with plain values and `hypothesis` properties, with no mocks, no captured output and no real files; the shell needs only a few tests with real files.
+- Passing functions such as the clock in as arguments, with real defaults, lets a test or a user choose them without changing the shell's code.
+</KeyPoints>

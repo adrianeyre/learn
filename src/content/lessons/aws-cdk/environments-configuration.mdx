@@ -1,0 +1,252 @@
+---
+title: Environments & Configuration
+description: Run a dev and a prod copy of the Learn Café from one app. Learn environment-agnostic and environment-specific stacks, read settings from context in cdk.json instead of hard-coding them, and make both copies with a Stage.
+estimatedMinutes: 25
+recommendedLessons:
+  - aws-cdk/aspects-cdk-nag
+  - terraform/workspaces-environments
+  - ci-cd-with-github-actions/environments-approvals-deployments
+  - secure-coding/secrets-and-configuration
+lastVerified:
+  date: 2026-12-05
+  tools:
+    aws-cdk-lib: '2.278.0'
+    AWS CDK CLI: '2.1149.0'
+    cdk-nag: '3.1.0'
+    Node.js: '26.14.0'
+    TypeScript: '7.0.2'
+    Jest: '30.5.2'
+    Git: '2.54'
+---
+
+<Overview>
+Real teams don't try changes on the café that customers use. They run at least two copies: **dev**, where it's safe to break things, and **prod** (short for production), the real one. The two should be built from exactly the same code, so what you tested in dev is what reaches prod. Only a few settings differ, such as the café's name, or whether its data is kept when a stack is deleted.
+
+This Lesson shows how the CDK does that. First, where a stack will go: its **environment**, an AWS account and Region. A stack can leave that open (**environment-agnostic**) or fix it (**environment-specific**). Next, where settings come from: **context**, a set of named values in `cdk.json` that you can change for one command with `-c`, so nothing is hard-coded. Last, a **Stage**: a group of stacks that make one whole copy of the app. The café gets a `CafeStage`, and the app makes it twice, as `Dev` and `Prod`.
+
+It builds on Aspects & cdk-nag, whose checks must keep working inside each Stage, and it's what The Café in the Cloud deploys: the dev Stage, in your own account. You'll also meet three real mistakes that catch people out: checks that stop at a Stage's edge, a stack selection that quietly selects nothing, and a café name that AWS refuses.
+
+There are four Terminal Labs. You'll see where today's stacks would go, read the café's settings from `cdk.json` and change one for a single command, list and compare the two copies the Stages make, and find out which commands really select them.
+</Overview>
+
+<Step id="agnostic-or-specific" title="Environment-agnostic and environment-specific stacks">
+An **environment** in the CDK is one AWS account plus one Region, written like `aws://123456789012/eu-west-2`. Every stack is deployed into exactly one environment. You choose it with the `env` prop:
+
+```ts caption="Two ways to make the café's stack"
+// Environment-agnostic: no env. It goes wherever the CLI is signed in when you deploy.
+new CafeStack(app, 'Cafe', { cafeName: 'Learn Café', orderPlacedQueue });
+
+// Environment-specific: this stack can only ever go to this account and Region.
+new CafeStack(app, 'Cafe', {
+  env: { account: '123456789012', region: 'eu-west-2' },
+  cafeName: 'Learn Café',
+  orderPlacedQueue,
+});
+```
+
+- An **environment-agnostic** stack has no `env`. Its template works anywhere, and `cdk deploy` sends it to whichever account and Region you're signed in to. That's handy while you learn, and risky later: sign in to the wrong account and that's where it goes. Some features can't work without knowing the environment either: anything that **looks up** something in your account, such as `Vpc.fromLookup`, fails in an agnostic stack.
+- An **environment-specific** stack names its account and Region. The CDK checks you're signed in to that account before it deploys, and refuses if you aren't. Each copy of the café gets its own, so dev and prod can never be mixed up.
+
+Until now, the café's stacks have been environment-agnostic. The cloud assembly's `manifest.json` records each stack's environment, so you can see it:
+
+<TerminalLab id="where-will-it-go" />
+
+`unknown-account/unknown-region` is what "agnostic" looks like: the CDK doesn't know yet, and will find out from your sign-in when you deploy.
+
+<TryIt>
+
+```bash caption="Start Lesson 10 and see which environment each stack is for"
+git switch --create lesson-10 lesson-10-start
+npx cdk ls
+grep '"environment"' cdk.out/manifest.json
+```
+
+</TryIt>
+</Step>
+
+<Step id="settings-in-context" title="Read settings from context, not from the code">
+Ama wants the dev café called "Learn Café dev", so staff never mix it up with the real one. You could write `'Learn Café dev'` in the code, but then every setting for every copy ends up scattered through `lib/`. Instead, the café keeps its settings as **context**: named values in the `context` section of `cdk.json`, the same place the CDK keeps its feature flags.
+
+```json caption="cdk.json at lesson-10-done: the café's own settings, before the CDK's feature flags"
+"context": {
+  "cafe:account": "111111111111",
+  "cafe:region": "eu-west-2",
+  "cafe:stages": {
+    "dev": { "cafeName": "Learn Café dev", "keepData": false },
+    "prod": { "cafeName": "Learn Café", "keepData": true }
+  },
+  …
+}
+```
+
+The app reads them with `app.node.getContext(key)`, which stops with an error if the key is missing. Use `tryGetContext(key)` instead when a value is optional: it returns `undefined`.
+
+```ts caption="bin/learn-cdk-practice.ts at lesson-10-done: settings come from context"
+const account: string = app.node.getContext('cafe:account');
+const region: string = app.node.getContext('cafe:region');
+const stages = app.node.getContext('cafe:stages');
+```
+
+- Prefix your own keys, like `cafe:`, so they can never clash with the CDK's flags.
+- `111111111111` is a **placeholder**. It isn't anyone's account, so nothing can be deployed with it by mistake.
+- To change a value for **one command**, add `-c key=value` (short for `--context`). It wins over `cdk.json`, and changes nothing on disk. The Café in the Cloud uses `-c cafe:account=…` to deploy into your own account.
+- You may also see **`cdk.context.json`**. The CDK writes it itself, to remember what lookups such as `Vpc.fromLookup` found, so every synth gives the same answer. Commit it, but don't put your own settings in it.
+
+Context is for settings, not secrets. `cdk.json` is in Git, so never put a password or a key there.
+
+<TerminalLab id="read-the-settings" />
+
+<TryIt>
+
+```bash caption="Read the café's settings, then override the account for one synth"
+git switch --detach lesson-10-done
+grep -n -A12 '"cafe:account"' cdk.json
+npx cdk synth --quiet 'Dev/*' -c cafe:account=123456789012
+grep '"environment"' cdk.out/assembly-Dev/manifest.json
+```
+
+</TryIt>
+</Step>
+
+<Step id="stages" title="One Stage, two copies of the café">
+A **Stage** is a group of stacks that together make one complete copy of your app. You write it as a class, like a stack, and make it as many times as you need. Each copy gets its own `env` and settings.
+
+```ts caption="lib/cafe-stage.ts at lesson-10-done, shortened: one complete copy of the café"
+export interface CafeStageProps extends cdk.StageProps {
+  readonly cafeName: string;
+  // Keep the café's tables (and their orders) if the stack is destroyed. True for prod.
+  readonly keepData: boolean;
+}
+
+export class CafeStage extends cdk.Stage {
+  public readonly messaging: MessagingStack;
+  public readonly cafe: CafeStack;
+
+  constructor(scope: Construct, id: string, props: CafeStageProps) {
+    super(scope, id, props);
+    this.messaging = new MessagingStack(this, 'Messaging');
+    this.cafe = new CafeStack(this, 'Cafe', {
+      cafeName: props.cafeName,
+      keepData: props.keepData,
+      orderPlacedQueue: this.messaging.orderPlacedQueue,
+    });
+    …
+  }
+}
+```
+
+```ts caption="bin/learn-cdk-practice.ts at lesson-10-done: the same Stage, twice"
+new CafeStage(app, 'Dev', { env: { account, region }, ...stages.dev });
+new CafeStage(app, 'Prod', { env: { account, region }, ...stages.prod });
+```
+
+- **`StageProps` brings `env`**, and every stack inside the Stage gets it. Both copies are now environment-specific.
+- **Names follow the Stage.** Inside the `Dev` Stage, the stack `Cafe` gets the path `Dev/Cafe` and the CloudFormation name `Dev-Cafe`, so the two copies never collide in one account.
+- **Each Stage is its own cloud assembly**, in `cdk.out/assembly-Dev` and `cdk.out/assembly-Prod`.
+- **Settings change behaviour, not code.** `keepData` sets the tables' **removal policy**: `RETAIN` in prod, so deleting the stack never deletes the orders, and `DESTROY` in dev, so a deleted dev café costs nothing afterwards. CloudFormation sees this as each table's `DeletionPolicy`.
+
+Here the two Stages share one account, to keep the Course simple. Many teams give prod its own account, so a mistake in dev can't touch it: change prod's `env` and that's all it takes.
+
+<TerminalLab id="two-cafes" />
+
+<TryIt>
+
+```bash caption="List both copies, compare their retained resources, and run the Stage tests"
+npx cdk ls
+grep -c '"DeletionPolicy": "Retain"' cdk.out/assembly-*/*Cafe*.template.json
+npm test -- stages
+```
+
+</TryIt>
+</Step>
+
+<Step id="selecting-stacks" title="Select the stacks you mean">
+With Stages, the stacks are no longer at the top of the app, and that changes how you pick them:
+
+| You type                      | What it selects                                         |
+| ----------------------------- | ------------------------------------------------------- |
+| `npx cdk synth 'Dev/*'`       | Every stack in the Dev Stage: `Dev/Messaging`, `Dev/Cafe` |
+| `npx cdk synth 'Dev/Cafe'`    | Just that one stack                                     |
+| `npx cdk synth '**'`          | Every stack, in every Stage                             |
+| `npx cdk synth` (no stacks)   | Only top-level stacks: here, none                       |
+| `npx cdk deploy --all`        | Only top-level stacks: here, none                       |
+
+`--all` sounds like "everything", but it means "every stack at the top of the app". The café has none there now, so `cdk deploy --all` finds nothing to deploy. Plain `cdk synth` is worse: it succeeds, but selects no stacks, and **the cdk-nag checks don't report anything**. This is real output from a copy of the café whose queue had lost its dead-letter queue:
+
+```text caption="npx cdk synth --quiet 'Dev/*' with a broken queue: the checks find it (and the unused dead-letter queue too)"
+lib/messaging-stack.ts:14:29
+ERROR The SQS queue is not used as a dead-letter queue (DLQ) and does not have a DLQ enabled. (AwsSolutions)
+   Dev/Messaging/OrderPlacedDeadLetterQueue/Resource aws-cdk-lib.aws_sqs.CfnQueue
+   Acknowledge with 'AwsSolutions::AwsSolutions-SQS3'
+lib/messaging-stack.ts:20:29
+ERROR The SQS queue is not used as a dead-letter queue (DLQ) and does not have a DLQ enabled. (AwsSolutions)
+   Dev/Messaging/OrderPlacedQueue/Resource aws-cdk-lib.aws_sqs.CfnQueue
+   Acknowledge with 'AwsSolutions::AwsSolutions-SQS3'
+…
+Synthesis finished with errors
+```
+
+```text caption="npx cdk synth --quiet, same broken queue: nothing selected, so nothing reported"
+Successfully synthesized to /home/you/learn-cdk-practice/cdk.out
+Supply a stack id () to display its template.
+1 feature flags are not configured. Run 'cdk flags --unstable=flags' to learn more.
+```
+
+The empty brackets in `Supply a stack id ()` are the clue: no stacks were selected. Always name what you mean, with `'**'` or `'Dev/*'`, and put the pattern in single quotes so your shell doesn't expand the `*` itself.
+
+<TerminalLab id="pick-the-right-stacks" />
+
+<TryIt>
+
+```bash caption="See which commands select the café's stacks, and which select nothing"
+npx cdk synth --quiet
+npx cdk deploy --all
+npx cdk synth --quiet '**'
+```
+
+</TryIt>
+</Step>
+
+<Step id="checks-at-the-stage-edge" title="Checks stop at a Stage's edge">
+Two more real surprises came up while the café was moved into Stages.
+
+**Aspects added to the App don't reach inside a Stage.** In Aspects & cdk-nag, the PITR Aspect was added with `Aspects.of(app)`. With the stacks inside Stages, that same line silently checks nothing: a table with point-in-time recovery turned off went straight through, with `Successfully synthesized`. A Stage is its own little app, and the App's Aspects stop at its edge. So `CafeStage` adds the checks itself, and every copy of the café, and every test that builds one, gets them:
+
+```ts caption="lib/cafe-stage.ts at lesson-10-done: each Stage brings its own checks"
+// Aspects and validation plugins stop at a Stage's edge, so each Stage adds its own: our Aspect checks every
+// table, and cdk-nag stops the synth on any finding that hasn't been fixed or acknowledged with a reason.
+cdk.Aspects.of(this).add(new TablesNeedPointInTimeRecovery());
+cdk.Validations.of(this).addPlugins(new AwsSolutionsChecks(this));
+```
+
+If you test this yourself, you'll find cdk-nag's plugin added to the App still saw the Stages' templates in this version of the CDK, but the Aspect didn't. Keeping both in the Stage means you never have to remember which is which.
+
+**Some values AWS refuses.** The first try at dev's name was "Learn Café (dev)". Every check passed except one: the CDK's built-in CloudFormation validation, which knows what AWS will accept. IAM roles can't have a tag value with brackets in it, and every role in the stack gets the `Cafe` tag:
+
+```text caption="npx cdk synth --quiet 'Dev/*' with the dev name set to Learn Café (dev), shortened"
+ERROR Tags.0.Value: 'Learn Café (dev)' does not match pattern '^[\p{L}\p{Z}\p{N}_.:/=+\-@]*$' (CloudFormation Validate)
+   Dev/Cafe/Custom::CDKBucketDeployment8693BB64968944B69AAFB0CC9EB8756C/ServiceRole/Resource (CustomCDKBucketDeployment8693BB64968944B69AAFB0CC9EB8756CServiceRole89A01265) aws-cdk-lib.aws_iam.CfnRole
+   Acknowledge with 'CloudFormation-Validate::F3031'
+lib/cafe-stack.ts:77:24
+ERROR Tags.0.Value: 'Learn Café (dev)' does not match pattern '^[\p{L}\p{Z}\p{N}_.:/=+\-@]*$' (CloudFormation Validate)
+   Dev/Cafe/PlaceOrderFunction/ServiceRole/Resource (PlaceOrderFunctionServiceRoleC9AC39DF) aws-cdk-lib.aws_iam.CfnRole
+   Acknowledge with 'CloudFormation-Validate::F3031'
+…
+Synthesis finished with errors
+```
+
+The pattern lists what a tag value may contain: letters, spaces, numbers and `_ . : / = + - @`. Brackets aren't in it. Acknowledging this one would be wrong, because AWS would only refuse the deploy later, so the fix is the setting: "Learn Café dev". Catching it in the synth, on your own computer, is much better than finding out halfway through a deploy.
+
+<PreferenceBlock for="hands-on" title="Break a setting and watch the synth catch it">
+
+On your own copy at `lesson-10-done`, change dev's `cafeName` in `cdk.json` to `"Learn Café (dev)"` and run `npx cdk synth --quiet 'Dev/*'`. Then run `npx cdk synth --quiet 'Prod/*'`: prod's name has no brackets, so it passes. Put the file back with `git restore cdk.json`.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A stack's environment is one account and Region. Without `env` it's environment-agnostic and goes wherever you're signed in; with `env` it's environment-specific and can only be deployed there.
+- Keep settings as context in `cdk.json`, read them with `app.node.getContext`, and override one for a single command with `-c key=value`. Prefix your own keys, and never put secrets there.
+- A Stage is one complete copy of the app. `new CafeStage(app, 'Dev', …)` and `new CafeStage(app, 'Prod', …)` make dev and prod from the same code, with stacks named `Dev-Cafe`, `Prod-Cafe` and so on.
+- Select Stage stacks with `'Dev/*'` or `'**'`: `--all` and plain `cdk synth` only pick top-level stacks. Add Aspects inside the Stage, because the App's Aspects stop at its edge.
+</KeyPoints>

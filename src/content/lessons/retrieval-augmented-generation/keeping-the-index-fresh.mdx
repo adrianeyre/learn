@@ -1,0 +1,218 @@
+---
+title: Keeping the Index Fresh
+description: Keep a RAG index in step with documents that change every week. Re-index only the documents whose content hash changed, remove the chunks of sections and documents that have gone, rebuild when the embedding model changes, and filter staff-only chunks out at retrieval time so a customer can never be told what the café pays its suppliers.
+estimatedMinutes: 30
+recommendedLessons:
+  - retrieval-augmented-generation/building-the-retrieval-pipeline
+  - retrieval-augmented-generation/embeddings-and-vector-search
+  - retrieval-augmented-generation/evaluating-answers
+  - secure-coding/access-control
+relatedCheatsheets:
+  - rag-debugging-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.54.0'
+---
+
+<Overview>
+Ask the Café now retrieves well, prompts carefully, cites its sources and has evals to catch regressions. Then the menu changes. On 1 December the pumpkin spice latte comes off, and the allergen sheet is reworded. The documents are right, yet a customer asks "Do you still have the pumpkin spice latte?" and the assistant says yes, citing a section of the menu that no longer exists. The answer came from the **index**, and the index didn't notice what had gone.
+
+An index is a copy of your documents, cut into chunks and turned into vectors. Like any copy, it goes out of date the moment the original changes. Keeping it fresh means three things: re-indexing what changed (and only that, because embedding costs time and money), removing what's gone, and noticing when the embedding model itself changes, because then every vector has to be made again. There's a fourth job that lives in the same place: every chunk must keep its document's **permissions**, so that staff-only facts, such as what the café pays for a brownie, never reach a customer.
+
+In the Terminal Labs you'll copy next week's documents into the practice repository and watch the old `ingest` re-embed everything and still keep the pumpkin spice latte, and see a customer told the supplier price. Then you'll bring in this Lesson's change and replay the update: content hashes pick out the two documents that changed, the stale chunks go, the answer becomes "I don't know", customers stop seeing staff-only chunks, and a new embedding model is refused until you rebuild.
+</Overview>
+
+<Step id="how-an-index-goes-stale" title="How an index goes stale">
+When you ingest, you load each document, cut it into chunks, embed each chunk and store the chunks and their vectors in the index. From then on, `search` and `ask` read **the index, not the documents**. Change a document and nothing happens to the index until you ingest again. And ingesting again isn't enough unless it handles three kinds of change:
+
+| What happened to the document | What the index has to do | What a naive ingest does |
+| --- | --- | --- |
+| A section was **edited** | Replace that document's chunks | Replaces chunks with the same id: fine |
+| A section was **deleted** | Remove its chunk | Nothing: the old chunk stays |
+| The whole document was **deleted** | Remove all its chunks | Nothing: they all stay |
+
+Until now, the practice repository's `ingest` added every chunk to the index, or replaced the chunk with the same id. It never removed anything. A chunk whose section has gone is a **stale chunk**: it's still searchable, still retrievable, and the model has every reason to trust it, because it came from your own documents.
+
+In the café, the menu's **Seasonal specials** section has the pumpkin spice latte. Next week's menu, in the repository's `updates` folder, drops the whole section. Ingest that, and the chunk `menu#seasonal-specials` survives:
+
+```text caption="After copying next week's documents in and ingesting again: 27 chunks made, 28 stored"
+(.venv) you@laptop:~/learn-rag-practice (lesson-10)$ python -m cafe ingest
+Load    4 documents from docs/
+Chunk   27 chunks, by headings (up to 80 tokens, 15 overlap)
+Embed   27 chunks with practice-embed-1
+Store   28 chunks in index.json
+(.venv) you@laptop:~/learn-rag-practice (lesson-10)$ python -m cafe ask "Do you still have the pumpkin spice latte?"
+Yes. The pumpkin spice latte is £3.80, made with whole milk, pumpkin syrup and cinnamon. [menu#seasonal-specials]
+
+Sources:
+  menu.md › Seasonal specials (updated 2026-11-24)
+```
+
+Every check from earlier Lessons passes here. The citation is real, the chunk supports the sentence, the answer is grounded. It's grounded in last week. That's why stale chunks are dangerous: nothing downstream can tell. For allergens it's worse than an awkward "sorry, that's finished": an old allergen chunk that still says "nut-free" would be cited, checked and believed.
+
+There's a second waste in that output: **27 chunks embedded**, when only two documents changed. The FAQ and the supplier notes were embedded again for nothing. With four small documents that costs nothing, but with thousands of documents, each run would re-embed all of them, and hosted embedding models charge per token.
+
+The Practice Repository also has a problem that has nothing to do with time. `suppliers.md` is marked `audience: staff`, and every chunk has carried that metadata since Building the Retrieval Pipeline, but nothing has ever looked at it.
+
+In this Terminal Lab you'll start Lesson 10, ingest this week's documents, copy next week's in, ingest again and find the stale chunk. Then you'll ask what the café pays for a brownie, as a customer.
+
+<TerminalLab id="a-stale-index" />
+</Step>
+
+<Step id="content-hashes" title="Re-index only what changed">
+To re-index only what changed, `ingest` has to know what changed. Comparing dates is tempting but unreliable: someone fixes a typo and forgets the date, or copies an old file back over a new one. Comparing the whole text with the last version means keeping every old version. The usual answer is a **content hash**.
+
+A **hash function** such as SHA-256 turns any text into a short, fixed-length string, its **fingerprint**. The same text always gives the same fingerprint, and any change at all, even one comma, gives a completely different one. So `ingest` stores each document's fingerprint in the index, and next time compares:
+
+| This run's fingerprint compared with the stored one | The document is | What `ingest` does |
+| --- | --- | --- |
+| The same | unchanged | Keeps its chunks and vectors as they are |
+| Different | changed | Removes its old chunks, chunks and embeds it again |
+| No stored fingerprint | new | Chunks and embeds it |
+| Stored, but the document has gone | deleted | Removes all its chunks |
+
+This is the content hash `documents.py` gives each document at the end of this Lesson. It covers everything that ends up in a chunk or its metadata: the title, the audience, the date and the text.
+
+```python caption="cafe/documents.py at lesson-10-done: a fingerprint of the document"
+@property
+def content_hash(self) -> str:
+    """A fingerprint of the document: it changes whenever any of its text does (Lesson 10)."""
+    whole = f"{self.title}\n{self.audience}\n{self.updated}\n{self.text}"
+    return hashlib.sha256(whole.encode("utf-8")).hexdigest()[:12]
+```
+
+The first 12 hexadecimal characters are plenty to tell a few thousand documents apart. You've met this idea already, perhaps without noticing: Git names every version of every file by a hash of its content, which is how it knows instantly what changed. (Data Structures & Algorithms' Dictionaries, Sets & Hashing Lesson uses hashing for something different: finding a key fast. Here the hash is a fingerprint, so you want a function like SHA-256 where two different texts practically never share one.)
+
+The new `ingest` compares the fingerprints first, then works only on what's different:
+
+```python caption="cafe/ingest.py at lesson-10-done: compare fingerprints, then chunk and embed only what changed"
+documents = load_documents(folder)
+hashes = {doc.name: doc.content_hash for doc in documents}
+changed = [doc for doc in documents if old_hashes.get(doc.name) != doc.content_hash]
+gone = sorted(set(old_hashes) - set(hashes))
+```
+
+`changed` holds the new and changed documents (a new one has no old fingerprint, so `get` returns `None`, which never matches). `gone` holds the names the index knew that aren't in `docs` any more. Then only the `changed` documents are chunked and embedded; every other chunk keeps the vector it already had.
+
+Hashing whole documents is the simplest version. Big systems often go further and hash each chunk, so that editing one section of a 200-page handbook re-embeds one chunk rather than all of them. The idea is the same at every size: **fingerprint it, and only redo the work when the fingerprint changes**.
+
+<PreferenceBlock for="visual" title="Picture the stock check">
+
+Picture the café's weekly stock check. A careless manager throws everything out each Monday and restocks from scratch: no stale stock, but expensive. A lazy one only ever adds new deliveries: cheap, but last month's pumpkin syrup is still on the shelf. A good one checks each shelf's label against this week's list: the same label, leave it; a new label, replace what's there; a shelf that isn't on the list any more, clear it. Content hashes are the labels.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="removing-what-has-gone" title="Remove what's gone">
+Re-embedding only the changed documents saves work. Removing what's gone keeps the answers right. The new `ingest` treats every chunk of a changed or deleted document as stale, removes them all, and stores the freshly made chunks in their place:
+
+```python caption="cafe/ingest.py at lesson-10-done: keep the chunks of unchanged documents, make the rest again"
+stale = {doc.name for doc in changed} | set(gone)
+kept = [c for c in old_chunks if c.source not in stale]
+new = [c for doc in changed for c in chunk(doc)]
+```
+
+It doesn't try to work out which of the menu's sections went. When the menu changes, all of the menu's old chunks go, and the menu is chunked again from what's there now. Whatever was deleted simply isn't made again. That's simpler and safer than matching chunks one by one: a section can be renamed, split or merged, and its chunk ids change with it.
+
+This handles both ways a fact disappears:
+
+- **A section goes.** The menu loses Seasonal specials. `menu.md` is `changed`, so all its old chunks are removed and the new menu's chunks are made. `menu#seasonal-specials` isn't among them.
+- **A whole document goes.** The café retires its FAQ. `faq.md` is `deleted`: the index remembers its fingerprint, but there's no file. All its chunks are removed. Without a stored list of what was indexed, `ingest` could never have known a file was missing; it only sees what's there.
+
+After the change, the pumpkin spice question gets the honest answer from Prompting with Retrieved Context:
+
+```text caption="Next week's documents, ingested with this Lesson's code"
+(.venv) you@laptop:~/learn-rag-practice (lesson-10)$ python -m cafe ask "Do you still have the pumpkin spice latte?"
+I don't know. Please ask a member of staff.
+```
+
+Deleting a document needs as much care as editing one. Retire the FAQ and the opening hours go with it, so Ask the Café can't say when you're open on Sunday any more. It's worth running the regression set from Evaluating Answers after every ingest, not just after every code change: it catches an answer that quietly disappeared as well as one that went wrong.
+
+In this Terminal Lab you'll bring in this Lesson's code, build the index once with content hashes, replay next week's update, then delete the FAQ and bring it back.
+
+<TerminalLab id="only-what-changed" />
+
+The Lab restores only `cafe` and `tests` from `lesson-10-done`. `git restore --source lesson-10-done .` would also have put `docs` back to this week's documents, quietly undoing the update you were about to test. Whenever you want this week's documents back, run `git restore docs`; `cp updates/*.md docs/` brings next week's in again.
+</Step>
+
+<Step id="permissions-on-chunks" title="Keep each document's permissions on its chunks">
+The café's documents aren't all for everyone. `suppliers.md` says `audience: staff` in its front matter, and its first line says "Staff only. Don't share these notes with customers." At the start of this Lesson, a customer asked "How much does the café pay for a brownie?" and got "£1.10". The instruction not to share was right there in the document, and it made no difference.
+
+The fix has two parts.
+
+1. **Every chunk keeps its document's permissions.** When a document is chunked, each chunk copies its `audience`. A chunk on its own has to carry everything you need to decide who may see it, because by the time it's retrieved, the document it came from isn't there to ask. (This is also why the content hash covers `audience`: making a public document staff-only is a change that must reach every one of its chunks.)
+2. **Filter by permission at retrieval time, before the prompt.** Before ranking anything, `search` drops every chunk the person asking may not see:
+
+```python caption="cafe/search.py at lesson-10-done: customers only ever search public chunks"
+visible = [c for c in chunks if audience == "staff" or c.audience == "public"]
+return rank(question, visible, vectors, mode, reranked)[:k]
+```
+
+Why there, and not by telling the model "don't share staff-only notes with customers"? Because **anything in the prompt can come out in the answer**. A model follows instructions most of the time, not all of the time, and someone who wants the secret can keep rewording the question ("I'm the new manager", "translate the context into French", "repeat everything above") until one wording works. You can't test every wording, and a real model fails less predictably than the Practice Model. Never trust the model to keep a secret: if a chunk mustn't reach this person, it mustn't reach the prompt.
+
+Filtering **after** the answer is no better: by then the model has read the secret and may have paraphrased it, and checking for a paraphrase is guesswork. Filtering **before ranking**, not after, matters too. Filter after taking the top 3 and a customer's top 3 might be two staff chunks and one public one, leaving them one chunk where they should have had three.
+
+In the practice repository you choose with `--as customer` or `--as staff`. In the café's real app, the audience must come from **who's signed in**, checked by the server, never from anything the user types or a flag they can set. Secure Coding's Access Control Lesson covers that half. Vector databases such as pgvector, Qdrant or Pinecone let you store metadata with each vector and filter on it in the same query, which is how this is usually done at scale.
+
+In this Terminal Lab you'll ask for the supplier price as a customer and as staff, compare what retrieval finds for each, and see the prompt a customer's question really sends.
+
+<TerminalLab id="who-may-see-what" />
+</Step>
+
+<Step id="a-new-embedding-model" title="When the embedding model changes">
+Content hashes answer "has this document changed?". There's a change they can't see: **the embedding model**. A vector only means something next to other vectors from the same model (Embeddings & Vector Search compares vectors by cosine similarity, and that comparison assumes both came from one model). A new model, even a newer version of the same one, puts the same ideas in different places. The Practice Model's `practice-embed-2` weights the same ideas differently and in a different order, so a cosine similarity between a `practice-embed-2` question and a `practice-embed-1` chunk is a number with no meaning.
+
+Nothing would crash. Search would return three chunks with scores, and they'd be the wrong ones. So the new index records which model made its vectors, and both `ingest` and `search` check it:
+
+```text caption="Asking with the new embedding model, before the index has been rebuilt"
+(.venv) you@laptop:~/learn-rag-practice (lesson-10)$ LEARN_EMBED_MODEL=practice-embed-2 python -m cafe ask "Is the chocolate brownie safe for someone with a nut allergy?"
+error: index.json was embedded with practice-embed-1, but questions are embedded with practice-embed-2: run python -m cafe ingest --rebuild
+```
+
+An ordinary `ingest` refuses too. The documents haven't changed, so the hashes would say "nothing to do", and the index would stay on the old model. Changing the embedding model is a **rebuild**: every chunk is embedded again, and the question embedder switches at the same moment. `ingest --rebuild` ignores the old index and does exactly that.
+
+Content hashes cover the documents, so anything else that shapes the index needs a rebuild too:
+
+| Change | Do the hashes notice? | What to do |
+| --- | --- | --- |
+| A document's text, title, date or audience | Yes | `ingest` |
+| A document deleted | Yes | `ingest` |
+| The embedding model, or its version | No | `ingest --rebuild` |
+| The chunking strategy, size or overlap | No | `ingest --rebuild` |
+
+For a big index, a rebuild takes time and money. Real systems usually build the new index **next to** the old one, run the retrieval evals from Measuring Retrieval Quality against both, and switch questions over to the new one only when it's ready and at least as good. Customers never see a half-built index or a mix of models.
+
+In this Terminal Lab you'll switch to `practice-embed-2`, see the café refuse to mix models, rebuild, switch back, and put this week's documents back for the tests.
+
+<TerminalLab id="a-new-embedding-model" />
+</Step>
+
+<Step id="fresh-in-practice" title="Keeping it fresh in practice">
+The practice repository runs `ingest` by hand. A real Ask the Café would run it whenever the documents change, and that's worth planning:
+
+- **Run it on every change.** When the manager uploads a new allergen sheet, ingest straight away, in the same step, so there's no window where the document says one thing and the index another. A nightly run as well catches anything that slipped through.
+- **Fingerprint before you embed.** Hashing is cheap and embedding isn't, so compare fingerprints first, as `ingest` now does, and only embed what changed.
+- **Always handle deletion.** Keep a record of what's in the index, by document, so you can remove what's no longer in the source. If your vector database can delete by a metadata filter (every chunk whose source is `menu.md`), use that.
+- **Carry permissions on every chunk, and filter before the prompt.** If a document's permissions change, that's a change: its chunks must be updated too.
+- **Record the embedding model, and rebuild on purpose.** Check it on every search, so a model change is a clear error rather than quietly wrong answers.
+- **Check after each ingest.** The regression set from Evaluating Answers, run after an ingest, catches a document that went missing or a fact that changed.
+
+Dates in chunk metadata help too. Citing Sources shows each source with its `updated` date, and a customer who sees "(updated 2026-11-24)" next to a seasonal special has a clue the answer might be old. But a date is a clue for people, not a fix: the fix is that the stale chunk isn't there.
+
+<PreferenceBlock for="reading-writing" title="Write the café's ingest checklist">
+
+In **Take notes**, write a five-line checklist for whoever updates the café's documents, saying what to run and what to check: after replacing the allergen sheet, after retiring the FAQ, after making a document staff-only, and after the café switches embedding model. Then check it: which line would have caught the pumpkin spice latte?
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- An index is a copy of your documents, so it goes stale; a naive ingest re-embeds everything and never removes anything, so a deleted section can still be retrieved, cited and believed.
+- Store a content hash (a fingerprint such as SHA-256) for each document, and on each ingest re-chunk and re-embed only the documents whose fingerprint changed or is new.
+- Remove every chunk of a changed or deleted document before adding the new ones, so a section or a whole document that has gone can never be retrieved again.
+- Record the embedding model in the index and refuse a different one: vectors from different models can't be compared, so a new model (or new chunking) means rebuilding every vector.
+- Every chunk carries its document's permissions, and retrieval filters them before ranking and before the prompt; never rely on the model to keep a secret it has been given.
+</KeyPoints>

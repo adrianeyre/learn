@@ -1,0 +1,121 @@
+---
+title: Idempotency, Ordering & Delivery
+description: Learn what a broker really promises about delivery, then make the café's consumers safe when an event arrives twice or out of order.
+estimatedMinutes: 20
+recommendedLessons:
+  - event-driven-architecture/cqrs
+  - event-driven-architecture/event-schemas-and-versioning
+  - kafka/delivery-guarantees
+relatedCheatsheets:
+  - reliability-checklist
+  - eda-patterns-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+So far the café's event bus has been perfect: every event arrives exactly once, in the order it was published. Real brokers can't promise that. A network blip, a crash at the wrong moment or a consumer that restarts can mean an event is delivered **twice**. Events that travel by different routes can arrive **out of order**. If the kitchen makes a latte every time it hears "order placed", a duplicate means two lattes, and only one customer.
+
+This Lesson is about the three things every event-driven system has to get right: what **delivery** the broker promises, making consumers **idempotent** so a duplicate does no harm, and coping when the **order** of events isn't what you expected. You meet these everywhere: a payment taken twice, an email sent three times, a parcel marked "delivered" and then "out for delivery".
+
+It builds on Event Sourcing and CQRS, which gave every event an id and a place in the store. The next Lesson, Event Schemas & Versioning, deals with a different kind of surprise: an event whose shape has changed.
+
+In the two Terminal Labs you'll make the café's bus deliver events twice and newest first, watch things go wrong, bring in tests that prove it, and then switch to the fixed café and see each problem handled safely.
+</Overview>
+
+<Step id="delivery-guarantees" title="What a broker can promise">
+When a broker hands an event to a consumer, it needs to know the consumer has dealt with it. The consumer says "done" (Kafka calls it committing an offset; other brokers call it an **acknowledgement**). The trouble is the moment between doing the work and saying "done". If the consumer crashes there, what should the broker do?
+
+- **At-most-once**: the consumer says "done" before doing the work. If it crashes, the event is lost. Never a duplicate, but sometimes nothing.
+- **At-least-once**: the consumer says "done" after doing the work. If it crashes, the event is delivered again. Never lost, but sometimes twice. This is what most systems choose.
+- **Exactly-once**: every event handled once and only once. Within a single system, such as Kafka on its own, it can be done with care. Across a broker and something else, such as an email or a payment, it can't be guaranteed.
+
+So the safe assumption is: **every event may arrive more than once**. Instead of hoping for exactly-once delivery, build consumers that give the right result however many times an event arrives. That gives you exactly-once *effects* on top of at-least-once delivery.
+</Step>
+
+<Step id="duplicates" title="When an event arrives twice">
+At `lesson-8-start`, the café's bus can pretend to be an unreliable broker. `--deliver twice` delivers every event twice, as at-least-once delivery sometimes does. `--deliver newest-first` lets an event published while another is still being delivered jump the queue, so it can arrive before an older one.
+
+Notice what does and doesn't go wrong. The kitchen makes the latte twice, and the stock room counts the milk twice. But Ali's points are still right, because since the Event Sourcing Lesson they're worked out from the event store, where each event is saved only once. State built from the log is safe; side effects done by handlers aren't.
+
+In this Terminal Lab you'll see both problems for real, then bring in two tests from the fixed café and watch them fail.
+
+<TerminalLab id="duplicates-and-late-events" />
+</Step>
+
+<Step id="idempotent-consumers" title="Idempotent consumers: twice is the same as once">
+Something is **idempotent** if doing it twice has the same result as doing it once. Pressing a lift's call button is idempotent: pressing it again doesn't call two lifts. "Set the milk to 9" is idempotent; "take one milk away" is not.
+
+Some handlers can be written to be naturally idempotent. For the rest, the usual fix is to remember which events you've already handled. Every event in the café has a unique id, such as `evt-0001`, so each part keeps an **inbox** of the ids it has handled and skips any it has seen before:
+
+```python caption="The Inbox, in cafe/inbox.py at lesson-8-done"
+class Inbox:
+    """Remembers which events a part has already handled, so handling the same event twice does nothing.
+
+    That makes the part an idempotent consumer: one delivery or ten, the result is the same. A real system keeps
+    the handled ids in its database, saved in the same transaction as the work itself; here they're kept in memory.
+    """
+
+    def __init__(self, name):
+        self.name = name
+        self.handled = set()
+
+    def first_time(self, event):
+        if event.id in self.handled:
+            print(f"{self.name}: already handled {event.id}, skipping it")
+            return False
+        self.handled.add(event.id)
+        return True
+```
+
+The kitchen, stock room, loyalty scheme and screen each check `self.inbox.first_time(event)` before doing anything. Note the comment: in a real system, the handled id must be saved **together with** the work, in one database transaction. If you save the id first and crash before the work, the event is lost; save the work first and crash before the id, and it's done twice.
+</Step>
+
+<Step id="ordering" title="When events arrive out of order">
+Duplicates are one surprise; order is the other. With `--deliver newest-first`, the screen hears "order 1 ready" before "order 1 placed". It shows "ready to collect", then flips back to "preparing", and the customer waits forever.
+
+Brokers usually only promise order within one stream. Kafka keeps order within one partition, which is why events about the same order should share a key. Across different topics, or different partitions, there's no promise at all. So consumers should be ready for it. Common ways are:
+
+- **Never move backwards**: if an order can only go forwards (preparing, then ready), ignore an event that would move it back.
+- **Version or sequence numbers**: each event about one thing carries a number, and a consumer ignores any older than the one it has.
+- **Wait for the missing one**: hold an early event until the one before it arrives. This is harder, and rarely needed.
+
+The fixed screen uses the first:
+
+```python caption="The screen never moves an order backwards, in cafe/screen.py at lesson-8-done"
+    def move(self, order_id, stage):
+        """Shows the order's new stage, unless it's already further on: then this event arrived late."""
+        current = self.showing.get(order_id)
+        if current and STAGES.index(current) >= STAGES.index(stage):
+            print(f"screen: order {order_id} is already {current}, so a late '{stage}' is ignored")
+            return False
+        self.showing[order_id] = stage
+        return True
+```
+</Step>
+
+<Step id="try-the-fix" title="Handle each event once, in any order">
+`lesson-8-done` adds the Inbox to every part, and makes the screen never move backwards. Nothing about the bus changed: it can still deliver twice or newest first. The consumers are what got safer, and that's the point. You can't stop a broker redelivering, but you can make redelivery harmless.
+
+In this Terminal Lab you'll switch to the fixed café, run the same unreliable orders, and see every duplicate and late event handled safely.
+
+<TerminalLab id="handled-once" />
+
+<PreferenceBlock for="reading-writing" title="Spot the unsafe handlers">
+
+Think of a system you know, such as a shop, a booking site or a game. Write down three things it does when something happens, such as "send a confirmation email". For each, note in your Notes whether doing it twice would be harmless, and if not, what id it could remember to make it idempotent.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Brokers usually deliver at least once, so assume any event may arrive more than once.
+- An idempotent consumer gives the same result however many times an event arrives.
+- Remember the ids of handled events (an inbox), saved in the same transaction as the work.
+- Order is usually only kept within one stream or partition; design consumers to cope with late events.
+- A simple rule like "never move backwards" stops a late event undoing newer news.
+</KeyPoints>

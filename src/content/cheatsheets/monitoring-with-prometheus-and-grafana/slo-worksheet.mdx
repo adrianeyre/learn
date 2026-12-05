@@ -1,0 +1,125 @@
+---
+title: SLO Worksheet
+description: A fill-in worksheet for turning a service level objective into Prometheus rules. Choose the SLI and the target, work out the error budget, write the recording rules and multi-window burn-rate alerts, test them with promtool and plan the SLO dashboard, with the Learn Café's 99.5% SLO filled in as an example.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Prometheus: '3.16.0'
+    promtool: '3.16.0'
+    Alertmanager: '0.35.1'
+    Grafana: '13.3.2'
+---
+
+## 1. The SLO
+
+Fill in the right-hand column for your service. The café's answers are in the middle.
+
+| Question | The café | Yours |
+| --- | --- | --- |
+| Service and user journey | The café's API: customers browse and order | |
+| **Good** event | A request that didn't answer 5xx | |
+| Events left out | None (4xx counts as good: the customer's mistake) | |
+| **SLI** metric | `http_requests_total{job="cafe"}` (counter, `status` label) | |
+| **Target** | 99.5% | |
+| **Window** | 30 days | |
+| Owner, and who is paged | The café team: `team="cafe"` | |
+
+Write it as one sentence: _99.5% of requests to the café succeed (don't answer 5xx), measured over 30 days._
+
+A latency SLO works the same way, counting requests under a bucket bound as good: `sum(rate(http_request_duration_seconds_bucket{job="cafe", route="/orders", le="0.25"}[5m])) / sum(rate(http_request_duration_seconds_count{job="cafe", route="/orders"}[5m]))`.
+
+## 2. The error budget
+
+| Line | Sum | The café | Yours |
+| --- | --- | --- | --- |
+| A | Error budget = 1 − target | 1 − 0.995 = **0.005** (0.5%) | |
+| B | Requests in the window (rate × seconds) | 2/s × 2,592,000 s ≈ 5.2 million | |
+| C | Failures allowed = A × B | ≈ 25,900 | |
+| D | Burn rate = error ratio ÷ A | 2% failing ÷ 0.005 = **4** | |
+| E | Days until the budget's gone = window ÷ D | 30 ÷ 4 = 7½ days | |
+
+| Target | Budget | 30 days of full outage allowed |
+| --- | --- | --- |
+| 99% | 1% | 7 h 12 min |
+| 99.5% | 0.5% | 3 h 36 min |
+| 99.9% | 0.1% | 43 min |
+| 99.99% | 0.01% | 4 min |
+
+## 3. Burn-rate alerts
+
+Each threshold is **burn rate × budget (line A)**. An alert fires only when the long **and** the short window are both over it.
+
+| Burn rate | Long window | Short window | Spends | Severity | The café's threshold | Yours |
+| --- | --- | --- | --- | --- | --- | --- |
+| 14.4 | 1 h | 5 m | 2% | page | 14.4 × 0.005 = 0.072 | |
+| 6 | 6 h | 30 m | 5% | page | 6 × 0.005 = 0.03 | |
+| 3 | 1 d | 2 h | 10% | ticket | 3 × 0.005 = 0.015 | |
+| 1 | 3 d | 6 h | 10% | ticket | 1 × 0.005 = 0.005 | |
+
+## 4. Recording rules
+
+One rule per window: `5m`, `30m`, `1h`, `2h`, `6h`, `1d`, `3d`. Name them `level:metric:operations`.
+
+```yaml caption="Recording rules: copy this rule for each window, changing the [5m] and the name"
+groups:
+  - name: cafe-slo-recording
+    rules:
+      - record: cafe:http_errors:ratio_rate5m
+        expr: (sum(rate(http_requests_total{job="cafe", status=~"5.."}[5m])) or vector(0)) / sum(rate(http_requests_total{job="cafe"}[5m]))
+      - record: cafe:slo_availability:objective
+        expr: vector(0.995)
+```
+
+`or vector(0)` makes the ratio 0, not empty, when nothing has failed yet.
+
+## 5. Alerting rules
+
+```yaml caption="Two alerts from the same SLO: page for a fast burn, ticket for a slow one"
+  - name: cafe-slo-alerts
+    rules:
+      - alert: CafeErrorBudgetBurnFast
+        expr: |
+          (cafe:http_errors:ratio_rate1h > (14.4 * 0.005) and cafe:http_errors:ratio_rate5m > (14.4 * 0.005))
+          or
+          (cafe:http_errors:ratio_rate6h > (6 * 0.005) and cafe:http_errors:ratio_rate30m > (6 * 0.005))
+        labels: { severity: page, team: cafe, service: cafe }
+        annotations: { summary: The café is burning its error budget fast }
+      - alert: CafeErrorBudgetBurnSlow
+        expr: |
+          (cafe:http_errors:ratio_rate1d > (3 * 0.005) and cafe:http_errors:ratio_rate2h > (3 * 0.005))
+          or
+          (cafe:http_errors:ratio_rate3d > (1 * 0.005) and cafe:http_errors:ratio_rate6h > (1 * 0.005))
+        labels: { severity: ticket, team: cafe, service: cafe }
+        annotations: { summary: The café is slowly burning its error budget }
+```
+
+No `for:`: the long window already proves the burn is real. Alertmanager routes on the labels: `severity="ticket"` goes to `cafe-tickets`, the rest of the café's alerts to `cafe-pager`.
+
+## 6. Check, test and load
+
+| ✓ | Step | Command (from `sample-app`, with `COMPOSE_FILE=compose.monitoring.yaml`) |
+| --- | --- | --- |
+| ☐ | The file is valid | `docker compose run --rm promtool check rules prometheus/rules/cafe-slo.yml` |
+| ☐ | A fast burn fires both alerts; 0.2% fires neither | `docker compose run --rm promtool test rules prometheus/tests/cafe-slo.test.yml` |
+| ☐ | Prometheus loads it | `docker compose run --rm tools curl -s -X POST http://prometheus:9090/-/reload` |
+| ☐ | The SLI is recorded | `docker compose run --rm promtool query instant http://prometheus:9090 'cafe:http_errors:ratio_rate1h'` |
+| ☐ | The alerts reach the right receiver | `docker compose run --rm amtool alert query`, then `docker compose logs pager` |
+
+```yaml caption="A unit test's input: 10% of requests fail for 2 hours (0+10x120 means 0, 10, 20, … 120 times)"
+input_series:
+  - series: 'http_requests_total{job="cafe", route="/orders", status="201"}'
+    values: '0+90x120'
+  - series: 'http_requests_total{job="cafe", route="/orders", status="500"}'
+    values: '0+10x120'
+```
+
+## 7. The SLO dashboard
+
+| Panel | Type | Query | Yours |
+| --- | --- | --- | --- |
+| Availability (30 days) | Stat | `1 - ((sum(increase(http_requests_total{job="cafe", status=~"5.."}[30d])) or vector(0)) / sum(increase(http_requests_total{job="cafe"}[30d])))` | |
+| Error budget left | Gauge | The same error ratio, `÷ (1 - 0.995)`, taken from 1: 1 is untouched, below 0 is missed | |
+| Burn rate (1 hour) | Stat | `cafe:http_errors:ratio_rate1h / (1 - 0.995)`, orange from 1, red from 14.4 | |
+| Burn rate by window | Time series | `ratio_rate5m`, `ratio_rate1h`, `ratio_rate6h`, each `/ (1 - 0.995)` | |
+
+Save the dashboard as JSON in Grafana's dashboards folder (`monitoring/grafana/dashboards/cafe-slo.json`), so it's reviewed and versioned like the rules.

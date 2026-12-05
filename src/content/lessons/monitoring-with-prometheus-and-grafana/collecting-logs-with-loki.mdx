@@ -1,0 +1,215 @@
+---
+title: Collecting Logs with Loki
+description: Ship the Learn Café's JSON logs to Loki through the OpenTelemetry Collector, choose labels that keep Loki fast and see what a high-cardinality label does, then find, filter and count log lines with LogQL.
+estimatedMinutes: 30
+recommendedLessons:
+  - monitoring-with-prometheus-and-grafana/from-principles-to-a-stack
+  - monitoring-with-prometheus-and-grafana/dashboards-with-grafana
+  - observability/logs-that-help
+  - observability/log-context-and-correlation-ids
+  - command-line/searching
+  - monitoring-with-prometheus-and-grafana/traces-with-tempo
+relatedCheatsheets:
+  - grafana-stack-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    Docker Compose: '5.8'
+    Loki: '3.7.11'
+    logcli: '3.7.11'
+    OpenTelemetry Collector Contrib: '0.166.0'
+    Grafana: '13.3.2'
+cloud: false
+hrCallout: false
+---
+
+<Overview>
+When the café has a problem, the first thing anyone asks is "what do the logs say?". On one laptop you can scroll through `docker compose logs`. In production there are many copies of many services, each writing hundreds of lines a minute, and the containers that wrote yesterday's lines may already be gone. You need the logs in one place, kept for a while, and searchable. That's what **Loki** is for.
+
+Loki is unusual. Most log databases index every word of every line, which makes them big and expensive. Loki indexes only a few **labels** on each group of lines, such as which service wrote them, and searches the text itself only when you ask. That makes it cheap to run, as long as you choose your labels well. Choosing them badly, for example making every order id a label, is the most common way to make Loki slow, so this Lesson spends time on why.
+
+You'll follow the café's logs from the app to Loki: the café and the kitchen write JSON lines, the OpenTelemetry Collector reads them and sends them on, and Loki stores them by label. Then you'll learn **LogQL**, Loki's query language: pick streams by label, filter lines by their text, pull fields out of the JSON, and turn lines into numbers such as "how many orders failed in the last 5 minutes".
+
+In the Terminal Labs you'll start the Lesson's stack, where the kitchen fails 1 order in 10, and check that the logs reach Loki with `logcli`, Loki's command-line tool. You'll push 50 badly labelled lines and watch the number of streams jump. Then you'll query the café's logs with LogQL to find the failed orders, their traces and how many there were.
+</Overview>
+
+<Step id="json-logs" title="Logs a machine can read">
+The Observability Course showed why a log line should be **structured**: a set of named fields, not a sentence. The café and the kitchen write each line as one JSON object, because `compose.monitoring.yaml` sets `LOG_FORMAT=json` for them:
+
+```json caption="One line from the kitchen's log, spread out to read"
+{
+  "time": "2026-12-03T20:35:51.870Z",
+  "level": "info",
+  "service": "kitchen",
+  "msg": "request",
+  "method": "POST",
+  "path": "/tickets",
+  "route": "/tickets",
+  "status": 201,
+  "duration_ms": 32.6,
+  "trace_id": "c4b2e833dec7bffca921a4d6d46cb90d",
+  "span_id": "cf7d3734a4388183"
+}
+```
+
+In the file it's all on one line: one event, one line. Every line has the same first four fields: `time`, `level`, `service` and `msg`. A request line adds what was asked for and how it went; an event line, such as `"msg": "ticket made"`, adds its own fields. The `trace_id` ties the line to the trace of the request that wrote it.
+
+Because each field has a name, a tool never has to guess. "Every error from the kitchen in the last 10 minutes" becomes a precise question, not a hopeful text search.
+</Step>
+
+<Step id="from-file-to-loki" title="From a log file to Loki">
+The café's lines travel to Loki in three hops:
+
+1. **The app writes them twice**: to its normal output, which `docker compose logs` shows, and to a file. `LOG_FILE=/data/kitchen.log` names the file, on a volume the kitchen and the Collector share.
+2. **The Collector reads the file.** Its `file_log` receiver **tails** the file: it keeps reading new lines as they're added, and remembers where it got to.
+3. **The Collector sends them to Loki** over OTLP, at Loki's `/otlp` address.
+
+On the way, the receiver's **operators** read each line's JSON, so the Collector knows its time, its level, its trace and which service wrote it:
+
+```yaml caption="The file_log receiver in monitoring/otel-collector/config.yaml (shortened)"
+file_log:
+  include: [/var/log/cafe/*.log]
+  operators:
+    - type: json_parser # read the line's JSON...
+      parse_to: attributes.line
+      timestamp: # ...use its "time" as the log's time
+        parse_from: attributes.line.time
+      severity: # ...and its "level" as the log's level
+        parse_from: attributes.line.level
+    - type: trace_parser # keep the trace and span ids
+      trace_id:
+        parse_from: attributes.line.trace_id
+    - type: copy # "service" becomes the service's name
+      from: attributes.line.service
+      to: resource["service.name"]
+```
+
+When Loki receives the logs, it turns the service's name into a label called **`service_name`**. The line itself is kept exactly as the app wrote it.
+
+On Kubernetes there's no shared file: the Collector reads every container's output from the Node instead. You'll see that in Lesson 9. Either way, the app just writes lines and something else ships them.
+
+Try it in the Lab. You'll start this Lesson's stack, see the same line in the kitchen's output and in its file, then ask Loki which labels it has.
+
+<TerminalLab id="ship-the-logs" />
+
+The kitchen's lines made it all the way: Loki has two values of `service_name`, `cafe` and `kitchen`, and each line came with its trace id.
+</Step>
+
+<Step id="labels-and-streams" title="Labels pick streams; the rest is content">
+Loki groups lines into **streams**. A stream is every line with exactly the same set of labels. `{service_name="kitchen", deployment_environment="compose"}` is one stream; the café's lines are another. Loki keeps each stream's lines together, compressed, in **chunks**.
+
+Loki's index is tiny, because it only records which streams exist and where their chunks are. It does **not** index the words in each line. So every query has two parts:
+
+1. **Choose streams by label.** This uses the index, so it's fast, however much data there is.
+2. **Search the lines in those streams.** This reads and decompresses the chunks, so it's slower, but only for the streams you chose.
+
+That's why a good label is something you'll filter by first in nearly every query, such as which service or which environment. Everything else (the status, the order, the trace) is **content**: it stays in the line, and you search for it in step 2.
+
+The `logcli query` output in the Lab showed one more kind of field. Fields such as `trace_id`, `span_id` and `detected_level` came with each line from the Collector, but they aren't labels. Loki keeps them as **structured metadata**: stored next to each line, easy to filter on, but not in the index, so they don't make new streams.
+
+<PreferenceBlock for="visual" title="Picture streams as drawers">
+
+Think of Loki as a cabinet of drawers. Each label set is one drawer: "kitchen, compose" and "café, compose". The index is the labels on the drawer fronts. Choosing streams means opening the right drawers; searching lines means reading through the papers inside them. A cabinet with two drawers is quick to use. A cabinet with a drawer for every order is not.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="cardinality" title="Why high-cardinality labels hurt">
+The **cardinality** of a label is how many different values it has. `service_name` has two at the café. `deployment_environment` has one. Those are **low-cardinality** labels: perfect.
+
+Now imagine making the order id a label, so you can "find order 26 quickly". Every order has a different id, so every order makes a **new stream**. A busy café makes thousands of streams a day, each holding one or two lines. That hurts in three ways:
+
+- **The index grows** with every stream, and has to be read for every query.
+- **Chunks become tiny.** Loki is built to compress big chunks of similar lines. Thousands of one-line chunks waste space and are slow to read.
+- **Loki starts refusing data.** It has limits on streams to protect itself, so new lines may be dropped.
+
+The same goes for user ids, trace ids, request paths with ids in them, and IP addresses. Keep them in the line, and filter on them with LogQL. A good rule: a label should have a handful of values, maybe tens, never one per request.
+
+`logcli series --analyze-labels` shows how many streams there are and how many values each label has. In the Lab you'll check the café's labels, then run a script that pushes 50 lines straight to Loki's push API, each with its order id as a label. (Don't do that for real.)
+
+<TerminalLab id="labels-and-cardinality" />
+
+Fifty lines made fifty new streams: one bad label turned 2 streams into 52. At the real café, with thousands of orders a day, that would never stop growing. The order id belongs in the line, where the café already puts it.
+</Step>
+
+<Step id="logql-selectors" title="LogQL: choose streams, then filter lines">
+A **LogQL** query starts with a **stream selector** in curly brackets, the same idea as Prometheus's label matchers:
+
+```logql caption="Stream selectors: one service, any service but the kitchen, or every service"
+{service_name="cafe"}
+{service_name!="kitchen"}
+{service_name=~".+"}
+```
+
+`=` means equal, `!=` means not equal, and `=~` means "matches this regular expression"; `.+` matches any value. Then **line filters** keep or drop lines by their text:
+
+```logql caption="Line filters: keep lines containing some text, drop lines containing it, or match a regular expression"
+{service_name="cafe"} |= "kitchen could not"
+{service_name="cafe"} != "GET"
+{service_name="cafe"} |~ "status\": 5[0-9][0-9]"
+```
+
+Line filters are fast because they just look for text, but they're blunt. `|= "500"` would also match an order id of 500, and the regular expression above matches the café's `"kitchen_status": 500` lines as well as its failed requests, because both contain `status": 5`. For anything about a field, parse the line first.
+</Step>
+
+<Step id="logql-json" title="Parse the JSON and filter on fields">
+The **`json` parser**, written `| json`, reads each line's JSON and turns every field into a label for the rest of the query. You can then filter on those fields properly, with comparisons:
+
+```logql caption="Café requests that failed, and café orders that took over 50 ms"
+{service_name="cafe"} | json | status >= 500
+{service_name="cafe"} | json | route="/orders" | duration_ms > 50
+```
+
+These labels exist only while the query runs. They don't make streams, so a field with thousands of values is fine here. That's the right home for order ids and trace ids.
+
+**`line_format`** rewrites each line from its fields, so you see only what matters:
+
+```logql caption="Show each failed café request as its status and trace id"
+{service_name="cafe"} | json | status >= 500 | line_format "{{.status}} {{.path}} {{.trace_id}}"
+```
+
+Structured metadata needs no parser at all. `{service_name="cafe"} | trace_id="c4b2e833dec7bffca921a4d6d46cb90d"` finds every line of one trace, from the café, because the Collector stored the trace id beside each line.
+
+Order matters: put the stream selector and line filters first, and the parser after. Every step works only on the lines the step before let through, so cheap filters first keep queries fast.
+</Step>
+
+<Step id="logql-metrics" title="Turn log lines into numbers">
+LogQL can also count. A **metric query** wraps a log query in a function over a time range, and gives numbers instead of lines:
+
+```logql caption="How many failed café requests in each 5 minutes, and how many lines a second each service writes"
+count_over_time({service_name="cafe"} | json | status >= 500 [5m])
+sum by (service_name) (rate({service_name=~".+"} [1m]))
+```
+
+`count_over_time(… [5m])` counts the matching lines in the 5 minutes before each moment. `rate(… [1m])` gives lines per second. `sum by (service_name)` adds the results up for each service, just like PromQL, which you'll learn in Lesson 4.
+
+When should you count log lines rather than use a Prometheus metric? Metrics are cheaper and faster for anything you'll graph all the time, such as the error rate. Counting logs is great for a question you didn't plan for, such as "how many 502s mentioned the kitchen?".
+
+In the Lab you'll find the kitchen's failures in the café's logs, pull out their trace ids, and count them by status:
+
+<TerminalLab id="query-with-logql" />
+
+The café's 502s line up with the kitchen's failures, and each one came with the trace id that leads to the whole story. That's the logs side of debugging: find the lines, then follow the trace.
+</Step>
+
+<Step id="logs-in-grafana" title="Logs in Grafana, and on to the trace">
+`logcli` is handy in a terminal, but most of the time you'll read logs in Grafana. Open [http://localhost:3000](http://localhost:3000), choose **Explore**, and pick the **Loki** data source. Type a LogQL query into the code editor, such as `{service_name="cafe"} | json | status >= 500`, and run it. Grafana shows a bar chart of how many lines matched over time, with the lines below.
+
+Open one line, and you'll see its fields and structured metadata. Next to `trace_id` there's a **View trace** button: the Loki data source has a **derived field** that turns every trace id into a link to Tempo. One click takes you from "this order failed" to the trace that shows where.
+
+<PreferenceBlock for="hands-on" title="Find a failed order in Grafana">
+
+In Explore, run `{service_name="kitchen"} | json | level="error"`. Open the newest line and click **View trace**. Then switch the query to `{service_name="cafe"} | json | status >= 500` and check the café's 502 has the same trace id.
+
+</PreferenceBlock>
+
+When you're done, stop the stack with `docker compose down --volumes`, or start the next Lesson with `scripts/monitoring-lesson.sh 3`.
+</Step>
+
+<KeyPoints>
+- The café writes **JSON log lines** to a file; the Collector's `file_log` receiver tails it, parses each line and sends it to Loki over OTLP, where `service` becomes the `service_name` label.
+- Loki indexes only **labels**. Each different label set is a **stream**; the line's content is searched only when you query.
+- Keep labels **low-cardinality** (a few values, such as service and environment). Ids, users and paths go in the line, or in structured metadata, never in labels.
+- **LogQL** picks streams with `{…}`, filters lines with `|=` and `!=`, parses fields with `| json` and counts with `count_over_time` and `rate`.
+</KeyPoints>

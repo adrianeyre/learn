@@ -1,0 +1,268 @@
+---
+title: Load Balancers
+description: Tell layer 4 load balancing from layer 7, compare round robin with least connections on the Learn Café's two menu services, and explain health checks and sticky sessions.
+estimatedMinutes: 30
+recommendedLessons:
+  - networking-for-developers/proxies-reverse-proxies
+  - kubernetes-fundamentals/services-and-networking
+  - kubernetes-fundamentals/scaling-and-self-healing
+  - kubernetes-cloud/cloud-load-balancers-and-ingress
+  - networking-for-developers/dns
+  - networking-for-developers/tcp-udp-ports
+lastVerified:
+  date: 2026-12-05
+  tools:
+    nginx: '1.30.8'
+    curl: '8.23.0'
+    Docker Engine: '29.10.1'
+    Docker Compose: '5.8.0'
+    GNU sed: '4.9'
+relatedCheatsheets:
+  - network-debugging-commands
+---
+
+<Overview>
+One server can only do so much. When a website gets busy, you run several copies of the same service and put a **load balancer** in front of them: a proxy whose job is to share the requests out, so no one copy is swamped and the website keeps working when a copy breaks. Almost every website you use has one, and so do Kubernetes clusters and cloud platforms.
+
+Load balancers make choices you need to understand as a developer. **Where** in the request do they look: just at addresses and ports (**layer 4**), or at the HTTP request itself (**layer 7**)? **How** do they choose a server: taking turns (**round robin**) or picking the least busy one (**least connections**)? How do they notice a broken server (**health checks**)? And what happens to a visitor whose basket is stored on one server, when the next request goes to another (**sticky sessions**)? Get these wrong and you see bugs that come and go: a logout on every other click, or one slow server making a random half of the requests slow.
+
+The Learn Café's nginx proxy is already a load balancer: it shares menu requests between `menu-1` and `menu-2`. In this Lesson you'll watch it take turns, see why taking turns goes wrong when some requests are slow, switch it to least connections, then stop one menu service and watch the proxy carry on without it.
+
+There are three Terminal Labs: watch round robin, switch to least connections, and take a server down. Start from a fresh café at this Lesson's starting point, which already has the `/orders/` route from the last Lesson: from the folder above `learn-networking-practice`, run `bash learn/src/practice/networking-practice/setup.sh --force --lesson 8`.
+</Overview>
+
+<Step id="share-the-work" title="Share the work between servers">
+Picture a café with one till. On a quiet morning it's fine. At lunchtime the queue goes out of the door, and if the till breaks, nobody gets served at all. Open a second till and put someone at the door saying "next free till, please", and you've fixed both problems: twice the customers served, and if one till breaks, the other keeps going.
+
+That person at the door is a **load balancer**. Running several copies of a service and spreading the requests over them is called **scaling out** (or horizontal scaling). It gives you two things:
+
+- **Capacity:** more copies can handle more requests at once.
+- **Availability:** if one copy crashes or is being updated, the others keep answering.
+
+The Learn Café runs its menu service twice, `menu-1` and `menu-2`, and nginx shares requests between them. In nginx, the group of servers is an `upstream` block, and a `location` sends requests to the group:
+
+```nginx caption="The café's load balancing, from proxy/conf.d/cafe.conf at the start of this Lesson"
+upstream menu {
+    zone menu 64k;
+    server menu-1:8001;
+    server menu-2:8001;
+}
+
+location /menu/ {
+    proxy_pass http://menu/;
+}
+```
+
+The servers in a group are often called **backends** or **upstreams**, and the group a **pool**. The `zone` line gives all of nginx's worker processes one shared view of the pool, so they take turns together and agree about which servers are working.
+
+A load balancer is a reverse proxy, with sharing as its main job. Many reverse proxies, like the café's, do both: route by path _and_ share the work.
+</Step>
+
+<Step id="layer-4-and-layer-7" title="Layer 4 or layer 7?">
+Load balancers come in two kinds, named after the layer of the network they look at.
+
+A **layer 4** load balancer works at the **transport** layer: TCP and UDP. It sees addresses and ports, and nothing more. When a new connection arrives, it picks a server and passes the bytes through without reading them. It doesn't know whether they're HTTP, a database's own protocol or encrypted with TLS, and it doesn't care.
+
+A **layer 7** load balancer works at the **application** layer: it understands HTTP. It reads each request, so it can look at the path, the `Host` header and cookies, and choose a server for every request, not just every connection. That's what lets the café's proxy send `/menu/` to the menu pool and `/orders/` to the orders service, add `X-Forwarded-For`, and do the HTTPS work.
+
+| Question | Layer 4 (transport) | Layer 7 (application) |
+| --- | --- | --- |
+| Looks at | IP addresses and ports | the HTTP request: path, Host, headers, cookies |
+| Chooses a server for each | connection | request |
+| Can route `/menu/` and `/orders/` differently | No | Yes |
+| Can add headers such as `X-Forwarded-For` | No | Yes |
+| Works with | any TCP or UDP protocol: databases, message brokers, game servers | HTTP (and protocols built on it, such as gRPC and WebSockets) |
+| Speed | very fast: it does very little | a little more work per request |
+| Examples | AWS Network Load Balancer, a Kubernetes Service, nginx's `stream` module | the café's nginx, AWS Application Load Balancer, Kubernetes Ingress |
+
+nginx can do both. The café uses its `http` side, which is layer 7. Its `stream` side is layer 4: here's a complete nginx settings file for a layer 4 balancer in front of the same two menu services, listening on port 9001.
+
+<TryIt>
+
+```bash caption="Write a layer 4 balancer's settings, run it on the café's network, and ask it twice through the toolbox"
+cat > l4.conf <<'EOF'
+events {}
+
+stream {
+    upstream menu_tcp {
+        server menu-1:8001;
+        server menu-2:8001;
+    }
+    server {
+        listen 9001;
+        proxy_pass menu_tcp;
+    }
+}
+EOF
+docker run --rm --detach --name l4 --network learn-cafe_cafe -v "$PWD/l4.conf:/etc/nginx/nginx.conf:ro" nginx:1.30.8-alpine
+docker compose exec toolbox curl -s http://l4:9001/request
+docker compose exec toolbox curl -s http://l4:9001/request
+docker rm --force l4
+rm l4.conf
+```
+
+</TryIt>
+
+```text caption="What menu-1 and menu-2 received through the layer 4 balancer"
+menu-1 received this request from 172.30.80.2:
+
+GET /request HTTP/1.1
+Host: l4:9001
+User-Agent: curl/8.23.0
+Accept: */*
+menu-2 received this request from 172.30.80.2:
+
+GET /request HTTP/1.1
+Host: l4:9001
+User-Agent: curl/8.23.0
+Accept: */*
+```
+
+The two connections went to different servers, so it balanced. But there's no `X-Forwarded-For`, no `X-Real-IP` and no rewritten path: the request arrived exactly as curl sent it, because a layer 4 balancer never reads it. The services only see the balancer's own address, `172.30.80.2` (the first free address on the café's network). Compare that with what you saw through the café's layer 7 proxy in the last Lesson.
+
+<PreferenceBlock for="visual" title="Picture the parcel">
+
+Think of a request as a parcel. A layer 4 balancer reads only the address label on the outside and sends the whole parcel on, sealed. A layer 7 balancer opens it, reads the letter inside, then decides where it goes, and can even add a note before sealing it up again.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="round-robin" title="Round robin: take turns">
+Once a load balancer has a pool, it needs a rule for choosing a server. The simplest is **round robin**: take turns. First request to `menu-1`, second to `menu-2`, third to `menu-1` again, and round and round. It's nginx's default, which is why the café's `upstream` block doesn't name a rule at all.
+
+Round robin is fair when every request is about the same size. It needs no information about the servers, so it's fast and predictable. You can also give a stronger server a bigger share with a **weight**: `server menu-1:8001 weight=2;` would send it two requests for every one to `menu-2`.
+
+Its weakness is that it doesn't look at how busy each server is. The menu service has a page, `/menu/slow`, that takes 3 seconds to answer, like a big report or a slow database query. While `menu-1` is busy with a slow request, round robin still sends it every other request. In the café, the menu service can work on several requests at once, so you won't feel it; on a real server that's working flat out, those requests would queue up behind the slow one.
+
+In the Lab you'll use a `for` loop to make four requests in a row, and `head -n 1` to keep only the first line of each answer, which says which copy made it. Then, in the toolbox, you'll start a slow request in the background with `&`, wait a second with `sleep 1`, and send four quick ones while it's still running. `wait` waits for the slow one to finish.
+
+<TerminalLab id="watch-round-robin" />
+</Step>
+
+<Step id="least-connections" title="Least connections: pick the least busy">
+**Least connections** picks the server with the fewest requests in progress right now. A server that's stuck on a slow request has one more open connection than the others, so new requests go elsewhere until it catches up. If they're equally busy, it takes turns.
+
+| Question | Round robin | Least connections |
+| --- | --- | --- |
+| How it chooses | next server in the list, in turn | the server with the fewest open connections |
+| Knows how busy servers are | No | Yes, by counting connections |
+| Best when | requests are all quick and similar | some requests are slow, or servers differ |
+| In nginx | the default | `least_conn;` in the `upstream` block |
+
+In nginx it's one line, `least_conn;`, inside the `upstream` block. The Lab adds it straight after the `zone` line with `sed`: `/zone menu/a\    least_conn;` means "after the line containing `zone menu`, add a line saying `least_conn;`", with four spaces to indent it. Then you'll test, reload and run the same experiment as before.
+
+<TerminalLab id="switch-to-least-conn" />
+
+On a Mac, `sed -i` needs an empty pair of quotes after it, and `a\` works differently. It's easier to open `proxy/conf.d/cafe.conf` in an editor and type `least_conn;` on its own line inside the `upstream menu` block.
+
+There are other rules too. `random two least_conn` picks two servers at random and uses the less busy one, which works well when there are several load balancers that can't see each other's counts. Cloud load balancers offer similar choices under names such as "least outstanding requests".
+</Step>
+
+<Step id="health-checks" title="Health checks: leave out broken servers">
+A load balancer is only useful if it stops sending requests to a server that's broken. Finding out whether a server is working is called a **health check**, and there are two kinds:
+
+- An **active** health check asks each server on a timer, for example "`GET /health` every 5 seconds", whether or not any visitors are around. A server that fails a few times in a row is taken out of the pool, and put back when it passes again.
+- A **passive** health check watches real requests. When a request to a server fails, the load balancer counts it, and after enough failures it leaves that server out for a while.
+
+The café has both, in different places. **Docker** runs an active check on each service: every 5 seconds it runs `services/healthcheck.py`, which asks the service's `/health` page, and `docker compose ps` shows the result as `(healthy)`. The café uses it so the proxy only starts once the services are ready. **nginx** (the free, open-source nginx the café uses) only does passive checks; active checks with a `health_check` setting are part of the paid NGINX Plus. The passive check is set on each `server` line:
+
+```nginx caption="A passive health check on each menu server"
+server menu-1:8001 max_fails=1 fail_timeout=10s;
+server menu-2:8001 max_fails=1 fail_timeout=10s;
+```
+
+- **`max_fails=1`**: after 1 failed attempt to reach this server...
+- **`fail_timeout=10s`**: ...within 10 seconds, leave it out for 10 seconds. After that, nginx tries it again with a real request.
+
+These are actually nginx's defaults, so the café already behaved this way; writing them out makes the rule visible and easy to change. When a request to a server fails, nginx doesn't give up on it: it **retries** the request on the next server in the pool, so the visitor still gets an answer, just a slower one.
+
+In the Lab you'll stop `menu-2` and watch exactly that. `curl -o /dev/null` throws the body away, and `-w` prints a line of your own instead: `%header{x-served-by}` is the service that answered and `%{time_total}` is how many seconds the request took.
+
+<TerminalLab id="when-a-server-goes-down" />
+
+Passive checks cost one slow request before the balancer learns that a server has gone. That's the trade-off: active checks find a broken server before any visitor does, but they add a little traffic of their own. Most cloud load balancers and Kubernetes use active checks (in Kubernetes, these are **readiness probes**).
+</Step>
+
+<Step id="sticky-sessions" title="Sticky sessions">
+Some apps remember things about a visitor **in the memory of one server**: a basket, a login, a half-finished form. That's a problem for a load balancer. If Alex's basket is on `menu-1` and the next request goes to `menu-2`, the basket looks empty, and Alex seems to be logged out on every other click.
+
+**Sticky sessions** (also called session affinity) make each visitor keep going back to the same server. nginx open source has two ways:
+
+| Setting in the `upstream` block | How it picks the server |
+| --- | --- |
+| `ip_hash;` | from the client's IP address. For IPv4 it uses only the first three numbers, so every client in `172.30.80.x` lands on the same server. |
+| `hash $cookie_basket consistent;` | from any value you choose: here the `basket` cookie, so each basket sticks to one server whatever address it comes from. |
+
+A **hash** turns a value into a number, always the same number for the same value, and that number picks the server. `consistent` means that when a server is added or removed, only a few visitors move to a different server, instead of nearly all of them.
+
+You can try both on the café from the end of the last Lab (they replace `least_conn`):
+
+<TryIt>
+
+```bash caption="Switch the menu pool to ip_hash, then to a hash of the basket cookie"
+sed -i 's/least_conn;/ip_hash;/' proxy/conf.d/cafe.conf
+docker compose exec proxy nginx -t
+docker compose exec proxy nginx -s reload
+for i in 1 2 3 4; do curl -s http://localhost:8080/menu/ | head -n 1; done
+docker compose exec toolbox curl -s http://learn-cafe.test/menu/
+
+sed -i 's/ip_hash;/hash $cookie_basket consistent;/' proxy/conf.d/cafe.conf
+docker compose exec proxy nginx -t
+docker compose exec proxy nginx -s reload
+for name in sam sam alex alex jo jo; do curl -s -b basket=$name http://localhost:8080/menu/ | head -n 1; done
+```
+
+</TryIt>
+
+```text caption="What the requests printed: one server for every 172.30.80 address, then one server per basket"
+sam@laptop:~/learn-networking-practice$ for i in 1 2 3 4; do curl -s http://localhost:8080/menu/ | head -n 1; done
+Learn Café menu (from menu-2)
+Learn Café menu (from menu-2)
+Learn Café menu (from menu-2)
+Learn Café menu (from menu-2)
+sam@laptop:~/learn-networking-practice$ docker compose exec toolbox curl -s http://learn-cafe.test/menu/
+Learn Café menu (from menu-2)
+  Latte        £3.20
+  Flat white   £3.10
+  Tea          £2.00
+  Croissant    £2.60
+  Scone        £2.40
+…
+sam@laptop:~/learn-networking-practice$ for name in sam sam alex alex jo jo; do curl -s -b basket=$name http://localhost:8080/menu/ | head -n 1; done
+Learn Café menu (from menu-2)
+Learn Café menu (from menu-2)
+Learn Café menu (from menu-2)
+Learn Café menu (from menu-2)
+Learn Café menu (from menu-1)
+Learn Café menu (from menu-1)
+```
+
+(The `…` stands for the `sed` and `nginx` commands in between, which print the same as in the Labs.) With `ip_hash` every request from your laptop went to `menu-2`, and so did the toolbox's, even though it has a different address, `172.30.80.100`: for IPv4, `ip_hash` only looks at the first three numbers, and both start `172.30.80`. With the cookie hash (`-b` sends a cookie), each basket stuck to one server: `sam` and `alex` happened to land on `menu-2`, and `jo` on `menu-1`. (Which server each one lands on depends on the hash, so yours may differ, but the same name always goes to the same place.)
+
+Sticky sessions have real costs. The load is only as even as the visitors are: one busy office behind one address all lands on one server. And if that server goes down, its visitors lose what it remembered anyway. That's why the better fix is usually to **keep no session data on the servers at all**: store it in a shared database or cache such as Redis, or in a signed cookie, so any server can answer any request. Then you can use least connections and lose a server without anyone noticing.
+</Step>
+
+<Step id="load-balancers-everywhere" title="Load balancers everywhere">
+Now you know what to look for, you'll spot load balancers all over the systems you work on:
+
+- **Cloud load balancers.** AWS has a Network Load Balancer (layer 4) and an Application Load Balancer (layer 7); Google Cloud and Azure have the same pair under other names. They run active health checks on your servers, and you choose the rule and stickiness in their settings.
+- **Kubernetes.** A **Service** is a layer 4 balancer in front of a set of Pods, and an **Ingress** is a layer 7 one that routes paths and names to Services, much like the café's proxy.
+- **DNS.** A name with several A records spreads visitors across several addresses, a rough kind of round robin. It has no health checks, and DNS caching (remember the TTL) means a dead address can keep being handed out for a while.
+- **Your own app's connection pool.** Database drivers and HTTP clients often spread requests over several servers themselves.
+
+When something behind a load balancer misbehaves only _some_ of the time, suspect the load balancer first. Ask which server answered (here, `X-Served-By`; in real systems, a header or a log line that names the server), and whether the problem follows one server. That's usually one copy that's broken, slow or set up differently from the rest.
+
+<PreferenceBlock for="reading-writing" title="Map your own system">
+
+For an app you work on, write down: is there a load balancer, is it layer 4 or layer 7, which rule does it use, how does it check health, and does the app keep anything in one server's memory that would need sticky sessions?
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A load balancer is a reverse proxy that shares requests between copies of a service, for capacity and to keep working when a copy breaks.
+- Layer 4 balances connections using only addresses and ports; layer 7 reads each HTTP request, so it can route by path and add headers.
+- Round robin takes turns (nginx's default); least connections (`least_conn`) picks the least busy server, which copes better with slow requests.
+- Health checks leave out broken servers: active checks ask on a timer, passive ones (nginx's `max_fails` and `fail_timeout`) learn from failed requests.
+- Sticky sessions (`ip_hash`, `hash … consistent`) send a visitor back to the same server, but storing sessions somewhere shared is usually better.
+</KeyPoints>

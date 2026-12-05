@@ -1,0 +1,134 @@
+---
+title: Events, Commands & Messages
+description: Tell commands and events apart, name them well, and see how a command goes to exactly one handler while an event goes to everyone who subscribed.
+estimatedMinutes: 18
+recommendedLessons:
+  - event-driven-architecture/event-driven-architecture-explained
+  - event-driven-architecture/publish-subscribe-vs-queues
+  - kafka/event-streaming-explained
+relatedCheatsheets:
+  - eda-patterns-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+In the last Lesson the café's till stopped calling everyone and started announcing `OrderPlaced` instead. But not every message in a café is an announcement. "Please restock the milk" is a request, aimed at one person, who might say no. "The milk has been restocked" is news, for anyone who cares. Mixing the two up is one of the most common mistakes in event-driven systems.
+
+This Lesson names the three ideas you'll use for the rest of the Course. A **message** is anything one part sends another. A **command** is a message that asks one particular part to do something. An **event** is a message that says something has already happened. They look alike in code, but they behave differently: a command has exactly one handler and can be refused, while an event can have any number of subscribers, or none, and can't be refused, because it's already true.
+
+You'll meet both in every message broker, framework and design discussion, under names like "commands and events", "requests and notifications" or "intents and facts". Getting them straight makes systems easier to name, easier to change and easier to debug.
+
+In the two Terminal Labs you'll bring in the café's new message bus, list every command and event and who receives them, then send commands, including one the café can't handle and one it refuses.
+</Overview>
+
+<Step id="messages-in-the-cafe" title="Three kinds of message">
+Think about the messages flying around a busy café:
+
+- A customer says "A latte, please." That's a request for one person, the till, to do something.
+- The barista calls out "Order 1 is ready!" That's news. Whoever is waiting for order 1 cares; nobody else needs to.
+- The manager asks "How much milk is left?" That's a question, and they want an answer back.
+
+In software, all three are **messages**: a small packet of data sent from one part to another. Messages come in three main kinds:
+
+| Kind        | What it says                    | Named like          | Who receives it                     |
+| ----------- | ------------------------------- | ------------------- | ----------------------------------- |
+| **Command** | "Please do this"                | `PlaceOrder`        | Exactly one handler, which may say no |
+| **Event**   | "This happened"                 | `OrderPlaced`       | Any number of subscribers, even none |
+| **Query**   | "Tell me this"                  | `GetStockLevel`     | One handler, which sends an answer back |
+
+Queries are usually plain direct calls, because the asker needs the answer straight away. This Lesson is about the other two, which are what an event-driven system is built from.
+</Step>
+
+<Step id="commands-ask" title="Commands ask one part to do something">
+A **command** is an instruction aimed at one part. It's named with a verb, as an order: `PlaceOrder`, `RestockItem`, `RefundOrder`. Because it's a request, the part that handles it can check it and say no: the till refuses a pizza, because it isn't on the menu.
+
+A command must have **exactly one handler**. If nobody handles it, the request is lost. If two parts handled it, the order might be placed twice. The café's message bus enforces both rules:
+
+```python caption="Commands go to exactly one handler, in cafe/bus.py at lesson-2-done"
+    def handle(self, command_type, name, handler):
+        if command_type in self.handlers:
+            raise ValueError(f"{command_type.__name__} already has a handler: {self.handlers[command_type][0]}")
+        self.handlers[command_type] = (name, handler)
+
+    def send(self, command):
+        if type(command) not in self.handlers:
+            raise NoHandler(f"nobody handles {type(command).__name__}")
+        name, handler = self.handlers[type(command)]
+        print(f"{name}: received {command}")
+        return handler(command)
+```
+
+`handle` registers the one part that deals with a command, and refuses a second. `send` gives the command to that part, and fails loudly if there isn't one. The sender knows who it's asking. That's fine: a command is a deliberate request.
+</Step>
+
+<Step id="events-tell" title="Events tell whoever is listening">
+An **event** is named in the past tense: `OrderPlaced`, `OrderReady`, `ItemRestocked`. It's a fact. Nobody can refuse it, because it has already happened; a subscriber can only decide what to do about it. The part that publishes an event doesn't know or care who's listening, and it's fine if nobody is.
+
+The café now has both kinds, in one file, each with a small base class that says how it behaves:
+
+```python caption="Messages, commands and events, in cafe/messages.py at lesson-2-done"
+class Message:
+    """Anything sent through the bus."""
+
+
+class Command(Message):
+    """Please do this. Exactly one handler; it may say no."""
+
+
+class Event(Message):
+    """This happened. Any number of subscribers; it can't be refused, because it's already true."""
+```
+
+Commands and events often come in pairs. The till handles the `PlaceOrder` command, checks the items are on the menu, and if all is well publishes the `OrderPlaced` event. The command is the request; the event is the record that it was carried out. The kitchen now publishes an event of its own, `OrderReady`, and a new part, the screen over the counter, subscribes to it.
+
+The bus also changed how it delivers events. When the kitchen publishes `OrderReady` while it's still handling `OrderPlaced`, the new event waits in a queue until every subscriber has had `OrderPlaced`. Events are always delivered one at a time, in the order they were published.
+
+In this Terminal Lab you'll bring in the change, list every command and event, and take an order to watch both kinds travel.
+
+<TerminalLab id="commands-and-events" />
+</Step>
+
+<Step id="commands-can-fail" title="A command can be refused; an event can be ignored">
+Because a command is aimed at one handler, two things can go wrong that can't happen with an event:
+
+- **Nobody handles it.** The café has a `RefundOrder` command, but no part handles refunds yet. Sending it fails straight away with `NoHandler`, so the request isn't silently lost.
+- **The handler says no.** The stock room handles `RestockItem`, but it only keeps milk, scones and croissants. Ask it to restock sugar and it refuses with a reason.
+
+An event with no subscribers, such as `ItemRestocked` today, is fine: it's just news that nobody needs yet. Tomorrow a part that orders more stock from the supplier can subscribe to it, without anyone changing the stock room.
+
+In this Terminal Lab you'll send commands to the café and see each of these for yourself.
+
+<TerminalLab id="send-commands" />
+
+<PreferenceBlock for="hands-on" title="Give RefundOrder a handler">
+
+On your `lesson-2` branch, add a `refund` method to the `Till` in `cafe/till.py` that prints `till: refunding order` and the order number, and register it in `__init__` with `bus.handle(RefundOrder, "till", self.refund)`. Run `python -m cafe messages` to see `RefundOrder → till`, then `python -m cafe refund 1`.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="naming-and-choosing" title="Naming messages, and choosing which kind">
+Good message names make a system easy to read. A few rules of thumb:
+
+- **Commands are verbs, as orders**: `PlaceOrder`, `RestockItem`. Read it aloud with "please" in front.
+- **Events are past tense**: `OrderPlaced`, `ItemRestocked`. Read it aloud with "just now" after it.
+- **Use the words of the business**, not of the code. `OrderPlaced` is better than `OrderTableRowInserted`, because the café's staff would understand it.
+- **One fact per event.** `OrderReady` says one thing. An event called `OrderUpdated` makes every subscriber dig through it to find out what changed.
+
+To choose between them, ask: "Am I asking for something, or telling people it happened?" If the sender needs one particular part to act, and needs to know if it can't, send a command. If the sender is just reporting a fact, and doesn't mind who reacts, publish an event.
+
+A common mistake is an event that's really a command in disguise, such as an event called `SendWelcomeEmail`. If only one part should ever react, and the sender would be upset if nobody did, it's a command. Name the fact instead (`CustomerSignedUp`) and let the email part decide to send its welcome.
+</Step>
+
+<KeyPoints>
+- A message is anything one part sends another; commands and events are the two main kinds.
+- A command asks one part to do something, is named as an order (`PlaceOrder`), has exactly one handler, and can be refused.
+- An event says something has happened, is named in the past tense (`OrderPlaced`), and can have any number of subscribers, including none.
+- Commands and events often come in pairs: the till handles `PlaceOrder` and then publishes `OrderPlaced`.
+- Name messages with the business's words, and turn a "command in disguise" into the fact that caused it.
+</KeyPoints>

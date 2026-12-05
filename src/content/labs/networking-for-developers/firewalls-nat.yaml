@@ -1,0 +1,377 @@
+# Terminal Labs for Networking for Developers › Firewalls & NAT.
+# Every output was captured from a real run of the learn-networking-practice café (setup.sh --force --lesson 9)
+# on 3 December 2026, with Docker Engine 29.10.1, Docker Compose 5.8.0, curl 8.23.0, nginx 1.30.8 and the
+# nicolaka/netshoot:v0.17 toolbox. Times in `docker compose ps`, dates in headers and logs, and the curl version
+# in User-Agent will differ on a Learner's computer.
+labs:
+  - id: whats-open
+    title: What can your laptop reach?
+    intro: You're Sam, in the `learn-networking-practice` folder, with the café running at `lesson-9-start`. Find out which of the café's ports are published, try one that isn't, and see the address the café thinks you come from.
+    prompt: 'sam@laptop:~/learn-networking-practice$'
+    points: 30
+    steps:
+      - guide: The proxy is the café's front door. `curl` asks it for the home page on your computer's port 8080.
+        task: Type `curl http://localhost:8080/` and press Enter.
+        hint: '`curl`, a space, then the address with `:8080` and a slash at the end.'
+        accept:
+          - curl http://localhost:8080/
+          - curl http://localhost:8080
+          - curl localhost:8080
+          - curl localhost:8080/
+        output: |
+          Welcome to the Learn Café. Try /menu/ or /orders/
+        explain: The proxy answered. Your request went to port 8080 on your own computer, and Docker forwarded it to the proxy's port 80 inside the café network.
+
+      - guide: "`docker compose ps` lists the café's containers. Look at the last column, PORTS: it shows every published port as `host -> container`."
+        task: Type `docker compose ps` and press Enter.
+        hint: Two words after `docker`, `compose` and `ps`.
+        accept:
+          - docker compose ps
+          - docker compose ps -a
+          - docker compose ps --all
+        output: |
+          NAME                   IMAGE                       COMMAND                  SERVICE   CREATED         STATUS                   PORTS
+          learn-cafe-dns-1       coredns/coredns:1.15.0      "/coredns -conf /etc…"   dns       2 minutes ago   Up 2 minutes             127.0.0.1:8053->53/tcp, 127.0.0.1:8053->53/udp
+          learn-cafe-menu-1-1    python:3.15.2-slim-trixie   "python /app/menu.py"    menu-1    2 minutes ago   Up 2 minutes (healthy)
+          learn-cafe-menu-2-1    python:3.15.2-slim-trixie   "python /app/menu.py"    menu-2    2 minutes ago   Up 2 minutes (healthy)
+          learn-cafe-orders-1    python:3.15.2-slim-trixie   "python /app/orders.…"   orders    2 minutes ago   Up 2 minutes (healthy)
+          learn-cafe-proxy-1     nginx:1.30.8-alpine         "/docker-entrypoint.…"   proxy     2 minutes ago   Up 2 minutes             0.0.0.0:8080->80/tcp, [::]:8080->80/tcp, 0.0.0.0:8443->443/tcp, [::]:8443->443/tcp
+          learn-cafe-stock-1     python:3.15.2-slim-trixie   "python /app/stock.py"   stock     2 minutes ago   Up 2 minutes (healthy)
+          learn-cafe-toolbox-1   nicolaka/netshoot:v0.17     "sleep infinity"         toolbox   2 minutes ago   Up 2 minutes
+        explain: 'Only two containers have anything in PORTS. The proxy forwards 8080 to 80 and 8443 to 443 on every address (`0.0.0.0`, and `[::]` for IPv6). The DNS server forwards 8053 to 53, but only on `127.0.0.1`. The menu, orders and stock services are running and healthy, but have no port forwards at all.'
+
+      - guide: '`docker compose port` answers one question: "which port on my computer forwards to this container port?" Give it the service and the container port.'
+        task: Type `docker compose port proxy 80` and press Enter.
+        hint: The service name `proxy`, then the container port `80`.
+        accept:
+          - docker compose port proxy 80
+        output: |
+          0.0.0.0:8080
+        explain: The proxy's port 80 is published on port 8080 of every address on your computer. That's the `'8080:80'` line in `compose.yaml`.
+
+      - guide: The menu service listens on port 8001 inside the café. Try reaching that port from your laptop.
+        task: Type `curl http://localhost:8001/` and press Enter.
+        hint: The same as the first command, with `8001` instead of `8080`.
+        accept:
+          - curl http://localhost:8001/
+          - curl http://localhost:8001
+          - curl localhost:8001
+          - curl localhost:8001/
+        output: |
+          curl: (7) Failed to connect to localhost:8001 after 0 ms: Could not connect to server
+        explain: Refused straight away. Nothing on your computer listens on 8001, and there's no port forward to the menu service. Your curl may word the error a little differently, but it's the same "connection refused".
+
+      - guide: Ask Docker whether menu-1's port 8001 is published.
+        task: Type `docker compose port menu-1 8001` and press Enter.
+        hint: The service `menu-1`, then the port `8001`.
+        accept:
+          - docker compose port menu-1 8001
+        output: |
+          no port 8001/tcp for container learn-cafe-menu-1-1:
+        explain: There's no port forward for it, so there's no way in from outside Docker. The service is fine; it simply hasn't been published.
+
+      - guide: Inside the café network, no port forward is needed. `docker compose exec toolbox` runs a command in the toolbox container, which is on the same network as the menu service. `-s` hides curl's progress.
+        task: Type `docker compose exec toolbox curl -s http://menu-1:8001/` and press Enter.
+        hint: '`docker compose exec toolbox`, then the curl command, using the name `menu-1` and port `8001`.'
+        accept:
+          - docker compose exec toolbox curl -s http://menu-1:8001/
+          - docker compose exec toolbox curl http://menu-1:8001/
+          - docker compose exec toolbox curl -s http://menu-1:8001
+          - docker compose exec toolbox curl http://menu-1:8001
+        output: |
+          Learn Café menu (from menu-1)
+            Latte        £3.20
+            Flat white   £3.10
+            Tea          £2.00
+            Croissant    £2.60
+            Scone        £2.40
+        explain: The same port that refused your laptop answers the toolbox. Publishing is only about getting in from outside the Docker network. Neighbours on the network reach each other directly.
+
+      - guide: The orders service has a `/request` page that shows the request exactly as it arrived. The proxy adds `X-Real-IP`, the address it thinks the request came from.
+        task: Type `curl http://localhost:8080/orders/request` and press Enter.
+        hint: Port 8080, then `/orders/request`.
+        accept:
+          - curl http://localhost:8080/orders/request
+          - curl localhost:8080/orders/request
+        output: |
+          orders received this request from 172.30.80.10:
+
+          GET /request HTTP/1.1
+          Host: localhost
+          X-Real-IP: 172.30.80.1
+          X-Forwarded-For: 172.30.80.1
+          X-Forwarded-Proto: http
+          User-Agent: curl/8.23.0
+          Accept: */*
+        explain: "Two addresses. Orders got the request from `172.30.80.10`, the proxy. And the proxy saw your laptop as `172.30.80.1`: the café network's gateway, where Docker's port forward hands requests in. NAT hides your laptop's real address from the café. (Your curl version in User-Agent will differ.)"
+
+    extras:
+      - accept: [docker compose port proxy 443]
+        output: |
+          0.0.0.0:8443
+      - accept: [curl http://localhost:8080/menu/, curl localhost:8080/menu/]
+        output: |
+          Learn Café menu (from menu-1)
+            Latte        £3.20
+            Flat white   £3.10
+            Tea          £2.00
+            Croissant    £2.60
+            Scone        £2.40
+
+  - id: the-kitchen-network
+    title: Look inside the kitchen network
+    intro: You're Sam, carrying on from the last Lab. The kitchen network is `internal`. Look at it from the toolbox (on both networks), from the menu service (café network only) and from the stock room (kitchen only).
+    prompt: 'sam@laptop:~/learn-networking-practice$'
+    points: 30
+    steps:
+      - guide: "`docker compose exec toolbox bash` opens a shell inside the toolbox, a computer inside the café with the Course's tools."
+        task: Type `docker compose exec toolbox bash` and press Enter.
+        hint: '`docker compose exec`, the service `toolbox`, then `bash`.'
+        accept:
+          - docker compose exec toolbox bash
+          - docker compose exec -it toolbox bash
+        output: ''
+        explain: The prompt has changed to `toolbox:~#`. You're inside the café now, as the root user of the toolbox.
+        prompt: 'toolbox:~#'
+
+      - guide: "`ip -br -4 addr` lists this computer's IPv4 addresses, one line per network connection (`-br` is brief)."
+        task: Type `ip -br -4 addr` and press Enter.
+        hint: '`ip`, then `-br`, `-4` and `addr`.'
+        accept:
+          - ip -br -4 addr
+          - ip -4 -br addr
+          - ip -br -4 a
+          - ip -4 -br a
+        output: |
+          lo               UNKNOWN        127.0.0.1/8
+          eth0@if16        UP             172.30.80.100/24
+          eth1@if17        UP             172.30.81.100/24
+        explain: The toolbox has one address on each network, `172.30.80.100` on the café network and `172.30.81.100` on the kitchen network. Go by the addresses, not the names. Docker can swap which connection is called `eth0` and which `eth1` each time the café starts, and the `@if16` numbers can differ on your computer too.
+
+      - guide: '`ip route` shows the routing table: where this computer sends packets for each destination. `default` is the route for everything else, such as the internet.'
+        task: Type `ip route` and press Enter.
+        hint: Two words, `ip` and `route`.
+        accept:
+          - ip route
+          - ip r
+          - ip route show
+        output: |
+          default via 172.30.80.1 dev eth0
+          172.30.80.0/24 dev eth0 proto kernel scope link src 172.30.80.100
+          172.30.81.0/24 dev eth1 proto kernel scope link src 172.30.81.100
+        explain: "Both networks are reached directly (if your `eth0` and `eth1` are swapped, so are the `dev` names here). The only way out is `default via 172.30.80.1`: the café network's gateway, where Docker does NAT. The kitchen network has no gateway, because it's internal."
+
+      - guide: The stock room listens on port 8003, on the kitchen network only. Ask it how many lattes are left.
+        task: Type `curl http://stock:8003/latte` and press Enter.
+        hint: The name `stock`, port `8003`, then `/latte`.
+        accept:
+          - curl http://stock:8003/latte
+          - curl -s http://stock:8003/latte
+          - curl stock:8003/latte
+        output: |
+          40
+        explain: Forty lattes. The toolbox is on the kitchen network, so it's a neighbour of the stock room and reaches it directly.
+
+      - guide: "`exit` leaves the toolbox's shell and takes you back to your laptop."
+        task: Type `exit` and press Enter.
+        hint: Just the word `exit`.
+        accept:
+          - exit
+        output: |
+          exit
+        explain: You're back on your laptop. The toolbox keeps running.
+        prompt: 'sam@laptop:~/learn-networking-practice$'
+
+      - guide: '`getent hosts` looks up a name the way programs do, and prints its address if it finds one. Run it in `menu-1`, which is only on the café network.'
+        task: Type `docker compose exec menu-1 getent hosts stock` and press Enter.
+        hint: '`docker compose exec menu-1`, then `getent hosts stock`.'
+        accept:
+          - docker compose exec menu-1 getent hosts stock
+        output: ''
+        explain: Nothing at all. Docker only tells a container the names of its neighbours on its own networks, and the stock room isn't one of menu-1's neighbours.
+
+      - guide: A command that prints nothing may still have failed. `echo $?` prints the last command's exit code.
+        task: Type `echo $?` and press Enter.
+        hint: A dollar sign and a question mark.
+        accept:
+          - echo $?
+          - echo "$?"
+        output: |
+          2
+        explain: Exit code 2 is `getent`'s way of saying "not found". From the café network, the stock room doesn't exist.
+
+      - guide: Now ask the orders service, which is on both networks.
+        task: Type `docker compose exec orders getent hosts stock` and press Enter.
+        hint: The same command, with `orders` instead of `menu-1`.
+        accept:
+          - docker compose exec orders getent hosts stock
+        output: |
+          172.30.81.30    stock
+        explain: Orders finds the stock room at `172.30.81.30` on the kitchen network. It needs to, because it checks the stock before taking an order.
+
+      - guide: 'Last, look out from the stock room. It has no `ip` or `ping`, but it has Python. This one line tries to open a TCP connection to `1.1.1.1` port 80, a well-known address on the internet.'
+        task: 'Type `docker compose exec stock python -c "import socket; socket.create_connection((''1.1.1.1'', 80))"` and press Enter.'
+        hint: Copy it carefully. The Python goes inside double quotes, and the address inside single quotes.
+        accept:
+          - 'docker compose exec stock python -c "import socket; socket.create_connection((''1.1.1.1'', 80))"'
+          - 'docker compose exec stock python3 -c "import socket; socket.create_connection((''1.1.1.1'', 80))"'
+        output: |
+          Traceback (most recent call last):
+            File "<string>", line 1, in <module>
+              import socket; socket.create_connection(('1.1.1.1', 80))
+                             ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+            File "/usr/local/lib/python3.15/socket.py", line 883, in create_connection
+              raise exceptions[0]
+            File "/usr/local/lib/python3.15/socket.py", line 868, in create_connection
+              sock.connect(sa)
+              ~~~~~~~~~~~~^^^^
+          OSError: [Errno 101] Network is unreachable
+        explain: '"Network is unreachable", straight away. The stock room has no default route, so it has nowhere to send a packet for the internet. No gateway means no NAT, and no NAT means no way out. Even if your laptop is offline, this is the answer you get.'
+
+    extras:
+      - accept:
+          [docker compose exec toolbox curl http://stock:8003/, docker compose exec toolbox curl -s http://stock:8003/]
+        output: |
+          Stock room (stock):
+            latte        40
+            flat white   25
+            tea          60
+            croissant    12
+            scone        0
+
+  - id: staff-only-stock
+    title: Open the stock room to staff only
+    intro: You're Sam, carrying on from the last Lab. Copy the two finished files from the Lesson's end point (the same changes as in the Step above), recreate the proxy, and check who may see the stock room.
+    prompt: 'sam@laptop:~/learn-networking-practice$'
+    points: 30
+    steps:
+      - guide: "`git checkout lesson-9-done -- FILES` copies those files from the `lesson-9-done` tag into your folder. It's the same as making both edits yourself."
+        task: Type `git checkout lesson-9-done -- compose.yaml proxy/conf.d/cafe.conf` and press Enter.
+        hint: The tag, then two hyphens, then the two file paths.
+        accept:
+          - git checkout lesson-9-done -- compose.yaml proxy/conf.d/cafe.conf
+          - git restore --source lesson-9-done compose.yaml proxy/conf.d/cafe.conf
+          - git restore --source=lesson-9-done compose.yaml proxy/conf.d/cafe.conf
+        output: ''
+        explain: No news is good news. Both files now hold the finished changes.
+
+      - guide: '`git diff --stat lesson-9-start` sums up how your files differ from where the Lesson started.'
+        task: Type `git diff --stat lesson-9-start` and press Enter.
+        hint: '`git diff`, then `--stat`, then the tag `lesson-9-start`.'
+        accept:
+          - git diff --stat lesson-9-start
+        output: |2
+           compose.yaml           | 5 +++++
+           proxy/conf.d/cafe.conf | 7 +++++++
+           2 files changed, 12 insertions(+)
+        explain: Five new lines in `compose.yaml` (the kitchen network, `depends_on` stock and a comment) and seven in `cafe.conf` (the new `location`).
+
+      - guide: Look at the proxy's new rule. Adding `-- proxy/conf.d/cafe.conf` shows the changes to that one file.
+        task: Type `git diff lesson-9-start -- proxy/conf.d/cafe.conf` and press Enter.
+        hint: The tag, two hyphens, then the path to `cafe.conf`.
+        accept:
+          - git diff lesson-9-start -- proxy/conf.d/cafe.conf
+          - git diff lesson-9-start proxy/conf.d/cafe.conf
+        output: |
+          diff --git a/proxy/conf.d/cafe.conf b/proxy/conf.d/cafe.conf
+          index 31f9649..89da721 100644
+          --- a/proxy/conf.d/cafe.conf
+          +++ b/proxy/conf.d/cafe.conf
+          @@ -42,4 +42,11 @@ server {
+               location /orders/ {
+                   proxy_pass http://orders:8002/;
+               }
+          +
+          +    # The stock room, for café staff only: a firewall rule in nginx. Only the toolbox may ask.
+          +    location /stock/ {
+          +        allow 172.30.80.100;
+          +        deny all;
+          +        proxy_pass http://stock:8003/;
+          +    }
+           }
+        explain: Lines starting with `+` are new. The toolbox's address is allowed, everyone else is denied, and allowed requests go on to the stock room on port 8003.
+
+      - guide: The running proxy hasn't seen the changes yet. `docker compose up --detach --wait` compares `compose.yaml` with what's running, recreates any container whose settings changed, and waits until they're all healthy.
+        task: Type `docker compose up --detach --wait` and press Enter.
+        hint: '`docker compose up`, then `--detach` and `--wait`.'
+        accept:
+          - docker compose up --detach --wait
+          - docker compose up -d --wait
+          - docker compose up --wait --detach
+          - docker compose up --wait -d
+        output: |
+          [+] up 8/8
+           ✔ Container learn-cafe-toolbox-1 Healthy                                   1.4s
+           ✔ Container learn-cafe-menu-2-1  Healthy                                   1.4s
+           ✔ Container learn-cafe-orders-1  Healthy                                   1.4s
+           ✔ Container learn-cafe-stock-1   Healthy                                   1.4s
+           ✔ Container learn-cafe-menu-1-1  Healthy                                   1.4s
+           ✔ Container learn-cafe-dns-1     Healthy                                   1.4s
+           ✔ Container learn-cafe-proxy-1   Healthy                                   1.4s
+        explain: While it ran, you'd have seen `learn-cafe-proxy-1 Recreate` flash by. Only the proxy was recreated, now on both networks and with the new `cafe.conf`. The other containers were already right, so Docker left them running.
+
+      - guide: Ask for the stock room from your laptop. `-i` shows the response's status line and headers too.
+        task: Type `curl -i http://localhost:8080/stock/` and press Enter.
+        hint: '`curl -i`, then port 8080 and `/stock/`.'
+        accept:
+          - curl -i http://localhost:8080/stock/
+          - curl -i localhost:8080/stock/
+        output: |
+          HTTP/1.1 403 Forbidden
+          Server: nginx/1.30.8
+          Date: Thu, 03 Dec 2026 17:41:50 GMT
+          Content-Type: text/html
+          Content-Length: 153
+          Connection: keep-alive
+
+          <html>
+          <head><title>403 Forbidden</title></head>
+          <body>
+          <center><h1>403 Forbidden</h1></center>
+          <hr><center>nginx/1.30.8</center>
+          </body>
+          </html>
+        explain: "**403 Forbidden**: the proxy understood the request and refused it. Your request came in through Docker's port forward from `172.30.80.1`, which isn't the toolbox, so it fell through to `deny all`."
+
+      - guide: nginx writes every refusal in its error log. `docker compose logs proxy` prints the proxy's logs, and `grep forbidden` keeps only the lines about refusals.
+        task: Type `docker compose logs proxy | grep forbidden` and press Enter.
+        hint: The logs command, a pipe `|`, then `grep forbidden`.
+        accept:
+          - docker compose logs proxy | grep forbidden
+          - docker compose logs proxy | grep -i forbidden
+        output: |
+          proxy-1  | 2026/12/03 17:41:50 [error] 20#20: *1 access forbidden by rule, client: 172.30.80.1, server: learn-cafe.test, request: "GET /stock/ HTTP/1.1", host: "localhost:8080"
+        explain: '"access forbidden by rule, client: 172.30.80.1". The log names the rule''s decision and the address it judged. When a request is refused, the log says who was refused and why.'
+
+      - guide: Now ask as café staff. The toolbox is `172.30.80.100`, and `learn-cafe.test` is the café's own name for the proxy.
+        task: Type `docker compose exec toolbox curl -i http://learn-cafe.test/stock/` and press Enter.
+        hint: '`docker compose exec toolbox`, then `curl -i` and the address.'
+        accept:
+          - docker compose exec toolbox curl -i http://learn-cafe.test/stock/
+          - docker compose exec toolbox curl -i learn-cafe.test/stock/
+        output: |
+          HTTP/1.1 200 OK
+          Server: nginx/1.30.8
+          Date: Thu, 03 Dec 2026 17:41:51 GMT
+          Content-Type: text/plain; charset=utf-8
+          Content-Length: 109
+          Connection: keep-alive
+          X-Served-By: stock
+
+          Stock room (stock):
+            latte        40
+            flat white   25
+            tea          60
+            croissant    12
+            scone        0
+        explain: "**200 OK**, served by the stock room. The toolbox's address matched `allow 172.30.80.100`, the first rule, so the proxy passed the request on through the kitchen network. Same URL, different answer, decided only by who asked."
+
+    extras:
+      - accept: [curl http://localhost:8080/menu/, curl localhost:8080/menu/]
+        output: |
+          Learn Café menu (from menu-1)
+            Latte        £3.20
+            Flat white   £3.10
+            Tea          £2.00
+            Croissant    £2.60
+            Scone        £2.40

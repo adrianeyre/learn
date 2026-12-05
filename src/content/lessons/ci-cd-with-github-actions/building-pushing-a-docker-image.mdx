@@ -1,0 +1,223 @@
+---
+title: Building & Pushing a Docker Image
+description: Build the Learn Café's Docker image in CI, tag it with the commit SHA, and push it to GitHub Container Registry with the built-in `GITHUB_TOKEN`, only from `main`. Then pull the exact image a commit made.
+estimatedMinutes: 30
+recommendedLessons:
+  - docker/writing-a-dockerfile
+  - docker/registries-and-tags
+  - docker/images-and-layers
+  - ci-cd-with-github-actions/secrets-variables
+  - ci-cd-with-github-actions/workflows-jobs-steps
+  - ci-cd-with-github-actions/environments-approvals-deployments
+  - ci-cd-with-github-actions/securing-your-pipelines
+relatedCheatsheets:
+  - workflow-syntax
+  - common-workflow-recipes
+  - pipeline-security-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Git: '2.47'
+    GitHub CLI: '2.103.3'
+    Docker Engine: '29.10.1'
+    actions/checkout: 'v7.0.1'
+    docker/login-action: 'v4.8.0'
+---
+
+<Overview>
+The café's pipeline now checks every push: lint, tests on three Pythons, and a smoke test. But what does the café actually **ship**? Not a folder of Python files: a **Docker image**, the packaged café that runs the same way on any computer. Until now, you built that image on your laptop. In this Lesson, the pipeline builds it.
+
+Building the image in CI means every image comes from a known commit, built the same way on a clean runner, and only after the tests have passed. You'll name each image after the commit it was built from, its **commit SHA**, so you can always tell exactly which code is inside, and you'll **push** it to **GitHub Container Registry** (`ghcr.io`), GitHub's own place for images, which comes with every repository.
+
+To push, the job needs to log in. It doesn't need a password you make: GitHub gives every run a short-lived token, `GITHUB_TOKEN`, and you'll give it permission to write packages, and nothing else. You'll also make sure only pushes to `main` publish an image, so a pull request can build one to check it, but never replace the real thing.
+
+In three Terminal Labs you'll build the image on your laptop exactly as the pipeline will, put the new job through a pull request (where it builds the image but doesn't push it), merge it and watch `main` publish the image, then pull that exact image back by its SHA and run it.
+</Overview>
+
+<Step id="why-build-in-ci" title="Why build the image in CI?">
+Imagine the café's kitchen made each batch of cakes from whatever recipe card happened to be on the counter. Some days the card would be old; some days someone would have scribbled on it. Nobody could say which recipe made which cake.
+
+Building images on laptops is like that. Each laptop has its own files, its own uncommitted changes and its own cache. CI fixes all three:
+
+| Built on a laptop | Built in CI |
+| ----------------- | ----------- |
+| Whatever is in the folder, committed or not | Exactly one commit, checked out on a fresh runner |
+| Maybe before the tests ran, maybe not | Only after Lint and Test have passed (`needs`) |
+| Named whatever the builder chose | Named after the commit it came from |
+| Pushed by whoever remembered | Pushed by the pipeline, every time, the same way |
+
+The café's `Dockerfile` doesn't change. The pipeline runs the same `docker build` you'd run yourself; it just runs it in a place you can trust. (The Docker Course shows how the `Dockerfile` works.)
+</Step>
+
+<Step id="the-image-job" title="A job that builds the image">
+GitHub's `ubuntu-latest` runners come with Docker already installed, so a job can run `docker build` straight away. Here's the start of the new job:
+
+```yaml caption="The start of the Docker image job in .github/workflows/ci.yml"
+  image:
+    name: Docker image
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+      - name: Name the image
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - name: Build the image, tagged with the commit SHA
+        run: |
+          docker build --tag "$IMAGE:$GITHUB_SHA" --tag "$IMAGE:latest" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" .
+      - name: Check the image runs
+        run: docker run --rm "$IMAGE:$GITHUB_SHA" python -c "import app.main; print('The image can load the café')"
+```
+
+| Step | What it does |
+| ---- | ------------ |
+| `needs: [lint, test]` | Waits for Lint and every Test job. A failing test means no image |
+| Check out the code | `docker build` needs the `Dockerfile` and the code on the runner |
+| Name the image | Works out the image's name once and saves it for later steps (next Step) |
+| Build the image | The same `docker build` you'd type, with two tags and a label |
+| Check the image runs | Starts a container from the new image and imports the café's code. A broken image fails here, not in production |
+
+**`$GITHUB_ENV`** is a file on the runner. Each line written to it, like `IMAGE=ghcr.io/...`, becomes an environment variable in **every later step** of the job. That's how one step can pass a value to the next, since each `run` step is a new shell.
+
+The job doesn't need the Smoke test: they both wait for Lint and Test, then run side by side.
+</Step>
+
+<Step id="tag-with-the-sha" title="Tag the image with the commit SHA">
+Every commit has a **SHA**: the 40-character ID Git gives it, such as `6ef565ae0da9f7fc39644158d7ad9e87dd63db2e`. Tagging the image with it makes the image's name say exactly which code is inside.
+
+GitHub sets some **default environment variables** in every job, so you don't have to work these out yourself:
+
+| Variable | In your copy | Used for |
+| -------- | ------------ | -------- |
+| `GITHUB_SHA` | The SHA of the commit the run is for | The image's tag |
+| `GITHUB_REPOSITORY` | `you/learn-cafe-ci` (your owner and repository) | The image's name |
+| `GITHUB_REF` | `refs/heads/main` on a push to `main` | Deciding whether to push (a later Step) |
+| `GITHUB_ACTOR` | Your GitHub username | Logging in |
+
+The image gets **two** tags:
+
+| Tag | Example | Changes? |
+| --- | ------- | -------- |
+| The commit SHA | `ghcr.io/you/learn-cafe-ci:6ef565a...` | **Never.** One commit, one image. Use this to deploy, roll back, or find out what's running |
+| `latest` | `ghcr.io/you/learn-cafe-ci:latest` | Every push to `main` moves it to the newest image |
+
+`latest` is handy for trying the café out, but it's a moving label: what it points to today isn't what it pointed to yesterday. When it matters which image runs, use the SHA.
+
+One small trap: Docker image names must be **lower case**, but GitHub usernames can have capitals (`You/Learn-Cafe-CI`). In `bash`, **`${GITHUB_REPOSITORY,,}`** gives the variable's value in lower case, which is why the "Name the image" step uses it.
+
+In this Terminal Lab you'll build the image on your laptop exactly as the job will, tagged with your current commit's SHA. `--progress plain` makes `docker build` print every step as plain lines, just as it does in a CI log.
+
+<TerminalLab id="build-it-like-ci" />
+</Step>
+
+<Step id="github-container-registry" title="GitHub Container Registry">
+A **registry** is a place to store images so other computers can **pull** them. Docker Hub is the best-known one. GitHub has its own, **GitHub Container Registry**, at `ghcr.io`, and every GitHub account can use it, free for public images.
+
+An image's full name says which registry it lives in:
+
+```text caption="The parts of the café's image name"
+ghcr.io / you / learn-cafe-ci : 6ef565ae0da9f7fc39644158d7ad9e87dd63db2e
+registry  owner  image name     tag (the commit SHA)
+```
+
+On GitHub, an image is called a **package**. It belongs to your account, and appears under **Packages** on your profile once it's pushed. Two things to know about a new package:
+
+- **It's private at first**, even if the repository is public. To let anyone pull it without logging in, open the package's **Package settings** and change its visibility to **Public**. (You'll do this before the last Lab.)
+- **It's linked to the repository by a label.** The `--label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY"` in the build step tells GitHub which repository the image came from, so the package appears on the repository's page, and the repository's workflows may push new versions of it.
+
+<PreferenceBlock for="visual" title="Picture the café's storeroom">
+
+Picture the registry as a storeroom with shelves labelled by owner. Each box on your shelf is one image, with a tag tied on: a SHA tag that never moves, and a `latest` tag that someone moves to the newest box each time a delivery arrives.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="github-token" title="Log in with GITHUB_TOKEN">
+Pushing to a registry needs a login. You could make a personal access token and store it as a secret, as in the last Lesson, but you don't need to: GitHub makes a fresh token for **every run**, called **`GITHUB_TOKEN`**, and throws it away when the run ends. Nobody has to create it, store it or replace it.
+
+What the token may do is set by **`permissions`** on the job:
+
+```yaml caption="The Docker image job's permissions and its login step"
+  image:
+    name: Docker image
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    # The built-in GITHUB_TOKEN may read the code and write packages (images), and nothing else.
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      # ...check out, name, build and check the image...
+      - name: Log in to GitHub Container Registry
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+```
+
+| Permission | Why the job needs it |
+| ---------- | -------------------- |
+| `contents: read` | `actions/checkout` reads the code |
+| `packages: write` | `docker push` writes the image to `ghcr.io` |
+
+Once a job lists any `permissions`, everything it doesn't list is **none**. So this token can't change your code, open issues or touch anything else, even if a step misbehaves. Giving each job only what it needs is called **least privilege**, and Lesson 10 applies it to the whole workflow.
+
+**`docker/login-action`** runs `docker login` for you, keeps the token out of the log, and logs out again at the end of the job. `github.actor` is the person (or bot) whose push started the run.
+</Step>
+
+<Step id="push-only-from-main" title="Push only from main">
+The pipeline runs on pull requests too, and that's good: a pull request that breaks the `Dockerfile` should go red before it's merged. But it shouldn't **publish** anything. If every pull request pushed an image, `latest` would jump to unmerged, unreviewed code.
+
+So the login and push steps have an **`if:`**, and run only for a push to `main`:
+
+```yaml caption="The last step: push both tags, only from main"
+      - name: Push the image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          docker push "$IMAGE:$GITHUB_SHA"
+          docker push "$IMAGE:latest"
+```
+
+| Event | Builds and checks the image? | Logs in and pushes? |
+| ----- | ---------------------------- | ------------------- |
+| Push to `main` | Yes | Yes |
+| Pull request to `main` | Yes | No. Both steps are skipped (`-`) |
+| Pull request from a fork | Yes | No. And its `GITHUB_TOKEN` can only read, so it couldn't push anyway |
+
+`if:` takes an **expression**, like `${{ }}` but without the brackets. `github.event_name` is the event that started the run, and `github.ref` is the branch or tag it ran for. `&&` means both must be true.
+</Step>
+
+<Step id="push-and-watch" title="Push the job and watch it publish">
+In this Terminal Lab you've added the whole Docker image job to `ci.yml` in your editor, as in the last three Steps. (To start from here instead, run `start-lesson.sh 7` on your copy, then add the job.) Since Lesson 4, `main` only takes changes through pull requests, so you'll see both sides of the `if:`: the pull request's run builds and checks the image but skips the push, and the run that merging starts on `main` pushes it.
+
+<TerminalLab id="push-the-image-job" />
+
+<TryIt>
+
+```bash caption="Open your repository on GitHub: the image is listed under Packages, on the right"
+gh browse
+```
+
+</TryIt>
+</Step>
+
+<Step id="pull-the-image" title="Pull the exact image a commit made">
+Now anyone who can see the package can run the café, **exactly** as a commit built it, without the code, without Python and without building anything. First make the package public: on GitHub, open your profile's **Packages** tab, choose **learn-cafe-ci**, then **Package settings › Change visibility › Public**.
+
+Then use the commit's SHA as the tag. In your copy, `$(git rev-parse HEAD)` gives the SHA of the commit you just pushed, so you don't have to type it:
+
+<TerminalLab id="pull-the-image" />
+
+That's the end-to-end promise of this Lesson: a commit merged into `main` goes in, and an image named after that commit comes out, built on a clean runner after the tests passed, and stored where anyone can pull it.
+</Step>
+
+<KeyPoints>
+- Build the image in CI, in a job that `needs` the lint and test jobs, so every image comes from one commit, on a clean runner, after the tests passed.
+- Tag each image with the commit SHA (`$GITHUB_SHA`), which never moves, as well as `latest`, which moves to the newest image; image names must be lower case, so use `${GITHUB_REPOSITORY,,}`.
+- Push to GitHub Container Registry as `ghcr.io/OWNER/IMAGE:TAG`, logging in with `docker/login-action` and the run's own `GITHUB_TOKEN`, with `permissions: packages: write`.
+- Use `if: github.event_name == 'push' && github.ref == 'refs/heads/main'` so pull requests build and check the image but never publish it.
+- A new package is private; make it public to let anyone `docker pull` the exact image a commit made.
+</KeyPoints>

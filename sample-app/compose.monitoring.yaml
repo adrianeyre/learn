@@ -1,0 +1,247 @@
+# The Learn Café with a monitoring stack (Monitoring with Prometheus & Grafana, Lessons 1–8).
+#   docker compose -f compose.monitoring.yaml up --detach --build --wait     start the café, its kitchen and the stack
+#   docker compose -f compose.monitoring.yaml ps                              see what's running
+#   docker compose -f compose.monitoring.yaml run --rm tools                  a shell with curl and jq on the stack's network
+#   docker compose -f compose.monitoring.yaml down --volumes                  stop everything and delete the data
+#   scripts/monitoring-lesson.sh 6                                            start afresh from a Lesson's starting point
+#
+# Grafana is at http://localhost:3000, Prometheus at http://localhost:9090 and Alertmanager at http://localhost:9093
+# (only on your own computer: 127.0.0.1). Change a port with GRAFANA_PORT, PROMETHEUS_PORT or ALERTMANAGER_PORT.
+# Nothing else is published: reach the café, kitchen, Loki and Tempo from the tools containers below.
+#
+#   café, kitchen ── JSON log files ──▶ OpenTelemetry Collector ──▶ Loki        (logs)
+#   café, kitchen ── spans (OTLP) ────▶ OpenTelemetry Collector ──▶ Tempo       (traces)
+#   Prometheus ── scrapes /metrics on the café and kitchen ─────────▶ Prometheus  (metrics) ──▶ Alertmanager ──▶ pager
+#   Grafana reads Prometheus, Loki, Tempo and Alertmanager.
+#
+# The *_DIR settings pick which folder of config each tool reads, so a Lesson can start from its own files
+# (see monitoring/lessons/). Unset, they're the finished configs in monitoring/.
+name: learn-cafe-monitoring
+
+# The café's image runs four services: the café, the kitchen, the traffic and the pager.
+x-app: &app
+  build: .
+  image: learn-cafe:monitoring
+  restart: unless-stopped
+
+services:
+  # ---- The Learn Café ------------------------------------------------------------------------------------------
+
+  # One gunicorn worker with threads, so the fault switch and the metrics live in one process.
+  cafe:
+    <<: *app
+    command:
+      - 'gunicorn'
+      - '--bind'
+      - '0.0.0.0:8000'
+      - '--workers'
+      - '1'
+      - '--threads'
+      - '8'
+      - '--no-control-socket'
+      - '--log-level'
+      - 'warning'
+      - 'app.main:app'
+    environment:
+      LOG_FORMAT: json # one JSON line per request
+      LOG_FILE: /data/cafe.log # ...also written to a file, for the Collector to read
+      OTEL_SERVICE_NAME: cafe
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318 # send spans to the Collector
+      KITCHEN_URL: http://kitchen:8000 # ask the kitchen to make every order
+      FAULTS_ENABLED: 'true' # a switch to make it slow or fail
+      FAULT_DELAY_SECONDS: ${CAFE_FAULT_DELAY_SECONDS:-0}
+      FAULT_ERROR_RATE: ${CAFE_FAULT_ERROR_RATE:-0}
+    volumes:
+      - app-data:/data
+
+  # The second service: the café asks it to make every order (POST /tickets).
+  kitchen:
+    <<: *app
+    command:
+      - 'gunicorn'
+      - '--bind'
+      - '0.0.0.0:8000'
+      - '--workers'
+      - '1'
+      - '--threads'
+      - '8'
+      - '--no-control-socket'
+      - '--log-level'
+      - 'warning'
+      - 'app.kitchen:app'
+    environment:
+      LOG_FORMAT: json
+      LOG_FILE: /data/kitchen.log
+      OTEL_SERVICE_NAME: kitchen
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      FAULTS_ENABLED: 'true'
+      FAULT_DELAY_SECONDS: ${KITCHEN_FAULT_DELAY_SECONDS:-0}
+      FAULT_ERROR_RATE: ${KITCHEN_FAULT_ERROR_RATE:-0}
+    volumes:
+      - app-data:/data
+
+  # Pretend customers: about TRAFFIC_RATE requests a second (default 2), forever.
+  traffic:
+    <<: *app
+    command: ['python', '-m', 'app.traffic']
+    environment:
+      CAFE_URL: http://cafe:8000
+      TRAFFIC_RATE: ${TRAFFIC_RATE:-2}
+    healthcheck:
+      disable: true
+    depends_on:
+      cafe:
+        condition: service_healthy
+      kitchen:
+        condition: service_healthy
+
+  # Where Alertmanager sends notifications: it prints one line per alert (docker compose logs pager).
+  pager:
+    <<: *app
+    command:
+      - 'gunicorn'
+      - '--bind'
+      - '0.0.0.0:8000'
+      - '--workers'
+      - '1'
+      - '--no-control-socket'
+      - '--log-level'
+      - 'warning'
+      - 'app.pager:app'
+
+  # ---- The monitoring stack ------------------------------------------------------------------------------------
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.166.0
+    command: ['--config=/etc/otelcol/config.yaml']
+    volumes:
+      - ${COLLECTOR_DIR:-./monitoring/otel-collector}:/etc/otelcol:ro
+      - app-data:/var/log/cafe:ro
+    # Started after the apps, so the shared volume is set up for the café's user first.
+    depends_on:
+      cafe:
+        condition: service_started
+      kitchen:
+        condition: service_started
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=30d
+      # POST /-/reload re-reads the config and rules without a restart.
+      - --web.enable-lifecycle
+      # Accept metrics pushed over OTLP (from the Collector) at /api/v1/otlp.
+      - --web.enable-otlp-receiver
+    ports:
+      - '127.0.0.1:${PROMETHEUS_PORT:-9090}:9090'
+    volumes:
+      - ${PROMETHEUS_DIR:-./monitoring/prometheus}:/etc/prometheus:ro
+      - ${PROMETHEUS_RULES_DIR:-./monitoring/prometheus/rules}:/etc/prometheus/rules:ro
+      - prometheus-data:/prometheus
+    healthcheck:
+      test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://localhost:9090/-/ready']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  alertmanager:
+    image: prom/alertmanager:v0.35.1
+    command: ['--config.file=/etc/alertmanager/alertmanager.yml', '--storage.path=/alertmanager']
+    ports:
+      - '127.0.0.1:${ALERTMANAGER_PORT:-9093}:9093'
+    volumes:
+      - ${ALERTMANAGER_DIR:-./monitoring/alertmanager}:/etc/alertmanager:ro
+      - alertmanager-data:/alertmanager
+    healthcheck:
+      test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://localhost:9093/-/ready']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  loki:
+    image: grafana/loki:3.7.11
+    command: ['-config.file=/etc/loki/loki.yaml']
+    volumes:
+      - ./monitoring/loki:/etc/loki:ro
+      - loki-data:/loki
+    restart: unless-stopped
+
+  tempo:
+    image: grafana/tempo:3.1.1
+    command: ['-config.file=/etc/tempo/tempo.yaml']
+    volumes:
+      - ./monitoring/tempo:/etc/tempo:ro
+      - tempo-data:/var/tempo
+    restart: unless-stopped
+
+  # Anyone who opens Grafana is an admin, with no password: fine on your own computer, never on a server.
+  grafana:
+    image: grafana/grafana:13.3.2
+    ports:
+      - '127.0.0.1:${GRAFANA_PORT:-3000}:3000'
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: 'true'
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: 'true'
+      GF_ANALYTICS_REPORTING_ENABLED: 'false'
+      GF_ANALYTICS_CHECK_FOR_UPDATES: 'false'
+      GF_NEWS_NEWS_FEED_ENABLED: 'false'
+      GF_LOG_LEVEL: warn
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ${GRAFANA_DASHBOARDS_DIR:-./monitoring/grafana/dashboards}:/var/lib/grafana/dashboards
+    healthcheck:
+      test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://localhost:3000/api/health']
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  # ---- Tools: only started by `docker compose -f compose.monitoring.yaml run --rm <tool> …` ---------------------
+
+  # curl, jq and a shell on the stack's network: http://cafe:8000, http://kitchen:8000, http://prometheus:9090, …
+  # It starts in monitoring/ (read-only), so it can run the scripts in monitoring/lessons/.
+  tools:
+    image: nicolaka/netshoot:v0.17
+    profiles: [tools]
+    command: ['bash']
+    working_dir: /monitoring
+    volumes:
+      - ./monitoring:/monitoring:ro
+
+  # promtool checks and tests Prometheus config and rules, and queries Prometheus. Paths are relative to monitoring/.
+  promtool:
+    image: prom/prometheus:v3.16.0
+    profiles: [tools]
+    entrypoint: ['promtool']
+    working_dir: /monitoring
+    volumes:
+      - ./monitoring:/monitoring:ro
+
+  # amtool checks Alertmanager config, and lists, silences and tests alerts on the running Alertmanager.
+  amtool:
+    image: prom/alertmanager:v0.35.1
+    profiles: [tools]
+    entrypoint: ['amtool', '--alertmanager.url=http://alertmanager:9093']
+    working_dir: /monitoring
+    volumes:
+      - ./monitoring:/monitoring:ro
+
+  # logcli queries Loki with LogQL from the command line.
+  logcli:
+    image: grafana/logcli:3.7.11
+    profiles: [tools]
+    environment:
+      LOKI_ADDR: http://loki:3100
+
+volumes:
+  app-data:
+  prometheus-data:
+  alertmanager-data:
+  loki-data:
+  tempo-data:

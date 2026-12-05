@@ -1,0 +1,181 @@
+---
+title: Building the Retrieval Pipeline
+description: Put chunking, embeddings and the index together into one pipeline with two halves. Ingest loads, chunks, embeds and stores the café's documents ahead of time; each question is embedded, searched, put in a prompt and answered. Run it end to end, keep a source, heading and date with every chunk, and see why both halves must use the same embedding model.
+estimatedMinutes: 30
+recommendedLessons:
+  - retrieval-augmented-generation/chunking-documents
+  - retrieval-augmented-generation/embeddings-and-vector-search
+  - retrieval-augmented-generation/prompting-with-retrieved-context
+  - retrieval-augmented-generation/citing-sources
+  - retrieval-augmented-generation/keeping-the-index-fresh
+  - databases-and-data-modelling/indexes
+relatedCheatsheets:
+  - rag-pipeline-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.54.0'
+---
+
+<Overview>
+Ask the Café now has all the parts of retrieval. Chunking Documents split the café's documents into pieces by heading. Embeddings & Vector Search turned each piece into a vector and found the nearest ones to a question. This Lesson puts those parts together into one **pipeline**, and looks at how it's arranged.
+
+A RAG pipeline has two halves that never run at the same time. **Ingest** runs ahead of time: it loads the documents, chunks them, embeds the chunks and stores them in an index. **Query** runs every time a customer asks something: it embeds the question, searches the index, builds a prompt and gets the answer. The two halves meet at the **index**. Knowing which half a step belongs to tells you when it runs, what it costs, and where to look when an answer goes wrong.
+
+This matters for the café because the halves have different jobs. The allergen sheet changes once a week; customers ask questions all day. You don't want to re-read and re-embed every document for every question, and you do want every chunk to remember where it came from, so that later Lessons can show the source, check the date and keep staff-only notes away from customers.
+
+In the Terminal Labs you'll run the pipeline as it was at the end of the last Lesson, bring in this Lesson's change so that every step reports what it did, look at the **metadata** each chunk now keeps (its source, heading, date and audience), follow one question through the four query steps, and see what happens when the two halves use different embedding models. Every answer comes from the Practice Model, so you need no account, API key or payment.
+</Overview>
+
+<Step id="two-halves" title="Two halves that meet at the index">
+Think of how the café's kitchen works. Before opening, staff bake, slice and label the cakes and put them in the counter. When a customer comes in, someone takes one from the counter and serves it. Nobody starts baking when the customer orders: that would take far too long. A RAG pipeline is arranged the same way.
+
+| | **Ingest** | **Query** |
+| --- | --- | --- |
+| **When it runs** | Ahead of time, offline: once, then again whenever a document changes | Every time someone asks a question, while they wait |
+| **What goes in** | The café's documents | One customer's question |
+| **Its steps** | Load, chunk, embed, store | Embed, search, prompt, answer |
+| **What comes out** | The index: every chunk with its vector | An answer |
+
+The **index** is where the halves meet. Ingest writes it; query reads it. In the practice repository it's a file, `index.json`.
+
+Why split the work like this? Because the documents change rarely and the questions come all the time. The café's allergen sheet changed on 1 December, and it might change again next week. In between, hundreds of customers ask questions. Chunking and embedding every document again for every question would make every customer wait for work that was already done, and with a hosted embedding model you'd pay for it every time. So the slow, repeatable work is done once, ahead of time, and the query half does only what depends on the question.
+
+At this Lesson's start the pipeline already works, but it doesn't say much about what it's doing. In this Terminal Lab you'll start Lesson 4, build the index, look inside it, and ask about the brownie.
+
+<TerminalLab id="run-it-as-it-is" />
+</Step>
+
+<Step id="ingest-steps" title="Ingest: load, chunk, embed, store">
+Ingest has four steps, and you've met each of them already:
+
+1. **Load.** Read the documents, and the facts about each one: its file name, its title, when it was last updated and who may see it. The café's documents are four Markdown files in `docs/`, each with a few lines of front matter at the top.
+2. **Chunk.** Split each document into pieces small enough to retrieve on their own. Chunking Documents settled on splitting by heading, up to 80 tokens, so the chocolate brownie's allergens are one chunk.
+3. **Embed.** Turn each chunk into a vector with the embedding model, `practice-embed-1`. Embeddings & Vector Search showed how chunks about similar things get vectors that point the same way.
+4. **Store.** Save every chunk, with its vector, in the index, so the query half can search it later.
+
+Here's the ingest code after this Lesson's change. Each step adds a line to a report, so you can see what it did:
+
+```python caption="cafe/ingest.py at lesson-4-done: load, chunk, embed and store, reporting each step"
+def ingest(folder: Path = DOCS, path: Path = index.INDEX) -> list[str]:
+    """Add the documents to the index, and say what happened at each step."""
+    model = model_name()
+    old_chunks, vectors, _ = index.load(path) if path.exists() else ([], {}, model)
+    documents = load_documents(folder)
+    report = [f"Load    {len(documents)} documents from {folder}/"]
+    new = [c for doc in documents for c in chunk(doc)]
+    report.append(f"Chunk   {len(new)} chunks, by {STRATEGY} (up to {SIZE} tokens, {OVERLAP} overlap)")
+    vectors.update({c.id: embed(c.text, model) for c in new})
+    report.append(f"Embed   {len(new)} chunks with {model}")
+    by_id = {c.id: c for c in old_chunks} | {c.id: c for c in new}
+    index.save(sorted(by_id.values(), key=lambda c: (c.source, c.id)), vectors, model, path)
+    report.append(f"Store   {len(by_id)} chunks in {path}")
+    return report
+```
+
+```text caption="Ingest reports its four steps"
+(.venv) you@laptop:~/learn-rag-practice (lesson-4)$ python -m cafe ingest
+Load    4 documents from docs/
+Chunk   28 chunks, by headings (up to 80 tokens, 15 overlap)
+Embed   28 chunks with practice-embed-1
+Store   28 chunks in index.json
+```
+
+The café's index is a JSON file that the code reads and searches in full, which is fine for 28 chunks. A real system with millions of chunks usually stores them in a **vector database**, such as pgvector, Qdrant or Pinecone, which finds the nearest vectors without comparing the question with every one. The four steps are the same either way: only where **store** puts things changes. Databases & Data Modelling's Indexes Lesson explains what an index is for in general.
+</Step>
+
+<Step id="chunk-metadata" title="Keep metadata with every chunk">
+At this Lesson's start, each chunk in the index has only three things besides its vector: an `id`, the `source` file and the `text`. That's enough to search, but not enough to do much else. Once a chunk is cut out of its document, it has lost everything around it: which section it was in, how old it is, and whether customers are allowed to see it.
+
+So ingest now keeps that information with every chunk, as **metadata**: facts about the chunk, stored next to it.
+
+| Field | Example | Why keep it |
+| --- | --- | --- |
+| `source` | `allergens.md` | Show the customer which document an answer came from (Citing Sources); find every chunk of a document when it changes |
+| `heading` | `Chocolate brownie` | Say which section a fact is from, and make the chunk make sense on its own |
+| `updated` | `2026-12-01` | Tell how fresh a fact is, and prefer the newest version |
+| `audience` | `public` or `staff` | Keep staff-only chunks, such as supplier prices, away from customers (Keeping the Index Fresh) |
+
+The values come from the document itself, mostly from its front matter, so nobody types them in. Metadata costs almost nothing to keep at ingest time, and it's very hard to add later, because by then the chunk no longer knows where it came from. Keep it from the start, even if you don't use it yet.
+
+In this Terminal Lab you'll bring in this Lesson's change, rebuild the index and look at the metadata each chunk now carries.
+
+<TerminalLab id="keep-the-metadata" />
+
+<PreferenceBlock for="hands-on" title="Look up other chunks">
+
+Run `python -m cafe show` on a few more chunk ids, such as `faq#when-are-you-open` and `suppliers#bakery`. Before each one, guess its `updated` date and its `audience`. Which document was changed most recently, and which chunks should a customer never see?
+
+</PreferenceBlock>
+</Step>
+
+<Step id="query-steps" title="Query: embed, search, prompt, answer">
+The other half runs every time a customer asks something. It has four steps too:
+
+1. **Embed.** Turn the question into a vector, with the same embedding model ingest used.
+2. **Search.** Find the chunks in the index whose vectors are nearest the question's: the top 3.
+3. **Prompt.** Put those chunks and the question into a prompt.
+4. **Answer.** Send the prompt to the model, and give its answer to the customer.
+
+`ask` now has a `--show-steps` option that prints each step before the answer:
+
+```text caption="One question through the four query steps"
+(.venv) you@laptop:~/learn-rag-practice (lesson-4)$ python -m cafe ask "Is the chocolate brownie safe for someone with a nut allergy?" --show-steps
+Embed   the question with practice-embed-1
+Search  vector: allergens#chocolate-brownie, faq#are-your-bakes-nut-free, allergens#gluten-free-orange-cake
+Prompt  3 chunks, 115 tokens of context
+Answer  practice-chat-1, 144 tokens in, 31 out
+
+No. From 1 December the chocolate brownie is made with hazelnuts, so it isn't safe for anyone with a nut allergy.
+```
+
+Seeing each step is more than a nice extra: it's how you find out **where** a wrong answer went wrong. If the right chunk isn't in the Search line, the problem is retrieval, and changing the prompt won't help. If the right chunk is there and the answer is still wrong, look at the prompt and the model. The next Lesson, Prompting with Retrieved Context, works on the Prompt step.
+
+In this Terminal Lab you'll follow two questions through the query steps, and spot a problem that the metadata will help solve later.
+
+<TerminalLab id="follow-a-question" />
+</Step>
+
+<Step id="same-model-both-sides" title="The same embedding model on both sides">
+There's one rule that ties the two halves together: **the question must be embedded with the same model as the chunks**.
+
+An embedding model turns text into a list of numbers, and each model has its own way of doing it. In `practice-embed-1`, one dimension means "nuts" and another means "bakes". A different model, even a newer version of the same one, puts those ideas in different places, or weights them differently. Comparing a vector from one model with a vector from another is like comparing a price in pounds with a price in yen as if they were the same currency: the sums work, but the answer means nothing.
+
+The index was built with `practice-embed-1`. If the query half embeds the question with something else, search still returns three chunks with scores, and nothing crashes. They're just the wrong chunks, and the model then answers confidently from them. That's what makes this mistake dangerous: it fails quietly.
+
+It happens in real systems more easily than you'd think. Someone upgrades the embedding model in the app's settings to get better search, the app now embeds questions with the new model, and nobody re-runs ingest. The fix is simple to say: if you change the embedding model, re-embed every chunk with it. Keeping the Index Fresh makes the index record which model built it, and refuse questions from a different one.
+
+In this Terminal Lab you'll set `LEARN_EMBED_MODEL` to make the query half use `practice-embed-2`, the Practice Model's newer embedding model, while the index still holds `practice-embed-1` vectors.
+
+<TerminalLab id="swap-the-embedding-model" />
+</Step>
+
+<Step id="when-documents-change" title="Run ingest when the documents change">
+Ingest runs ahead of time, but not only once. Whenever a document changes, the index has to catch up, or the query half will keep finding the old text. If the bakery changes the brownie recipe again and nobody runs ingest, Ask the Café will keep answering from last week's allergen sheet, with full confidence.
+
+There are a few common ways to make sure ingest runs:
+
+- **When a document is saved.** The tool where staff edit the allergen sheet runs ingest straight after.
+- **On a schedule.** A job runs ingest every night, or every hour.
+- **As part of a release.** Ingest runs when the documents are deployed, like any other build step.
+
+For the café, "when the allergen sheet is saved" is the right choice: a wrong allergen answer is dangerous, so the index should never lag behind the sheet.
+
+The practice repository's ingest is simple on purpose. It chunks and embeds every document every time, even ones that haven't changed, and it only adds or replaces chunks by id, so it never removes anything. Add a `## Do you deliver?` section to the end of `docs/faq.md` and run ingest: it reports 29 chunks, and `python -m cafe show faq#do-you-deliver` finds the new one. Now take the section out again (`git checkout docs/faq.md`) and run ingest once more. It reports `Chunk   28 chunks` but `Store   29 chunks`: the deleted section's chunk is still in the index, and still searchable. That's fine for four documents, but it's a real problem for a growing collection. Keeping the Index Fresh fixes both: it re-embeds only the documents that changed, and removes chunks whose sections are gone.
+
+<PreferenceBlock for="visual" title="Draw the pipeline">
+
+On paper, draw the café's documents on the left and a customer on the right. Between them draw a box for the index. On the left, draw arrows through four boxes into the index: load, chunk, embed, store. Write "ahead of time" above them. On the right, draw arrows from the customer through embed and search into the index, then out through prompt and answer back to the customer. Write "every question" above them. Finally, draw one line joining the two embed boxes, labelled "same model".
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A RAG pipeline has two halves that meet at the index: ingest (load, chunk, embed, store) and query (embed, search, prompt, answer).
+- Ingest runs ahead of time, offline, once and then whenever a document changes; query runs for every question, so it only does the work that depends on the question.
+- Running `ingest` then `ask` takes the café's documents end to end to an answer, and `--show-steps` shows each query step, so you can see whether a wrong answer came from search or from the prompt.
+- Keep metadata with every chunk at ingest time, such as its source, heading, date and audience: later steps need it to cite sources, judge freshness and keep staff-only text away from customers.
+- Embed questions with the same embedding model as the chunks; a different model fails quietly, with confident answers from the wrong chunks.
+</KeyPoints>

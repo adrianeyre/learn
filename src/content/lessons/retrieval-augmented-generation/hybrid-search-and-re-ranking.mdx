@@ -1,0 +1,217 @@
+---
+title: Hybrid Search & Re-Ranking
+description: Compare keyword search (BM25) with vector search and see where each wins, combine them with reciprocal rank fusion, and re-rank the top results before they go into the prompt. Watch a lupin question, a coeliac question and an orange cake question go from wrong to right.
+estimatedMinutes: 30
+recommendedLessons:
+  - retrieval-augmented-generation/embeddings-and-vector-search
+  - retrieval-augmented-generation/measuring-retrieval-quality
+  - databases-and-data-modelling/indexes
+  - data-structures-and-algorithms/searching-and-sorting
+relatedCheatsheets:
+  - rag-debugging-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.54.0'
+---
+
+<Overview>
+Ask the Café finds chunks by meaning. Vector search is why "Is the brownie safe for a nut allergy?" finds the brownie's allergen line even though the question doesn't say "hazelnuts". But meaning isn't everything. A customer asks "Does anything contain lupin?", and vector search hands the model the allergen sheet's general introduction, which never mentions lupin. A coeliac customer asks what they can eat, and vector search finds three chunks that all **contain** gluten, while the one chunk that says "safe for coeliacs" sits just outside the prompt.
+
+The older kind of search, by matching words, gets both of those right. It gets others wrong. This Lesson is about using both. You'll compare **keyword search** with **BM25**, the ranking most search engines started with, and **vector search**, and see the kinds of question each one wins. You'll combine them with **reciprocal rank fusion**, a simple formula you can work out by hand, and then **re-rank** the top few results with a model that reads the question and each chunk together, so the very best chunk goes into the prompt first.
+
+This matters because a RAG system is only as good as what it retrieves. Each fix in this Lesson changes nothing about the model or the prompt, and turns an "I don't know" or a muddled ranking into a right answer.
+
+In the Terminal Labs you'll ask the lupin and coeliac questions both ways, bring in hybrid search and watch the coeliac answer appear, then find a question where fusion ties and see the re-ranker break the tie the right way.
+</Overview>
+
+<Step id="keyword-search-bm25" title="Keyword search with BM25">
+**Keyword search** ranks chunks by the words they share with the question. Lesson 1's first retrieval did this by counting shared words. **BM25** (short for "Best Matching 25") does it better, with three ideas:
+
+| Idea | What it means | Café example |
+| --- | --- | --- |
+| **Rare words count most** | A word in only a few chunks tells you more than one in nearly all of them | "Lupin" is in 2 of 28 chunks; "contains" is in most allergen chunks. A chunk with "lupin" scores far higher |
+| **Repeats help, but less each time** | A chunk that says a word twice is a bit more relevant than one that says it once, not twice as relevant | A chunk that says "nuts" four times doesn't beat everything else |
+| **Long chunks are marked down** | A long chunk has more words, so it matches more by chance | The long allergen introduction doesn't win just for being long |
+
+The practice repository's BM25 is about twenty lines of Python:
+
+```python caption="cafe/bm25.py at lesson-7-start: BM25, written by hand"
+K1 = 1.2  # how quickly repeating a word stops helping
+B = 0.75  # how much a long chunk is marked down
+
+
+def bm25(question: str, texts: dict[str, str]) -> list[tuple[str, float]]:
+    """Every id with a BM25 score above 0, best first (ties in id order)."""
+    docs = {cid: words(text) for cid, text in texts.items()}
+    average = sum(map(len, docs.values())) / max(len(docs), 1)
+    scores = {}
+    for term in set(words(question)):
+        having = sum(1 for w in docs.values() if term in w)
+        if not having:
+            continue
+        idf = math.log(1 + (len(docs) - having + 0.5) / (having + 0.5))
+        for cid, w in docs.items():
+            tf = w.count(term)
+            if tf:
+                scores[cid] = scores.get(cid, 0.0) + idf * tf * (K1 + 1) / (tf + K1 * (1 - B + B * len(w) / average))
+    return sorted(((cid, round(s, 3)) for cid, s in scores.items()), key=lambda pair: (-pair[1], pair[0]))
+```
+
+For each word in the question, `having` counts the chunks that contain it, and `idf` ("inverse document frequency") turns that into a weight: big for rare words, small for common ones. `tf` ("term frequency") is how often the word is in this chunk. `K1` stops repeats from counting too much, and `B` marks down chunks longer than `average`. Each chunk's score is the sum over the question's words. A chunk with none of the question's words gets no score at all and isn't returned.
+
+You don't need to remember the formula; you need to know what it rewards. The numbers 1.2 and 0.75 are the usual defaults, and the same ones search engines such as Elasticsearch and OpenSearch use for BM25 out of the box.
+
+This version scores every chunk for every question, which is fine for 28 chunks. Real search engines keep an **inverted index**, a list of which chunks contain each word, so they only look at chunks that share a word with the question. Databases & Data Modelling's [Indexes](/courses/databases-and-data-modelling/indexes/) Lesson explains how indexes like that work, and Data Structures & Algorithms' [Searching & Sorting](/courses/data-structures-and-algorithms/searching-and-sorting/) Lesson explains why looking at everything gets slow as the list grows.
+</Step>
+
+<Step id="where-each-wins" title="Where each kind of search wins">
+Vector search compares **meanings**: it embeds the question and each chunk as lists of numbers and ranks chunks by how close they are (Embeddings & Vector Search showed how). Keyword search compares **words**. Each one is good at what the other is bad at:
+
+| Question | Vector search | Keyword search | Why |
+| --- | --- | --- | --- |
+| "Does anything contain lupin?" | ✗ The general allergen introduction comes first | ✓ The toastie and the soup, the two chunks that say "lupin" | To the embedding, "lupin" just means "something about allergies". The exact, rare word is blurred away |
+| "What can I eat if I'm coeliac?" | ✗ Three chunks that **contain** gluten; the orange cake is 4th | ✓ The orange cake, the only chunk that says "coeliacs" | The embedding sees "about gluten", and can't tell "contains gluten" from "safe for coeliacs" |
+| "Is the brownie safe for a nut allergy?" | ✓ The brownie chunk | ✓ The brownie chunk | Both work when the question's words and meaning both match |
+| "Anything without dairy?" | ✓ Chunks with milk in them, such as the fruit scone and the butter croissant | ✗ The orange cake comes first, matched on "without" ("made without wheat") | No public chunk says "dairy". To the embedding, "dairy" means milk; keyword search only finds the words that are there |
+
+So, as a rule of thumb:
+
+- **Keyword search wins** on exact words: names, codes, rare ingredients such as lupin, product numbers, error messages.
+- **Vector search wins** on meaning: synonyms ("dairy" for "milk"), paraphrases, and questions written in different words from the documents.
+
+Real customers ask both kinds of question, often in the same hour. In this Terminal Lab you'll start Lesson 7 and ask the lupin and coeliac questions both ways.
+
+<TerminalLab id="keyword-or-meaning" />
+
+<PreferenceBlock for="hands-on" title="Guess before you search">
+
+Before each search in the Lab, write down which chunk you expect at the top, and why. Then try a question of your own both ways, such as `python -m cafe search "sesame" --mode keyword` and `--mode vector`, and see whether your rule of thumb holds.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="reciprocal-rank-fusion" title="Combine them with reciprocal rank fusion">
+If each kind of search catches what the other misses, run both and combine the results. The obvious way, adding the two scores together, doesn't work: the scores are on different scales. Cosine similarity is between 0 and 1. BM25 scores can be 3, or 10, or 40, depending on the question and the documents. Add them, and BM25 drowns out the vector score every time.
+
+**Reciprocal rank fusion** (RRF) ignores the scores and uses only the **ranks**. Each list gives every chunk on it a score of:
+
+```text caption="Reciprocal rank fusion: what each list gives a chunk"
+1 / (60 + rank)
+```
+
+Add up what each list gives, and sort. A chunk at rank 1 gets 1/61; at rank 2, 1/62; and so on. A chunk that isn't on a list gets nothing from it.
+
+Here it is, worked by hand for the coeliac question, using the real rankings from the last Lab:
+
+| Chunk | Vector rank | Keyword rank | RRF score |
+| --- | --- | --- | --- |
+| `allergens#gluten-free-orange-cake` | 4 → 1/64 = 0.0156 | 1 → 1/61 = 0.0164 | **0.0320** |
+| `allergens#soup-of-the-day` | 1 → 1/61 = 0.0164 | not on the list | 0.0164 |
+| `allergens#cheese-and-tomato-toastie` | 2 → 1/62 = 0.0161 | not on the list | 0.0161 |
+| `allergens#butter-croissant` | 3 → 1/63 = 0.0159 | not on the list | 0.0159 |
+
+The orange cake wasn't top of the vector list, but it's the only chunk on **both** lists, so it ends up with about twice the score of anything else. That's what RRF rewards: being found by both kinds of search.
+
+Why 60? It's the constant from the paper that introduced RRF (Cormack, Clarke and Büttcher, 2009), and it's become the usual default. It flattens the difference between ranks: with 60, rank 1 (1/61) is worth only a little more than rank 4 (1/64). With 0 instead, rank 1 would be worth 1 and rank 4 only 0.25, and whatever one list put first would nearly always win. A big constant makes **agreement** between the lists matter more than either list's top spot.
+
+```python caption="cafe/search.py at lesson-7-done: reciprocal rank fusion"
+RRF_K = 60  # reciprocal rank fusion's constant: bigger flattens the difference between ranks
+
+
+def rrf(*rankings: list[str]) -> list[tuple[str, float]]:
+    """Reciprocal rank fusion: each list gives every id 1 / (60 + its rank); add them up, best first."""
+    scores: dict[str, float] = {}
+    for ranking in rankings:
+        for rank, cid in enumerate(ranking, 1):
+            scores[cid] = scores.get(cid, 0.0) + 1 / (RRF_K + rank)
+    return sorted(((cid, round(s, 4)) for cid, s in scores.items()), key=lambda pair: (-pair[1], pair[0]))
+```
+
+`enumerate(ranking, 1)` counts ranks from 1. In `hybrid` mode, `search.py` passes `rrf` the top 10 chunk ids from vector search and the top 10 from BM25, which is now Ask the Café's default.
+
+In this Terminal Lab you'll bring in the change, see the fused ranking for the coeliac question, and ask it again.
+
+<TerminalLab id="fuse-the-rankings" />
+
+<TryIt>
+
+On the `lesson-7` branch at this Lesson's end, run `python -m cafe search "Does anything contain lupin?" --mode vector --no-rerank -k 10` and the same with `--mode keyword`. Work out the RRF score of `allergens#soup-of-the-day` by hand, then check it against `python -m cafe search "Does anything contain lupin?" --no-rerank`.
+
+</TryIt>
+</Step>
+
+<Step id="re-ranking" title="Re-rank the top results">
+Fusion only sees ranks, and sometimes ranks aren't enough. Ask "Is the gluten-free orange cake safe for a nut allergy?":
+
+| Chunk | Vector rank | Keyword rank | RRF score |
+| --- | --- | --- | --- |
+| `allergens#chocolate-brownie` | 1 → 1/61 | 2 → 1/62 | 0.0325 |
+| `allergens#gluten-free-orange-cake` | 2 → 1/62 | 1 → 1/61 | 0.0325 |
+
+An exact tie. The code breaks ties by id, so the brownie comes first: a chunk about a different bake, at the top of the prompt, for a customer with a nut allergy. The model still finds the cake further down this time, but the chunk that answers the question should come first, where models use it most reliably, and where it's least likely to be cut when the token budget is tight.
+
+A **re-ranker** fixes this by looking again at the top few results. Search scores each chunk on its own: the embedding of the chunk is worked out at ingest time, long before anyone asks anything, and only compared with the question's embedding later. A real re-ranker is a **cross-encoder**: a model that reads the question and one chunk **together**, as a pair, and scores how well that chunk answers that question. Reading them together lets it notice that this question is about the orange cake, not about nut allergies in general.
+
+That makes it more accurate, and much slower. Nothing can be worked out in advance, so it runs a model once for every chunk it scores, on every question. So you never re-rank the whole index: search finds the top few (here, the top 10 from fusion) cheaply, and the re-ranker only re-orders those.
+
+```text caption="Ask the Café's retrieval at lesson-7-done"
+question ──▶ vector search (top 10) ──┐
+                                      ├──▶ fuse with RRF ──▶ re-rank top 10 ──▶ top 3 into the prompt
+question ──▶ keyword search (top 10) ─┘
+             fast, every chunk              fast, ranks only     slow, a few chunks
+```
+
+The Practice Model's re-ranker is a stand-in, not a cross-encoder. It adds two numbers: how close the meanings are (the cosine of the two embeddings), and the share of the question's own words that appear in the chunk:
+
+```python caption="practice_model/embeddings.py: the Practice Model's re-ranker"
+def rerank(question: str, texts: list[str]) -> list[float]:
+    asked = set(words(question))
+    q = embed(question)
+    scores = []
+    for text in texts:
+        meaning = sum(a * b for a, b in zip(q, embed(text)))
+        found = asked & set(words(text))
+        scores.append(round(meaning + len(found) / max(len(asked), 1), 3))
+    return scores
+```
+
+For the orange cake question, the question's words are "gluten", "free", "orange", "cake", "safe", "nut" and "allergy". The orange cake chunk scores 0.868 for meaning plus 5 of the 7 words (0.714), about 1.583. The brownie scores 0.912 plus 4 of the 7 (0.571), about 1.484. The cake comes first. A real cross-encoder gets there by understanding the pair rather than by counting, and gets far more cases right, but the job is the same: re-score a short list with a closer look.
+
+In this Terminal Lab you'll see the tie, then let the re-ranker break it, and ask the lupin question again with everything in place.
+
+<TerminalLab id="re-rank-the-top" />
+</Step>
+
+<Step id="hybrid-in-practice" title="Hybrid search in real systems">
+Ask the Café's search is now three stages, and every real system that does this makes the same trade-offs:
+
+| Stage | What it costs | What it buys |
+| --- | --- | --- |
+| Keyword search (BM25) | Very little; an inverted index answers in milliseconds | Exact words, names and rare terms |
+| Vector search | An embedding of the question, and a nearest-neighbour lookup | Meaning, synonyms and paraphrases |
+| Fusion (RRF) | Almost nothing: a little arithmetic on two short lists | Chunks that both searches agree on rise to the top |
+| Re-ranking | A model call per candidate, on every question; the slowest stage | The best chunk first, judged on the question and chunk together |
+
+You'll meet these as product features rather than code you write. Search engines such as Elasticsearch and OpenSearch have had BM25 for years and now offer vector search and RRF alongside it, and many vector databases offer a "hybrid" mode. Re-rankers are available as hosted services from providers such as Cohere, Voyage AI and Jina, and as open cross-encoder models you can run yourself. Whichever you use, the ideas in this Lesson are what they do underneath.
+
+Two cautions before you add every stage everywhere:
+
+- **Measure, don't assume.** Hybrid search fixed the lupin and coeliac questions here, but a change that helps one question can hurt another. Measuring Retrieval Quality shows how to check a change against a set of labelled questions, including these two.
+- **Re-ranking costs time on every question.** Re-rank a short list (10 to 50 candidates is common), and check the extra time is worth it for your questions.
+
+<PreferenceBlock for="listening" title="Talk it through">
+
+Explain to someone, out loud, why Ask the Café runs two searches and then a re-ranker, using the lupin and orange cake questions. If you can say why adding the two scores together wouldn't work, and why the re-ranker only looks at 10 chunks, you've got it.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Keyword search with BM25 ranks chunks by shared words, weighting rare words most; it wins on exact terms such as "lupin" and "coeliac", and misses synonyms and paraphrases.
+- Vector search ranks chunks by meaning; it wins on different wording, but blurs rare, exact words and can't tell "contains gluten" from "safe for coeliacs".
+- Reciprocal rank fusion combines the two by rank, not score: each list gives a chunk 1 / (60 + rank), and chunks found by both lists rise to the top.
+- A re-ranker reads the question and each candidate chunk together and re-scores the top few, putting the chunk that answers the question first; a real one is a cross-encoder model, too slow to run on more than a short list.
+</KeyPoints>

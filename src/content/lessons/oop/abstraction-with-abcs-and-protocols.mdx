@@ -1,0 +1,317 @@
+---
+title: Abstraction with ABCs & Protocols
+description: Describe what a group of classes must be able to do without saying how. Turn the café's if/elif over ways to pay into a PaymentMethod abstract base class, describe anything the till can sell with a Sellable Protocol, and let mypy catch a class that doesn't fit before the code runs.
+estimatedMinutes: 30
+recommendedLessons:
+  - oop/polymorphism-and-duck-typing
+  - oop/inheritance
+  - clean-code/type-hints-for-readers
+  - solid/interface-segregation
+  - solid/dependency-inversion
+  - solid/liskov-substitution
+  - oop/composition-over-inheritance
+relatedCheatsheets:
+  - oop-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    mypy: '2.4.1'
+    Git: '2.54'
+---
+
+<Overview>
+In the last Lesson, every item on the till learned to answer the same three questions: what's your label, what's your unit price, and how much VAT is in it? The till stopped asking "what type are you?" and just asked. That works, but nothing **writes down** the three questions. The next person to add something to sell has to read the code to find out what the till will ask, and if they miss one, they find out when a customer is standing at the counter.
+
+**Abstraction** means describing what something must be able to do, without saying how it does it. "A way to pay can pay a total" is an abstraction: a card, cash and a loyalty voucher each do it differently, but the till only needs to know that they can. Python gives you two tools for writing an abstraction down. An **abstract base class** (ABC) is a parent class that says "every child must have these methods", and Python refuses to make an object from a child that skips one. A **Protocol** says "anything with these methods will do", whether or not it inherits from anything, and the type checker `mypy` checks it fits.
+
+You'll use both in the café. Its payments are one function with an `if`/`elif` for each way to pay, so a new way to pay means opening that function again. You'll replace it with a `PaymentMethod` abstract base class, with `Card`, `Cash` and `LoyaltyVoucher` as its children. Then you'll write down what the till needs from anything it sells as a `Sellable` Protocol, switch `mypy` on in strict mode, and watch it catch a biscuit with a missing method before the code runs. This is the first Lesson where `mypy` checks the till, and it keeps checking it for the rest of the Course.
+
+In three Terminal Labs you'll start Lesson 7 and see the `if`/`elif` crash on a way to pay it doesn't know, take the `PaymentMethod` classes into your branch and watch Python refuse a half-finished one, and then run `mypy` on the `Sellable` Protocol and compare what it catches with what happens when the code runs.
+</Overview>
+
+<Step id="one-function-for-every-way-to-pay" title="One function for every way to pay">
+At `lesson-7-start`, the café takes payment in one function. Each way to pay is a branch, chosen by a string:
+
+```python caption="take_payment in cafe/payments.py at lesson-7-start"
+VOUCHER_VALUE = 300
+
+
+def take_payment(method: str, total: int) -> list[str]:
+    """Return the receipt lines for paying the total with this method."""
+    if method == "card":
+        return [row("Paid by card", format_price(total))]
+    elif method == "cash":
+        return [row("Paid in cash", format_price(total))]
+    elif method == "voucher":
+        covered = min(total, VOUCHER_VALUE)
+        lines = [row("Loyalty voucher", "-" + format_price(covered))]
+        if total > covered:
+            lines.append(row("Paid by card", format_price(total - covered)))
+        return lines
+    raise ValueError(f"{method!r} isn't a way to pay: use card, cash or voucher")
+```
+
+It works, and it's short. But look at what it costs to change:
+
+- **Every new way to pay opens this function again.** Adding gift-card payments means another `elif`, in the middle of code that already works for card, cash and vouchers.
+- **A way to pay is just a string.** `"card"`, `"cash"` and `"voucher"` mean something only inside this function. Nothing stops someone typing `"chque"`, and no tool can tell that's wrong until the line runs.
+- **The voucher's value is a module setting**, `VOUCHER_VALUE`, not part of a voucher. A £5 voucher would need a second setting, or a second branch.
+
+You saw the same shape in the last Lesson, with `if type(item) == Drink`, and the same cure works: give each way to pay its own class, with the same method, and let the till call it. This time you'll also **write down** what that method must be.
+
+In this Terminal Lab you'll start Lesson 7, find the branches, see what happens with a way to pay the function doesn't know, and see what `mypy` makes of the café before it has any settings.
+
+<TerminalLab id="payment-as-an-if-chain" />
+</Step>
+
+<Step id="an-abstract-base-class" title="Write the abstraction down as an abstract base class">
+Here is the café's payments module at `lesson-7-done`:
+
+```python caption="PaymentMethod and its three children in cafe/payments.py at lesson-7-done"
+from abc import ABC, abstractmethod
+
+from cafe.receipts import format_price, row
+
+
+class PaymentMethod(ABC):
+    """A way to pay. You can't make a PaymentMethod itself: only one of the classes below."""
+
+    @abstractmethod
+    def pay(self, total: int) -> list[str]:
+        """Take payment for the total, in pence, and return the lines for the receipt."""
+
+
+class Card(PaymentMethod):
+    def pay(self, total: int) -> list[str]:
+        return [row("Paid by card", format_price(total))]
+
+
+class Cash(PaymentMethod):
+    def pay(self, total: int) -> list[str]:
+        return [row("Paid in cash", format_price(total))]
+
+
+class LoyaltyVoucher(PaymentMethod):
+    """A loyalty voucher pays for up to its value, £3 unless you say otherwise. A card pays the rest."""
+
+    def __init__(self, value: int = 300) -> None:
+        self.value = value
+
+    def pay(self, total: int) -> list[str]:
+        covered = min(total, self.value)
+        lines = [row("Loyalty voucher", "-" + format_price(covered))]
+        if total > covered:
+            lines += Card().pay(total - covered)
+        return lines
+```
+
+Three new pieces of Python, all from the standard library's `abc` module (short for "abstract base classes"):
+
+- **`ABC`** is a class to inherit from. `class PaymentMethod(ABC):` says "this class is an abstraction: it describes other classes, and isn't meant to be used on its own".
+- **`@abstractmethod`** marks a method every child **must** write. `pay` has a signature and a docstring, but no body: there is no sensible way to "pay" without knowing how.
+- A class with an abstract method that nobody has written yet is called an **abstract class**. A child that writes every abstract method, like `Card`, is a **concrete class**: you can make objects from it.
+
+`PaymentMethod` is the **interface** of a way to pay: the methods the rest of the code can rely on. It says nothing about rows, cards or vouchers. Each child fills in the "how". And notice what happened to the voucher: its value is now part of the object, `LoyaltyVoucher(value=300)`, so a £5 voucher is `LoyaltyVoucher(500)`, with no new setting and no new branch. It even reuses `Card` to pay the rest.
+
+<PreferenceBlock for="listening" title="Say the abstraction out loud">
+
+Read `PaymentMethod` aloud as a sentence: "a payment method is something that, given a total in pence, pays it and gives back the lines for the receipt". If you can say what an abstraction promises in one sentence, without the words "card", "cash" or "voucher", it's a good abstraction. If you need "and" three times, it's probably several.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="python-refuses-half-finished-classes" title="Python refuses a half-finished class">
+An abstract base class does more than document. **Python won't make an object from an abstract class**, or from a child that forgot one of the abstract methods. The practice repository has a short example of both:
+
+```python caption="examples/abstract_classes.py at lesson-7-done"
+from cafe.payments import PaymentMethod
+
+
+class Cheque(PaymentMethod):
+    """Someone started adding cheques, but hasn't written pay() yet."""
+
+
+for make in (PaymentMethod, Cheque):
+    try:
+        make()
+    except TypeError as error:
+        print(error)
+```
+
+```text caption="What python -m examples.abstract_classes prints"
+Can't instantiate abstract class PaymentMethod without an implementation for abstract method 'pay'
+Can't instantiate abstract class Cheque without an implementation for abstract method 'pay'
+```
+
+**Instantiate** means "make an object from a class". Without `ABC`, `Cheque()` would work, and the mistake would only show when a customer paid by cheque and `pay` turned out to be missing. With it, the mistake shows the moment anyone tries to make a cheque, with a message that names the missing method.
+
+The till now chooses a way to pay by looking its name up in a dictionary of ready-made objects, instead of comparing strings:
+
+```python caption="Choosing a way to pay in cafe/payments.py at lesson-7-done"
+PAYMENT_METHODS: dict[str, PaymentMethod] = {"card": Card(), "cash": Cash(), "voucher": LoyaltyVoucher()}
+
+
+def payment_method(name: str) -> PaymentMethod:
+    """Return the way to pay with this name."""
+    if name not in PAYMENT_METHODS:
+        raise ValueError(f"{name!r} isn't a way to pay: use card, cash or voucher")
+    return PAYMENT_METHODS[name]
+```
+
+The type hint says `PaymentMethod`, not `Card | Cash | LoyaltyVoucher`. The code that calls `payment_method(...).pay(total)` depends only on the abstraction, so a new way to pay is a new class and one new entry in the dictionary. Nothing that already works changes. The SOLID Principles Course has a name for each half of that idea: [Open/Closed](/courses/solid/open-closed/) and [Dependency Inversion](/courses/solid/dependency-inversion/).
+
+In this Terminal Lab you'll take the new payments code into your branch, watch Python refuse the half-finished cheque, and pay with a voucher.
+
+<TerminalLab id="pay-with-payment-method-objects" />
+</Step>
+
+<Step id="a-protocol-for-anything-sellable" title="A Protocol: anything with the right methods will do">
+Now look at the other side of the till: the things it sells. A `Drink`, a `Food`, a `GiftCard` and, in the last Lesson's example, a `Donation` can all go on an order. They don't share a parent: `GiftCard` and `Donation` inherit from nothing. They just have the same three methods. That's **duck typing**, from the last Lesson.
+
+You could make them all inherit from a new `SellableItem(ABC)`. But that means changing every class, including ones you might not own, just to say something that's already true. Instead, the café writes down the three methods as a **Protocol**:
+
+```python caption="cafe/sellable.py at lesson-7-done"
+from typing import Protocol
+
+
+class Sellable(Protocol):
+    """Anything with these three methods can go on an order: a Drink, a Food, a GiftCard, or something new.
+
+    It doesn't have to inherit from Sellable. mypy checks that it has the methods, with the right types.
+    """
+
+    def label(self) -> str:
+        """What the receipt calls it."""
+        ...
+
+    def unit_price(self) -> int:
+        """What one of these costs, in pence."""
+        ...
+
+    def vat_in(self, pence: int) -> float:
+        """How much of a price paid for this is VAT, in pence."""
+        ...
+```
+
+The `...` (an **ellipsis**) is Python for "nothing here": a Protocol only describes methods, it never runs them. Then the order says what it accepts:
+
+```python caption="Order.add in cafe/orders.py at lesson-7-done"
+    def add(self, item: Sellable, quantity: int = 1) -> None:
+        """Add some of an item to the order. Adding more of the same item adds to its line."""
+```
+
+Before, the hint was `MenuItem | GiftCard`, and every new kind of thing to sell would have made it longer. Now it's one word that means "anything the till can sell".
+
+Notice that **none of the café's classes mention `Sellable`**. `Drink`, `Food` and `GiftCard` didn't change at all. A Protocol is matched by **structure**: if a class has the methods, with the right types, it fits. This is called **structural typing**. An ABC is matched by **name**: a class fits only if it says `class Card(PaymentMethod)`. That's called **nominal typing**. A Protocol is duck typing, written down so a tool can check it.
+</Step>
+
+<Step id="mypy-checks-the-protocol" title="Let mypy check that a class fits">
+A Protocol does nothing when the code runs. Python doesn't check that an item passed to `add` really has `vat_in`. The checking is done by **`mypy`**, the type checker you may have met in Clean Code: it reads the code and its type hints, without running anything, and reports anywhere they disagree.
+
+From this Lesson on, the café has a `pyproject.toml` that tells `mypy` what to check and how strictly:
+
+```toml caption="pyproject.toml at lesson-7-done"
+[tool.mypy]
+files = ["cafe"]
+strict = true
+```
+
+`files = ["cafe"]` means a plain `mypy` checks the till's code. `strict = true` turns on every optional check, such as "every function must have type hints", so nothing slips through untyped.
+
+The practice repository has an example of a class that **doesn't** fit. Someone wants to sell biscuits from the jar on the counter, and forgets `vat_in`:
+
+```python caption="examples/protocol_check.py at lesson-7-done"
+from cafe.orders import Order
+
+
+class Biscuit:
+    """A biscuit for the counter jar. Someone forgot vat_in."""
+
+    def label(self) -> str:
+        return "Biscuit"
+
+    def unit_price(self) -> int:
+        return 80
+
+
+order = Order()
+order.add(Biscuit())
+print("Total:", order.total())
+print("VAT:", order.vat())
+```
+
+`mypy` spots it on the `order.add(Biscuit())` line and names the missing method. Run it with Python instead, and the biscuit goes on the order without a word. The total even works. The crash only comes when something asks for the VAT, a line later and far from the mistake. In a real till, that could be at the end of the day, when the VAT report runs.
+
+In this Terminal Lab you'll run `mypy` on the till, on the last Lesson's `Donation`, and on the biscuit, then run the biscuit for real and compare.
+
+<TerminalLab id="check-the-protocol-with-mypy" />
+
+<PreferenceBlock for="hands-on" title="Fix the biscuit yourself">
+
+Add a `vat_in` method to `Biscuit` in `examples/protocol_check.py`: biscuits have VAT, so `return pence / 6`, like `MenuItem`. Run `mypy examples/protocol_check.py` until it says `Success`, then run `python -m examples.protocol_check`. Then try giving `vat_in` the wrong type, such as `def vat_in(self, pence: str) -> float:`, and read what `mypy` says. Put the file back with `git restore examples/protocol_check.py` when you're done.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="abc-or-protocol" title="ABC or Protocol?">
+Both write down an abstraction. They differ in who has to know about it, and when it's checked:
+
+| Compared | Abstract base class (`PaymentMethod`) | Protocol (`Sellable`) |
+| --- | --- | --- |
+| How a class fits | It inherits: `class Card(PaymentMethod)` | It has the methods, with the right types |
+| Classes must know about it | Yes | No: `GiftCard` never mentions `Sellable` |
+| Checked by Python at run time | Yes: an unfinished child can't be made | No |
+| Checked by `mypy` | Yes | Yes |
+| Can hold shared code for its children | Yes, ordinary methods are inherited | Not for classes that don't inherit from it |
+| `isinstance(x, ...)` works | Yes | Only with `@runtime_checkable` |
+
+That last row needs a word. `isinstance(item, Sellable)` raises a `TypeError`, because a Protocol isn't a parent class. If you need the check at run time, decorate the Protocol with `@runtime_checkable`:
+
+```python caption="A runtime-checkable Protocol (an example, not in the café)"
+from typing import Protocol, runtime_checkable
+
+
+@runtime_checkable
+class HasLabel(Protocol):
+    def label(self) -> str: ...
+
+
+class Muffin:
+    def label(self) -> str:
+        return "Muffin"
+
+
+print(isinstance(Muffin(), HasLabel))
+print(isinstance("a string", HasLabel))
+```
+
+```text caption="What it prints"
+True
+False
+```
+
+It only checks that the method **exists**, not its types, so `mypy` is still the real check.
+
+**A rule of thumb:**
+
+- Use an **ABC** when you own the family of classes, they're meant to be used through one parent, and you want Python to stop a half-finished child at run time. A family of payment methods is a good fit.
+- Use a **Protocol** when the classes already exist, live in different places or belong to someone else, and you only want to say "the code needs these methods". "Anything the till can sell" is a good fit.
+
+Keep both small. A Protocol that lists ten methods forces everything to have all ten, even if each caller uses two. Splitting it into smaller ones is the [Interface Segregation](/courses/solid/interface-segregation/) Principle, and making the till depend on `PaymentMethod` rather than `Card` is [Dependency Inversion](/courses/solid/dependency-inversion/). Those Lessons are about **designing** abstractions; this one is about how Python writes them down.
+
+<PreferenceBlock for="reading-writing" title="Sort your own code">
+
+Think of a group of classes in code you know that are used the same way, such as exporters, notifiers or data sources. Write down which methods the calling code really needs. Would you write that as an ABC or a Protocol, and why? Note your answer in **Take notes**.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Abstraction means describing what something must be able to do without saying how: "a way to pay can pay a total". The rest of the code depends on that, not on cards or cash.
+- An abstract base class inherits from `ABC` and marks methods with `@abstractmethod`. Python won't make an object from it, or from a child that skips an abstract method, so a half-finished `Cheque` fails as soon as you make one.
+- A `Protocol` lists the methods something must have. Classes fit by structure, without inheriting from it, so `Drink`, `Food` and `GiftCard` are all `Sellable` without changing a line.
+- Python doesn't check a Protocol when the code runs; `mypy` does. With `strict = true` in `pyproject.toml`, it named the biscuit's missing `vat_in` before the code ran, where Python only crashed when the VAT was needed.
+- Use an ABC for a family of classes you own and want checked at run time; use a Protocol to say "anything with these methods" about classes you don't control. Keep both small.
+</KeyPoints>

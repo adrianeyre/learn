@@ -1,0 +1,195 @@
+---
+title: What Is GitOps?
+description: Learn the three ideas GitOps is built on. Git is the source of truth for what should run; a tool inside the cluster pulls changes instead of people pushing them; and a reconciliation loop keeps comparing the cluster with Git and fixing any difference. Push the café with Helm, change it by hand, and then reconcile it yourself, one step at a time.
+estimatedMinutes: 30
+recommendedLessons:
+  - helm-and-gitops/why-package-kubernetes-apps
+  - git/pull-requests-and-collaboration
+  - kubernetes-fundamentals/scaling-and-self-healing
+  - helm-and-gitops/argo-cd-basics
+  - ci-cd-with-github-actions/environments-approvals-deployments
+relatedCheatsheets:
+  - gitops-at-a-glance
+  - helm-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Helm: '4.3.2'
+    kind: '0.33.0'
+    Kubernetes: '1.37.0'
+    kubectl: '1.36.1'
+    Git: '2.54'
+---
+
+<Overview>
+The café's chart is finished, and you can install it with one `helm install`. But **who** runs that command, **from where**, and **how does anyone know** what's running now? So far the answer has been: you, from your laptop, and nobody knows unless they ask you. That works for one person and one cluster. It stops working when a team shares several environments.
+
+**GitOps** is a way of running apps where a **Git repository is the source of truth**. The files in Git say what every environment should run. Nobody changes the cluster directly: to deploy, you change Git, usually through a reviewed pull request. A tool running **inside** the cluster **pulls** the change and applies it, instead of a person or a pipeline **pushing** it in. And that tool never stops: in a **reconciliation loop**, it keeps comparing the cluster with Git and fixing any difference it finds.
+
+This matters because it answers questions that are hard otherwise. What's running in prod? Read the files in Git. Who changed it, and why? Read the history. How do you go back? Revert the commit. Did someone change the cluster by hand? The loop notices, and can put it back.
+
+This Lesson is about the ideas, before you install Argo CD in the next one. In three Terminal Labs you'll look at the café as Helm pushed it, change it by hand and see that nothing notices, then run one turn of a reconciliation loop yourself: observe, compare with Git, and act.
+</Overview>
+
+<Step id="who-runs-helm" title="Who runs helm install?">
+In the Helm Lessons, every change to the cluster started with someone typing a command: `helm install`, `helm upgrade`, `kubectl scale`. That's fine while you're learning. Now imagine the café's real team:
+
+- Amara upgrades prod from her laptop on Monday, with values she changed but hasn't committed yet.
+- On Tuesday, Ben fixes a busy lunchtime by running `kubectl scale` on prod, and forgets to tell anyone.
+- On Wednesday, Chen upgrades prod from the files in Git, and quietly undoes both changes.
+
+Nobody did anything silly, but by Thursday nobody can say for sure what prod is running, or why. The truth is spread across three laptops and the cluster itself.
+
+**GitOps** fixes this by agreeing on one place where the truth lives, and one way changes reach the cluster. The **OpenGitOps** project sums it up in four principles:
+
+| Principle                       | In plain English                                                       |
+| ------------------------------- | ---------------------------------------------------------------------- |
+| **Declarative**                 | Files describe **what** should run, not the commands to get there      |
+| **Versioned and immutable**     | Those files live in Git, so every version is kept and can't be changed later |
+| **Pulled automatically**        | A tool fetches the files from Git itself; nobody pushes them in       |
+| **Continuously reconciled**     | The tool keeps checking the cluster matches, and fixes it when it doesn't |
+
+The café already has the first one: a Helm chart and values files **declare** what each environment should run. This Lesson is about the other three.
+
+To get the practice cluster ready, run this in your home folder. It installs the café in `cafe-dev` with `helm install`, the way Lesson 6 left it, and starts a small practice Git server that you'll use in the next Lesson.
+
+<TryIt>
+
+```bash caption="Get ready for Lesson 7: the finished chart, installed in dev with helm"
+bash learn/sample-app/helm/start.sh 7 --force
+```
+
+</TryIt>
+</Step>
+
+<Step id="git-source-of-truth" title="Git is the source of truth">
+A **source of truth** is the one place everyone agrees to trust. When the cluster and Git disagree, Git is right, and the cluster is wrong.
+
+For the café, the source of truth is the `cafe-gitops` repository. Its files say exactly what each environment should run:
+
+| Question                     | Where the answer lives                                    |
+| ---------------------------- | --------------------------------------------------------- |
+| What should dev run?         | `charts/learn-cafe` with `values-dev.yaml`                |
+| What should prod run?        | `charts/learn-cafe` with `values-prod.yaml`               |
+| Who changed prod, and why?   | `git log -- charts/learn-cafe/values-prod.yaml`           |
+| Who agreed to the change?    | The pull request that merged it                           |
+| How do we go back?           | `git revert` the commit, and the cluster follows          |
+
+Because Git keeps every commit, you get a full history of every deployment for free. Because changes arrive as pull requests, someone reviews each one before it reaches the cluster. And because Git is the only way in, the question "what's running?" always has the same answer as "what's in Git?".
+
+That only works if people stop changing the cluster directly. In GitOps, `kubectl edit`, `kubectl scale` and `helm upgrade` from a laptop are, at most, for emergencies. The everyday way to change prod is to change prod's file.
+
+In this Terminal Lab you'll look at what's in Git, and at what Helm says it installed.
+
+<TerminalLab id="whats-running" />
+</Step>
+
+<Step id="push-deployment" title="Push: deploying from outside the cluster">
+Everything you've done so far is **push** deployment. Something **outside** the cluster, your laptop or a CI pipeline, runs `helm upgrade` or `kubectl apply` and pushes the change **in**.
+
+```text caption="Push: the change travels from outside into the cluster"
+you or a pipeline ──helm upgrade──▶ the cluster
+     (holds the cluster's keys)
+```
+
+Push is simple, and it's how most teams start. A pipeline, such as the GitHub Actions workflows in the CI/CD Course, builds the image, then runs `helm upgrade` as its last step. But push has some weak spots:
+
+- **It needs the keys to the cluster.** Whatever pushes must be allowed to change the cluster, so your laptop or your CI system holds powerful credentials. In the last Lab, `kubectl config current-context` showed that your laptop has them.
+- **It only acts when it runs.** Between pushes, nothing is watching. If someone changes the cluster by hand, it stays changed until the next push, which may quietly undo it, or may fail.
+- **The last push wins.** The cluster runs whatever was pushed last, from whichever files the pusher had. That may not be what's in Git.
+</Step>
+
+<Step id="pull-deployment" title="Pull: the cluster fetches from Git">
+**Pull** deployment turns this around. A tool runs **inside** the cluster. It watches the Git repository, and when the files change, it **pulls** them and applies them itself:
+
+```text caption="Pull: a tool inside the cluster fetches from Git"
+you ──git push / merge PR──▶ Git ◀──pulls── GitOps tool ──applies──▶ the cluster
+                                            (inside the cluster)
+```
+
+Nobody outside needs the cluster's keys any more. Your laptop and your CI pipeline only need to change **Git**; the tool inside the cluster, which already has the access it needs, does the deploying. The tool only needs to **read** Git.
+
+| | Push | Pull |
+| --- | --- | --- |
+| **What deploys** | A person or a CI pipeline, outside the cluster | A tool inside the cluster, such as Argo CD |
+| **How a change starts** | Someone runs `helm upgrade` or `kubectl apply` | Someone changes Git, usually by merging a pull request |
+| **Who holds the cluster's keys** | Every laptop and pipeline that deploys | Only the tool inside the cluster |
+| **What the cluster runs** | Whatever was pushed last | What's in Git now |
+| **Changes made by hand** | Stay until the next push, unnoticed | Spotted on the next check, and can be undone |
+| **Example tools** | `helm`, `kubectl`, a CI job | Argo CD, Flux |
+
+CI doesn't go away with pull. A pipeline still tests the code and builds the image. Its last step changes, though: instead of running `helm upgrade`, it changes the image tag in Git, often with a pull request, and the GitOps tool does the rest. You'll do exactly that in Lesson 9.
+
+<PreferenceBlock for="visual" title="Picture a delivery and a shopping list">
+
+Push is a delivery driver who needs a key to your kitchen: they let themselves in and leave whatever is on their van. Pull is you keeping a shopping list on the fridge and checking the cupboards against it every few minutes. Anyone who wants to change what's in the kitchen writes on the list, and only you hold the key.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="drift" title="Drift: when the cluster and Git disagree">
+When the cluster stops matching Git, it has **drifted**. Drift has two usual causes:
+
+1. **A change made by hand.** Someone runs `kubectl scale`, `kubectl edit` or `helm upgrade --set`, and Git doesn't hear about it.
+2. **A change in Git that hasn't been applied.** Someone merged a pull request, and nothing has deployed it yet.
+
+Either way, the files no longer tell the truth about the cluster. With push deployment, nothing checks. Helm's history only records what Helm did, so a `kubectl scale` doesn't show up there at all. The only way to notice is to compare the cluster with Git yourself.
+
+In this Terminal Lab you'll be Ben from the first Step: you'll scale the café by hand, then look at what Git and Helm say about it.
+
+<TerminalLab id="make-drift" />
+</Step>
+
+<Step id="reconciliation-loops" title="Reconciliation loops">
+A **reconciliation loop** is how a pull tool keeps the cluster matching Git. It's three steps, repeated forever:
+
+1. **Observe.** Read what Git says (the **desired state**) and what's really in the cluster (the **live state**).
+2. **Compare.** Work out the difference, if there is one.
+3. **Act.** Change the cluster so the difference goes away. Then wait a little, and go back to step 1.
+
+```text caption="One turn of a reconciliation loop"
+          ┌─────────────── wait, then repeat ───────────────┐
+          ▼                                                 │
+observe Git and the cluster ──▶ compare: any difference? ──▶ act: make the cluster match Git
+```
+
+You've already met this idea. Kubernetes itself is full of reconciliation loops, called **controllers**. The Deployment controller keeps comparing "the café's Deployment wants 1 Pod" with "how many Pods are running", and starts a new Pod when one dies. A GitOps tool adds one more loop on top, one level up: it compares **Git** with the cluster's objects.
+
+The loop never assumes its last action worked. It just looks again. That's why GitOps is good at drift: a change made by hand is just one more difference, found on the next turn.
+
+In this Terminal Lab you'll run one turn of the loop by hand. `helm template` renders what Git says; `kubectl diff` compares that with the live cluster; and `helm upgrade` acts. You'll also find that Helm 4 refuses to overwrite a field someone else changed unless you tell it to, which is one more way hand changes get in a push tool's way.
+
+<TerminalLab id="reconcile-by-hand" />
+</Step>
+
+<Step id="how-it-fits" title="How GitOps fits together">
+Put the three ideas together and you have GitOps:
+
+1. **Git is the source of truth.** The chart and each environment's values live in `cafe-gitops`. Changes arrive as reviewed pull requests, and the history records every deployment.
+2. **The cluster pulls.** A tool inside the cluster reads Git. People and pipelines change Git, never the cluster, so only that tool needs the cluster's keys.
+3. **A reconciliation loop keeps them matching.** Observe, compare, act, again and again. A merged change is applied on the next turn; drift is spotted on the next turn too.
+
+| Idea                    | Without GitOps (push)                       | With GitOps (pull)                               |
+| ----------------------- | ------------------------------------------- | ------------------------------------------------ |
+| **What's running?**     | Ask whoever pushed last                     | Read Git                                         |
+| **Who changed it?**     | Hope someone remembers                      | `git log` and the pull request                   |
+| **How to deploy**       | Run `helm upgrade` with the cluster's keys  | Merge a pull request                             |
+| **How to go back**      | `helm rollback`, from a laptop              | `git revert`, and the tool syncs                 |
+| **A change made by hand** | Unnoticed until the next push             | Shown as drift, and can be undone automatically  |
+
+In the last Lab you were the reconciliation loop: you observed, compared and acted, once. In the next Lesson, **Argo CD** does it for you, all the time, from inside the cluster. You uninstalled the Helm release at the end of the Lab so Argo CD can take over the `cafe-dev` namespace cleanly.
+
+<PreferenceBlock for="reading-writing" title="Where's your source of truth?">
+
+Pick an app you've worked on. Write down where you'd look to find out exactly what's running in production right now, and who changed it last. If the answer is "ask someone" or "look at the server", write down what would need to move into Git for the answer to be "read the repository".
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- In GitOps, a Git repository is the source of truth: its files say what every environment should run, and changes arrive as reviewed commits.
+- Push deployment sends changes in from outside, so every laptop or pipeline needs the cluster's keys and the cluster runs whatever was pushed last.
+- Pull deployment runs a tool inside the cluster that fetches from Git, so people only change Git, and only the tool needs the cluster's keys.
+- Drift is any difference between the cluster and Git, such as a `kubectl scale` that Git and Helm's history never hear about.
+- A reconciliation loop observes Git and the cluster, compares them and acts to remove the difference, again and again, like Kubernetes' own controllers.
+</KeyPoints>

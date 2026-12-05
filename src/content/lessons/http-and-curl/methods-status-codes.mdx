@@ -1,0 +1,262 @@
+---
+title: Methods & Status Codes
+description: See what GET, POST, PUT, PATCH and DELETE look like on the wire, learn which methods are safe and idempotent, read the five status code families, and follow the café's 301, 302, 307 and 308 redirects with curl.
+estimatedMinutes: 30
+recommendedLessons:
+  - api-design/http-methods-and-status-codes
+  - api-design/idempotency-and-safe-retries
+  - command-line/pipes-redirection
+  - http-and-curl/how-the-web-talks
+  - http-and-curl/anatomy-of-an-http-request
+  - http-and-curl/cors
+  - http-and-curl/authentication-on-the-wire
+relatedCheatsheets:
+  - curl-essentials
+  - http-headers-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    curl: '8.23.0'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+Every HTTP request starts with one word: the **method**. `GET`, `POST`, `PUT`, `PATCH` and `DELETE` tell the server what you want done. Every answer starts with a three-digit number: the **status code**. `200`, `404` and `500` tell you how it went. Between them, these two small things carry most of the meaning in a conversation between a client and a server, before anyone reads a single line of the body.
+
+This Lesson shows you what each method really looks like on the wire, with `curl`, and what the café's API does with it. You'll learn which methods are **safe** (they change nothing) and which are **idempotent** (sending them twice does no more than sending them once), and why that decides whether a request can simply be sent again when the network drops. You'll learn the five **families** of status codes, so you can tell at a glance whether a problem is yours or the server's. And you'll follow **redirects**, the `3xx` answers that say "it's somewhere else", and learn the difference between `301`, `302`, `307` and `308`.
+
+Knowing this pays off every day. It tells you why a form posted twice made two orders, why an API answered `405` when the URL was right, and why a redirect quietly lost the body of your request. This Lesson is about HTTP's mechanics, what travels and what comes back. Choosing the right method and status code for your own API is a design question, covered in the API Design Course's HTTP Methods & Status Codes Lesson.
+
+In three Terminal Labs you'll send the café's API every method on one order, take a tour of status codes from `201` to `503`, and follow all four kinds of redirect. Start the café first: in the `sample-app` folder, run `docker compose -f compose.http.yaml up --detach --build --wait`. Each Lab starts by resetting the café, so the order numbers match.
+</Overview>
+
+<Step id="method-on-the-wire" title="The method is the first word of the request">
+In Anatomy of an HTTP Request you read a whole exchange with `curl -v`. Its very first line, the request line, starts with the **method**:
+
+```text caption="Only the request line and the status line, from curl -v"
+you@laptop:~/learn/sample-app$ curl -v http://localhost:8000/api/orders
+...
+> GET /api/orders HTTP/1.1
+...
+< HTTP/1.1 200 OK
+...
+```
+
+`GET /api/orders` means "please **get** me what's at `/api/orders`". That one word is all the server knows about what you want done. It can't see whether you clicked a link, typed `curl` or ran a script: it only reads the method, the path, the headers and the body.
+
+You never typed `GET`. `curl` chooses the method for you, from the other options you give it:
+
+| You type                            | curl sends   |
+| ----------------------------------- | ------------ |
+| `curl URL`                          | `GET`        |
+| `curl -d 'data' URL` or `--json`    | `POST`       |
+| `curl -I URL`                       | `HEAD`       |
+| `curl -X PUT URL` (any word)        | that word    |
+
+`-X` (short for `--request`) just swaps the word on the request line. It doesn't send a body or change anything else, so `-X PUT` usually goes with `--json` to send the new order. And it really does send any word: `curl -X BREW` would put `BREW` on the request line, and the café would answer `405 Method Not Allowed`. Methods are a small, agreed list, and this Lesson covers the seven you'll meet.
+
+Methods are written in capitals, and unlike header names, they're case-sensitive: `get` is not the same method as `GET`. Try `curl -i -X get http://localhost:8000/api/orders` and the café's web server, gunicorn, refuses it with `400 Bad Request` before the café even sees it. The status code that comes back is the other half of the conversation. Remember from the last Lesson to go by its number, not its reason phrase: the café writes `201 CREATED` in capitals, other servers write `201 Created`, and HTTP/2 leaves the words out altogether.
+</Step>
+
+<Step id="reading-methods" title="GET, HEAD and OPTIONS only ask">
+Three methods only ask questions. They never change anything on the server.
+
+**`GET`** asks for a copy of whatever lives at the URL. That's what your browser sends when you open a page, and what `curl` sends unless you tell it otherwise. A `GET` has no body: everything it needs is in the URL, such as `/api/orders?status=ready`.
+
+**`HEAD`** asks for exactly the same answer as `GET`, but **without the body**: just the status line and headers. It's a cheap way to check that something exists, how big it is, or when it last changed, without downloading it. `curl -I` (capital i) sends one:
+
+```text caption="HEAD: the headers of the tea, with no body"
+you@laptop:~/learn/sample-app$ curl -I http://localhost:8000/api/menu/tea
+HTTP/1.1 200 OK
+Server: gunicorn
+Date: Thu, 03 Dec 2026 17:54:50 GMT
+Connection: close
+Content-Type: application/json
+Content-Length: 99
+Cache-Control: public, max-age=300
+Expires: Thu, 03 Dec 2026 17:59:50 GMT
+Last-Modified: Tue, 01 Dec 2026 09:00:00 GMT
+ETag: "98091dffbcb513bd"
+Vary: Accept, Origin
+```
+
+`Content-Length: 99` says the body would be 99 bytes long, but no body came.
+
+**`OPTIONS`** asks "what can I do here?". The café answers with an **`Allow`** header listing the methods that URL accepts:
+
+```text caption="OPTIONS: which methods does /api/orders take?"
+you@laptop:~/learn/sample-app$ curl -i -X OPTIONS http://localhost:8000/api/orders
+HTTP/1.1 200 OK
+Server: gunicorn
+Date: Thu, 03 Dec 2026 17:54:50 GMT
+Connection: close
+Allow: GET, HEAD, OPTIONS, POST
+Vary: Origin
+Content-Length: 0
+```
+
+That's `curl -i` (a lower-case i, for "include"), which you met in the last Lesson: the status line and headers, then the body. You'll use it for almost every command in this Lesson. Browsers send `OPTIONS` by themselves before some requests to other websites; the CORS Lesson explains why.
+</Step>
+
+<Step id="changing-methods" title="POST, PUT, PATCH and DELETE change things">
+The other four methods ask the server to **change** something. Three of them carry a body, the data to save, after the headers.
+
+| Method   | What it asks the café to do                          | Body                    | Typical answer      |
+| -------- | ---------------------------------------------------- | ----------------------- | ------------------- |
+| `POST`   | Add a new order to the list at `/api/orders`          | The new order           | `201 Created`       |
+| `PUT`    | **Replace** order 1 with this one, every field        | The whole order         | `200 OK`            |
+| `PATCH`  | **Change part** of order 1, such as just the quantity | Only the fields to change | `200 OK`          |
+| `DELETE` | Remove (cancel) order 1                               | None                    | `204 No Content`    |
+
+You've already sent a `POST` in Anatomy of an HTTP Request: `--json` gives the request a body, which makes `curl` send `POST`, and the café answers `201 Created` with a **`Location`** header, the address of the new order. `POST` goes to the list (`/api/orders`), and the server decides the new order's number. (The next Lesson, Headers & Content Types, looks closely at the headers `--json` adds.)
+
+`PUT` and `PATCH` go to one order's own address, `/api/orders/1`. The difference is how much you send. `PUT` means "make it exactly this", so the café wants every field; leave one out and it refuses. `PATCH` means "change just these", so `{"quantity": 3}` changes the quantity and keeps everything else.
+
+In this Terminal Lab you'll place two orders, then read, replace, change, cancel and ask about them, one method at a time.
+
+<TerminalLab id="every-method" />
+
+<PreferenceBlock for="visual" title="Picture the order as a form">
+
+Think of order 1 as a paper form with four boxes: item, quantity, customer and status. `GET` photocopies the form. `PUT` tears it up and writes a whole new form in its place. `PATCH` rubs out one box and writes in it. `DELETE` puts the form in the bin. `POST` takes a blank form from the pile and adds it to the stack, with the next number on it.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="safe-and-idempotent" title="Safe and idempotent methods">
+HTTP's own rulebook, RFC 9110, sorts methods by two promises. They matter because networks fail, and clients (and the computers between them and the server) need to know what they're allowed to do about it.
+
+A **safe** method doesn't ask the server to change anything. `GET`, `HEAD` and `OPTIONS` are safe. That's why your browser is happy to fetch pages ahead of time, search engines follow every link they find, and caches can answer `GET`s for the server. Nothing breaks if a safe request is sent by accident.
+
+An **idempotent** method (say "eye-dem-POH-tent") leaves the server the same whether it arrives once or ten times. Every safe method is idempotent, because doing nothing twice is still nothing. `PUT` and `DELETE` are idempotent too: replacing order 1 with the same café au lait twice leaves one café au lait, and cancelling order 2 twice leaves order 2 cancelled.
+
+| Method    | Safe? | Idempotent? |
+| --------- | ----- | ----------- |
+| `GET`     | Yes   | Yes         |
+| `HEAD`    | Yes   | Yes         |
+| `OPTIONS` | Yes   | Yes         |
+| `PUT`     | No    | Yes         |
+| `DELETE`  | No    | Yes         |
+| `POST`    | No    | No          |
+| `PATCH`   | No    | No          |
+
+Idempotent is about the **effect on the server**, not the answer you get. In the last Lab, the second `DELETE` of order 2 answered `404 Not Found` instead of `204`, but the café ended up the same: no order 2.
+
+`POST` is **not** idempotent. Send the same order twice and the café makes two:
+
+```text caption="The same POST twice: two orders, 2 and 3 (only the Location lines shown)"
+you@laptop:~/learn/sample-app$ curl -i --json '{"item": "tea", "customer": "Sam"}' http://localhost:8000/api/orders
+...
+Location: /api/orders/2
+...
+you@laptop:~/learn/sample-app$ curl -i --json '{"item": "tea", "customer": "Sam"}' http://localhost:8000/api/orders
+...
+Location: /api/orders/3
+...
+```
+
+`PATCH` isn't promised to be idempotent either. The café's `PATCH`es set a field to a value, so sending `{"quantity": 3}` twice does no harm. But a `PATCH` could just as well say "add one more croissant", and that one would add two if it arrived twice. A client can't tell which kind it's sending, so it must treat every `PATCH` as unsafe to repeat.
+
+Why does this matter? Imagine the till sends an order and the Wi-Fi drops before the answer comes back. Did the café get it? The till can't know. If the request was a `GET`, `PUT` or `DELETE`, it can simply send it again. If it was a `POST`, sending it again might make Sam pay for two flat whites. That's why browsers and proxies may quietly retry a `GET` that failed, but never a `POST`, and why your browser asks "Confirm form resubmission?" when you refresh a page you reached by posting a form. The API Design Course's Idempotency & Safe Retries Lesson shows how an API can make `POST` safe to retry.
+</Step>
+
+<Step id="status-code-families" title="Status codes come in five families">
+Every status code has three digits, and the **first digit** says which family it belongs to. Even if you've never seen a code before, its family tells you roughly what happened, and whose move it is next.
+
+| Family | Meaning                                    | In the café                                        |
+| ------ | ------------------------------------------ | -------------------------------------------------- |
+| `1xx`  | **Information**: "carry on, more to come"  | Rare; `curl` meets `100 Continue` on big uploads    |
+| `2xx`  | **Success**: it worked                     | `200 OK`, `201 Created`, `204 No Content`          |
+| `3xx`  | **Redirection**: look somewhere else       | `301`, `302`, `307`, `308` (the next two Steps)     |
+| `4xx`  | **Client error**: change your request      | `400`, `404`, `405`, `409`, `415`, `422`            |
+| `5xx`  | **Server error**: the server failed        | `500 Internal Server Error`, `503 Service Unavailable` |
+
+The line between `4xx` and `5xx` is the most useful one to know. A `4xx` means "you asked for something wrong: sending the same request again will get the same answer". Fix the URL, the method or the body first. A `5xx` means "your request may have been fine, but the server couldn't answer it". It's the server's team that has work to do, and trying again later may work, especially with `503`, which often comes with a `Retry-After` header saying how many seconds to wait.
+
+The café's codes, and what they say:
+
+| Code  | Means                                        | The café answers it when…                              |
+| ----- | -------------------------------------------- | ------------------------------------------------------ |
+| `400` | Bad Request: I can't make sense of it        | You filter orders by a status that doesn't exist        |
+| `404` | Not Found: nothing at that URL               | You ask for order 99                                    |
+| `405` | Method Not Allowed: the URL exists, not that method | You try to `DELETE` the menu. `Allow` lists what works |
+| `409` | Conflict: it clashes with how things are now | You cancel an order the barista has started             |
+| `422` | Unprocessable Content: well-formed, but wrong | You order a "lattee", which isn't on the menu          |
+| `500` | Internal Server Error: the server broke      | The end-of-day report hits a bug                        |
+| `503` | Service Unavailable: not now, try later      | The coffee machine is still warming up                  |
+
+`422` was renamed "Unprocessable Content" in RFC 9110. The café's server still prints its old name, `UNPROCESSABLE ENTITY`, which is a good reminder that only the number matters. The `401 Unauthorized` and `403 Forbidden` codes are about logging in; the Authentication on the Wire Lesson covers them.
+
+The café puts the same three fields in the body of every error: `status`, `error` and a `message` saying what to do. That's a design choice, and a helpful one, but a client should always look at the status code first. In this Terminal Lab you'll go looking for trouble on purpose.
+
+<TerminalLab id="status-code-tour" />
+
+<PreferenceBlock for="reading-writing" title="Say whose move it is">
+
+For each status code you meet this week, write one line: the code, its family, and whose move it is next. For example: "`409`, client error, Sam must wait or choose another order", or "`503`, server error, try again after `Retry-After` seconds". If you can't say whose move it is, look at the first digit again.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="following-redirects" title="Redirects say it's somewhere else">
+A `3xx` answer is a **redirect**. It says "what you asked for is at another address", and gives that address in a **`Location`** header. The café's menu used to live at `/api/coffee-menu`. It moved to `/api/menu`, so the old address now answers like this:
+
+```text caption="A redirect: no menu, just a Location header"
+you@laptop:~/learn/sample-app$ curl -i http://localhost:8000/api/coffee-menu
+HTTP/1.1 301 MOVED PERMANENTLY
+Server: gunicorn
+Date: Thu, 03 Dec 2026 17:56:56 GMT
+Connection: close
+Location: /api/menu
+Content-Type: application/json
+Content-Length: 79
+Vary: Origin
+
+{
+  "status": 301,
+  "error": "Moved Permanently",
+  "location": "/api/menu"
+}
+```
+
+A browser follows redirects by itself: you click an old link and land on the new page without noticing. `curl` doesn't. It shows you the redirect and stops, so you can see exactly what the server said. Add **`-L`** (for "location") and `curl` follows it: it reads `Location`, sends a **new request** to that address, and keeps going until it gets an answer that isn't a redirect. With `-i` too, you see every answer on the way, one after another.
+
+`Location: /api/menu` is a **relative** address: just a path, with no `http://localhost:8000` in front. `curl` and browsers fill in the missing part from the URL they asked for, so it becomes `http://localhost:8000/api/menu`. A `Location` can also point at a different website altogether.
+
+`curl -L` gives up after 50 redirects in a row, so a server that redirects round in a circle can't keep it busy for ever. Browsers stop sooner, with an error like "too many redirects".
+</Step>
+
+<Step id="four-redirects" title="301, 302, 307 and 308">
+The café uses four different redirects. Each one answers two questions. Is the move **permanent** or **temporary**? And must the client send the **same method and body** to the new address?
+
+|                 | May switch `POST` to `GET`  | Keeps the method and body     |
+| --------------- | --------------------------- | ----------------------------- |
+| **Permanent**   | `301 Moved Permanently`     | `308 Permanent Redirect`      |
+| **Temporary**   | `302 Found`                 | `307 Temporary Redirect`      |
+
+**Permanent** (`301`, `308`) means "it lives there now; update your bookmarks and links". Browsers and search engines remember a permanent redirect and go straight to the new address next time. The menu moving from `/api/coffee-menu` to `/api/menu` for good is a `301`. `/api/order` being renamed `/api/orders` is a `308`.
+
+**Temporary** (`302`, `307`) means "go there this time, but keep asking here". The café's `/api/special` answers `302` to today's special, carrot cake; tomorrow it might point somewhere else, so nobody should remember the target. While the new till is being installed, `POST /api/checkout` answers `307` and sends orders to `/api/orders` for now.
+
+The second column is about history. `301` and `302` are older. Early browsers, when they followed a `301` or `302` after posting a form, sent a `GET` to the new address and dropped the form, and so many sites relied on that that it became allowed. `curl -L` does the same: after a `301`, `302` or `303`, it turns a `POST` into a `GET` with no body. (`303 See Other` always means "now `GET` this other page", and is what a server sends after a form has been posted.) So if an order is redirected with `301` or `302`, the order itself is quietly lost.
+
+`307` and `308` were added to fix that. They promise the client will repeat **exactly** the same request, method, headers and body, at the new address. That's why the café uses `307` and `308` for addresses that take orders. In this Terminal Lab you'll follow all four.
+
+<TerminalLab id="follow-redirects" />
+
+Notice that `-L` sent your order twice over the network, once to the old address and once to the new one, but only the second one placed it. A redirect answer never does the work itself.
+
+<PreferenceBlock for="hands-on" title="Watch curl follow a 307 with -v">
+
+Swap `-i` for `-v` in `curl -vL --json '{"item": "tea", "customer": "Ali"}' http://localhost:8000/api/checkout` and look for the two lines starting with `> POST`. The first goes to `/api/checkout`, the second to `/api/orders`, and both have the same `Content-Length: 34` and end with `upload completely sent off: 34 bytes`. In between, `curl` says `Issue another request to this URL: 'http://localhost:8000/api/orders'`. That's the `307` promise, on the wire: same method, same body, new address. Reset the café afterwards with `curl -X POST http://localhost:8000/api/reset` if you want the order numbers in the Labs to match.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- The method is the first word of the request line. `GET` reads, `HEAD` reads only the headers, `OPTIONS` lists what's allowed, `POST` adds something new, `PUT` replaces the whole thing, `PATCH` changes part of it and `DELETE` removes it.
+- Safe methods (`GET`, `HEAD`, `OPTIONS`) change nothing. Idempotent methods (the safe ones plus `PUT` and `DELETE`) have the same effect sent once or many times, so they can be retried; `POST` and `PATCH` can't be assumed to be.
+- The first digit of a status code is its family: `1xx` information, `2xx` success, `3xx` look elsewhere, `4xx` change your request, `5xx` the server failed.
+- A redirect gives a new address in `Location`; `curl` only follows it with `-L`. `301` and `308` are permanent, `302` and `307` temporary, and only `307` and `308` promise to keep the method and body.
+</KeyPoints>

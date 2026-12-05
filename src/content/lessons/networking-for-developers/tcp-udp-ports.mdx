@@ -1,0 +1,195 @@
+---
+title: TCP, UDP & Ports
+description: Learn what a port is, how TCP's connections differ from UDP's datagrams and when each is used, watch the TCP three-way handshake happen, and list listening ports with ss and test them with nc on the Learn Café's network.
+estimatedMinutes: 30
+recommendedLessons:
+  - networking-for-developers/how-networks-fit-together
+  - networking-for-developers/ip-addresses-subnets
+  - command-line/processes-jobs
+  - networking-for-developers/debugging-connections
+  - networking-for-developers/firewalls-nat
+  - networking-for-developers/http-over-the-wire
+relatedCheatsheets:
+  - ports-and-protocols
+  - network-debugging-commands
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker: '29.10.1'
+    Docker Compose: '5.8.0'
+    OpenBSD netcat: '1.234.1'
+    iproute2: '7.0.0'
+    tcpdump: '4.99.6'
+    nginx: '1.30.8'
+---
+
+<Overview>
+An IP address gets a packet to the right host. But a host runs many programs at once, such as a web server, a database and a DNS server, so how does the packet find the right one? With a **port**: a number from 1 to 65,535 that works like a numbered door on the host. This Lesson is about ports, and about the two ways programs use them: **TCP** and **UDP**.
+
+You'll learn how **TCP** sets up a **connection** before any data moves, using the famous **three-way handshake**, and then makes sure every byte arrives, in order. You'll learn how **UDP** skips all that and just sends **datagrams**, small packets that may or may not arrive, and why that's exactly right for things like DNS and video calls. You'll also meet the **well-known ports**, such as 22, 53, 80 and 443, that you'll see in config files for the rest of your career.
+
+It matters because "connection refused", "connection timed out" and "address already in use" are some of the most common errors a developer sees. Each one is a message about ports and TCP, and once you know how they work, each one tells you exactly where to look.
+
+In three Terminal Labs you'll watch a real TCP handshake happen packet by packet with `tcpdump`, list the ports the café's proxy is listening on with `ss`, and test ports with `nc` to see the difference between "succeeded", "refused" and "timed out".
+</Overview>
+
+<Step id="ports-and-sockets" title="Ports: numbered doors on a host">
+Picture the café's proxy as a building with an IP address, `172.30.80.10`. Inside, different programs wait behind different numbered doors. Those doors are **ports**. A port number goes from 1 to 65,535, and each program that wants to receive connections picks one and waits there. Waiting at a port is called **listening**.
+
+You write an address and a port together with a colon: `172.30.80.10:80` means "port 80 on the host `172.30.80.10`". You've already seen this in web addresses, such as `http://localhost:8080/`, and in names, such as `orders:8002`.
+
+At the Learn Café:
+
+- the proxy listens on port **80** for web pages and **443** for secure ones;
+- the menu services listen on **8001**, the orders service on **8002** and the stock room on **8003**;
+- the DNS server listens on port **53**.
+
+The program that starts a conversation, the **client**, needs a port too, so the answer can find its way back. It doesn't choose one: the operating system lends it a spare, high-numbered one, such as 54648, just for this conversation. That's called an **ephemeral port** (ephemeral means short-lived).
+
+So every conversation has four numbers: the client's address and port, and the server's address and port. Together, one address and port is called a **socket**. Two programs can't listen on the same address and port at the same time; if you try, you get the error "address already in use".
+</Step>
+
+<Step id="tcp-connections" title="TCP: a reliable connection">
+**TCP** (Transmission Control Protocol) is the transport protocol most of the web uses. It's like a phone call: first you connect, then you talk, then you hang up.
+
+TCP promises three things:
+
+- **A connection.** Before any data moves, both sides agree to talk. If nobody answers, you find out straight away.
+- **Everything arrives.** Each piece of data is numbered, and the receiver says which pieces it got. Anything lost is sent again.
+- **In order.** The receiver puts the pieces back in the right order before handing them to the program, even if they arrived jumbled.
+
+TCP also slows down when the network is busy, so it doesn't flood it.
+
+That makes TCP right for anything where every byte matters: web pages and APIs (HTTP), secure connections (TLS), email, logging in to a server with SSH, and databases. If one byte of a bank payment or a menu page went missing, the whole thing would be wrong.
+
+The cost is time. Setting up the connection takes a round trip before any data moves, and if a packet is lost, everything after it waits until the lost one is sent again. At the café, TCP is like an order taken at the counter: the barista repeats it back, writes it on a ticket and checks it off when it's made. Slower, but nothing gets forgotten.
+</Step>
+
+<Step id="three-way-handshake" title="The TCP three-way handshake">
+Every TCP connection starts with three small packets, called the **three-way handshake**. Each packet has **flags**, little switches that say what kind of packet it is:
+
+1. **SYN** ("synchronise"): the client says "I'd like to talk, and I'll start counting my bytes from this number".
+2. **SYN-ACK**: the server says "OK, I got your number (ACK means acknowledge), and here's my starting number".
+3. **ACK**: the client says "got yours too". The connection is now **established**, and data can flow both ways.
+
+```text caption="The three-way handshake between the toolbox and the orders service"
+toolbox (client)                          orders (server, port 8002)
+      │ ── SYN ──────────────────────────────▶ │   "Can we talk?"
+      │ ◀──────────────────────────── SYN-ACK ─ │   "Yes, can we?"
+      │ ── ACK ──────────────────────────────▶ │   "Yes."
+      │            connection established       │
+```
+
+If nothing is listening on the port, the server's operating system answers the SYN with a **RST** (reset) packet instead. That's what "connection refused" means: the host is there, but nobody is behind that door. If nothing at all comes back, the client keeps waiting and finally gives up with "connection timed out".
+
+When the conversation ends, each side sends a **FIN** ("finished") packet and the other acknowledges it, like both people saying goodbye before hanging up. Afterwards, the side that closed first keeps a note of the connection for a short while, in a state called **TIME-WAIT**, in case any late packets turn up.
+
+In this Lab you'll watch a real handshake. `tcpdump` is a tool that prints every packet it sees. You'll start it in the background with `&`, then open a connection with `nc`, and see the three packets.
+
+<TerminalLab id="watch-the-handshake" />
+
+<PreferenceBlock for="visual" title="Picture it as a phone call">
+
+Draw two phones and three arrows between them: "Hello, can you hear me?" (SYN), "Yes, can you hear me?" (SYN-ACK), "Yes!" (ACK). Then the chat, then "Bye" and "Bye" (FIN). A refused connection is someone picking up and hanging up straight away; a timeout is the phone ringing forever.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="udp-datagrams" title="UDP: quick datagrams, no connection">
+**UDP** (User Datagram Protocol) is the other transport protocol. It's like sending a postcard: you write the address and the port, drop it in the post and walk away. There's no handshake, no numbering, no resending and no promise it arrives. Each packet stands on its own and is called a **datagram**.
+
+That sounds worse, so why use it? Because it's fast and simple:
+
+- **DNS** uses UDP on port 53. A name lookup is one small question and one small answer. Setting up a TCP connection first would take longer than the whole lookup. If the answer doesn't come, the client just asks again.
+- **Video calls, voice and online games** use UDP. A late packet is useless: you'd rather skip a few milliseconds of sound than freeze the whole call while TCP resends it.
+- **Streaming lots of small readings**, such as metrics, often uses UDP, because losing one in a thousand doesn't matter.
+
+Newer protocols build their own reliability on top of UDP when they need it. **HTTP/3** runs over **QUIC**, which uses UDP on port 443, so a browser can start faster than with TCP.
+
+At the café, TCP is the counter order; UDP is shouting "one more croissant!" to the kitchen. Quick, and if nobody hears, you just shout again.
+
+| Compare | TCP | UDP |
+| --- | --- | --- |
+| Before sending | three-way handshake | nothing |
+| Lost data | sent again | lost |
+| Order | always in order | any order |
+| Speed | slower to start | quick |
+| Used for | HTTP, TLS, SSH, databases | DNS, video calls, games, HTTP/3 |
+
+Because UDP has no handshake, testing a UDP port is harder. With TCP, a SYN always gets an answer if the host is up and no firewall drops it. With UDP, an open port might simply say nothing, which looks just like a datagram that got lost.
+</Step>
+
+<Step id="well-known-ports" title="Well-known ports">
+Some services always use the same port, so clients know where to knock without asking. Ports 1 to 1023 are the **well-known ports**, given out to the internet's oldest and most common services. These are worth knowing by heart:
+
+| Port | Protocol | Used for |
+| --- | --- | --- |
+| 22 | TCP | SSH, logging in to another computer |
+| 53 | UDP (and TCP) | DNS, looking up names |
+| 80 | TCP | HTTP, web pages |
+| 443 | TCP (and UDP for HTTP/3) | HTTPS, secure web pages |
+
+You'll also meet these registered ports often: 3306 for MySQL, 5432 for PostgreSQL, 6379 for Redis, 9092 for Kafka, and 3000, 5000, 8000 and 8080 for development web servers.
+
+A port number is only a habit, not a rule. Nothing stops you running a web server on 8002, which is what the café's orders service does. But when you see `https://` with no port, you know the browser uses 443; with `http://`, it uses 80.
+
+On Linux, the file `/etc/services` lists the common ports and their names. That's how tools turn a number into a name: when `nc` printed `[tcp/http]` for port 80, it looked it up there.
+
+On Linux, by default, only the administrator (root) may listen on a port below 1024. That's one reason developers run their apps on high ports such as 8080 and put a proxy in front on 80 and 443, just like the café.
+</Step>
+
+<Step id="listening-sockets" title="Who's listening? ss">
+When something can't connect, the first question is: **is anything actually listening on that port?** You answer it on the server itself with `ss` (socket statistics), which lists the host's sockets.
+
+```bash caption="List listening TCP ports, with numbers instead of names"
+ss -ltn
+```
+
+- `-l` shows only **listening** sockets, the servers waiting for clients;
+- `-t` shows **TCP**, and `-u` shows **UDP** instead;
+- `-n` shows **numbers**, such as `:80`, instead of names, such as `:http`.
+
+Read the **Local Address:Port** column. `0.0.0.0:80` means "port 80, on every IPv4 address this host has", so other hosts can reach it. `127.0.0.1:5432` would mean "port 5432, loopback only", so only programs on the same host can. That's the difference you saw in the IP Addresses & Subnets Lesson. For UDP, the state says `UNCONN` instead of `LISTEN`, because UDP has no connections.
+
+Without `-l`, `ss -tn` lists the connections that are open right now, with the other end in **Peer Address:Port**. `ss -ltnp` adds which program owns each socket. On macOS there's no `ss`; use `lsof -iTCP -sTCP:LISTEN` or `netstat -an` there. That's one reason the Course's tools live in the toolbox.
+
+The café's proxy runs nginx, which has no `ss` of its own. The café has a helper, `proxy-tools`, that runs the toolbox's tools inside the proxy's network, so `ss` sees exactly what the proxy sees.
+
+<TerminalLab id="whos-listening" />
+</Step>
+
+<Step id="testing-with-nc" title="Testing a port from outside: nc">
+`ss` tells you what's listening, but only on the server. From the **client's** side, you test a port by trying to connect. `nc` (netcat) does that:
+
+```bash caption="Try a TCP connection to the orders service, then close it"
+nc -zv orders 8002
+```
+
+`-z` means "connect, send nothing and close", and `-v` means "say what happened". Add `-w 2` to give up after 2 seconds, and `-u` to test UDP instead of TCP. There are three answers to know:
+
+| `nc` says | What happened | What to check |
+| --- | --- | --- |
+| `succeeded!` | The handshake worked: a program is listening | the app itself |
+| `Connection refused` | The host answered the SYN with a RST: nothing listens there | the port number; is the program running? |
+| `timed out` | Nothing answered at all | the address, a firewall, or whether the host is up |
+
+"Refused" is actually good news for the network: the packets got there and the host answered. "Timed out" means they got lost somewhere, or something dropped them on purpose. The Firewalls & NAT and Debugging Connections Lessons use this difference all the time.
+
+For UDP, `nc -zvu` can only report "succeeded" when nothing says no. If the host replies that nothing listens there, `nc` prints nothing and stops with exit status 1, which `echo $?` shows. Because UDP has no handshake, "succeeded" is a weaker promise than with TCP. For DNS, the real test is to send a question with `dig`, which you'll do in the DNS Lesson.
+
+<TerminalLab id="test-ports-with-nc" />
+
+<PreferenceBlock for="hands-on" title="Find a port of your own">
+
+Start the café, then from the toolbox try `nc -zv menu-1 8001`, `nc -zv stock 8003` and `nc -zv stock 8001`. Before each one, guess: succeeded, refused or timed out? Then try a host that doesn't exist on the café network, such as `nc -zv -w 2 172.30.80.98 80`.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A port is a numbered door (1 to 65,535) on a host; servers listen on a known port, and clients borrow a short-lived ephemeral one.
+- TCP sets up a connection and makes sure every byte arrives, in order, so it's used for HTTP, TLS, SSH and databases; UDP just sends datagrams with no promises, so it's used for DNS, video calls, games and HTTP/3.
+- Every TCP connection starts with the three-way handshake: SYN, SYN-ACK, ACK. A RST back means "connection refused"; no answer at all means "timed out".
+- Well-known ports include 22 (SSH), 53 (DNS), 80 (HTTP) and 443 (HTTPS).
+- `ss -ltn` lists the TCP ports a host is listening on, and `nc -zv host port` tests a port from another host: succeeded, refused or timed out.
+</KeyPoints>

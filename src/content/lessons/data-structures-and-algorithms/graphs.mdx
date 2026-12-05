@@ -1,0 +1,371 @@
+---
+title: Graphs
+description: Write the café's delivery stops down as an adjacency list, find the route with the fewest stops with breadth-first search and test it, check which stops the bike can reach with depth-first search, and see why the fastest route needs Dijkstra's algorithm and heapq.
+estimatedMinutes: 30
+recommendedLessons:
+  - data-structures-and-algorithms/trees
+  - data-structures-and-algorithms/stacks-and-queues
+  - data-structures-and-algorithms/recursion
+  - tdd/red-green-refactor
+  - networking-for-developers/how-networks-fit-together
+  - data-structures-and-algorithms/choosing-the-right-structure
+relatedCheatsheets:
+  - big-o-at-a-glance
+  - which-data-structure-when
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.47'
+---
+
+<Overview>
+The Learn Café has started delivering. Its bike rider takes orders from the café to the park, the library, the hospital and the other stops around town, along the streets that join them. That map of stops and streets is a **graph**: a set of things (the stops) and the links between them (the streets). Unlike a tree, a graph has no top and no single path: streets can loop round, and there's often more than one way to get somewhere.
+
+Graphs matter because so many real problems are about connections. Sat navs find routes on a graph of roads. Social networks suggest friends from a graph of who knows whom. Package managers such as `pip` work out what to install from a graph of which package needs which. Even Git's history is a graph of commits. The same few searches answer questions on all of them.
+
+In this Lesson you'll write the delivery map down as an **adjacency list**, the usual way to keep a graph in code: a dictionary from each stop to the streets leaving it. Then you'll learn the two basic ways to explore a graph. **Breadth-first search** spreads out from the café one street at a time, like ripples in a pond, so it finds the route with the **fewest stops**. **Depth-first search** follows one street as far as it goes before trying the next, which is a simple way to answer "can the bike get there at all?". Last, you'll see why the route with the fewest stops isn't always the fastest, and how **Dijkstra's algorithm** with `heapq` finds the quickest one.
+
+In the Terminal Labs you'll switch to `lesson-9-start`, look at the map, write a test of your own for a delivery route and watch it fail, bring in the café's searches and watch your test and the café's tests pass, compare the order the two searches visit the stops, and time the fastest-route search with and without a heap on a town of 900 stops.
+</Overview>
+
+<Step id="stops-and-streets" title="Stops and streets: a graph">
+Here are the café's delivery stops and the streets between them. The number on each street is how many minutes it takes on the bike.
+
+```text caption="The café's delivery map: 10 stops and 11 streets, with minutes on each street"
+Park ────────5─────── Market ───────4────── Riverside
+ │                      │                       │
+ 3                      6                       │
+ │                      │                       2
+Café ────────4────── Library                    │
+ │                      │                       │
+ │                      2                       │
+ 9                      │                       │
+ │                    School ───────3────── Hospital
+ │                                              │
+Station ──────────────────4─────────────────────┘
+
+Lighthouse ──5── Old Mill   (across the river: no street to the rest)
+```
+
+A graph has its own handful of words, and most of them you'll already half-know:
+
+| Word                   | What it means                                                              | On the delivery map                            |
+| ---------------------- | -------------------------------------------------------------------------- | ---------------------------------------------- |
+| **Node** (or vertex)   | One thing in the graph                                                     | A stop, such as the Café or the Market         |
+| **Edge**               | A link between two nodes                                                   | A street                                       |
+| **Neighbours**         | The nodes one edge away                                                    | The Café's neighbours are Park, Library and Station |
+| **Weight**             | A number on an edge, such as a distance or a cost                          | The minutes on each street                     |
+| **Undirected**         | Every edge goes both ways                                                  | You can ride a street in either direction      |
+| **Directed**           | Edges go one way only                                                      | A one-way street; "follows" on social media    |
+| **Path** (or route)    | A list of nodes, each joined to the next by an edge                        | Café, Park, Market, Riverside                  |
+| **Cycle**              | A path that comes back to where it started                                 | Café, Park, Market, Library, Café              |
+| **Connected**          | Every node can be reached from every other                                 | Not this map: the Lighthouse and Old Mill are cut off |
+
+A **tree** is a special kind of graph: connected, with no cycles, so there's exactly one path between any two nodes. The delivery map breaks both rules. There's a cycle round the Café, Park, Market and Library, so there are several routes to most stops. And the river splits the map into two separate pieces, so some routes don't exist at all. That's what makes graphs harder than trees: a search has to remember where it has been, or it could go round a cycle forever.
+</Step>
+
+<Step id="adjacency-list" title="Writing the map down: an adjacency list">
+How do you keep a map like this in a program? The café starts from a plain list of streets: each one is the two stops it joins and its minutes. That's easy to write, but slow to use. To find the Café's neighbours, you'd have to check every street.
+
+So it turns the list into an **adjacency list** ("adjacent" means "next to"): a dictionary from each stop to a list of the streets leaving it, as `(next stop, minutes)` pairs. Each street is added **twice**, once from each end, because every street goes both ways.
+
+```python caption="STREETS and build_map in cafe/routes.py"
+STREETS = [
+    ("Café", "Park", 3),
+    ("Café", "Library", 4),
+    ("Café", "Station", 9),
+    ("Park", "Market", 5),
+    # ... seven more streets
+    ("Lighthouse", "Old Mill", 5),  # across the river: no street joins these two to the rest
+]
+
+
+def build_map(streets):
+    """An adjacency list: each stop -> a list of (next stop, minutes), in the order the streets are listed."""
+    graph = {}
+    for a, b, minutes in streets:
+        graph.setdefault(a, []).append((b, minutes))
+        graph.setdefault(b, []).append((a, minutes))
+    return graph
+
+
+DELIVERY_MAP = build_map(STREETS)
+```
+
+`graph.setdefault(a, [])` means "the list for stop `a`, making an empty one first if there isn't one yet". Once the map is built, finding a stop's neighbours is one dictionary lookup, O(1), and then a short list.
+
+There's another common way to keep a graph: an **adjacency matrix**, a grid with a row and a column for every stop, and the minutes (or nothing) where they meet. It answers "is there a street from A to B?" in one step, but it needs a square for every **pair** of stops, joined or not.
+
+| | Adjacency list | Adjacency matrix |
+| --- | --- | --- |
+| **Space** | One entry per street end: 22 for the café's 11 streets | One square per pair of stops: 100 for 10 stops, 1,000,000 for 1,000 |
+| **A stop's neighbours** | Look up the stop, read its short list | Read its whole row, one square per stop |
+| **"Is A joined to B?"** | Read A's list | One square: O(1) |
+| **Best for** | Most real maps, where each stop has only a few streets | Small, crowded graphs where nearly everything is joined |
+
+Real maps are almost always **sparse**: each stop joins only a few others, however big the town gets. So the adjacency list is the usual choice, and in Python it's just a `dict` of `list`s.
+
+In this Terminal Lab you'll start Lesson 9, look at the Café's streets, list every stop, find a stop's neighbours, count the street ends, and see that the searches are still stubs.
+
+<TerminalLab id="the-delivery-map" />
+</Step>
+
+<Step id="breadth-first-search" title="Fewest stops: breadth-first search">
+A customer at Riverside wants a delivery, and the rider would like the route with the **fewest stops**, so fewer junctions to get lost at. How do you find it?
+
+Imagine dropping a stone in a pond at the café. The ripple reaches everything one street away first, then everything two streets away, then three. The first time the ripple touches Riverside, you've found the fewest streets it takes. That's **breadth-first search** (BFS): it explores the graph in rings, nearest first.
+
+| Ring (streets from the Café) | Stops reached                 |
+| ---------------------------- | ----------------------------- |
+| 0                            | Café                          |
+| 1                            | Park, Library, Station        |
+| 2                            | Market, School, Hospital      |
+| 3                            | Riverside                     |
+
+Lighthouse and Old Mill never appear: no ripple crosses the river.
+
+To make the rings happen in code, BFS keeps the stops it has found but not yet explored in a **queue**, first in, first out, just like orders at the counter in Stacks & Queues. Stops one street away join the queue before any stop two streets away, so they're always explored first. Python's `collections.deque` is the right queue, because `popleft()` is O(1).
+
+BFS also needs to remember two things as it goes:
+
+- **Which stops it has already reached**, so it never adds a stop to the queue twice, and never goes round a cycle forever.
+- **Where it came from** to reach each stop, so it can rebuild the route at the end by following the trail backwards from the goal.
+
+One dictionary, `came_from`, does both jobs: a stop is in it once it's been reached, and its value is the stop before it.
+
+```python caption="fewest_stops in cafe/routes.py at lesson-9-done"
+def fewest_stops(graph, start, goal):
+    """The route from start to goal through the fewest stops (breadth-first search), or None."""
+    came_from = {start: None}  # each stop we've reached -> the stop we reached it from
+    waiting = deque([start])  # a queue: stops one street away are all visited before stops two streets away
+    while waiting:
+        stop = waiting.popleft()
+        if stop == goal:
+            return _route_to(goal, came_from)
+        for next_stop in neighbours(graph, stop):
+            if next_stop not in came_from:
+                came_from[next_stop] = stop
+                waiting.append(next_stop)
+    return None
+
+
+def _route_to(goal, came_from):
+    route = [goal]
+    while came_from[route[-1]] is not None:
+        route.append(came_from[route[-1]])
+    return route[::-1]
+```
+
+When the search reaches Riverside, `came_from` says Riverside came from Market, Market from Park, and Park from the Café. `_route_to` follows that trail backwards and turns it round: Café, Park, Market, Riverside. If the queue runs out without reaching the goal, there's no route at all, and the function returns `None`.
+
+BFS looks at each stop at most once and each street at most twice (once from each end), so it's **O(V + E)**, where V is the number of stops (vertices) and E the number of streets (edges). Twice the map, about twice the time.
+
+One thing BFS doesn't promise: **which** route you get when two are equally short. From the Hospital to the Park, the routes through Station and Café and through Riverside and Market are both three streets. BFS returns whichever it reaches first, which depends on the order of the streets in the adjacency list. Keep that in mind when you test it.
+</Step>
+
+<Step id="find-a-route-and-test-it" title="Your turn: find a route and test it">
+Time to put BFS to work, test-first. Before you bring in the café's `fewest_stops`, you'll write a test of your own saying what a good answer looks like, watch it fail against the stub, and then watch it pass.
+
+What should the test check? It's tempting to write `assert fewest_stops(...) == [exact route]`. But you've just seen that when two routes tie, the exact route depends on the order of the streets, and a test shouldn't break because someone lists the streets differently. So test what really matters about a route with the fewest stops:
+
+1. It starts where you asked, and ends where you asked.
+2. It's a **real route**: every stop is one street from the stop before it.
+3. It has the **fewest** stops: no route is shorter. For the Hospital to the Park, that's 3 streets, so 4 stops.
+
+And test the edge case too: a stop that can't be reached gives `None`. Save this as `tests/test_my_routes.py` in the practice repository:
+
+```python caption="tests/test_my_routes.py: your own tests for a delivery route"
+from cafe.routes import DELIVERY_MAP, fewest_stops, neighbours
+
+
+def is_a_real_route(route):
+    """True if every stop in the route is one street from the stop before it."""
+    return all(b in neighbours(DELIVERY_MAP, a) for a, b in zip(route, route[1:]))
+
+
+def test_hospital_to_the_park_takes_three_streets():
+    route = fewest_stops(DELIVERY_MAP, "Hospital", "Park")
+    assert route[0] == "Hospital" and route[-1] == "Park"
+    assert is_a_real_route(route)
+    assert len(route) == 4  # 3 streets: no route has fewer
+
+
+def test_no_route_to_old_mill():
+    assert fewest_stops(DELIVERY_MAP, "Café", "Old Mill") is None
+```
+
+`zip(route, route[1:])` pairs each stop with the one after it, so `is_a_real_route` checks every street on the route exists. A test like this checks the **properties** any right answer must have, rather than one exact answer, so it keeps passing however the streets are listed.
+
+<PreferenceBlock for="hands-on" title="Write fewest_stops yourself">
+
+Before the Lab brings in the café's version, open `cafe/routes.py` and write `fewest_stops` yourself, with a `deque` and a `came_from` dictionary, using the ring table in the last Step as your guide. Run `python -m pytest -q tests/test_my_routes.py` until both tests pass. If your search never finishes, check that you only add a stop to the queue if it isn't in `came_from` yet.
+
+</PreferenceBlock>
+
+In this Terminal Lab you'll run your tests and watch them fail, bring in the café's tests (and see a different kind of failure), bring in the café's searches, and watch everything pass. Then you'll find some routes of your own.
+
+<TerminalLab id="fewest-stops-tested" />
+</Step>
+
+<Step id="depth-first-search" title="Can we get there? Depth-first search">
+A new customer at the Old Mill asks for a delivery. Before the rider sets off, the café only needs a yes or no: **is there any route at all?** It doesn't matter which route, or how short.
+
+For that, **depth-first search** (DFS) is the simplest tool. Instead of spreading out in rings, it picks a street and follows it as far as it can go, and only when it reaches a dead end (or somewhere it's already been) does it back up and try the next street. It's how you'd explore a maze with one hand on the wall.
+
+The code is almost the same as BFS. The one real change is swapping the **queue** for a **stack**: take the stop added **most recently**, not the one that has waited longest. That one change turns ripples into a long dive.
+
+```python caption="can_reach in cafe/routes.py at lesson-9-done"
+def can_reach(graph, start, goal):
+    """Whether any route joins start to goal (depth-first search)."""
+    seen = {start}
+    to_visit = [start]  # a stack: follow one street as far as it goes before trying the next
+    while to_visit:
+        stop = to_visit.pop()
+        if stop == goal:
+            return True
+        for next_stop in neighbours(graph, stop):
+            if next_stop not in seen:
+                seen.add(next_stop)
+                to_visit.append(next_stop)
+    return False
+```
+
+To see the difference, here's a small script that runs both searches from the café over the whole map and records the order they visit the stops. The only difference between the two is `popleft()` (a queue) or `pop()` (a stack).
+
+```python caption="visit_order.py: the order breadth-first and depth-first search visit the stops"
+from collections import deque
+
+from cafe.routes import DELIVERY_MAP, neighbours
+
+
+def visit_order(graph, start, breadth_first):
+    """Every stop reachable from start, in the order a search visits them."""
+    seen = {start}
+    waiting = deque([start])
+    order = []
+    while waiting:
+        stop = waiting.popleft() if breadth_first else waiting.pop()  # a queue, or a stack
+        order.append(stop)
+        for next_stop in neighbours(graph, stop):
+            if next_stop not in seen:
+                seen.add(next_stop)
+                waiting.append(next_stop)
+    return order
+
+
+print("Breadth-first:", visit_order(DELIVERY_MAP, "Café", breadth_first=True))
+print("Depth-first:  ", visit_order(DELIVERY_MAP, "Café", breadth_first=False))
+print("From the Lighthouse:", visit_order(DELIVERY_MAP, "Lighthouse", breadth_first=False))
+```
+
+Breadth-first visits the Café's three neighbours first, then the ring after. Depth-first takes the last street it pushed, to the Station, and dives on to the Hospital, Riverside and the Market before it ever comes back for the Library and the Park. Both visit the same eight stops, and neither reaches the Lighthouse. You'll run it in the Lab.
+
+So why not always use BFS? For reachability, either works, and both are O(V + E). DFS is often written as a short **recursive** function instead (visit a stop, then call yourself on each unseen neighbour), and its "go deep" order is what you want for things like working out what order to install packages in. But DFS's first route to a stop is usually **not** the shortest one: it got to the Market the long way round, via the Station. When you need fewest stops, use BFS.
+
+In this Terminal Lab you'll run `visit_order.py`, ask `can_reach` about the Old Mill, and list every stop the bike can't reach.
+
+<TerminalLab id="can-the-bike-get-there" />
+</Step>
+
+<Step id="fastest-route" title="Fewest stops isn't always fastest">
+BFS found Café, Park, Market, Riverside: 3 streets. But add up the minutes: 3 + 5 + 4 = **12**. The route Café, Library, School, Hospital, Riverside has more stops but quicker streets: 4 + 2 + 3 + 2 = **11**. BFS counts streets, not minutes, so it can't see that.
+
+To find the quickest route on a **weighted** graph, the café uses **Dijkstra's algorithm** (named after Edsger Dijkstra, said "DIKE-struh", who came up with it in 1956). It's BFS with one change: instead of a queue, it keeps a **priority queue** of stops ordered by the quickest time found to them so far, and always explores the stop that's **closest in minutes** next. When it explores a stop, it checks each street out of it: if that gives a quicker time to the next stop than any found before, it writes down the new time and where it came from.
+
+| Stop      | Quickest time from the Café | Came from |
+| --------- | --------------------------- | --------- |
+| Café      | 0                           |           |
+| Park      | 3                           | Café      |
+| Library   | 4                           | Café      |
+| School    | 6                           | Library   |
+| Market    | 8 (not 10 via Library)      | Park      |
+| Station   | 9                           | Café      |
+| Hospital  | 9 (not 13 via Station)      | School    |
+| Riverside | 11 (not 12 via Market)      | Hospital  |
+
+The priority queue is a heap, from `heapq`, the same tool that served rush orders first in Stacks & Queues: `heappop` always gives the smallest time, in O(log n).
+
+```python caption="fastest_route in cafe/routes.py at lesson-9-done"
+def fastest_route(graph, start, goal):
+    """(minutes, route) for the quickest route from start to goal (Dijkstra's algorithm with heapq), or None."""
+    best = {start: 0}  # the quickest time found so far to each stop
+    came_from = {start: None}
+    waiting = [(0, start)]  # a heap: the stop with the quickest time so far always comes out first
+    done = set()
+    while waiting:
+        minutes, stop = heapq.heappop(waiting)
+        if stop in done:
+            continue
+        if stop == goal:
+            return minutes, _route_to(goal, came_from)
+        done.add(stop)
+        for next_stop, street in graph[stop]:
+            time = minutes + street
+            if time < best.get(next_stop, float("inf")):
+                best[next_stop] = time
+                came_from[next_stop] = stop
+                heapq.heappush(waiting, (time, next_stop))
+    return None
+```
+
+`float("inf")` is infinity: "no time found yet", bigger than any real time. Dijkstra's algorithm works as long as no street has a **negative** weight, which is never a problem for minutes on a bike.
+
+Why a heap? `cafe/routes.py` also has `fastest_route_without_heap`, which finds the next stop by checking **every** stop not yet done, with `min()`. On the café's 10 stops you'd never notice. `cafe/samples.py` has `grid_map(size)`, a made-up town of `size` × `size` stops in a grid, and on a 30 × 30 town (900 stops), checking all of them every time adds up.
+
+In this Terminal Lab you'll find the fastest route to Riverside, try a stop across the river, and time both versions on the 900-stop town.
+
+<TerminalLab id="fastest-with-dijkstra" />
+</Step>
+
+<Step id="graphs-everywhere" title="Which search, and graphs everywhere">
+Three searches, three questions. Pick by what you're asking:
+
+| You want to know                               | Use                         | Keeps its stops waiting in        | Cost             |
+| ---------------------------------------------- | --------------------------- | --------------------------------- | ---------------- |
+| Can I get from A to B at all? What can I reach? | Depth-first search (or BFS) | A stack (`list`), or recursion    | O(V + E)         |
+| The route with the fewest stops                | Breadth-first search        | A queue (`collections.deque`)     | O(V + E)         |
+| The quickest (or cheapest) route, with weights | Dijkstra's algorithm        | A priority queue (`heapq`)        | O((V + E) log V) |
+
+All three need a `set` or `dict` of stops already seen, or a cycle would keep them busy forever. And all three work on any graph you can write as an adjacency list, not just maps.
+
+Once you start looking, graphs are everywhere in a developer's day:
+
+- **Maps and sat navs.** Junctions are nodes, roads are weighted edges, and route-finding is Dijkstra's algorithm or a faster relative of it.
+- **The internet.** Routers are nodes and cables are edges; routing protocols work out the best path for each packet, as you'll see in Networking for Developers.
+- **Social networks.** People are nodes and friendships are edges. "People you may know" is often a breadth-first search two rings out from you.
+- **Package dependencies.** Each package is a node with a **directed** edge to each package it needs. `pip` walks this graph to work out what to install. In the practice repository you can see one node's edges in both directions:
+
+```text caption="One package's edges, in both directions, from pip show"
+$ python -m pip show pytest | grep -E "^(Name|Version|Requires|Required-by)"
+Name: pytest
+Version: 9.2.0
+Requires: iniconfig, packaging, pluggy, pygments
+Required-by:
+$ python -m pip show pluggy | grep -E "^(Name|Version|Requires|Required-by)"
+Name: pluggy
+Version: 1.7.0
+Requires:
+Required-by: pytest
+```
+
+`pytest` needs four packages (edges out), and nothing in the practice repository needs it. `pluggy` needs nothing, and is needed by `pytest` (an edge in).
+
+- **Git history.** Each commit points to its parent (or two parents, after a merge), making a directed graph with no cycles. `git log --graph` draws it.
+- **Web pages.** Pages are nodes and links are directed edges. Search engines crawl the web with what is, at heart, a breadth-first search.
+
+<PreferenceBlock for="reading-writing" title="Draw a graph you know">
+
+Pick a graph from your own life: the bus or train stops you use, the people in your team and who works with whom, or the rooms of your home and the doors between them. Write it down as an adjacency list, one line per node. Is it directed or undirected? Weighted? Does it have a cycle? Then write one question about it that BFS would answer, and one that DFS would.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A graph is nodes (stops) joined by edges (streets), which can have weights (minutes) and can go both ways or one way. Unlike a tree, it can have cycles and separate pieces.
+- Keep a graph as an adjacency list: a `dict` from each node to a list of its neighbours. It suits real maps, where each stop joins only a few others.
+- Breadth-first search explores in rings with a queue (`deque`), so the first route it finds to a stop has the fewest stops. Test what a right answer must be (a real route, of the fewest stops), not one exact route.
+- Depth-first search follows one street as far as it goes, with a stack. It answers "can I get there at all?" but its routes aren't the shortest. Both are O(V + E) and both must remember where they've been.
+- For the quickest route on a weighted graph, use Dijkstra's algorithm with a `heapq` priority queue: fewest stops isn't always fastest.
+</KeyPoints>

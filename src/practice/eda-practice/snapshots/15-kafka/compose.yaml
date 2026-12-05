@@ -1,0 +1,79 @@
+# The Learn Café on a real broker (Lesson 11, EDA on a Real Broker): the same café code, with Kafka carrying the
+# events and each part of the café running in its own container.
+#
+#   docker compose up --detach --wait                         start Kafka and the kitchen, screen, stock and loyalty
+#   docker compose run --rm till order latte --customer Ali   place an order at the till
+#   docker compose logs kitchen                               see what the kitchen did
+#   docker compose down --volumes                             stop everything and delete the data
+name: learn-eda
+
+x-part: &part
+  build: .
+  image: learn-eda-cafe:1.0
+  depends_on:
+    create-topics:
+      condition: service_completed_successfully
+  volumes:
+    - cafe-data:/data
+  restart: on-failure
+
+services:
+  kafka:
+    image: apache/kafka:4.4.0
+    environment:
+      # One node in KRaft mode: it manages its own metadata, so there's no ZooKeeper.
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    healthcheck:
+      test: ['CMD-SHELL', '/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null']
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 10s
+
+  # One topic per event type, made once Kafka is ready.
+  create-topics:
+    image: apache/kafka:4.4.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ['sh', '-c']
+    command:
+      - |
+        for topic in cafe.OrderPlaced cafe.OrderReady; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists \
+            --topic "$$topic" --partitions 3 --replication-factor 1
+        done
+    restart: 'no'
+
+  kitchen:
+    <<: *part
+    command: ['serve', 'kitchen']
+  screen:
+    <<: *part
+    command: ['serve', 'screen']
+  stock:
+    <<: *part
+    command: ['serve', 'stock']
+  loyalty:
+    <<: *part
+    command: ['serve', 'loyalty']
+
+  # The till isn't started by `up`: run it once per order with `docker compose run --rm till order …`.
+  till:
+    <<: *part
+    profiles: [till]
+    restart: 'no'
+
+volumes:
+  cafe-data:

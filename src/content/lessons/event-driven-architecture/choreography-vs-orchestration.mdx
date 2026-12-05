@@ -1,0 +1,136 @@
+---
+title: Choreography vs Orchestration (Sagas)
+description: Learn two ways to run a process that spans several parts, and how to undo it when a step fails, by building the café's pay-first checkout as choreography and as an orchestrated saga.
+estimatedMinutes: 22
+recommendedLessons:
+  - event-driven-architecture/event-notification-vs-event-carried-state-transfer
+  - event-driven-architecture/event-sourcing
+  - event-driven-architecture/observing-and-debugging-event-driven-systems
+relatedCheatsheets:
+  - choreography-vs-orchestration
+  - eda-patterns-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+The Learn Café is adding a pay-first checkout: take the customer's money, reserve the food, then make the order. Three different parts do those steps: payments, the stock room and the kitchen. But what if the croissants have run out after the money is taken? Someone has to give it back.
+
+A business process like this, made of steps in several parts where a failed step is undone by another step, is called a **saga**. There are two ways to run one. In **choreography**, nobody is in charge: each part listens for the event before it and publishes the next one. In **orchestration**, one part, the orchestrator, tells each of the others what to do, in order, and decides what to undo when something goes wrong.
+
+This Lesson builds on Event Notification vs Event-Carried State Transfer: every event here carries what the next part needs. The next Lesson, Event Sourcing, looks at keeping every event so you can work out what happened later.
+
+The practice repository has the same checkout built both ways. In the two Terminal Labs you'll run each one, with and without a sold-out croissant, and find where each style keeps its flow.
+</Overview>
+
+<Step id="a-checkout-across-parts" title="A checkout that spans several parts">
+In one program with one database, you'd wrap the whole checkout in a **transaction**: if any step fails, the database undoes everything, as if nothing happened. But the café's payments, stock room and kitchen are separate parts, and in real systems they're often separate services, each with its own data. There's no single transaction that covers all of them.
+
+So each step commits on its own, and when a later step fails, you run a **compensating action**: a new step that undoes the effect of an earlier one. A refund compensates for taking payment. It doesn't pretend the payment never happened; it's a second, opposite action.
+
+The café's checkout has three steps and one compensating action:
+
+1. Payments takes the money.
+2. The stock room reserves the food. If something has run out, payments refunds the money and the order is cancelled.
+3. The kitchen makes the order.
+
+That's a saga. The question is who decides what happens after each step.
+</Step>
+
+<Step id="choreography" title="Choreography: everyone knows their own steps">
+In **choreography**, each part reacts to an event and publishes the next one, like dancers who each know their own moves, with nobody calling them out. The whole flow is the sum of everyone's subscriptions:
+
+```python caption="Who reacts to what, in cafe/checkout/choreography.py"
+    bus.subscribe(CheckoutStarted, "payments", take_payment)
+    bus.subscribe(PaymentTaken, "stock", reserve)
+    bus.subscribe(StockReserved, "kitchen", make)
+    bus.subscribe(StockUnavailable, "payments", refund)
+    bus.subscribe(PaymentRefunded, "till", cancel)
+```
+
+The stock room's part shows the pattern. It waits for `PaymentTaken`, tries to reserve the food, and announces what happened. It doesn't know who listens:
+
+```python caption="The stock room's step in the choreographed checkout"
+    # stock: reserves the food once the money is taken.
+    def reserve(event):
+        missing = stock.reserve(event.order_id, event.items)
+        if missing:
+            publish(bus, "stock", StockUnavailable(event.order_id, missing))
+        else:
+            publish(bus, "stock", StockReserved(event.order_id, event.items))
+```
+
+The compensating action is just another subscription: payments listens for `StockUnavailable` and refunds.
+
+In this Terminal Lab you'll bring in the checkout and run the choreographed version.
+
+<TerminalLab id="checkout-by-choreography" />
+</Step>
+
+<Step id="orchestration" title="Orchestration: one saga is in charge">
+In **orchestration**, one part, the **orchestrator**, runs the whole process. It sends each part a command, waits for the answer, and decides what comes next. The other parts only handle commands; none of them knows what comes before or after. In the café, the orchestrator is `CheckoutSaga`:
+
+```python caption="CheckoutSaga.run, in cafe/checkout/orchestration.py"
+    def run(self, order_id, items, total):
+        print(f"saga: step 1 of 3, take payment for order {order_id}")
+        self.bus.send(TakePayment(order_id, total))
+        print("saga: step 2 of 3, reserve the stock")
+        missing = self.bus.send(ReserveStock(order_id, items))
+        if missing:
+            print(f"saga: {missing} is sold out, so undo step 1")
+            self.bus.send(RefundPayment(order_id))
+            print(f"saga: order {order_id} cancelled and refunded")
+            return "cancelled"
+        print("saga: step 3 of 3, make the order")
+        self.bus.send(MakeOrder(order_id, items))
+        return "made"
+```
+
+The whole checkout, including what to undo, is in one method you can read from top to bottom. Notice it uses commands (`TakePayment`, `RefundPayment`), named as orders, not events: the saga is telling each part what to do.
+
+In this Terminal Lab you'll run the orchestrated version and compare it with the choreographed one.
+
+<TerminalLab id="checkout-by-orchestration" />
+</Step>
+
+<Step id="compensating-actions" title="Undoing with compensating actions">
+Compensating actions need more care than a database rollback.
+
+- **Not everything can be undone.** You can refund money, but you can't unsend an email or un-make a latte. Put the steps that are hard to undo last, which is why the kitchen comes after payment and stock.
+- **Other people may see the in-between state.** For a moment, the customer has paid for an order that will be cancelled. Your design and wording need to allow for that.
+- **A compensating action can fail too.** If the refund fails, it must be retried until it works, so it should be safe to run more than once. The Lesson Idempotency, Ordering & Delivery shows how.
+- **Order the undo carefully.** If three steps succeeded before the fourth failed, undo them in reverse order: the last one done is the first one undone.
+
+<PreferenceBlock for="visual" title="Draw both flows">
+
+On paper, draw the five parts of the checkout as boxes. First draw the choreography: an arrow for every event, from the part that publishes it to the part that reacts. Then, on a new sheet, draw the orchestration: one box in the middle, the saga, with arrows out to each part and back. Which picture is easier to follow? Which one would change less if you added a fourth step?
+
+</PreferenceBlock>
+</Step>
+
+<Step id="choosing" title="Which one to choose">
+Both styles run the same saga and reach the same result. They differ in where the flow lives.
+
+| Compare | Choreography | Orchestration |
+| --- | --- | --- |
+| Who is in charge | Nobody; each part reacts to events | One orchestrator sends commands |
+| Where the flow lives | Spread across every part's subscriptions | In one place, such as `CheckoutSaga.run` |
+| Coupling | Parts only know events, not each other | The orchestrator knows every part |
+| Adding a step | Change the parts either side of it | Change the orchestrator |
+| Seeing what happened | Follow events through every part | Read the orchestrator's log |
+| Risk | Hidden, tangled flows as they grow | One big part that knows too much |
+
+A common rule of thumb: choreography suits short, simple flows between a few parts, where each part's reaction is obvious. Orchestration suits longer flows with many steps and complicated undoing, where being able to read the whole process in one place is worth the extra coupling. Many systems use both: choreography between teams' services, and an orchestrator inside one team's complicated process.
+</Step>
+
+<KeyPoints>
+- A saga is a business process across several parts, where a failed step is undone by a compensating action.
+- In choreography, each part reacts to the event before it and publishes the next; nobody is in charge.
+- In orchestration, one orchestrator sends each part a command and decides what happens next.
+- Choreography keeps parts loosely coupled but spreads the flow out; orchestration keeps the flow in one place but knows every part.
+- Compensating actions are new steps, not rollbacks: put hard-to-undo steps last, and make undoing safe to retry.
+</KeyPoints>

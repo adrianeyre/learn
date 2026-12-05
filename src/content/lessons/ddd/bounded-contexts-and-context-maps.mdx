@@ -1,0 +1,163 @@
+---
+title: Bounded Contexts & Context Maps
+description: Split one tangled model into bounded contexts, each with its own words and its own model, and draw a context map that says how they depend on each other. Then let a test keep the code to the map.
+estimatedMinutes: 18
+recommendedLessons:
+  - ddd/ubiquitous-language
+  - ddd/entities-and-value-objects
+  - solid/single-responsibility
+relatedCheatsheets:
+  - context-map-patterns
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+At the Learn Café, a "latte" means different things to different people. To the barista at the counter it's something on the menu that costs £3.20. To the loyalty scheme it's one drink, worth one stamp. To whoever runs the stockroom it's a recipe: a quarter of a litre of milk and 18 grams of coffee. The café's till tries to hold all three meanings in one place, so every change risks breaking something nobody meant to touch.
+
+Domain-Driven Design's answer is the **bounded context**: a clear boundary inside which one model, and one set of words, is true. Inside the boundary every word means exactly one thing. Outside it, the same word is allowed to mean something else. A **context map** then shows how the contexts relate: which one depends on which, and on what terms. This is how big systems stay understandable. You'll meet it whenever a company splits work between teams, services or modules, and it's the strategic heart of DDD.
+
+This Lesson builds on Ubiquitous Language, where the café wrote its words down in `GLOSSARY.md`. Here those words get split into three parts of the café: **Ordering**, **Loyalty** and **Supplies**. The next Lesson, Entities & Value Objects, starts building richer models inside each one.
+
+In the first Terminal Lab you'll see the tangled till, then split it into three bounded contexts and check the café still behaves the same. In the second you'll read the context map, then switch to a branch where one context breaks the map, and watch a test catch it.
+</Overview>
+
+<Step id="one-word-two-meanings" title="One word, three meanings">
+Here is how the café's till describes a latte at the start of this Lesson, all in one line of `cafe/till.py`:
+
+```python caption="The latte in cafe/till.py at lesson-3-start"
+"latte": {"name": "Latte", "price": 3.20, "kind": "drink", "recipe": {"milk": 0.25, "coffee": 0.018}},
+```
+
+That one entry tries to be three things at once. The `price` is for the counter. The `kind` is for the loyalty scheme, which gives a stamp for every drink. The `recipe` is for the stockroom, which takes milk and coffee out of stock and raises a Purchase Order when they run low. One method, `Till.place_order`, does all three jobs.
+
+This is fine while the café is tiny. But each part of the café cares about different things, and changes for different reasons:
+
+- The counter changes prices.
+- The loyalty scheme changes its rules, such as "8 stamps earn a free drink".
+- The stockroom changes recipes and suppliers.
+
+When all of that lives in one model, a change to the recipe sits right next to the price, and a developer working on stamps has to read about milk. People also start to argue about what a word "really" means, when the honest answer is that **it means different things in different parts of the business**. That isn't a mistake to fix. It's how businesses work.
+
+A model that tries to mean everything to everyone tends to become what DDD calls a **big ball of mud**: one tangled lump where every part touches every other part.
+</Step>
+
+<Step id="bounded-contexts" title="Draw a boundary around each model">
+A **bounded context** is a boundary around one model. Inside it, every word has one meaning, and the code uses that meaning. A word can mean something else in another context, and that's fine, because the boundary makes it clear which meaning you're in.
+
+The café has three:
+
+| Context      | What it looks after                                  | A "latte" here is                                |
+| ------------ | ---------------------------------------------------- | ------------------------------------------------ |
+| **Ordering** | The counter: the menu, prices and Orders             | A Menu Item that costs £3.20                     |
+| **Loyalty**  | Customers' Stamps and Free Drinks                    | One drink, worth one Stamp                       |
+| **Supplies** | The stockroom: Ingredients, Recipes, Purchase Orders | A Recipe: 0.25 litres of milk and 18 g of coffee |
+
+How do you find the boundaries? Listen for the places where the **language changes**. At the counter people say "Menu Item", "price" and "Order". In the stockroom they say "Ingredient", "Recipe" and "Purchase Order". When the same word changes meaning, or a group of people uses words nobody else needs, you're probably crossing a boundary. Often a boundary also matches a team, or a part of the business with its own manager.
+
+In Python, the simplest boundary is a **package**: a folder with an `__init__.py`. So the café gets `cafe/ordering/`, `cafe/loyalty/` and `cafe/supplies/`. Each keeps its own data: Ordering's menu has prices but no recipes, and Supplies' recipes have milk and coffee but no prices. A bounded context doesn't have to be a separate service or a separate database. A folder in one program is often the right place to start.
+
+In this Terminal Lab you'll see the tangled till, then split it into the three contexts and check the café behaves exactly as before.
+
+<TerminalLab id="split-the-till" />
+</Step>
+
+<Step id="front-doors" title="Give each context a front door">
+A boundary only helps if code respects it. If Loyalty can reach into any file inside Ordering, then every file in Ordering is part of Loyalty's model too, and the boundary is just a folder name.
+
+So each context has a **front door**: the small set of names it offers to everyone else. In the café, the front door is each package's `__init__.py`:
+
+```python caption="Ordering's front door, cafe/ordering/__init__.py at lesson-3-done"
+"""Ordering: the counter. Customers place Orders for Menu Items. This is Ordering's front door."""
+
+from cafe.ordering.menu import MENU
+from cafe.ordering.till import Till
+
+__all__ = ["MENU", "Till"]
+```
+
+Other code may say `from cafe.ordering import Till`, but never `from cafe.ordering.till import Till`. Everything behind the front door can then be moved, renamed or rewritten, as long as the front door still offers the same names. That's the same idea as a public and private part of a class, but for a whole part of the café.
+
+Something still has to join the contexts up, because one Order at the counter should also earn Stamps and use up stock. That's the job of `cafe/app.py`, which sits **outside** all three contexts and only uses their front doors:
+
+```python caption="cafe/app.py at lesson-3-done joins the contexts through their front doors"
+class Cafe:
+    def __init__(self):
+        self.till = Till()
+        self.loyalty = LoyaltyScheme()
+        self.stockroom = Stockroom()
+
+    def place_order(self, customer, menu_items):
+        order = self.till.place_order(customer, menu_items)
+        self.loyalty.add_stamps(customer, order["drinks"])
+        self.stockroom.use(order["menu_items"])
+        return order
+```
+
+Notice what crosses each boundary: Loyalty is told only a **number of drinks**, not the menu. Supplies is told only **which Menu Items were sold**, not their prices. Each context gets just enough to do its own job, in its own words.
+</Step>
+
+<Step id="context-maps" title="Map how the contexts relate">
+A **context map** is a picture, or a short document, showing every bounded context and how each pair relates. The café keeps its map in `CONTEXT_MAP.md`, next to the code.
+
+The most important thing a map shows is **which way the dependency goes**. Think of a river. The context that others depend on is **upstream**: what it does flows down to the others. A context that depends on another is **downstream**: it has to cope with whatever comes down the river. At the café, Ordering is upstream. Loyalty and Supplies are downstream of it, because they only act once an Order is placed. Ordering never depends on them.
+
+Then the map names the **relationship**, using a small set of well-known patterns. The café uses one of them twice:
+
+- **Customer/Supplier.** The upstream context (the supplier) agrees to give the downstream context (the customer) what it needs. Here Ordering supplies Loyalty with a count of drinks, and supplies Supplies with the Menu Items sold. "Customer" and "Supplier" here mean the two contexts, not the café's real customers or its milk supplier.
+
+Other patterns you'll meet, some later in this Course:
+
+- **Shared Kernel.** Two contexts share a small piece of model, and agree to change it together. Domain Events uses one for the café's event bus.
+- **Conformist.** The downstream context simply uses the upstream's model as it is, because it can't ask for changes.
+- **Anti-Corruption Layer.** The downstream context translates the upstream's model into its own words, so a messy outside model can't leak in. Anti-Corruption Layers builds one for the café's old supplier system.
+- **Open Host Service** and **Published Language.** The upstream offers a clear, documented way in, such as a public API, for anyone to use.
+- **Separate Ways.** Two contexts don't connect at all, because joining them isn't worth it.
+
+Naming the pattern matters because each one tells you **who has to change when something changes**. Under Customer/Supplier, Ordering's developers should check with Loyalty and Supplies before changing what they send. Under Conformist, the downstream just has to keep up.
+
+<PreferenceBlock for="visual" title="Sketch the café's context map">
+
+Draw three circles: Ordering at the top, Loyalty and Supplies below it. Draw an arrow down from Ordering to each one, and write "Customer/Supplier" and "U" (upstream) and "D" (downstream) at the two ends of each arrow. That's the whole map. Now add SupplyCo, the café's real milk supplier, off to the side of Supplies, and think about which pattern that line should be.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="test-the-map" title="Let a test keep the code to the map">
+A map in a document is easy to forget. Somebody under pressure writes `from cafe.ordering.menu import MENU` inside Loyalty because it's quick, and the boundary quietly disappears. So the café checks its map with a test, `tests/test_boundaries.py`. It reads every import in each context, using Python's `ast` module, and checks two rules from `CONTEXT_MAP.md`:
+
+```python caption="The two rules in tests/test_boundaries.py at lesson-3-done"
+# Which other contexts each context may use. Ordering is upstream of both, so it uses neither.
+MAY_USE = {"ordering": set(), "loyalty": {"ordering"}, "supplies": {"ordering"}}
+
+
+def test_contexts_only_use_the_contexts_the_map_allows(): ...
+
+
+def test_contexts_only_use_each_other_through_the_front_door(): ...
+```
+
+The first rule is the **direction** of the map: Ordering may use nobody, and Loyalty and Supplies may use only Ordering. The second rule is the **front door**: an import from another context must stop at its package name, such as `cafe.ordering`, and never go deeper, such as `cafe.ordering.menu`.
+
+The Practice Repository has a branch, `leaky-loyalty`, where a developer added a quick shortcut to Loyalty. In this Terminal Lab you'll read the map, then switch to that branch and see the test catch the leak.
+
+<TerminalLab id="catch-the-leak" />
+
+<PreferenceBlock for="hands-on" title="Close the leak yourself">
+
+On the `leaky-loyalty` branch, change the first import in `cafe/loyalty/cards.py` from `from cafe.ordering.menu import MENU` to `from cafe.ordering import MENU`, through the front door, and run `python -m pytest -q` again. All 11 tests pass, because the map does allow Loyalty to use Ordering. Then ask yourself whether Loyalty **should** know about the menu at all. Run `git restore cafe/loyalty/cards.py` to undo your change.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A bounded context is a boundary inside which one model, and one meaning for each word, is true.
+- Find boundaries where the language changes: a "latte" is a Menu Item in Ordering and a Recipe in Supplies.
+- Give each context a front door, such as its `__init__.py`, and only use other contexts through it.
+- A context map shows which contexts are upstream and downstream, and names each relationship, such as Customer/Supplier.
+- Check the map with a test, so a quick shortcut across a boundary fails the build.
+</KeyPoints>

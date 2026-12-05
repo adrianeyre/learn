@@ -1,0 +1,390 @@
+---
+title: Arrays, Here-docs & Reading Files
+description: Rebuild the Learn Café's sales report so it reads the till export once into an array, counts items and payments with an associative array, and prints its usage and report with here-docs.
+estimatedMinutes: 30
+recommendedLessons:
+  - bash-scripting/loops
+  - bash-scripting/functions
+  - bash-scripting/exit-codes-failing-safely
+  - command-line/text-tools
+  - command-line/pipes-redirection
+relatedCheatsheets:
+  - bash-syntax-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    bash: '5.2.37'
+    GNU coreutils: '9.7'
+    Git: '2.47'
+---
+
+<Overview>
+So far, the café's scripts have kept one thing in each variable: a day, a price, a count. Real jobs often need a whole **list**: every order in the till export, every menu, every day of the week. And they need to **count** things by name: how many Lattes, how many card payments. Bash has two kinds of **array** for this. An **indexed array** is a numbered list, and an **associative array** is a set of named boxes, one for each name you use.
+
+The café's sales report works, but it reads the till export again and again: once to count the orders, once to add up the takings, once for the best sellers and once for each way of paying. Each time, it pipes the file through another tool. In this Lesson you'll rebuild it so it reads the export **once**, into an array, with **`mapfile`**. Then one loop splits each line with a **here-string** and counts items and payments in associative arrays. Last, it prints its usage text and its report with **here-docs**, which let you write many lines of output as they will look. The new report also says when the first and last orders were.
+
+The report prints the same takings and counts as before, so you'll check that too. Along the way you'll meet a nasty surprise: why `((count++))` can stop a script with `set -e` when the count is 0.
+
+**On a Mac:** the Bash 3.2 that comes with macOS has no associative arrays, no `mapfile` and no negative indexes such as `${rows[-1]}`. Install Bash 5 first, as Lesson 1 shows. There are three Terminal Labs: arrays and `mapfile` at the prompt, counting with an associative array, and the new report. To follow along on your own computer, get a fresh copy of the café's scripts at the start of this Lesson: from the folder above, run `bash learn/src/practice/bash-practice/setup.sh --force --lesson 8`.
+</Overview>
+
+<Step id="indexed-arrays" title="Indexed arrays: a numbered list">
+An **indexed array** is one variable that holds a list of values. Each value has a number, its **index**, starting at **0**. You make one with round brackets, values separated by spaces:
+
+```bash caption="The days the café opens, as an array"
+days=(Monday Tuesday Wednesday Thursday Friday Saturday)
+```
+
+Reading from an array needs curly brackets around the name and the index:
+
+| You write          | You get                                         |
+| ------------------ | ----------------------------------------------- |
+| `${days[0]}`       | The first value, `Monday`                       |
+| `${days[2]}`       | The third value, `Wednesday` (counting from 0)  |
+| `${days[-1]}`      | The last value, `Saturday` (Bash 4.2 or newer)  |
+| `${#days[@]}`      | How many values there are, `6`                  |
+| `"${days[@]}"`     | Every value, each kept separate                 |
+| `days+=(Sunday)`   | Adds `Sunday` to the end                        |
+
+`"${days[@]}"`, in double quotes, works just like `"$@"`: each value stays one piece, even if it has a space in it. It's what you loop over:
+
+```text caption="Loop over the days, then add one"
+$ for day in "${days[@]}"; do echo "Open on $day"; done
+Open on Monday
+Open on Tuesday
+Open on Wednesday
+Open on Thursday
+Open on Friday
+Open on Saturday
+$ days+=(Sunday)
+$ echo "${#days[@]} days: ${days[*]}"
+7 days: Monday Tuesday Wednesday Thursday Friday Saturday Sunday
+```
+
+`${days[*]}` joins every value into one piece of text, handy inside a message. Use `"${days[@]}"` everywhere else.
+
+A wildcard fills an array with file names, and names with spaces stay whole. Values you type need quotes if they have spaces, just like arguments:
+
+```text caption="Arrays from a wildcard, and with and without quotes"
+$ specials=(menus/*)
+$ printf '%s\n' "${specials[@]}"
+menus/drinks.txt
+menus/food.txt
+menus/specials board.txt
+$ bad=(Flat white Latte)
+$ echo "${#bad[@]}"
+3
+$ good=("Flat white" Latte)
+$ echo "${#good[@]}"
+2
+```
+
+`printf '%s\n'` prints each argument on its own line, so it's a tidy way to see what's in an array.
+</Step>
+
+<Step id="mapfile" title="Read a file into an array with mapfile">
+**`mapfile`** reads lines into an indexed array, one line per value. `-t` takes the newline off the end of each line, which you nearly always want. (Its other name is `readarray`.)
+
+The till export starts with a header line, `time,item,qty,price,payment`, so skip it with `tail -n +2`, which prints from line 2 onwards:
+
+```bash caption="Every order on Saturday, one per value"
+mapfile -t rows < <(tail -n +2 -- till/2026-12-05.csv)
+```
+
+Now `${#rows[@]}` is the number of orders, `${rows[0]}` is the first and `${rows[-1]}` the last.
+
+The odd-looking `< <( … )` is **process substitution**: `<( … )` runs a command and lets its output be read as if it were a file, and the first `<` sends that "file" into `mapfile`. Why not a pipe? Because each command in a pipe runs in a **subshell**, a copy of the shell that vanishes when the pipe ends. The array is filled in the copy, and is gone:
+
+```text caption="A pipe into mapfile fills an array that disappears"
+$ tail -n +2 till/2026-12-05.csv | mapfile -t piped
+$ echo "${#piped[@]}"
+0
+```
+
+To get one part of a line, cut it with the pattern removal you've used before. `${row%%,*}` removes the longest piece from the end that matches `,*` (a comma and everything after it), which leaves just the time.
+
+**On a Mac:** Bash 3.2 has no `mapfile` (you'd see `command not found`) and no negative indexes. The old way is a `while IFS= read -r line` loop with `rows+=("$line")`, from the Loops Lesson.
+
+<TerminalLab id="arrays-at-the-prompt" />
+</Step>
+
+<Step id="here-strings" title="Split a line with a here-string">
+Each order is one line of text, such as `07:49,Latte,1,3.20,card`. To work with it, you want its five parts in five variables. You've used `IFS=, read -r` in a `while` loop to split lines of a file at their commas. To split **one** line held in a variable, give it to `read` with a **here-string**, `<<<`: it hands a piece of text to a command's standard input.
+
+```text caption="Split the first order into its parts"
+$ IFS=, read -r time item qty price payment <<<"${rows[0]}"
+$ echo "$item x$qty at $price by $payment"
+Latte x1 at 3.20 by card
+$ echo "$time"
+07:49
+```
+
+`IFS=,` splits at commas, just for this one `read`. `-r` keeps any backslashes as they are. Each part goes into the next name, in order.
+
+When you don't need a part, read it into **`_`**, a name people use to mean "throw this away". The new report doesn't need the time inside its loop, so it does this:
+
+```bash caption="From the new report: the time goes into _"
+IFS=, read -r _ item qty price payment <<<"$row"
+```
+
+A here-string works with any command that reads standard input: `cat <<<"$day"` prints the day, and `grep -c card <<<"$row"` checks one line. It's tidier than `echo "$row" | read …`, which has the same subshell problem as the pipe into `mapfile`.
+</Step>
+
+<Step id="associative-arrays" title="Count things with an associative array">
+An **associative array** uses names instead of numbers for its boxes. The names are called **keys**. It's perfect for counting: one box for each item, and add 1 each time you see it. You must create one with **`declare -A`** first (inside a function, `local -A` does the same):
+
+```bash caption="Count orders by item"
+declare -A by_item=()
+by_item[$item]=$((${by_item[$item]:-0} + 1))
+```
+
+The second line reads "this item's count, or 0 if there's no box for it yet, plus 1". The `:-0` matters: under `set -u`, reading a key that isn't there yet would stop the script with `unbound variable`.
+
+| You write             | You get                                          |
+| --------------------- | ------------------------------------------------ |
+| `${by_item[Latte]}`   | The value for the key `Latte`                    |
+| `${by_item[Mocha]:-0}` | The value, or `0` if there's no `Mocha` key     |
+| `"${!by_item[@]}"`    | Every **key** (note the `!`)                     |
+| `"${by_item[@]}"`     | Every **value**                                  |
+| `${#by_item[@]}`      | How many keys there are                          |
+| `declare -p by_item`  | The whole array, to check what's in it          |
+
+Two things to watch. First, the keys come out in **no particular order**: in the Lab, counting payments gives `cash` before `card`. If order matters, sort the output, or loop over a list you choose, as the report does with `for payment in card cash`. Second, if you forget `declare -A`, Bash quietly makes an **indexed** array and treats the key as the number 0:
+
+```text caption="Without declare -A, a name is treated as index 0"
+$ plain[Latte]=1
+$ declare -p plain
+declare -a plain=([0]="1")
+```
+
+**Why not `((count++))`?** You'll see `((count++))` in many scripts. Under `set -e` it's a trap. `(( ))` hands back exit code 1 when its sum comes to 0, and `count++` comes to the **old** value. So when the count is 0, the line "fails" and `-e` stops the script, with no message at all:
+
+```text caption="((n++)) stops a set -e script when n is 0"
+$ bash -c 'set -e; n=0; ((n++)); echo "n is now $n"'
+$ echo $?
+1
+$ bash -c 'set -e; n=0; n=$((n + 1)); echo "n is now $n"'
+n is now 1
+```
+
+`n=$((n + 1))` is an ordinary assignment, so its exit code is always 0. That's why the café's scripts count with `$(( … + 1))`.
+
+**On a Mac:** Bash 3.2 has no associative arrays; `declare -A` fails with `invalid option`.
+
+<TerminalLab id="count-with-an-associative-array" />
+</Step>
+
+<Step id="here-docs" title="Many lines at once with a here-doc">
+A **here-doc** (here-document) feeds several lines of text to a command, written exactly as they should look. You've used one in every Try-it block to write a file with `cat > FILE <<'EOF'`. Inside a script, `cat <<EOF` prints them instead. The lines run until one that holds just the **delimiter**, here `EOF`.
+
+Whether the delimiter has quotes around it changes everything:
+
+```text caption="Unquoted and quoted here-doc delimiters"
+$ day=2026-12-05
+$ cat <<EOF
+> Report for $day
+> Orders: ${#rows[@]}
+> EOF
+Report for 2026-12-05
+Orders: 38
+$ cat <<'EOF'
+> Report for $day
+> Orders: ${#rows[@]}
+> EOF
+Report for $day
+Orders: ${#rows[@]}
+```
+
+(The `>` at the start of each line is Bash's prompt for "carry on typing"; it isn't part of the text.)
+
+- **Unquoted, `<<EOF`:** variables, `$( )` and `$(( ))` are filled in, just like inside double quotes. Use it for the report, which is full of numbers.
+- **Quoted, `<<'EOF'`:** every character is kept as it is. Use it for fixed text, such as a usage message, and for writing scripts into files, where you want `$1` to reach the file, not be filled in now.
+
+The delimiter can be any word, and the closing one must be alone on its line with no spaces before it. Using different names, such as `EOF_USAGE` and `EOF_REPORT`, makes a long script easier to read. (`<<-EOF` lets you indent the lines with tabs, which are then removed; spaces don't count.)
+
+Here's how the new report prints its usage. Compare it with four separate `echo` lines:
+
+```bash caption="The new usage function: a quoted here-doc"
+usage() {
+  cat <<'EOF_USAGE'
+Usage: scripts/sales-report.sh [-d DAY] [-n TOP] [-q] [FILE]
+Reports on till/DAY.csv, or on FILE, or on standard input if FILE is -.
+  -d DAY   the day to report on (default 2026-12-05)
+  -n TOP   how many best sellers to list (default 3)
+  -q       quiet: print only the takings
+  -h       show this help
+EOF_USAGE
+}
+```
+</Step>
+
+<Step id="the-new-report" title="Put it together: the new sales report">
+Here's the whole report rebuilt. The option handling from Lesson 6 is the same. What's new is the middle:
+
+1. `mapfile` reads every order into `rows`, once, so standard input (`-`) still works: it can only be read once.
+2. One loop splits each row with a here-string, adds up the takings, and counts each item and each payment in `by_item` and `by_payment`.
+3. The best sellers come from `"${!by_item[@]}"`, sorted by count and then by name, so ties come out A to Z every time.
+4. An unquoted here-doc prints the report, with `${rows[0]%%,*}` and `${rows[-1]%%,*}` giving the first and last order times.
+
+`${price/./}` removes the dot from a price, so `3.20` becomes `320`, the price in pence. `10#` tells Bash it's an ordinary decimal number, even if it starts with 0. A new comment at the top says it needs Bash 4 or newer. Replace the whole script:
+
+<TryIt>
+
+```bash caption="Replace scripts/sales-report.sh with the array version"
+cat > scripts/sales-report.sh <<'EOF'
+#!/usr/bin/env bash
+# The café's end-of-day sales report for one till export.
+# Usage: scripts/sales-report.sh [-d DAY] [-n TOP] [-q] [FILE]   (scripts/sales-report.sh -h for help)
+# Needs Bash 4 or newer: it uses mapfile and an associative array.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF_USAGE'
+Usage: scripts/sales-report.sh [-d DAY] [-n TOP] [-q] [FILE]
+Reports on till/DAY.csv, or on FILE, or on standard input if FILE is -.
+  -d DAY   the day to report on (default 2026-12-05)
+  -n TOP   how many best sellers to list (default 3)
+  -q       quiet: print only the takings
+  -h       show this help
+EOF_USAGE
+}
+
+# money PENCE: prints an amount in pence as pounds, e.g. money 13500 prints 135.00
+money() {
+  local pence="$1"
+  printf '%d.%02d\n' $((pence / 100)) $((pence % 100))
+}
+
+# busyness ORDERS: prints busy, steady or quiet
+busyness() {
+  local orders="$1"
+  if [[ $orders -ge 30 ]]; then
+    echo "busy"
+  elif [[ $orders -ge 20 ]]; then
+    echo "steady"
+  else
+    echo "quiet"
+  fi
+}
+
+main() {
+  local day="2026-12-05" top=3 quiet=0 opt
+  while getopts ":d:n:qh" opt; do
+    case "$opt" in
+      d) day="$OPTARG" ;;
+      n) top="$OPTARG" ;;
+      q) quiet=1 ;;
+      h)
+        usage
+        exit 0
+        ;;
+      :)
+        echo "sales-report: -$OPTARG needs a value" >&2
+        usage >&2
+        exit 2
+        ;;
+      *)
+        echo "sales-report: unknown option -$OPTARG" >&2
+        usage >&2
+        exit 2
+        ;;
+    esac
+  done
+  shift $((OPTIND - 1))
+
+  if [[ $# -gt 1 ]]; then
+    echo "sales-report: give one FILE at most (you gave $#)" >&2
+    usage >&2
+    exit 2
+  fi
+  case "$top" in
+    "" | *[!0-9]*)
+      echo "sales-report: -n needs a number, not '$top'" >&2
+      exit 2
+      ;;
+  esac
+
+  local file="${1:-till/$day.csv}" label="${1:-$day}"
+  if [[ $file == - ]]; then
+    label="standard input"
+  elif [[ ! -f $file ]]; then
+    echo "sales-report: no till export at $file" >&2
+    exit 1
+  fi
+
+  # Every order, one line each, into an indexed array (the header line is left out).
+  local -a rows
+  mapfile -t rows < <(tail -n +2 -- "$file")
+  local orders=${#rows[@]}
+  if [[ $orders -eq 0 ]]; then
+    echo "sales-report: no orders in $label" >&2
+    exit 1
+  fi
+
+  # Walk through the orders once, adding up the takings and counting by item and by payment.
+  local -A by_item=() by_payment=()
+  local row item qty price payment pence=0
+  for row in "${rows[@]}"; do
+    # Split the line at its commas. The time isn't needed here, so it goes into _, a throwaway name.
+    IFS=, read -r _ item qty price payment <<<"$row"
+    # 3.20 without its dot is 320: the price in pence. 10# reads it as a decimal number even if it starts with 0.
+    pence=$((pence + qty * 10#${price/./}))
+    by_item[$item]=$((${by_item[$item]:-0} + 1))
+    by_payment[$payment]=$((${by_payment[$payment]:-0} + 1))
+  done
+
+  if [[ $quiet -eq 1 ]]; then
+    money "$pence"
+    exit 0
+  fi
+
+  # The TOP items, most orders first (ties in A to Z order).
+  local -a best=()
+  mapfile -t best < <(
+    for item in "${!by_item[@]}"; do
+      printf '%s\t%s\n' "${by_item[$item]}" "$item"
+    done | sort -t $'\t' -k1,1nr -k2,2 | head -n "$top"
+  )
+
+  cat <<EOF_REPORT
+Sales report for $label ($(busyness "$orders"))
+Orders:  $orders
+Takings: $(money "$pence")
+Average: $(money $((pence / orders)))
+First order at ${rows[0]%%,*}, last at ${rows[-1]%%,*}
+Best sellers:
+EOF_REPORT
+  local line
+  for line in "${best[@]}"; do
+    echo "  ${line#*$'\t'} (${line%%$'\t'*})"
+  done
+  echo "Paid by:"
+  for payment in card cash; do
+    echo "  $payment: ${by_payment[$payment]:-0}"
+  done
+}
+
+main "$@"
+EOF
+```
+
+</TryIt>
+
+In the Lab, run it and check the numbers match the old report. One thing does change: with five best sellers on 1 December, items with the same count now come out in A to Z order, so the list is the same every time.
+
+<TerminalLab id="the-array-report" />
+
+<PreferenceBlock for="hands-on" title="Make it yours">
+
+Add a line to the report's here-doc that says how many different items were sold: `${#by_item[@]}`. Or add a "Paid by" line for a third payment type, `voucher`, and see `${by_payment[voucher]:-0}` print 0 instead of stopping the script. Put the script back afterwards with `git checkout lesson-8-done -- scripts/sales-report.sh`.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- An indexed array is a numbered list: `days=(Mon Tue)`, `${days[0]}`, `${#days[@]}`, `days+=(Wed)`, and loop with `for day in "${days[@]}"`.
+- An associative array counts by name: `declare -A by_item`, then `by_item[$item]=$((${by_item[$item]:-0} + 1))`; `"${!by_item[@]}"` lists the keys, in no particular order.
+- `mapfile -t rows < <(command)` reads lines into an array; a pipe into `mapfile` loses the array, and a here-string (`<<<"$row"`) feeds one line to `read`.
+- A here-doc writes many lines at once: `<<EOF` fills in variables, `<<'EOF'` keeps the text exactly as written.
+- Count with `n=$((n + 1))`, not `((n++))`, under `set -e`; and macOS's Bash 3.2 has no associative arrays, `mapfile` or negative indexes.
+</KeyPoints>

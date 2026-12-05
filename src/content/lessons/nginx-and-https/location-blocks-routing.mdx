@@ -1,0 +1,233 @@
+---
+title: location Blocks & Routing
+description: Learn the kinds of location match (prefix, exact, ^~ and regular expressions) and the order Nginx picks them, route /api/ to the Learn Café's app and everything else to its web pages, add permanent and temporary redirects with return, and see when rewrite is needed and when return is enough.
+estimatedMinutes: 25
+recommendedLessons:
+  - nginx-and-https/reverse-proxying-the-sample-app
+  - nginx-and-https/serving-static-files
+  - http-and-curl/methods-status-codes
+relatedCheatsheets:
+  - nginx-config-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    nginx: '1.30.8'
+    curl: '8.23.0'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+The Learn Café's config now has several `location` blocks: one for web pages, one for the API, one for the app's own home page and one for the 404 page. Every request ends up in exactly one of them. Which one? Most of the time it's obvious, but not always. A config that sends a request to the wrong `location` gives answers that make no sense: a picture missing, or a page from the website where you expected JSON from the app.
+
+This Lesson teaches the four kinds of `location` match, **prefix**, **exact** (`=`), **prefix with `^~`** and **regular expression** (`~` and `~*`), and the order Nginx uses to choose between them. You'll finish the café's routing: `/api/` to the app, pictures matched by their ending, and everything else to the web pages. Then you'll add **redirects** with **`return`**, a permanent one for the menu's old address and a temporary one for today's special, and see the one place the café needs **`rewrite`**, which changes a path inside Nginx without the visitor knowing.
+
+You'll use this every time you add a route to a site, move a page, or have to work out why a request went somewhere strange. It also builds on Lesson 3: the API's `location` keeps its `proxy_pass` and headers, and only the way it matches changes.
+
+In the Terminal Labs you'll put this Lesson's config in place, ask for paths that land in each kind of `location`, break the API's `location` on purpose to see why `^~` is there, follow two redirects with `curl`, and watch a `rewrite` send `/menu/flat-white` to the app. If you're starting here, run `scripts/nginx-lesson.sh 4` in the `sample-app` folder first.
+</Overview>
+
+<Step id="kinds-of-location" title="Four kinds of location">
+A `location` block starts with what it matches. There are four kinds, and the café's end config uses them all:
+
+| Kind                         | Written                             | Matches                                                                  | The café's                         |
+| ---------------------------- | ----------------------------------- | ------------------------------------------------------------------------ | ---------------------------------- |
+| **Prefix**                   | `location /cafe/`                   | Any path that **starts with** `/cafe/`                                   | `/`, `/cafe/`, `/menu/`            |
+| **Exact**                    | `location = /menu`                  | Only the path `/menu`, nothing more                                      | `/menu`, `/specials`, `/404.html`  |
+| **Prefix with `^~`**         | `location ^~ /api/`                 | Any path starting with `/api/`, and stops Nginx looking at regexes       | `/api/`                            |
+| **Regular expression**       | `location ~* \.svg$`                | Any path that fits the pattern. `~` cares about capitals; `~*` ignores them | Pictures                           |
+
+A **regular expression** (a **regex**) is a pattern for text. The café's pictures `location` is `location ~* \.(jpg|jpeg|png|svg)$`, and its regex `\.(jpg|jpeg|png|svg)$` reads as: a dot (`\.`, because a plain `.` means "any letter"), then `jpg` or `jpeg` or `png` or `svg` (`|` means "or"), and then the end of the path (`$`). So it matches `/images/latte.jpg` and `/images/LOGO.SVG` (with `~*`), but not `/images/latte.jpg.html`.
+
+Prefix matching is plain text, not folders: `location /menu` would match `/menu`, `/menu.html` and `/menus-old/` alike. That's why the café's prefixes end in `/`, and why `/menu` itself gets an exact match.
+
+Here is the café's end config. The comment at the top is the rule for choosing between them, which the next Step explains:
+
+```nginx caption="sample-app/nginx/lessons/04-location-blocks-routing/end/default.conf: this Lesson's end point"
+# Nginx & HTTPS › location Blocks & Routing: the end point.
+# This file is included inside the `http { … }` block of /etc/nginx/nginx.conf.
+#
+# How Nginx picks a location for a path:
+#   1. an exact match (=) wins straight away;
+#   2. otherwise it remembers the longest prefix match; if that one has ^~, it wins;
+#   3. otherwise the first regular expression (~ or ~*) that matches, in the order written, wins;
+#   4. otherwise the longest prefix match wins.
+server {
+    listen 8080;
+    server_name localhost;
+
+    root /usr/share/nginx/html;
+    index index.html;
+    charset utf-8;
+
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_connect_timeout 2s;
+    proxy_send_timeout 10s;
+    proxy_read_timeout 3s;
+
+    # Prefix match: everything not matched below is a web page (static files).
+    location / {
+        try_files $uri $uri/ =404;
+    }
+
+    # Prefix match with ^~: everything under /api/ goes to the app, even paths ending .svg or .jpg.
+    location ^~ /api/ {
+        proxy_pass http://cafe-1:8000;
+    }
+
+    location /cafe/ {
+        proxy_pass http://cafe-1:8000/;
+    }
+
+    # Regular expression (~* ignores capitals): pictures. Only files that exist; never a web page instead.
+    location ~* \.(jpg|jpeg|png|svg)$ {
+        try_files $uri =404;
+    }
+
+    # Exact matches: old addresses, redirected. 301 is permanent; 302 is for now.
+    location = /menu {
+        return 301 /menu.html;
+    }
+
+    location = /specials {
+        return 302 /api/special;
+    }
+
+    # rewrite changes the path inside Nginx, with no redirect: /menu/flat-white is answered by /api/menu/flat-white.
+    location /menu/ {
+        rewrite ^/menu/(.+)$ /api/menu/$1 last;
+    }
+
+    error_page 404 /404.html;
+    location = /404.html {
+        internal;
+    }
+}
+```
+</Step>
+
+<Step id="matching-order" title="How Nginx picks a location">
+Nginx doesn't simply take the first `location` that matches, top to bottom. It follows four rules, in this order:
+
+1. **An exact match wins straight away.** If there's a `location = /menu` and the path is exactly `/menu`, Nginx stops looking.
+2. **Otherwise, find the longest prefix match.** Nginx checks every prefix `location` and remembers the one that matches the most of the path. If that one has `^~`, it wins, and Nginx stops looking.
+3. **Otherwise, try the regexes, top to bottom.** The first one that matches wins. Here, and only here, the order you wrote them in matters.
+4. **Otherwise, the longest prefix match from rule 2 wins.**
+
+Notice rule 3: a regex beats a plain prefix match, even a long one. That's handy (one regex can catch every picture on the site), but it's also the most common surprise. Here's how it works out for some of the café's paths:
+
+| Path                 | Exact? | Longest prefix  | A regex that matches? | Nginx picks           | Why                                   |
+| -------------------- | ------ | --------------- | --------------------- | --------------------- | ------------------------------------- |
+| `/menu`              | `= /menu` | (not needed) | (not needed)          | `= /menu`             | Rule 1: an exact match                |
+| `/menu.html`         | No     | `/`             | No                    | `/`                   | Rule 4: only `/` matches              |
+| `/images/logo.svg`   | No     | `/`             | Pictures              | Pictures              | Rule 3: the regex beats `/`           |
+| `/api/menu`          | No     | `^~ /api/`      | (not checked)         | `^~ /api/`            | Rule 2: the longest prefix has `^~`   |
+| `/api/logo.svg`      | No     | `^~ /api/`      | (not checked)         | `^~ /api/`            | Rule 2: `^~` stops the regex winning  |
+| `/menu/flat-white`   | No     | `/menu/`        | No                    | `/menu/`              | Rule 4: `/menu/` is longer than `/`   |
+
+At the café, think of a regular customer who says "my usual" (exact), a staff member with a "deliveries" badge who's waved straight through (`^~`), and everyone else lining up at whichever counter fits their order best.
+
+This also finishes the café's routing: `/api/` goes to the app (and the app's own pages to `/cafe/`), pictures go to their own `location`, and every other path is a web page from disk through `location /`.
+
+In this Terminal Lab you'll put the end config in place, list its `location` blocks, and ask for a picture, a page and the API to see each one land in a different place.
+
+<TerminalLab id="which-location" />
+
+<PreferenceBlock for="reading-writing" title="Work out the winner">
+
+Using the four rules, write down which `location` Nginx picks for each path, then check the answers you get with `curl -I`: `/images/latte.jpg`, `/cafe/`, `/menu/`, `/specials/`. (Answers: the pictures regex, which sends the photo; `/cafe/`, the longest prefix, which passes it to the app; `/menu/`, whose `rewrite` needs at least one letter after `/menu/`, so nothing is rewritten and you get a `404`; and `/`, because `= /specials` doesn't match `/specials/` with a slash, so it's a `404` too.)
+
+</PreferenceBlock>
+</Step>
+
+<Step id="caret-tilde" title="Why /api/ needs ^~">
+The café's API lives under `/api/`, and some of its paths could end in `.svg` or `.jpg`. Without `^~`, a request for `/api/logo.svg` would go like this:
+
+1. No exact match.
+2. The longest prefix is `/api/`, but it has no `^~`, so Nginx keeps going.
+3. The pictures regex matches `.svg`, so **the regex wins**.
+
+The picture `location` looks for a file at `/usr/share/nginx/html/api/logo.svg`, doesn't find one, and Nginx answers with the website's 404 page. The app never sees the request. With `^~`, rule 2 stops at `/api/`, and the request goes to the app as it should, whatever it ends in.
+
+```nginx caption="The API's location, with ^~, from this Lesson's end config"
+    # Prefix match with ^~: everything under /api/ goes to the app, even paths ending .svg or .jpg.
+    location ^~ /api/ {
+        proxy_pass http://cafe-1:8000;
+    }
+```
+
+Here the café's app answers a JSON `404`, because it has no `/api/logo.svg` either. But a real API might well serve `/api/orders/7/receipt.png`, made on the spot, and without `^~` it would never reach the app. A good rule: give `^~` to any prefix whose requests must **always** go to the same place, such as an app or a folder of uploads.
+
+In this Terminal Lab you'll ask for `/api/logo.svg`, then load the same config with `^~` taken out, ask again and see who answers, and put the end config back. `sed` changes text as it copies it: `'s/location ^~/location/'` swaps `location ^~` for `location`, and `>` saves the result as your config.
+
+<TerminalLab id="why-caret-tilde" />
+</Step>
+
+<Step id="redirects" title="Redirects with return">
+Sometimes a path has moved. The café's menu used to be at `/menu`, but it's now `/menu.html`; and each day's special changes. A **redirect** answers "it's over there": a `3xx` status with a **`Location`** header saying where to go, and the browser asks again at that address. (What each `3xx` status means is taught in HTTP & curl's [Methods & Status Codes](/courses/http-and-curl/methods-status-codes/).)
+
+In Nginx, **`return`** sends a redirect with no more work:
+
+```nginx caption="Two redirects from this Lesson's end config, each in an exact-match location"
+    location = /menu {
+        return 301 /menu.html;
+    }
+
+    location = /specials {
+        return 302 /api/special;
+    }
+```
+
+- **`301 Moved Permanently`**: it's moved for good. Browsers and search engines remember it and go straight to the new address next time. Use it for an old address that will never come back, like `/menu`.
+- **`302 Found`** (Nginx says `Moved Temporarily`): it's somewhere else for now. Nobody remembers it, so it can change tomorrow. Use it for `/specials`, which points at today's special.
+
+Use `301` with care: because browsers remember it, a mistake can stick around long after you fix the config. Test with `302` first, and switch to `301` when you're sure.
+
+`return` isn't only for redirects. It can send any status: Lesson 1 used `return 200` with a message, and `return 410;` says a page is **Gone** for good, with nothing to replace it. Whatever it sends, `return` stops everything else in the `location`: Nginx answers straight away. Nginx also turns `/menu.html` into a full address in the `Location` header, `http://localhost:8080/menu.html`, using the request's host and the port Nginx listens on. And exact matches suit redirects well: `= /menu` catches only `/menu`, so `/menu.html` itself is never redirected round in a loop.
+
+In this Terminal Lab you'll read both redirects with `curl -i`, then let `curl -L` follow them all the way to today's special.
+
+<TerminalLab id="redirects" />
+</Step>
+
+<Step id="rewrite-or-return" title="rewrite, and when return is enough">
+**`rewrite`** changes the path **inside** Nginx. It takes a regex and a new path. If the regex matches, the path is changed, and Nginx carries on as if the visitor had asked for the new path. The visitor never knows:
+
+```nginx caption="The café's one rewrite, from this Lesson's end config"
+    # rewrite changes the path inside Nginx, with no redirect: /menu/flat-white is answered by /api/menu/flat-white.
+    location /menu/ {
+        rewrite ^/menu/(.+)$ /api/menu/$1 last;
+    }
+```
+
+Read the regex `^/menu/(.+)$` as: the start of the path (`^`), then `/menu/`, then one or more of any character (`.+`), kept in brackets so it can be used again, then the end (`$`). The kept part is **`$1`** in the new path. So `/menu/flat-white` becomes `/api/menu/flat-white`. **`last`** means "and now choose a `location` again for the new path", which is `^~ /api/`, so the request goes to the app.
+
+The visitor asked for `/menu/flat-white`, the café's app was asked for `/api/menu/flat-white`, and the browser's address bar never changed. Neat, but it hides what happened. Compare the two:
+
+| | `return 301 /menu.html;` | `rewrite ^/menu/(.+)$ /api/menu/$1 last;` |
+| --- | --- | --- |
+| Who changes the path | The browser, after a redirect | Nginx, inside itself |
+| The visitor sees | The new address | The old address |
+| Extra requests | One more, to the new address | None |
+| Needs a regex | No | Yes |
+| Use it when | A page has moved, or you want the visitor to see the new address | You need to keep a short or old address working, without the visitor seeing the real one |
+
+So reach for **`return`** first. It's simpler, faster for Nginx and easy to read, and most "this has moved" jobs are redirects. Use `rewrite` only when the path must change but the visitor must not be redirected, as here, where short menu links such as `/menu/flat-white` are answered by the app. `rewrite` has other endings too: `redirect` and `permanent` turn it into a `302` or `301`, but `return` does that more simply.
+
+In this Terminal Lab you'll find the `rewrite`, ask for `/menu/flat-white`, then compare Nginx's log with the café's to see the two different paths.
+
+<TerminalLab id="rewrite" />
+
+When you've finished, your config matches this Lesson's end point. Leave Nginx running for the next Lesson, HTTPS with Your Own Certificate, or stop everything with `docker compose -f compose.nginx.yaml down`.
+</Step>
+
+<KeyPoints>
+- There are four kinds of `location`: prefix (`location /cafe/`), exact (`location = /menu`), prefix with `^~`, and regular expression (`~`, or `~*` to ignore capitals).
+- Nginx picks one: an exact match wins at once; otherwise it finds the longest prefix, which wins if it has `^~`; otherwise the first matching regex in the order written; otherwise that longest prefix.
+- The café routes `location ^~ /api/` to the app with `proxy_pass` and everything else to the web pages with `location /`; the `^~` stops the pictures regex catching API paths such as `/api/logo.svg`.
+- `return 301` is a permanent redirect that browsers remember, and `return 302` a temporary one; both send a `Location` header and stop the `location` there.
+- `rewrite` changes the path inside Nginx with no redirect (`last` picks a `location` again); use it only when the visitor mustn't see the change, and use `return` for everything that has simply moved.
+</KeyPoints>

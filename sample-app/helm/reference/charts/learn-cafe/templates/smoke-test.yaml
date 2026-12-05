@@ -1,0 +1,60 @@
+{{- if .Values.smokeTest.enabled }}
+# A Helm hook: after every install and upgrade, this Job asks the café for /healthz until it answers.
+# If it never does, the Job fails, and so does the install or upgrade. Argo CD runs it as a PostSync hook.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "learn-cafe.fullname" . }}-smoke-test
+  labels:
+    {{- include "learn-cafe.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    # Delete the last run's Job before starting a new one, and delete this one once it passes.
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 180
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "learn-cafe.name" . }}-smoke-test
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: smoke-test
+          # The café's own image already has Python, so the check needs nothing else.
+          image: {{ include "learn-cafe.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - python
+            - -c
+            - |
+              import time, urllib.request
+              url = "http://{{ include "learn-cafe.fullname" . }}:{{ .Values.service.port }}/healthz"
+              for attempt in range(1, 31):
+                  try:
+                      print(urllib.request.urlopen(url, timeout=2).read().decode(), flush=True)
+                      break
+                  except OSError as error:
+                      print(f"attempt {attempt}: {error}", flush=True)
+                      time.sleep(2)
+              else:
+                  raise SystemExit(f"{url} never answered")
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ['ALL']
+{{- end }}

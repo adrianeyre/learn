@@ -1,0 +1,229 @@
+---
+title: Finding the Commit with git bisect
+description: Something worked last week and doesn't now. Write a small check script whose exit code says good or bad, let git bisect run test about 30 commits for you, read the diff of the commit it finds, and learn the exit codes, skips and traps that make bisect go wrong.
+estimatedMinutes: 30
+recommendedLessons:
+  - git/history-and-investigation
+  - debugging-and-troubleshooting/a-debugging-mindset
+  - tdd/test-driving-a-bug-fix
+  - command-line/your-first-shell-script
+  - debugging-and-troubleshooting/narrowing-it-down
+  - debugging-and-troubleshooting/after-the-fix
+relatedCheatsheets:
+  - debugging-checklist
+  - pdb-commands-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.47.3'
+---
+
+<Overview>
+Some bugs come with a useful extra fact: **it used to work**. Last week the till gave the right loyalty points, and today it doesn't. A bug like that is called a **regression**, and it means that somewhere between the good version and today's, one commit broke it. If you can find that commit, you get its diff, its message and its date, which usually tells you exactly what went wrong and why someone changed it.
+
+Reading 30 commits one by one would take an hour. `git bisect` finds the one you want by **halving**: it checks out the commit in the middle, you say whether it's good or bad, and half of the commits are ruled out each time. You met the basics in the Git Course's History & Investigation Lesson, where you bisected by hand. This Lesson is about the next step: writing a small **check script** so that `git bisect run` does every test for you, and getting the details right, because a script that answers the wrong question gives a confident, wrong answer.
+
+The practice repository's `lesson-7-start` tag is 30 ordinary commits after `v1.0`: new cakes, a menu command, receipt tweaks, tests and README changes. One of them broke loyalty points. Order 1007 comes to £12.90, and should earn 12 points, one for each whole pound. It earns 13. The tests all pass.
+
+In the Terminal Labs you'll prove the old version was good and the new one is bad, write a one-line check script and test its exit code, let `git bisect run` find the commit in five tests, read the diff it points at, see two ways a careless check blames the wrong commit, and bring in the fix.
+</Overview>
+
+<Step id="it-used-to-work" title="It used to work: a regression">
+A **regression** is a bug in something that used to work. It's one of the most common kinds of bug, because code keeps changing: every new feature, tidy-up and fix is a chance to break something nearby. It's also one of the most findable, because you have two facts other bugs don't give you:
+
+| Fact | In the café | Why it helps |
+| --- | --- | --- |
+| A **good** version, where the bug isn't | `v1.0`, released on 30 April: order 1007 earns 12 points | The cause must be in a commit made after it |
+| A **bad** version, where it is | `lesson-7-start`, on 10 May: order 1007 earns 13 points | The cause must be in a commit made before it |
+
+Between those two there are 30 commits. Exactly one of them is the **first bad commit**: the bug isn't in the commit before it, and is in it and every commit after.
+
+Before you hunt, **check both ends** for yourself. It sounds too obvious to bother with, but it's the most common way a hunt goes wrong. If the "good" version already had the bug, you're searching the wrong range and the answer will be nonsense. If the "bad" version is fine on your computer, the problem might not be in the code at all: Lesson 8, Bugs That Hide, is about those.
+
+You'll also notice something in the Lab: the receipt at `lesson-7-start` looks different from the one at `v1.0`. It shows the day of the week and thanks the customer. Those are changes too, but they aren't the bug. A good check looks at **one thing**, the points, and ignores everything else that has changed.
+
+In this Terminal Lab you'll start Lesson 7, see the wrong points, count the commits in between, and check that `v1.0` really was good.
+
+<TerminalLab id="check-both-ends" />
+</Step>
+
+<Step id="halving" title="Halving: why five tests are enough">
+Here is the idea behind `git bisect`, in brief. The Git Course's [History & Investigation](/courses/git/history-and-investigation/) Lesson teaches it step by step, by hand, with `git bisect good` and `git bisect bad`; if you haven't used bisect before, take that Lesson first.
+
+You give Git a bad commit and a good one. It checks out a commit about halfway between them and asks: good or bad? Whichever you say, half of the commits that were left can't be the culprit, and Git moves to the middle of the half that's left:
+
+| Test | Commits that could still be the culprit |
+| --- | --- |
+| Before you start | 30 |
+| After test 1 | 15 |
+| After test 2 | 8 |
+| After test 3 | 4 |
+| After test 4 | 2 |
+| After test 5 | 1: found it |
+
+That's why it scales so well. Each test halves the list, so 30 commits take about 5 tests, 1,000 take about 10, and a million take about 20. It's the same idea as Lesson 6, Narrowing It Down, which halved a file of 64 orders to find the one that broke the day report. Bisect halves **time** instead of data.
+
+The commands you need from the Git Course:
+
+| Command | What it does |
+| --- | --- |
+| `git bisect start <bad> <good>` | Starts a hunt between a bad commit and a good one (bad first) and checks out the middle |
+| `git bisect good` / `git bisect bad` | Tells Git how the commit it checked out behaved |
+| `git bisect reset` | Ends the hunt and takes you back to the branch you were on |
+
+Testing by hand is fine for a handful of commits. But each test means running something and reading the result, and if you answer one wrongly the rest of the hunt goes the wrong way with no warning. When you can write the test down, let Git run it.
+</Step>
+
+<Step id="a-check-script" title="Write a check that answers good or bad">
+`git bisect run` runs a command at every commit it checks out and reads the command's **exit code**, the number every program hands back when it finishes. Zero means success; anything else means something went wrong. You've already seen it without noticing: `python -m pytest` exits with 0 when every test passes and 1 when one fails. In a shell, `echo $?` prints the exit code of the last command.
+
+Bisect gives the numbers these meanings:
+
+| Exit code | What bisect does | When to use it |
+| --- | --- | --- |
+| `0` | Marks the commit **good** | The bug isn't here |
+| `1` to `124` | Marks the commit **bad** | The bug is here. Use `1` |
+| `125` | **Skips** the commit | This commit can't be tested, for example because it doesn't run at all |
+| `126` or `127` | Usually means your command couldn't run at all; Git checks the good commit and stops if it fails there too | Never on purpose: `127` is "command not found", often a typo |
+| `128` or more | **Stops** the hunt | Something went badly wrong, such as the script crashing on a signal |
+
+The café's check is one line of Python. It asks the one question that matters, how many points does £12.90 earn, and turns the answer into an exit code:
+
+```python caption="check_points.py: exits with 0 if £12.90 earns 12 points, and 1 if it doesn't"
+from cafe.loyalty import points_for; raise SystemExit(0 if points_for(1290) == 12 else 1)
+```
+
+`raise SystemExit(n)` ends Python with the exit code `n`. Notice what the check **doesn't** do: it doesn't print a receipt and compare it, because receipts changed in other ways across these 30 commits, and a check that fails for those would blame the wrong commit.
+
+Where you save the check matters too. Bisect checks out old commits, which replaces the files Git tracks. An **untracked** file, one Git has never been told about, is left alone, so it's there at every commit. Keep your check untracked (don't `git add` it), or keep it outside the repository.
+
+In this Terminal Lab you'll write the check, run it, read its exit code, and confirm Git isn't tracking it.
+
+<TerminalLab id="write-the-check" />
+</Step>
+
+<Step id="bisect-run" title="Let git bisect run do the halving">
+With a check that answers good or bad, the whole hunt is two commands:
+
+```bash caption="Find the first bad commit between v1.0 and lesson-7-start, running check_points.py at each step"
+git bisect start lesson-7-start v1.0
+git bisect run python check_points.py
+```
+
+`git bisect run` is followed by the command to run, exactly as you'd type it. At each step Git prints `running`, the command, then which commit it moves to next and how many are left. When only one commit can be the culprit, it prints `<commit id> is the first bad commit`, a summary of that commit, and `bisect found first bad commit`.
+
+Two more commands are worth knowing:
+
+| Command | What it does |
+| --- | --- |
+| `git bisect log` | Prints every answer so far, as commands you could replay. Paste it into a bug report to show how you found the commit |
+| `git bisect replay <file>` | Replays a saved log, for example after fixing one wrong answer in it by hand |
+| `git bisect reset` | Ends the hunt. Until you run it, you're on an old commit, not your branch |
+
+While a hunt is going on, you're not on any branch: Git has moved `HEAD` straight to the commit it's testing. The Lab's prompt shows that the way many terminals set up for Git do, with the commit and `BISECTING`. Always finish with `git bisect reset`, or you'll start new work on an old commit.
+
+In this Terminal Lab you'll run the hunt, read Git's report, look at the log of answers and finish the hunt.
+
+<TerminalLab id="run-the-hunt" />
+
+<PreferenceBlock for="visual" title="Draw the line of commits">
+
+Draw 31 dots in a row: `v1.0` on the left, coloured green, and `lesson-7-start` on the right, coloured red. Mark the commit bisect tests first, `9a33c8c`, near the middle: it was good, so colour every dot to its left green. Carry on with `adc277c` (bad: colour it and every dot to its right red), then `9702ca9`, `849f275` and `a298b5b`. The last gap between a green dot and a red one is the first bad commit. The clip at the top of this Lesson draws the same line.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="choose-the-check" title="Choose a check that can't fool you">
+`git bisect run` trusts the exit code completely. It can't tell a check that asks the right question from one that doesn't, so a careless check gives an answer that looks just as sure as a right one. Three traps catch people:
+
+| Trap | What happens | How to avoid it |
+| --- | --- | --- |
+| **The whole test suite** as the check | The tests didn't catch this bug (that's how it got in), so every commit passes. Bisect marks them all good and blames the **last** commit, which you called bad yourself | Check the bug, not "do the tests pass" |
+| **A new test inside the repository** | At older commits the test file doesn't exist yet, or is replaced by the old version, so pytest finds no test or a different one | Keep the test outside the repository, or untracked, and point pytest at it |
+| **A check that skips too much** | Every commit it can't test is skipped, and bisect ends with a list of suspects instead of one commit | Only exit with `125` when a commit truly can't be tested |
+
+The first trap is easy to fall into, because "run the tests" feels like the natural check. In the café, every test passes at every one of these commits, so `git bisect run python -m pytest -q` blames `ea4a21d`, "Say which voucher was used on the receipt", which only added two lines to the receipt.
+
+A pytest test makes a fine check when it tests the bug, and pytest's exit codes fit bisect: `0` when every test passed, `1` when one failed. But watch out for `4`, which means pytest **couldn't find the file** you named, and `5`, which means **no tests were collected**: bisect reads both as bad, though nothing was tested. Keep the test file **outside** the repository, so every old commit sees the same test:
+
+```python caption="../test_points.py, saved next to the repository rather than inside it"
+from cafe.loyalty import points_for
+
+
+def test_points_for_twelve_pounds_ninety():
+    assert points_for(1290) == 12
+```
+
+To **skip** a commit, exit with `125`. A common pattern is to skip commits where the code can't even be imported, perhaps because a half-finished change broke it:
+
+```python caption="A check that skips any commit where the café's code can't be imported"
+try:
+    from cafe.loyalty import points_for
+except ImportError:
+    raise SystemExit(125)  # this commit can't be tested: skip it
+
+raise SystemExit(0 if points_for(1290) == 12 else 1)
+```
+
+That works when it's saved in the repository's folder. Saved one folder up and run as `python ../check_or_skip.py`, Python looks for `cafe` next to the script instead, can't find it at **any** commit, and skips all 30. Bisect gives up with `We cannot bisect more!` and a list of every commit. If a skip ever hides the culprit, bisect is honest about it: it prints `The first bad commit could be any of:` and the few commits it couldn't rule out.
+
+In this Terminal Lab you'll watch the whole test suite blame the wrong commit, then find the right one with a pytest test kept outside the repository.
+
+<TerminalLab id="checks-that-fool-you" />
+</Step>
+
+<Step id="read-the-commit" title="Read the commit it found">
+Bisect finds the commit; you still have to understand it. `git show 849f275` prints its message, author, date and diff, the lines it took away (`-`) and added (`+`):
+
+```diff caption="The part of commit 849f275, Tidy up loyalty.py, that changed points_for"
+-def points_for(total: int) -> int:
+-    """Points for a bill of `total` pence: one for every whole pound, so £12.90 earns 12."""
+-    return total // 100
++def points_for(spent: int) -> int:
++    """Loyalty points for a bill of `spent` pence: a point a pound."""
++    return round(spent / 100)
+```
+
+It's titled "Tidy up", and most of it is: a better name, `spent`, and reworded comments. But hidden in the tidy-up is a change in **behaviour**. `total // 100` divides and rounds **down**, so £12.90 is 12 points. `round(spent / 100)` rounds to the **nearest** pound, so £12.90 becomes 13.
+
+Why didn't the tests catch it? They tried £10.00 and £12.50. `round(10.0)` is 10, and `round(12.5)` is 12, because Python rounds a value exactly halfway to the **even** number (so `13.5` rounds to 14). Both old answers still came out right. Nobody tried a bill like £12.90, so the change slipped through.
+
+Notice what bisect saved you from. `git log -- cafe/loyalty.py` lists two commits that changed the loyalty file, and a guess would have to choose between them. Bisect didn't guess: it tested what the code **does** at each commit, so it would have found the culprit even if the change had been in a file you'd never have suspected.
+
+Once you know the commit, the fix is usually small, and the Lesson's `lesson-7-done` tag has it: go back to `spent // 100`, keep the better name, and add a regression test for £12.90 and 99p, the cases the old tests missed. If the commit was big, you can also undo just that commit with `git revert`; the Git Course's Undoing Things Lesson covers it.
+
+In this Terminal Lab you'll read the commit, test the rounding idea, bring in the fix and run every test.
+
+<TerminalLab id="read-and-fix" />
+</Step>
+
+<Step id="when-to-bisect" title="When to reach for bisect">
+Bisect isn't the first tool to try on every bug. It shines when you know **when** something broke but not **where**:
+
+| Reach for bisect when | Try something else when |
+| --- | --- |
+| It worked in an older version, and you can name one | It never worked: there's no good commit to start from |
+| You can check it with a command, in seconds or minutes | The check needs a person to look, every time (bisect by hand instead) |
+| The history is long, or the change could be anywhere | The traceback already points at the line (Lesson 2) |
+| Many people committed, and nobody remembers changing it | It only goes wrong on some computers (Lesson 8) |
+
+A few habits make bisect work better in real projects. **Small commits** help most: a commit that changes one thing is easy to read once bisect finds it, while a commit that changes 40 files leaves you bisecting inside it. **Every commit should run**, so there's nothing to skip. And when you report what you found, include the output of `git bisect log`, so anyone can check your hunt.
+
+Bisect works for things that aren't bugs too. If you want to know when a page got slow, or when a message changed, `git bisect start --term-old=fast --term-new=slow` lets you say `git bisect fast` and `git bisect slow` instead of good and bad, so the words match what you're looking for.
+
+<PreferenceBlock for="reading-writing" title="Write your bisect recipe">
+
+In **Take notes**, write the four commands of a bisect hunt in order, and next to each one say in a few words what it does. Then write one sentence about the check you'd use on a bug in your own work: what would make it exit with 0, and what with 1?
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A regression used to work, so there's a good commit and a bad one; check both ends yourself before you start.
+- `git bisect run <command>` halves the commits for you, reading the command's exit code: 0 is good, 1 to 124 is bad, and 125 skips a commit that can't be tested.
+- Write a check that tests the bug itself, keep it untracked or outside the repository, and never use a test suite that the bug got past.
+- Read the commit bisect finds with `git show`, then use `git bisect log` to record the hunt and `git bisect reset` to end it.
+- `git bisect` basics, testing by hand with `git bisect good` and `git bisect bad`, are taught in the Git Course's History & Investigation Lesson.
+</KeyPoints>

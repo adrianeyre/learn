@@ -1,0 +1,237 @@
+---
+title: Argo CD Basics
+description: Install Argo CD on the kind cluster, push the café's repository to your own Git host, and create Argo CD Applications that deploy dev and prod from it. Watch Argo CD sync the chart, run the smoke-test hook, and undo a change made by hand.
+estimatedMinutes: 30
+recommendedLessons:
+  - helm-and-gitops/what-is-gitops
+  - helm-and-gitops/dependencies-hooks
+  - git/remotes-push-pull-and-fetch
+  - helm-and-gitops/promoting-between-environments
+relatedCheatsheets:
+  - gitops-at-a-glance
+  - helm-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Argo CD: '3.6.4'
+    Helm: '4.3.2'
+    kind: '0.33.0'
+    Kubernetes: '1.37.0'
+    kubectl: '1.36.1'
+    Git: '2.54'
+---
+
+<Overview>
+In the last Lesson you were the reconciliation loop: you compared Git with the cluster, then acted, once. **Argo CD** is a tool that does that job for you, all the time, from inside the cluster. It's one of the two most popular GitOps tools for Kubernetes (the other is Flux), and it understands Helm charts, so it can deploy the café's chart exactly as it is.
+
+This Lesson takes you from an empty `argocd` namespace to the café running in dev and prod, deployed from Git. You'll **install** Argo CD on the kind cluster with one `kubectl apply`, log in with its command-line tool, `argocd`, and **push** the `cafe-gitops` repository to a Git host where Argo CD can read it. Then you'll write the most important thing in Argo CD: an **Application**, a small YAML file that says "deploy this folder of this Git repository, with these values, to this namespace". You'll commit it to Git too, so even Argo CD's own settings are GitOps.
+
+Once the Applications exist, Argo CD **syncs** them: it renders the chart, applies the objects, runs the smoke-test hook and reports whether everything is healthy. Nobody runs `helm install`. You'll finish by scaling dev by hand, the change Helm didn't notice in the last Lesson, and watching Argo CD put it back within seconds.
+
+In three Terminal Labs you'll install Argo CD and log in, push your repository and commit the Applications, then create them, watch the café sync from Git and see self-heal undo a change.
+</Overview>
+
+<Step id="meet-argo-cd" title="Meet Argo CD">
+**Argo CD** is a pull-based GitOps tool. It runs as a handful of Pods in its own namespace, `argocd`, and each Pod has one job:
+
+| Part                        | What it does                                                                  |
+| --------------------------- | ----------------------------------------------------------------------------- |
+| **Repo server**             | Fetches your Git repository and renders it: for a chart, it runs Helm's templating itself |
+| **Application controller**  | The reconciliation loop: compares what the repo server rendered with the live cluster, and syncs |
+| **API server**              | The web page and the API that the `argocd` command-line tool talks to         |
+| **Redis**                   | A cache, so Argo CD doesn't fetch and render the same thing again and again   |
+| **Dex**, **notifications**, **ApplicationSet controller** | Single sign-on, messages to chat tools, and templates that make many Applications |
+
+Argo CD checks each repository every two to three minutes, or straight away if you ask it to. Because it renders charts itself and applies the result, a chart that Argo CD deploys is **not** a Helm release: `helm list` shows nothing. Its history is in Argo CD and in Git instead.
+
+You'll use three tools in this Lesson. `kubectl` installs Argo CD and creates Applications; `argocd`, Argo CD's own command-line tool, shows what it's doing; and `git` pushes the repository it reads.
+
+To get the practice cluster ready, run this in your home folder. The cluster starts with Argo CD not installed and nothing deployed in `cafe-dev`, and your `cafe-gitops` repository has the finished chart but no `apps/` folder yet.
+
+<TryIt>
+
+```bash caption="Get ready for Lesson 8, with your own GitHub repository (create an empty one called cafe-gitops first)"
+bash learn/sample-app/helm/start.sh 8 --force --repo-url https://github.com/your-user/cafe-gitops.git
+```
+
+</TryIt>
+
+If you'd rather not use a GitHub account, leave out `--repo-url`. `start.sh` then runs a small practice Git server **inside** the cluster, and points `origin` at it. To push to it, keep this running in a second terminal: `kubectl --namespace git-server port-forward service/git-server 3000:3000`. Everything else in this Lesson works the same, and the Labs show the GitHub address.
+</Step>
+
+<Step id="install-argo-cd" title="Install Argo CD">
+Argo CD publishes everything it needs as one big YAML file, `install.yaml`, for each version. Installing it is two commands: make the `argocd` namespace, then apply the file into it. Always use a **pinned** version, here `v3.6.4`, so you get the same Argo CD every time:
+
+```bash caption="Install Argo CD 3.6.4 into the argocd namespace"
+kubectl create namespace argocd
+kubectl apply -n argocd --server-side --force-conflicts -f https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.4/manifests/install.yaml
+```
+
+`--server-side` matters. Some of Argo CD's **CustomResourceDefinitions** (CRDs, the files that teach Kubernetes new kinds of object, such as `Application`) are too big for a normal `kubectl apply`, which tries to keep a copy of the whole file in an annotation. Server-side apply keeps track on the server instead. `--force-conflicts` lets the same command upgrade Argo CD later.
+
+Argo CD then needs a minute to start. Two more commands get you in:
+
+| Command                                                      | What it does                                                       |
+| ------------------------------------------------------------ | ------------------------------------------------------------------ |
+| `kubectl port-forward svc/argocd-server -n argocd 8080:443`  | Reach Argo CD's API and web page at `localhost:8080`; leave it running |
+| `argocd admin initial-password -n argocd`                    | Print the password Argo CD made for the `admin` user               |
+| `argocd login localhost:8080 --username admin --password ... --insecure` | Log the `argocd` tool in. `--insecure` accepts the practice certificate |
+
+The web page at `https://localhost:8080` shows the same things as the `argocd` tool, as pictures. Your browser will warn about the certificate, because it's a practice one made by Argo CD itself.
+
+<TerminalLab id="install-argo-cd" />
+</Step>
+
+<Step id="push-your-repository" title="Put the repository where Argo CD can read it">
+Argo CD runs inside the cluster, so it can't read the `cafe-gitops` folder on your laptop. The repository has to live on a **Git host** it can reach, such as GitHub. From now on, that hosted copy is the source of truth, and your laptop is just one place to edit it.
+
+The steps are ordinary Git, from the Git Course:
+
+1. Create an empty repository called `cafe-gitops` on your Git host, with no README, so the first push isn't refused.
+2. Point the `origin` remote at it. `start.sh --repo-url` has done this for you.
+3. Push `main` with `git push -u origin main`. `-u` remembers that `main` goes to `origin`, so later a plain `git push` is enough.
+
+A **public** repository is the simplest choice for practice: Argo CD can read it with no password. For a **private** one, give Argo CD a read-only token with `argocd repo add https://github.com/your-user/cafe-gitops.git --username your-user --password TOKEN`. Argo CD only ever **reads** the repository; it never pushes.
+
+In this Terminal Lab you'll push the repository, then add the `apps/` folder of Argo CD Applications that the next Step explains, and push that too.
+
+<TerminalLab id="push-your-repository" />
+</Step>
+
+<Step id="what-is-an-application" title="An Application: what to deploy, and where">
+An **Application** is Argo CD's own kind of Kubernetes object. It joins a **source**, something in Git, to a **destination**, a namespace in a cluster, and says how to keep them in step. Here's dev's:
+
+```yaml caption="apps/cafe-dev.yaml: deploy the chart with dev's values to cafe-dev"
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: cafe-dev
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/your-user/cafe-gitops.git
+    targetRevision: main
+    path: charts/learn-cafe
+    helm:
+      releaseName: cafe
+      valueFiles:
+        - values-dev.yaml
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: cafe-dev
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+```
+
+| Field                         | Means                                                                          |
+| ----------------------------- | ------------------------------------------------------------------------------ |
+| `metadata.namespace: argocd`  | Applications always live in Argo CD's own namespace                            |
+| `project: default`            | A **project** limits which repositories and namespaces an Application may use; `default` allows all |
+| `repoURL`, `targetRevision`   | Which repository, and which branch, tag or commit to follow: `main`            |
+| `path`                        | The folder in the repository to deploy: the chart                              |
+| `helm.valueFiles`             | Which values files to use, relative to the chart, like `helm install -f`       |
+| `helm.releaseName`            | The name the templates see as `.Release.Name`, so objects are still called `cafe` |
+| `destination`                 | Which cluster and namespace. `https://kubernetes.default.svc` means "the cluster Argo CD runs in" |
+| `syncPolicy.automated`        | Sync every new commit by itself. Without it, you sync by hand                  |
+| `prune: true`                 | Delete objects that were removed from Git                                      |
+| `selfHeal: true`              | Undo changes made to the cluster by hand                                       |
+| `CreateNamespace=true`        | Create `cafe-dev` if it doesn't exist                                          |
+
+`apps/cafe-prod.yaml` is the same with `prod` in place of `dev`, and one difference: `selfHeal: false`. Prod syncs every commit, but a change made by hand in prod is **reported** as drift rather than silently undone, so a person looks at it first. You'll use that in Lesson 10.
+
+You can also make an Application with the `argocd` tool. This makes a **manual** one, with no `syncPolicy`, which sits `OutOfSync` until you run `argocd app sync`:
+
+```bash caption="The same Application from the command line, synced by hand"
+argocd app create cafe-dev --repo https://github.com/your-user/cafe-gitops.git \
+  --revision main --path charts/learn-cafe --values values-dev.yaml --release-name cafe \
+  --dest-server https://kubernetes.default.svc --dest-namespace cafe-dev \
+  --sync-option CreateNamespace=true
+```
+
+The YAML file is the GitOps way: it's in Git, reviewed like any other change, and you can see exactly how each environment is deployed by reading `apps/`.
+</Step>
+
+<Step id="sync-the-cafe" title="Sync: Argo CD deploys from Git">
+Creating an Application is a single `kubectl apply -f apps/cafe-dev.yaml`. From then on, Argo CD's loop takes over. It renders the chart from Git, compares the result with the cluster, and, because the Application is automated, **syncs**: it applies whatever's missing or different.
+
+Argo CD describes each Application, and each object in it, with two words:
+
+| Status             | Values you'll see                       | Means                                                      |
+| ------------------ | --------------------------------------- | ---------------------------------------------------------- |
+| **Sync status**    | `Synced`, `OutOfSync`                   | Does the cluster match Git?                                |
+| **Health**         | `Healthy`, `Progressing`, `Degraded`, `Missing` | Is it working? `Progressing` while Pods start; `Missing` before it exists |
+
+So a new Application goes from `OutOfSync` and `Missing`, to `Synced` and `Progressing` while the Pods start, to `Synced` and `Healthy`.
+
+Argo CD also understands Helm's hooks. The café's `post-install,post-upgrade` smoke test becomes a **PostSync** hook: Argo CD runs it after every sync, once everything else is healthy, and shows it in the `HOOK` column. If it fails, the sync fails.
+
+Two commands show what Argo CD is doing:
+
+| Command                       | Shows                                                          |
+| ----------------------------- | -------------------------------------------------------------- |
+| `argocd app list`             | Every Application, with its sync status and health             |
+| `argocd app get cafe-dev`     | One Application: its source, the Git commit it's synced to, and every object |
+| `argocd app history cafe-dev` | Each sync, with the commit it deployed                         |
+| `argocd app sync cafe-dev`    | Sync now, rather than waiting for the next check               |
+
+<TerminalLab id="sync-the-cafe" />
+
+<PreferenceBlock for="visual" title="See it in the web page">
+
+With the port-forward still running, open `https://localhost:8080`, accept the certificate warning, and log in as `admin` with the same password. Click **cafe-dev**: Argo CD draws the Application as a tree, from the Application to the Deployment, its ReplicaSet and its Pod, each with a coloured heart for its health.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="self-heal" title="Self-heal: the loop in action">
+At the end of the last Lab, you scaled dev to 3 Pods by hand, and within seconds Argo CD put it back to 1. That's the reconciliation loop from the last Lesson, running for real:
+
+1. **Observe.** Argo CD watches the objects it manages, so it saw the Deployment change straight away.
+2. **Compare.** Git says `replicaCount: 1`; the cluster says 3. The Application turned `OutOfSync`.
+3. **Act.** Because `selfHeal: true`, Argo CD synced again, setting `replicas` back to what Git says.
+
+Compare that with Lesson 7, where the same `kubectl scale` went unnoticed, and `helm upgrade` then refused to fix it until you added `--force-conflicts`. Argo CD doesn't need telling: Git wins.
+
+Self-heal is the right choice for dev, where nobody should be changing things by hand. Prod's Application has `selfHeal: false`, so a hand change there shows as `OutOfSync` and waits for a person. Both are GitOps; they only differ in what happens to drift. In Lesson 10 you'll use `argocd app diff` to look at prod's drift before deciding.
+
+Remember the golden rule now: **to change what's deployed, change Git.** In the next Lesson you'll change the café's image tag with a pull request, and watch Argo CD carry it to dev, then to prod.
+
+<PreferenceBlock for="hands-on" title="Try a deletion">
+
+Try `kubectl delete service cafe -n cafe-dev`, then `kubectl get service -n cafe-dev` a few seconds later. Self-heal puts back deleted objects too, because a missing object is just another difference from Git.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="how-it-fits" title="How Argo CD fits together">
+Here's the whole path from a commit to running Pods:
+
+1. **Git.** `cafe-gitops` on your Git host holds the chart, each environment's values, and the Applications in `apps/`.
+2. **Applications.** `kubectl apply -f apps/` tells Argo CD what to deploy and where: one Application per environment.
+3. **Repo server.** Argo CD fetches the repository at `main` and renders the chart with each Application's values file.
+4. **Application controller.** It compares the rendered objects with the cluster and syncs the differences, then runs the PostSync smoke test.
+5. **The loop keeps going.** A new commit is synced within a few minutes. A change made by hand is undone in dev (self-heal) and reported in prod.
+
+| You want to...                  | You do...                                         | Argo CD...                                     |
+| ------------------------------- | ------------------------------------------------- | ---------------------------------------------- |
+| Deploy a new environment        | Add an Application to `apps/` and apply it        | Renders the chart and syncs it                 |
+| Change what's running           | Commit and push to `main`                         | Notices the new commit and syncs               |
+| See what's running              | `argocd app list`, `argocd app get`               | Reports sync status and health                 |
+| See what was deployed, and when | `argocd app history`, `git log`                   | Records each sync with its commit              |
+| Undo a change made by hand      | Nothing, in dev                                   | Self-heals                                     |
+
+Helm hasn't gone away: the chart, its templates, values, dependency and hooks are exactly what you wrote in Lessons 4 to 6. Argo CD just runs them for you, from Git, all the time.
+</Step>
+
+<KeyPoints>
+- Install Argo CD on `kind` by creating the `argocd` namespace and applying a pinned `install.yaml` with `kubectl apply --server-side`, then log in with `argocd login` through a port-forward.
+- Argo CD reads your repository from a Git host, so push `cafe-gitops` there first; it only ever needs to read it.
+- An Application joins a source (repository, revision, path and Helm values files) to a destination (cluster and namespace), with a sync policy such as `automated`, `prune` and `selfHeal`.
+- Applying `apps/cafe-dev.yaml` makes Argo CD render the chart and sync it until it's `Synced` and `Healthy`, running the smoke test as a PostSync hook; it makes no Helm release.
+- With `selfHeal: true`, Argo CD undoes changes made by hand within seconds; to change what's deployed, change Git.
+</KeyPoints>

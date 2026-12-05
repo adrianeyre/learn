@@ -1,0 +1,168 @@
+---
+title: Topics, Partitions & Offsets
+description: Open up the café's orders-placed topic to see its partitions and offsets, read one partition from a chosen offset, create a topic of your own, and see how keys keep one customer's orders in order and how long Kafka keeps them.
+estimatedMinutes: 18
+recommendedLessons:
+  - kafka/event-streaming-explained
+  - docker/docker-compose
+relatedCheatsheets:
+  - kafka-cli-essentials
+  - kafka-concepts-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    Docker Compose: '5.8'
+    Apache Kafka: '4.4'
+    confluent-kafka: '2.16'
+---
+
+<Overview>
+In the last Lesson you met **topics**: named logs of events, such as the café's `orders-placed`. This Lesson opens a topic up. A topic isn't really one log: it's split into **partitions**, and every event in a partition has a number called its **offset**. Together, a partition and an offset are an event's exact address.
+
+These ideas matter because they decide almost everything about how Kafka behaves. The number of partitions sets how many consumers can share the work. The **key** on each event decides which partition it goes to, and so which events stay in order with each other. And a topic's **retention** setting decides how long events are kept, read or not. When a Kafka system is slow, out of order or missing data, the answer is very often in these settings.
+
+In real work you'll choose these settings every time you create a topic, and you'll use offsets every day: to see how far a consumer has got, to replay events after a bug, or to find one exact event. The next Lesson, Brokers & Clusters, spreads a topic's partitions across several Kafka servers.
+
+In the first Terminal Lab you describe the café's `orders-placed` topic, see how many events each partition holds, and read one partition from an offset you choose. In the second you create a `table-bookings` topic of your own, write keyed bookings to it, and check where each one landed and how long it will be kept.
+</Overview>
+
+<Step id="partitions" title="A topic is a set of partitions">
+A **partition** is a log of its own. Each one is append-only, and each one numbers its events from `0`. A topic is really a set of partitions with one name. The café's `orders-placed` topic has three: partitions `0`, `1` and `2`.
+
+Why split it up? Think of a café with one ticket rail and one chef. At lunchtime the rail fills up faster than the chef can cook. Put up three rails, and three chefs can work at once, one rail each. Partitions do the same for Kafka:
+
+- **More work at once.** Different consumers can read different partitions at the same time. The Consumers & Consumer Groups Lesson shows this.
+- **More room.** In a cluster, a topic's partitions can be spread over several brokers, so no single computer has to hold or handle all of it.
+
+```text caption="The orders-placed topic: three partitions, each its own log"
+orders-placed
+  partition 0 | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 |  <-- new events go on the end
+  partition 1 |                                            (empty so far)
+  partition 2 | 0 | 1 | 2 | 3 | 4 | 5 |
+```
+
+There's a price. Kafka keeps events in order **inside a partition**, but not across the whole topic. Event 5 on partition 0 and event 5 on partition 2 didn't happen at "the same moment". They're just the sixth event in two separate logs. A consumer reading the whole topic may get partition 0's events before partition 2's, even if some of partition 2's happened first.
+
+**Common mistake:** expecting a topic to behave like one queue, in strict order. If two events must stay in order, they have to be on the same partition. Step 3 shows how Kafka makes sure of that.
+</Step>
+
+<Step id="offsets" title="Offsets: every event's address">
+Every event's place in its partition is its **offset**. The first event in a partition has offset `0`, the next `1`, and so on. An offset is never reused, and an event never moves. So "partition 2, offset 3" always means exactly one event.
+
+`kafka-get-offsets.sh` shows how far each partition has got. It prints one line per partition, as `topic:partition:offset`:
+
+```text caption="Example output of kafka-get-offsets.sh for orders-placed"
+orders-placed:0:10
+orders-placed:1:0
+orders-placed:2:6
+```
+
+The number is the **end offset**: the offset the *next* event will get. So partition 0 holds offsets `0` to `9`, which is 10 events, partition 2 holds 6, and partition 1 is empty. You'll find out why it's empty in Step 3.
+
+Because every event has an address, a consumer can start reading anywhere: from the beginning, from the end, or from one exact offset in one partition. That's how a consumer that stopped can carry on where it left off. It remembers the offset it reached in each partition and asks for the next one. Kafka calls that saved bookmark a **committed offset**, and the café's kitchen saves its own as it goes.
+
+In this Terminal Lab you start the café, describe the topic, count its events and read one partition from offset 2. The console consumer can print each event's partition, offset and key before its value, using `--formatter-property` settings such as `print.offset=true`.
+
+<TerminalLab id="explore-orders" />
+</Step>
+
+<Step id="keys" title="Keys keep related events together">
+Kafka chooses a partition for each event using its **key**: a short value that says what the event is about. The café's till uses the customer's name as the key. The producer works out a number from the key, called a **hash**, and uses it to pick a partition. The same key always gives the same hash, so **events with the same key always go to the same partition**, and stay in order there.
+
+Here's an example with table bookings. `kafka-console-producer.sh` writes each line it's given as an event. The two `--reader-property` settings tell it that the text before the `:` is the key. `printf` prints three lines, the `|` pipes them into the producer, and `-T` lets `docker compose exec` read from a pipe:
+
+```bash caption="Write three bookings, keyed by customer, then read them back with their partitions and offsets"
+printf 'Ali:table for 2 at 12:00\nDee:table for 4 at 12:30\nAli:table for 3 at 18:00\n' | docker compose exec -T kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic table-bookings --reader-property parse.key=true --reader-property key.separator=:
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic table-bookings --from-beginning --max-messages 3 --formatter-property print.partition=true --formatter-property print.offset=true --formatter-property print.key=true
+```
+
+```text caption="What the console consumer prints"
+Partition:1	Offset:0	Dee	table for 4 at 12:30
+Partition:0	Offset:0	Ali	table for 2 at 12:00
+Partition:0	Offset:1	Ali	table for 3 at 18:00
+```
+
+Both of Ali's bookings went to partition 0, in the order they were written: offsets 0 and 1. Dee's went to partition 1. And Dee's booking came out first, even though it was written second. There's no order **between** partitions, only inside each one. You'll run these commands yourself in the last Step.
+
+This also explains the empty partition from Step 2. The till has only five regular customers, and their names happen to hash to partitions 0 and 2. Nobody's name lands on partition 1. With hundreds of customers, every partition would fill up. The Producers Lesson looks at keys in more detail.
+
+**Why it matters:** choose the key by asking "which events must stay in order with each other?". For the café, that's one customer's orders, so the key is the customer. An event with no key can go to any partition, so it has no order promise at all.
+
+<PreferenceBlock for="hands-on" title="Count which customers land where">
+
+With the café running, read the first 20 orders, printing just the partition and key, then count them. `print.value=false` hides the JSON, and `2>/dev/null` hides the tip line:
+
+```bash caption="Count the first 20 orders by partition and customer"
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic orders-placed --from-beginning --max-messages 20 --formatter-property print.partition=true --formatter-property print.key=true --formatter-property print.value=false 2>/dev/null | sort | uniq -c
+```
+
+```text caption="Output of the count (your numbers will differ, but the partitions won't)"
+   8 Partition:0	Bea
+   2 Partition:0	Dee
+   4 Partition:0	Eli
+   4 Partition:2	Ali
+   2 Partition:2	Cam
+```
+
+Every customer always appears on just one partition.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="retention" title="How long does Kafka keep events?">
+Reading an event doesn't delete it, but a topic doesn't grow for ever either. Each topic has a **retention** rule that says how long to keep events. Older events are deleted, oldest first, whether anyone has read them or not. `kafka-configs.sh` shows a topic's settings. Here are the retention ones for `orders-placed`:
+
+```bash caption="Show the retention settings of orders-placed"
+docker compose exec kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9092 --describe --topic orders-placed --all | grep '^  retention'
+```
+
+```text caption="Output of kafka-configs.sh, filtered to the retention lines"
+  retention.bytes=-1 sensitive=false synonyms={DEFAULT_CONFIG:log.retention.bytes=-1}
+  retention.ms=604800000 sensitive=false synonyms={}
+```
+
+- `retention.ms` is a time in milliseconds. `604800000` is 7 days, Kafka's default. Events older than a week are deleted.
+- `retention.bytes` is a size limit for each partition. `-1` means "no limit".
+
+Kafka deletes old events in chunks, so some may stay a little longer than the limit. When old events go, the partition's first offset moves up, but **offsets are never reused**: the next event still gets the next number.
+
+**Common mistake:** a consumer that's switched off for longer than the retention time loses the events it hadn't read yet. They're simply gone. Choose a retention long enough for your slowest consumer, plus time to fix it if it breaks.
+
+<PreferenceBlock for="reading-writing" title="Topic, partition, offset and key">
+
+| Term          | What it is                                      | In the café                           |
+| ------------- | ----------------------------------------------- | ------------------------------------- |
+| **Topic**     | A named set of partitions for one kind of event | `orders-placed`, `table-bookings`     |
+| **Partition** | One append-only log inside a topic              | Partitions 0, 1 and 2                 |
+| **Offset**    | An event's number in its partition, from 0      | `Partition:2 Offset:3`                |
+| **Key**       | What an event is about; picks its partition     | The customer's name                   |
+| **Retention** | How long a topic keeps events                   | 7 days for orders, 1 day for bookings |
+
+</PreferenceBlock>
+</Step>
+
+<Step id="create-a-topic" title="Create a topic of your own">
+The café wants to take table bookings too. Bookings are a new kind of event, so they get their own topic. You create a topic with `kafka-topics.sh --create`, and choose its settings there and then:
+
+```bash caption="Create a topic called table-bookings with two partitions, keeping events for one day"
+docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic table-bookings --partitions 2 --config retention.ms=86400000
+```
+
+- `--partitions 2` sets the number of partitions. You can add more later, but never take any away, and adding partitions moves keys to different partitions. So think about it up front.
+- `--config retention.ms=86400000` keeps events for one day, because a booking is only useful until the day is over.
+
+In this Terminal Lab you create `table-bookings`, describe it, write three keyed bookings to it, read them back to see where they landed, and check its retention. Then you tidy up.
+
+<TerminalLab id="table-bookings" />
+
+**What's next?** So far, everything has run on a single broker. The next Lesson, Brokers & Clusters (KRaft), adds more brokers and shows how Kafka spreads a topic's partitions across them.
+</Step>
+
+<KeyPoints>
+- A topic is split into partitions. Each partition is its own append-only log, and you choose how many when you create the topic.
+- Each event's offset is its number within its partition, starting at 0. Offsets are never reused, so a partition and an offset point to exactly one event.
+- Kafka keeps events in order inside a partition, but not across the whole topic.
+- Events with the same key always go to the same partition, so one customer's orders stay in order.
+- Retention decides how long a topic keeps events, whether or not anyone has read them: 7 days unless you say otherwise.
+</KeyPoints>

@@ -1,0 +1,119 @@
+# The café's CI pipeline, with its repeated steps shared (CI/CD with GitHub Actions › Artifacts & Reusable Workflows):
+# a reusable workflow does the lint and tests, a composite action sets up Python, and the image is built once,
+# passed to the next job as an artifact, and that same image is the one pushed.
+# The smoke test needs a variable and a secret (Secrets & Variables):
+#   gh variable set CAFE_NAME --body "Learn Café (CI)"
+#   gh secret set ADMIN_TOKEN
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  checks:
+    name: Checks
+    uses: ./.github/workflows/python-checks.yml
+    with:
+      python-versions: '["3.13", "3.14", "3.15"]'
+
+  smoke:
+    name: Smoke test
+    needs: checks
+    runs-on: ubuntu-latest
+    env:
+      CAFE_NAME: ${{ vars.CAFE_NAME || 'Learn Café' }}
+      ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
+    steps:
+      - name: Check the secret is set
+        run: |
+          if [ -z "$ADMIN_TOKEN" ]; then
+            echo "::error::The ADMIN_TOKEN secret isn't set. Run: gh secret set ADMIN_TOKEN"
+            exit 1
+          fi
+      - name: Check out the code
+        uses: actions/checkout@v7
+      - name: Set up the café
+        uses: ./.github/actions/setup-cafe
+        with:
+          requirements: requirements.txt
+      - name: Start the café
+        env:
+          DATA_DIR: ${{ runner.temp }}/cafe-data
+        run: gunicorn --bind 127.0.0.1:8000 --daemon app.main:app
+      - name: Say hello to the café
+        run: curl --silent --show-error --fail --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8000/
+      - name: Clearing orders needs the admin token
+        run: |
+          without="$(curl --silent --output /dev/null --write-out '%{http_code}' -X DELETE http://127.0.0.1:8000/orders)"
+          with="$(curl --silent --output /dev/null --write-out '%{http_code}' -X DELETE \
+            --header "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8000/orders)"
+          echo "Without the token: $without. With the token: $with."
+          [ "$without" = 401 ] && [ "$with" = 204 ]
+
+  image:
+    name: Docker image
+    needs: checks
+    runs-on: ubuntu-latest
+    # A job's outputs can be read by the jobs that need it.
+    outputs:
+      image: ${{ steps.name.outputs.image }}
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+      - name: Name the image
+        id: name
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - name: Build the image, tagged with the commit SHA
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+        run: |
+          docker build --tag "$IMAGE:$GITHUB_SHA" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" .
+      - name: Check the image runs
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+        run: docker run --rm "$IMAGE:$GITHUB_SHA" python -c "import app.main; print('The image can load the café')"
+      - name: Save the image to a file
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+        run: docker save "$IMAGE:$GITHUB_SHA" | gzip > learn-cafe-image.tar.gz
+      - name: Upload the image as an artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: learn-cafe-image
+          path: learn-cafe-image.tar.gz
+          retention-days: 1
+
+  publish:
+    name: Push the image
+    needs: [image, smoke]
+    # Only pushes to main publish an image; pull requests stop after the checks.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ${{ needs.image.outputs.image }}
+    steps:
+      - name: Download the image the image job built
+        uses: actions/download-artifact@v8
+        with:
+          name: learn-cafe-image
+      - name: Load the image into Docker
+        run: docker load --input learn-cafe-image.tar.gz
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push the image
+        run: |
+          docker tag "$IMAGE:$GITHUB_SHA" "$IMAGE:latest"
+          docker push "$IMAGE:$GITHUB_SHA"
+          docker push "$IMAGE:latest"

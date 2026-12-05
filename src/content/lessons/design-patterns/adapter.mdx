@@ -1,0 +1,232 @@
+---
+title: Adapter
+description: "Plug a card terminal from another company into the café's till without changing either one, by writing a small class that translates between them: the Adapter pattern."
+estimatedMinutes: 25
+recommendedLessons:
+  - design-patterns/decorator
+  - solid/dependency-inversion
+  - tdd/test-doubles-stubs-mocks-and-fakes
+relatedCheatsheets:
+  - patterns-at-a-glance
+  - which-pattern-when
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+The café has bought a new contactless card terminal from a company called Acme. It works well, but it doesn't fit. The till asks every card reader the same question, `charge(pence)`, and expects a yes or a no. Acme's terminal answers a different question, `request_payment(amount, currency)`, wants the amount in pounds as text, and hands back a dictionary. It's like bringing a phone charger from another country: the charger is fine and the socket is fine, but the plug won't go in.
+
+The **Adapter** pattern is the travel plug. It's a small class that wraps the thing that doesn't fit and offers the shape the rest of the code expects, translating every call on the way through. Neither side changes. You meet adapters everywhere real code talks to code it doesn't own: wrappers around payment providers, cloud services and other companies' kits, database drivers that let one program talk to many databases, and even Python's own `io.TextIOWrapper`, which turns a stream of raw bytes into text.
+
+The last Lesson, Decorator, also wrapped one object in another: an add-on such as oat milk wraps a drink. That wrapper kept the drink's shape and added to it. An adapter does the opposite: it changes the shape and adds nothing. This Lesson shows the difference. The next Lesson, Factory, goes back to the drinks, and gives the café one place that makes them.
+
+In the Terminal Labs you'll read Acme's kit, try plugging it straight into the till in the Python shell and watch it fail, then go to the end of the Lesson to read the adapter, run its tests and check that neither Acme's code nor the till changed.
+</Overview>
+
+<Step id="a-terminal-that-does-not-fit" title="Acme's terminal doesn't fit the till">
+The till takes payment in one line. It doesn't care which card reader it has, as long as the reader has a `charge` method that takes pence and returns `True` or `False`:
+
+```python caption="Taking payment, in cafe/till.py at lesson-5-start"
+    def pay(self):
+        return self.reader.charge(self.order.total())
+```
+
+The reader the café has always used fits exactly:
+
+```python caption="The café's own card reader, in cafe/payments.py at lesson-5-start"
+class HouseCardReader:
+    """The card reader the café has always used. It takes an amount in pence and says yes or no."""
+
+    def __init__(self):
+        self.charges = []
+
+    def charge(self, pence):
+        self.charges.append(pence)
+        return pence <= 10000  # contactless payments go up to £100
+```
+
+Now look at Acme's terminal. It came as a **kit** (some people say **SDK**, short for software development kit): code a company gives you so your program can use their product. The café keeps it in its own folder, `vendor/`, for code from other companies.
+
+```python caption="Acme's card terminal kit, in vendor/acme_pay.py at lesson-5-start"
+"""Acme Pay's card terminal kit, exactly as Acme supplies it. Don't edit it: it isn't the café's code."""
+
+
+class AcmeTerminal:
+    """Acme's contactless card terminal."""
+
+    def __init__(self):
+        self.next_reference = 1
+
+    def request_payment(self, amount, currency):
+        """Asks for a payment. amount is a string of pounds, such as "3.20". Returns a dictionary."""
+        reference = f"ACME-{self.next_reference:04d}"
+        self.next_reference += 1
+        if currency != "GBP":
+            return {"status": "DECLINED", "reason": "currency not supported", "reference": reference}
+        if float(amount) > 100:
+            return {"status": "DECLINED", "reason": "over the contactless limit", "reference": reference}
+        return {"status": "APPROVED", "reference": reference}
+```
+
+The methods an object offers, with what they take and what they give back, are its **interface**. The two interfaces don't match in three ways:
+
+| Difference | The till expects | Acme offers |
+| --- | --- | --- |
+| Method | `charge` | `request_payment` |
+| Amount | pence, as a whole number: `320` | pounds, as text: `"3.20"`, plus a currency, `"GBP"` |
+| Answer | `True` or `False` | a dictionary: `{"status": "APPROVED", "reference": "ACME-0001"}` |
+
+In this Terminal Lab you'll start the Lesson and read Acme's kit for yourself.
+
+<TerminalLab id="meet-acme" />
+</Step>
+
+<Step id="change-neither-side" title="Don't change either side">
+There are two quick fixes, and both are traps.
+
+**Edit Acme's code** so it has a `charge` method. It isn't the café's code. Acme will send a new version of the kit, and your change will be lost, or will clash with theirs. Code from another company is best treated as read-only.
+
+**Edit the till** so it knows about Acme:
+
+```python caption="A quick fix to avoid: the till learns about Acme (not in the repository)"
+    def pay(self):
+        if isinstance(self.reader, AcmeTerminal):
+            pounds, pence = divmod(self.order.total(), 100)
+            result = self.reader.request_payment(f"{pounds}.{pence:02d}", "GBP")
+            return result["status"] == "APPROVED"
+        return self.reader.charge(self.order.total())
+```
+
+It works, but now Acme's details (its method name, its pounds-as-text, its dictionary) live inside the till. The next terminal brings another `if`, and every other part of the café that takes payment needs the same lines. The till should depend on one simple idea, "a reader that can charge pence", not on any one company's kit. The SOLID Course calls this the **Dependency Inversion Principle**: high-level code (the till) and low-level details (Acme's kit) should both depend on a simple shared idea.
+
+So both sides stay as they are. In this Terminal Lab you'll see why they can't simply be plugged together: you'll hand an Acme terminal to the till in the Python shell and ask it to charge.
+
+<TerminalLab id="try-acme-at-the-till" />
+</Step>
+
+<Step id="the-adapter-pattern" title="The Adapter pattern: a travel plug">
+The **Adapter** pattern is one of the 23 patterns in the 1994 book _Design Patterns_ by Erich Gamma, Richard Helm, Ralph Johnson and John Vlissides, often called the **Gang of Four**. Its job, in their words, is to convert the interface of a class into another interface clients expect.
+
+It has four parts. In the café they are:
+
+- The **client**: the code that wants to use something. Here, the till.
+- The **target**: the interface the client expects. Here, `charge(pence)` returning `True` or `False`.
+- The **adaptee**: the thing that doesn't fit. Here, Acme's `AcmeTerminal`.
+- The **adapter**: a small class that has the target's interface, holds the adaptee inside it, and translates every call.
+
+It's a travel plug. One side has the pins your socket expects, the other side takes the foreign plug, and inside it just connects the right wires. The socket and the charger never know it's there.
+
+An adapter's job is only to translate. For each call it changes the request into the adaptee's form, calls the adaptee, and changes the answer back:
+
+- pence in, pounds out: `320` becomes `"3.20"`, and the currency `"GBP"` is added;
+- a dictionary in, a yes or no out: `{"status": "APPROVED", …}` becomes `True`, anything else `False`.
+
+It shouldn't make its own decisions about payments, add discounts or log anything. If it starts doing those, it's no longer just a plug.
+</Step>
+
+<Step id="the-acme-card-reader" title="AcmeCardReader, the café's adapter">
+Here is the adapter at the end of the Lesson. It lives next to the house reader, because it's a card reader too, as far as the till can tell:
+
+```python caption="The adapter, in cafe/payments.py at lesson-5-done"
+class AcmeCardReader:
+    """An adapter: it wraps Acme's terminal so it fits the till, which expects charge(pence)."""
+
+    def __init__(self, terminal):
+        self.terminal = terminal
+
+    def charge(self, pence):
+        pounds, pence = divmod(pence, 100)
+        result = self.terminal.request_payment(f"{pounds}.{pence:02d}", "GBP")
+        return result["status"] == "APPROVED"
+```
+
+Read it line by line:
+
+- `__init__` is given the Acme terminal and keeps it. This is the same **dependency injection** as the till: the adapter doesn't make its own terminal, so a test can hand it a stand-in.
+- `divmod(pence, 100)` splits `320` into `3` pounds and `20` pence. (It reuses the name `pence` for the leftover pence.) `f"{pounds}.{pence:02d}"` writes them as `"3.20"`; the `:02d` makes 5 pence come out as `"05"`, not `"5"`.
+- `result["status"] == "APPROVED"` turns Acme's dictionary into the `True` or `False` the till wants.
+
+That's all. The only other change is one line where the café is put together, so the till gets an Acme reader instead of the house reader:
+
+```python caption="Plugging it in, in cafe/__main__.py at lesson-5-done"
+def main():
+    till = Till(AcmeCardReader(AcmeTerminal()))
+```
+
+Read it from the inside out: an Acme terminal, inside the adapter, inside the till. `vendor/acme_pay.py` and `cafe/till.py` haven't changed at all, and the house reader still works for any till that uses it.
+
+Notice what the adapter drops. Acme gives a payment reference and a reason when it declines, but the till's interface has no room for them, so the till never sees them. An adapter can only offer what the target interface allows. If the café ever needs references, the target interface has to grow, for every reader.
+</Step>
+
+<Step id="testing-the-adapter" title="Test the adapter with a mock">
+The adapter's most important job is the translation, so its first test checks exactly that. It hands the adapter a **mock** Acme terminal, a stand-in that records how it was called, then checks the adapter asked for `"3.20"` in `"GBP"`:
+
+```python caption="Testing the translation with a mock, in tests/test_payments.py at lesson-5-done"
+def test_the_adapter_turns_pence_into_acme_pounds():
+    terminal = Mock(spec=AcmeTerminal)
+    terminal.request_payment.return_value = {"status": "APPROVED", "reference": "ACME-0001"}
+
+    AcmeCardReader(terminal).charge(320)
+
+    terminal.request_payment.assert_called_once_with("3.20", "GBP")
+```
+
+`Mock(spec=AcmeTerminal)` makes a stand-in with the same methods as the real terminal, so a misspelt method name fails at once. `return_value` gives it a canned answer, and `assert_called_once_with` checks it was called exactly once, with exactly those arguments. The Test-Driven Development Course's Test Doubles Lesson explains stubs, mocks and fakes in full.
+
+The other new tests use Acme's real kit, because it's plain Python with no hardware, and check the answers come back as `True` and `False`. The last one puts the whole chain together:
+
+```python caption="The whole chain, in tests/test_payments.py at lesson-5-done"
+def test_the_till_takes_payment_through_the_adapter():
+    till = Till(AcmeCardReader(AcmeTerminal()))
+    till.new_order()
+    till.add_drink("tea")
+    assert till.pay() is True
+```
+
+In this Terminal Lab you'll go to the end of the Lesson, read the adapter, run its tests, and check for yourself that neither Acme's kit nor the till changed.
+
+<TerminalLab id="plug-in-the-adapter" />
+</Step>
+
+<Step id="adapter-or-decorator" title="Adapter or Decorator?">
+Both patterns wrap one object in another, so they look alike in code. Ask what happens to the **interface**:
+
+| Question | Decorator | Adapter |
+| --- | --- | --- |
+| The interface | stays the same: an `OatMilk` is still a drink, with `cost()` and `description()` | changes: `request_payment(amount, currency)` becomes `charge(pence)` |
+| Behaviour | adds something: 40p and the words "oat milk" | adds nothing: it only translates |
+| Stacking | you can wrap a decorator in another decorator | usually one adapter, between two things that don't fit |
+| Why | to add to an object without changing its class | to use an object whose interface you can't change |
+
+A quick test: could the wrapped object be used without the wrapper? A latte without oat milk is still a latte the till can sell, so oat milk is a decorator. An Acme terminal without `AcmeCardReader` can't be used by the till at all, so `AcmeCardReader` is an adapter.
+
+<PreferenceBlock for="reading-writing" title="Write the rule in your own words">
+
+Finish these two sentences in your notes, using the café's code: "A decorator keeps … and adds …" and "An adapter changes … and adds …". Then name one wrapper you've used in your own code and decide which one it was.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="when-and-where" title="When not to, and where you meet it">
+**When not to use it.** An adapter is for code you can't or mustn't change. If you own both sides, just make them match. Had the house reader been written with a `pay` method by mistake, the right fix would be to rename it, not to write a `HouseCardReaderAdapter`. An adapter is also one more class to read, so one call in one place may not need it. It earns its keep when the outside code is used in more than one place, or when you want to keep the outside company's details out of your own code.
+
+**Where you meet it.**
+
+- **Wrappers around other companies' code.** Almost every app that takes payments, sends emails or stores files in the cloud has its own small class around the provider's kit, with the method names the app wants. Swapping provider then means writing a new adapter, not changing the app. The Test Doubles Lesson's "mock what you own" advice relies on exactly this.
+- **Database drivers.** Python's database rules (called DB-API) set out one interface: `connect`, `cursor`, `execute`, `fetchall`. Each database's driver adapts its own database to it, so the code that uses them looks much the same whichever database is underneath.
+- **Python's own `io.TextIOWrapper`.** A file opened in binary mode deals in raw bytes. `TextIOWrapper` wraps it and offers text instead, decoding bytes into characters as you read. When you `open` a file in text mode, Python builds one for you.
+
+Adapters are also how a principle becomes practice: the till depends on a small interface it owns, and each outside kit gets an adapter to fit it.
+</Step>
+
+<KeyPoints>
+- An adapter is a small class that wraps something whose interface doesn't fit and offers the interface the client expects, translating every call.
+- The café's `AcmeCardReader` turns `charge(pence)` into Acme's `request_payment("3.20", "GBP")`, and Acme's dictionary back into `True` or `False`.
+- Neither the adaptee (`vendor/acme_pay.py`) nor the client (`cafe/till.py`) changes; the adapter keeps the other company's details in one place.
+- A decorator keeps the interface and adds behaviour; an adapter changes the interface and adds nothing.
+- Use an adapter for code you can't or mustn't change; if you own both sides, just make them match.
+</KeyPoints>

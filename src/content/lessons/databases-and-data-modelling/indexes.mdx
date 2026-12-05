@@ -1,0 +1,239 @@
+---
+title: Indexes
+description: Make a slow query fast. Use EXPLAIN QUERY PLAN to watch SQLite scan all 100,027 of the café's orders to find one customer's 47, add an index and see it search instead, about a hundred times faster. Learn what an index is (a B-tree), why a composite index's column order matters, and what every index costs on writes and disk space.
+estimatedMinutes: 30
+recommendedLessons:
+  - databases-and-data-modelling/normalisation
+  - data-structures-and-algorithms/trees
+  - data-structures-and-algorithms/searching-and-sorting
+  - data-structures-and-algorithms/big-o-in-plain-english
+  - databases-and-data-modelling/tables-rows-and-keys
+  - databases-and-data-modelling/querying-with-sql
+  - sql-and-postgresql/explain-indexes-in-postgresql
+relatedCheatsheets:
+  - sql-at-a-glance
+  - data-modelling-and-normal-forms
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    SQLite: '3.54.1'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+The café's database is quick today because it's tiny: 27 orders. Give it a year of trade and it has 100,000, and a question that used to be instant, "show me this customer's orders", starts to take a noticeable moment. Asked on every till screen, hundreds of times an hour, that moment adds up. The fix is usually not a faster computer or cleverer code. It's an **index**.
+
+An index is a second, sorted copy of one or more columns, kept by the database, that lets it **jump** to the rows it needs instead of **reading every row** to find them. It's the same idea as the index at the back of a book. This Lesson shows you how to see which one the database is doing, with `EXPLAIN QUERY PLAN`, how to add an index and prove it's used, why the **order of columns** in an index matters, and why you shouldn't index everything: every index makes writes slower and the file bigger.
+
+Indexes are the first thing to check when a database is slow, in SQLite, PostgreSQL or any other relational database. Knowing how to read a query plan turns "the database is slow" into "this query reads 100,027 rows to return 47", which is a problem you can fix in one line.
+
+In four Terminal Labs you'll build a big version of the café's database, watch a query scan every order, add an index and time it again, try three versions of the index to see why column order matters, measure what an index costs on every insert, and then make it part of the café's schema with a migration and a test.
+</Overview>
+
+<Step id="a-full-table-scan" title="A full table scan: reading every row">
+The café's tills often show a customer's orders, newest first. The query lives in `cafe/orders.py`:
+
+```sql caption="ORDERS_FOR_CUSTOMER, from cafe/orders.py"
+SELECT id, placed_at FROM orders WHERE customer_id = ? ORDER BY placed_at DESC
+```
+
+The `?` is filled in with a customer's id. The rows of `orders` are stored in order of their `id`, the order they were placed, not by customer. So how does SQLite find customer 42's orders? With nothing else to go on, it has only one way: start at the first row and check **every** one, keeping those where `customer_id = 42`. That's a **full table scan**. Then, because the rows it kept are in `id` order, it has to **sort** them by time as a separate step.
+
+With 27 orders, nobody notices. To see what happens as the café grows, the practice repository can build `big.db`: the café plus 2,000 more customers and 100,000 made-up orders, from a fixed seed so everyone gets the same rows. Customer 42 has 47 of them.
+
+You can ask SQLite how it **plans** to run a query, without running it, by putting `EXPLAIN QUERY PLAN` in front:
+
+```text caption="SQLite's plan for customer 42's orders, in big.db with no index"
+(.venv) you@laptop:~/learn-db-practice (lesson-6)$ python -m sqlite3 big.db "EXPLAIN QUERY PLAN SELECT id, placed_at FROM orders WHERE customer_id = 42 ORDER BY placed_at DESC"
+(3, 0, 216, 'SCAN orders')
+(12, 0, 0, 'USE TEMP B-TREE FOR ORDER BY')
+```
+
+Each row is one step of the plan. The numbers at the start are SQLite's own bookkeeping, and can differ between versions; the **words** are what to read:
+
+| Words in the plan                 | What SQLite will do                                                     |
+| --------------------------------- | ----------------------------------------------------------------------- |
+| `SCAN orders`                     | Read every row of `orders`, from first to last                          |
+| `USE TEMP B-TREE FOR ORDER BY`    | Sort the rows it found in a temporary structure, as an extra step       |
+| `SEARCH orders USING INDEX ...`   | Jump straight to the matching rows with an index                        |
+| `... COVERING INDEX ...`          | Everything the query needs is in the index, so the table isn't touched at all |
+
+A scan of 100,027 rows to return 47 is the database doing about two thousand times more reading than it needs to.
+</Step>
+
+<Step id="what-an-index-is" title="What an index is: a sorted B-tree">
+Think of a recipe book. To find every recipe with lemon, you could read every page: a full scan. Or you could turn to the index at the back, where "lemon" sits in alphabetical order with its page numbers beside it. You find "lemon" in a few seconds, because the index is **sorted**, and then go straight to those pages.
+
+A database **index** is the same thing. `CREATE INDEX` makes a separate structure holding the chosen column's values, **sorted**, each with the `rowid` (the row's own number, which for the café's tables is the `id`) of the row it came from:
+
+```text caption="A sketch of an index on orders (customer_id) in big.db: each customer_id, sorted, with its order's id"
+customer_id   order id
+...
+41            94811
+41            94963
+42            1657      <- customer 42 starts here
+42            3137
+...           ...       (47 entries for customer 42, side by side)
+42            97790
+42            98359
+43            347
+...
+```
+
+Because the entries for customer 42 sit **together**, SQLite finds the first one and reads the 47 in a row, then fetches each order by its id. It never looks at the other 99,980.
+
+How does it find the first one so fast? The index is stored as a **B-tree**: a tree that's short and very wide. Each node holds hundreds of sorted keys and fits in one page of the file, so a few hundred keys at the top point to a few hundred nodes below, and so on. Finding one value among 100,000 takes about three page reads; among 100 million, about four. In Big O terms a scan is O(n) and a B-tree search is O(log n). (The Data Structures & Algorithms Lesson Trees builds a small search tree and explains why keeping it **balanced** matters; a B-tree is always balanced.)
+
+<PreferenceBlock for="visual" title="Picture the tree">
+
+Picture a library. The sign at the door says "A–H left, I–P middle, Q–Z right" (the root). Each aisle's sign splits its range again (the branches). Each shelf holds the books in order (the leaves). You walk past two or three signs to reach the right shelf, whether the library has a thousand books or a million.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="scan-to-search" title="From SCAN to SEARCH">
+Making an index is one statement. Give it a name, the table, and the columns in brackets:
+
+```sql caption="An index on customer_id, then placed_at"
+CREATE INDEX orders_by_customer ON orders (customer_id, placed_at);
+```
+
+SQLite reads the table once to build the index, and from then on keeps it up to date by itself. You never mention an index in a query: the **query planner**, the part of the database that chooses how to run each query, decides whether to use it. That's why `EXPLAIN QUERY PLAN` matters. It's how you check that the planner did what you hoped.
+
+To measure the difference, this Lesson uses Python's `timeit`, which runs a statement many times and reports the **best** time per run. It looks like a lot to type, so here it is in parts:
+
+| Part                                                | What it does                                               |
+| --------------------------------------------------- | ---------------------------------------------------------- |
+| `python -m timeit`                                  | Python's timer                                             |
+| `-s "import sqlite3; db = sqlite3.connect('big.db')"` | **Setup**, run once and not timed: open `big.db`          |
+| `"db.execute('SELECT ...').fetchall()"`             | The statement timed: run the query and fetch every row     |
+
+**Your times will be different from the ones shown**, perhaps very different. They depend on your computer, what else it's doing, and your SQLite version, and they change a little every run. What stays the same is the **size of the gap** between scanning and searching.
+
+In this Terminal Lab you'll start Lesson 6, build `big.db`, read the plan and time the query, add the index, and do both again. Then you'll see how much room the index takes.
+
+<TerminalLab id="scan-then-search" />
+</Step>
+
+<Step id="composite-indexes" title="Composite indexes: column order matters">
+The index you made has **two** columns, `(customer_id, placed_at)`. An index on more than one column is a **composite index**. Its entries are sorted by the first column, and then, among entries with the same first column, by the second, just like a phone book sorted by surname and then first name.
+
+That's why it beats an index on `customer_id` alone. Inside customer 42's entries, the orders are **already sorted by time**, so SQLite reads them backwards for `ORDER BY placed_at DESC` and never needs a separate sort. And since the index holds `customer_id`, `placed_at` and the `rowid` (which **is** the order's `id`), the query's every column is in the index: a **covering index**, so the table itself is never read.
+
+But the order of the columns matters a great deal. A phone book helps you find every "Shah"; it's no help at all for finding every "Priya", because the Priyas are scattered through the whole book. An index can only jump using its **leftmost** columns:
+
+| Index                                | Plan for customer 42's orders, newest first                      | Why                                                          |
+| ------------------------------------ | ---------------------------------------------------------------- | ------------------------------------------------------------ |
+| `ON orders (customer_id)`            | `SEARCH ... (customer_id=?)`, then `USE TEMP B-TREE FOR ORDER BY` | Jumps to customer 42, but their orders still need sorting    |
+| `ON orders (placed_at, customer_id)` | `SCAN orders USING COVERING INDEX ...`                           | Sorted by time first, so customer 42 is spread all through it |
+| `ON orders (customer_id, placed_at)` | `SEARCH ... COVERING INDEX ... (customer_id=?)`                  | Jumps to customer 42, already in time order                   |
+
+A useful rule of thumb for a composite index: put the columns you test with `=` **first**, then the column you sort by or test with a range (`>`, `<`, `BETWEEN`). One well-ordered composite index can also serve queries on its leading columns alone: `(customer_id, placed_at)` serves `WHERE customer_id = 42` too, so you don't need a separate index on `customer_id`. It can't help a query on `placed_at` alone.
+
+In this Terminal Lab you'll try all three indexes on `big.db` and read each plan, then ask about a query the right index can't help.
+
+<TerminalLab id="column-order" />
+</Step>
+
+<Step id="indexes-you-already-have" title="Indexes you already have">
+Before adding an index, check what's there. SQLite lists every index in its own table, `sqlite_schema`:
+
+```text caption="The indexes in big.db, after you made orders_by_customer"
+(.venv) you@laptop:~/learn-db-practice (lesson-6)$ python -m sqlite3 big.db "SELECT name, tbl_name FROM sqlite_schema WHERE type = 'index'"
+('sqlite_autoindex_customers_1', 'customers')
+('sqlite_autoindex_menu_items_1', 'menu_items')
+('sqlite_autoindex_order_lines_1', 'order_lines')
+('sqlite_autoindex_allergens_1', 'allergens')
+('sqlite_autoindex_menu_item_allergens_1', 'menu_item_allergens')
+('orders_by_customer', 'orders')
+```
+
+You only made the last one. The others are **automatic indexes**: a database can't check that a `UNIQUE` column or a composite `PRIMARY KEY` has no repeats without a sorted list to look in, so it makes one. `sqlite_autoindex_customers_1` is the index behind `customers.email`'s `UNIQUE`, and it speeds up lookups by email for free. An `INTEGER PRIMARY KEY` needs no extra index at all: it **is** the `rowid` the table is stored by.
+
+```text caption="Finding a customer by email or by id: both are searches already"
+(.venv) you@laptop:~/learn-db-practice (lesson-6)$ python -m sqlite3 big.db "EXPLAIN QUERY PLAN SELECT * FROM customers WHERE email = 'priya@example.com'"
+(3, 0, 39, 'SEARCH customers USING INDEX sqlite_autoindex_customers_1 (email=?)')
+(.venv) you@laptop:~/learn-db-practice (lesson-6)$ python -m sqlite3 big.db "EXPLAIN QUERY PLAN SELECT * FROM customers WHERE id = 42"
+(2, 0, 33, 'SEARCH customers USING INTEGER PRIMARY KEY (rowid=?)')
+```
+
+Two surprises are worth knowing. A **foreign key doesn't get an index** of its own, in SQLite or PostgreSQL. And a composite key's index only helps with its **first** column. `order_lines`' primary key is `(order_id, menu_item_id)`, so counting Lattes by `menu_item_id` can't jump:
+
+```text caption="Counting one item's order lines: the primary key's index starts with the wrong column"
+(.venv) you@laptop:~/learn-db-practice (lesson-6)$ python -m sqlite3 big.db "EXPLAIN QUERY PLAN SELECT count(*) FROM order_lines WHERE menu_item_id = 3"
+(3, 0, 213, 'SCAN order_lines USING COVERING INDEX sqlite_autoindex_order_lines_1')
+```
+
+It scans the whole index, which is smaller than the table but still all 200,002 entries. If the café asked that question often, an index on `order_lines (menu_item_id)` would be worth adding. Searching by a column with no index at all, such as a customer's `name`, gives a plain `SCAN customers`.
+</Step>
+
+<Step id="the-cost-of-an-index" title="What an index costs">
+If indexes make reads so much faster, why not index every column? Because an index isn't free. It's a second copy of its columns that the database must keep **exactly** in step with the table, forever:
+
+| Cost              | Why                                                                                      | In the café                                                       |
+| ----------------- | ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| **Slower writes** | Every `INSERT` and `DELETE` must also change every index on the table, and an `UPDATE` must change each index that holds a changed column | Each new order is written to `orders` **and** to `orders_by_customer` |
+| **More space**    | The index holds its own copy of the columns, plus each row's id                          | `orders_by_customer` is about 2.8 MB, nearly the size of `orders` |
+| **More choice**   | The planner has more options to weigh, and an index nobody's query uses is pure cost       | An index on `placed_at, customer_id` that no query starts with      |
+
+For the café, the trade is easy: orders are read far more often than they're placed, and one index roughly doubles the cost of an insert that already takes well under a microsecond. A table that's written constantly and rarely read, such as a log of every till button pressed, is the opposite case: there, each extra index is cost with little gain.
+
+So add indexes for the queries you **actually** run, and check them:
+
+1. Find the slow, frequent query (measure; don't guess).
+2. Run `EXPLAIN QUERY PLAN` and look for `SCAN` on a big table, or `USE TEMP B-TREE` for a sort.
+3. Add an index on the `WHERE` columns, `=` ones first, then the `ORDER BY` or range column.
+4. Run `EXPLAIN QUERY PLAN` again to check it says `SEARCH`, and time it again.
+5. Drop indexes no query uses.
+
+In this Terminal Lab you'll time 100,000 inserts with the index, drop it, and time them again without. `timeit` here runs the insert 100,000 times inside one transaction that is never committed, so none of the rows are kept: `big.db` is left exactly as it was.
+
+<TerminalLab id="what-an-index-costs" />
+</Step>
+
+<Step id="make-it-part-of-the-schema" title="Make the index part of the schema">
+An index typed into the shell exists only in that one `big.db`. Every other copy of the café's database, on every till and every developer's laptop, still scans. To give everyone the index, it has to become part of the **schema**, the SQL that builds the database. In the café, that's a new numbered file in `migrations/`:
+
+```sql caption="migrations/003_index_orders_by_customer.sql, at lesson-6-done"
+-- Find a customer's orders without reading every order (Lesson 6). The columns are in this order on purpose:
+-- customer_id first, to jump to one customer, then placed_at, so their orders are already sorted by time.
+CREATE INDEX orders_by_customer ON orders (customer_id, placed_at);
+```
+
+`python -m cafe.build` runs every migration in number order, so from now on every database it builds has the index. Lesson 9, Migrations, shows how an existing database picks up a new migration without being rebuilt. The comment matters too: it tells the next developer why the columns are in that order, so nobody "tidies" them into the wrong one.
+
+A test keeps it that way. `tests/test_indexes.py` at `lesson-6-done` asks SQLite for the plan of the real query and checks the words, so if someone drops the index or changes the query so it can't be used, a test fails:
+
+```python caption="A test that the café's query searches, from tests/test_indexes.py"
+def test_finding_a_customers_orders_uses_an_index(db):
+    steps = plan(db, ORDERS_FOR_CUSTOMER, 42)
+    assert any(step.startswith("SEARCH orders USING") and "INDEX" in step for step in steps), steps
+    assert not any(step.startswith("SCAN orders") for step in steps), steps
+```
+
+<TryIt>
+
+Write `migrations/003_index_orders_by_customer.sql` yourself with your editor, or bring it in with `git checkout lesson-6-done -- migrations/003_index_orders_by_customer.sql`. Then run `python -m pytest -q`.
+
+</TryIt>
+
+In this Terminal Lab you'll bring in the tests, watch them fail, add the migration, and see every test pass and the rebuilt `big.db` search.
+
+<TerminalLab id="add-the-migration" />
+
+<PreferenceBlock for="reading-writing" title="Design an index">
+
+The kitchen screen runs `SELECT order_id, quantity FROM order_lines WHERE menu_item_id = ? AND order_id > ?` many times a minute. Write the `CREATE INDEX` you'd add, with the columns in the right order, and say what `EXPLAIN QUERY PLAN` should show afterwards. (One answer: `CREATE INDEX order_lines_by_item ON order_lines (menu_item_id, order_id)`: the `=` column first, then the range. The plan should say `SEARCH order_lines USING INDEX order_lines_by_item (menu_item_id=? AND order_id>?)`.)
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Without an index, SQLite finds rows with a full table scan: it reads every row. `EXPLAIN QUERY PLAN` shows this as `SCAN`, and an extra sort as `USE TEMP B-TREE FOR ORDER BY`.
+- An index is a sorted copy of some columns, stored as a B-tree, so the database can jump to matching rows in a few page reads (`SEARCH ... USING INDEX`). In `big.db` that made customer 42's orders about a hundred times faster; your times will differ, the gap won't.
+- In a composite index, order matters: it can only jump using its leftmost columns. Put `=` columns first, then the sort or range column, and it can also return rows already sorted, or cover the query entirely.
+- Every index costs space and makes every insert, delete and relevant update slower, so index the queries you really run, check the plan before and after, and drop indexes nothing uses.
+- `PRIMARY KEY` and `UNIQUE` already make indexes; foreign keys don't. Put new indexes in a migration, with a test that checks the plan, so every copy of the database has them.
+</KeyPoints>

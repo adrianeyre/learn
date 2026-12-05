@@ -1,0 +1,193 @@
+# The café's CI/CD pipeline, secured (CI/CD with GitHub Actions › Securing Your Pipelines):
+# - every action is pinned to a full commit SHA, with its version in a comment (Dependabot keeps them up to date);
+# - the GITHUB_TOKEN is read-only unless a job says otherwise, and each job asks only for what it needs;
+# - actions/checkout doesn't leave Git credentials on the runner, and every job has a time limit;
+# - untrusted values reach scripts through `env`, never pasted into the script with ${{ }};
+# - production proves who it is with a short-lived OpenID Connect (OIDC) token, not a long-lived cloud key;
+# - there is no pull_request_target trigger: pull requests run with a read-only token and no secrets.
+# Set up as in the earlier Lessons: the CAFE_NAME variable, the ADMIN_TOKEN secret, and the staging and production
+# environments, each with a DEPLOY_TOKEN secret and production with a required reviewer.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# The default for every job: read the code, nothing else.
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Checks
+    uses: ./.github/workflows/python-checks.yml
+    with:
+      python-versions: '["3.13", "3.14", "3.15"]'
+
+  smoke:
+    name: Smoke test
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CAFE_NAME: ${{ vars.CAFE_NAME || 'Learn Café' }}
+      ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
+    steps:
+      - name: Check the secret is set
+        run: |
+          if [ -z "$ADMIN_TOKEN" ]; then
+            echo "::error::The ADMIN_TOKEN secret isn't set. Run: gh secret set ADMIN_TOKEN"
+            exit 1
+          fi
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up the café
+        uses: ./.github/actions/setup-cafe
+        with:
+          requirements: requirements.txt
+      - name: Start the café
+        env:
+          DATA_DIR: ${{ runner.temp }}/cafe-data
+        run: gunicorn --bind 127.0.0.1:8000 --daemon app.main:app
+      - name: Say hello to the café
+        run: curl --silent --show-error --fail --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8000/
+      - name: Clearing orders needs the admin token
+        run: |
+          without="$(curl --silent --output /dev/null --write-out '%{http_code}' -X DELETE http://127.0.0.1:8000/orders)"
+          with="$(curl --silent --output /dev/null --write-out '%{http_code}' -X DELETE \
+            --header "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8000/orders)"
+          echo "Without the token: $without. With the token: $with."
+          [ "$without" = 401 ] && [ "$with" = 204 ]
+
+  image:
+    name: Docker image
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      image: ${{ steps.name.outputs.image }}
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Name the image
+        id: name
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - name: Build the image, tagged with the commit SHA
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+        run: |
+          docker build --tag "$IMAGE:$GITHUB_SHA" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" .
+      - name: Check the image runs
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+        run: docker run --rm "$IMAGE:$GITHUB_SHA" python -c "import app.main; print('The image can load the café')"
+      - name: Save the image to a file
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+        run: docker save "$IMAGE:$GITHUB_SHA" | gzip > learn-cafe-image.tar.gz
+      - name: Upload the image as an artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: learn-cafe-image
+          path: learn-cafe-image.tar.gz
+          retention-days: 1
+
+  publish:
+    name: Push the image
+    needs: [image, smoke]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Only this job may write packages.
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ${{ needs.image.outputs.image }}
+    steps:
+      - name: Download the image the image job built
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: learn-cafe-image
+      - name: Load the image into Docker
+        run: docker load --input learn-cafe-image.tar.gz
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push the image
+        run: |
+          docker tag "$IMAGE:$GITHUB_SHA" "$IMAGE:latest"
+          docker push "$IMAGE:$GITHUB_SHA"
+          docker push "$IMAGE:latest"
+
+  deploy-staging:
+    name: Deploy to staging
+    needs: [image, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: staging
+      url: ${{ vars.CAFE_URL }}
+    concurrency: staging
+    steps:
+      - name: Deploy the image (pretend)
+        env:
+          IMAGE: ${{ needs.image.outputs.image }}
+          ENVIRONMENT: staging
+          DEPLOY_TOKEN: ${{ secrets.DEPLOY_TOKEN }}
+        run: |
+          if [ -z "$DEPLOY_TOKEN" ]; then
+            echo "::error::The $ENVIRONMENT environment has no DEPLOY_TOKEN secret. Run: gh secret set DEPLOY_TOKEN --env $ENVIRONMENT"
+            exit 1
+          fi
+          echo "Deploying $IMAGE:$GITHUB_SHA to $ENVIRONMENT"
+          echo "### Deployed \`$IMAGE:$GITHUB_SHA\` to $ENVIRONMENT" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-production:
+    name: Deploy to production
+    needs: [image, deploy-staging]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: production
+      url: ${{ vars.CAFE_URL }}
+    concurrency: production
+    permissions:
+      contents: read
+      # Lets this job ask GitHub for an OIDC token. A cloud provider can trust that token instead of a stored key.
+      id-token: write
+    steps:
+      - name: Show what an OIDC token proves
+        run: |
+          token="$(curl --silent --fail --header "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=learn-cafe" | python3 -c 'import json, sys; print(json.load(sys.stdin)["value"])')"
+          echo "::add-mask::$token"
+          # Print only the token's claims (who and where this job is), never the token itself.
+          echo "$token" | python3 -c '
+          import base64, json, sys
+          payload = sys.stdin.read().split(".")[1]
+          claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+          print(json.dumps({key: claims.get(key) for key in ("iss", "aud", "sub", "repository", "ref", "environment")}, indent=2))'
+      - name: Deploy the image (pretend)
+        env:
+          IMAGE: ${{ needs.image.outputs.image }}
+          ENVIRONMENT: production
+          DEPLOY_TOKEN: ${{ secrets.DEPLOY_TOKEN }}
+        run: |
+          if [ -z "$DEPLOY_TOKEN" ]; then
+            echo "::error::The $ENVIRONMENT environment has no DEPLOY_TOKEN secret. Run: gh secret set DEPLOY_TOKEN --env $ENVIRONMENT"
+            exit 1
+          fi
+          echo "Deploying $IMAGE:$GITHUB_SHA to $ENVIRONMENT"
+          echo "### Deployed \`$IMAGE:$GITHUB_SHA\` to $ENVIRONMENT" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,163 @@
+# Terminal Labs for Event-Driven Architecture › Event Notification vs Event-Carried State Transfer
+labs:
+  - id: thin-events-and-a-broken-till
+    title: Take the till offline
+    intro: You've built the café practice repository and activated its virtual environment (Lesson 1 shows how). Start the Lesson, place an order, then see what happens to the kitchen when the till can't answer questions.
+    prompt: '(.venv) you@laptop:~/learn-eda-practice (main)$'
+    points: 30
+    steps:
+      - guide: '`git switch --create` makes a new branch and switches to it. Adding a tag name at the end starts the branch from that tag, so `lesson-4-start` gives you the café exactly as this Lesson begins.'
+        task: Type `git switch --create lesson-4 lesson-4-start` and press Enter.
+        hint: '`-c` is the short form of `--create`. If the branch already exists, use `--force-create` (or `-C`) to start it again.'
+        accept:
+          - git switch --create lesson-4 lesson-4-start
+          - git switch -c lesson-4 lesson-4-start
+          - git checkout -b lesson-4 lesson-4-start
+        output: |
+          Switched to a new branch 'lesson-4'
+        prompt: '(.venv) you@laptop:~/learn-eda-practice (lesson-4)$'
+        explain: You're on your own `lesson-4` branch, with the café whose `OrderPlaced` event only holds an order id.
+
+      - guide: '`python -m cafe order` sends a `PlaceOrder` command to the till. List the items, then `--customer` gives the name for loyalty points.'
+        task: Type `python -m cafe order latte scone --customer Ali` and press Enter.
+        hint: Two items with a space between them, then `--customer Ali`.
+        accept:
+          - python -m cafe order latte scone --customer Ali
+          - python -m cafe order latte scone --customer=Ali
+          - python -m cafe order --customer Ali latte scone
+        output: |
+          till: received PlaceOrder(items=('latte', 'scone'), customer='Ali')
+          till: order 1 for Ali: latte, scone (£6.00)
+          till: published OrderPlaced(order_id=1)
+          kitchen: making latte, scone for order 1
+          kitchen: published OrderReady(order_id=1)
+          screen: order 1 preparing
+          stock: milk 9 left, scones 4 left
+          loyalty: Ali has 12 points
+          screen: order 1 ready to collect
+        explain: 'Look at the third line: the event is just `OrderPlaced(order_id=1)`. Yet the kitchen knew to make a latte and a scone, and loyalty knew the total. They found that out somewhere else.'
+
+      - guide: '`grep -n` searches files for some text and prints each matching line with its line number. `cafe/*.py` means every Python file in the `cafe` folder.'
+        task: Type `grep -n "find_order" cafe/*.py` and press Enter.
+        hint: Put `find_order` in quotes, then a space, then `cafe/*.py`.
+        accept:
+          - grep -n "find_order" cafe/*.py
+          - grep -n find_order cafe/*.py
+          - grep -rn "find_order" cafe
+          - grep -rn find_order cafe
+        output: |
+          cafe/app.py:13:    kitchen = Kitchen(bus, till.find_order)
+          cafe/app.py:15:    stock = Stock(bus, till.find_order)
+          cafe/app.py:16:    loyalty = Loyalty(bus, till.find_order)
+          cafe/kitchen.py:7:    def __init__(self, bus, find_order):
+          cafe/kitchen.py:12:        self.find_order = find_order
+          cafe/kitchen.py:18:        order = self.find_order(event.order_id)
+          cafe/loyalty.py:7:    def __init__(self, bus, find_order):
+          cafe/loyalty.py:10:        self.find_order = find_order
+          cafe/loyalty.py:16:        order = self.find_order(event.order_id)
+          cafe/stock.py:10:    def __init__(self, bus, find_order):
+          cafe/stock.py:14:        self.find_order = find_order
+          cafe/stock.py:29:        order = self.find_order(event.order_id)
+          cafe/till.py:40:    def find_order(self, order_id):
+        explain: 'The last line is the till''s own `find_order` method. The kitchen, stock room and loyalty scheme are each given it, and each calls it as soon as an `OrderPlaced` event arrives. That''s event notification: the event says "order 1 changed", and they ask the till for the rest.'
+
+      - guide: '`--break till` pretends the till goes offline straight after taking the order, so nobody can look an order up.'
+        task: Type `python -m cafe order latte scone --customer Ali --break till` and press Enter.
+        hint: The same order as before, with `--break till` on the end.
+        accept:
+          - python -m cafe order latte scone --customer Ali --break till
+          - python -m cafe order latte scone --break till --customer Ali
+          - python -m cafe order latte scone --customer=Ali --break=till
+        output: |
+          till: received PlaceOrder(items=('latte', 'scone'), customer='Ali')
+          till: order 1 for Ali: latte, scone (£6.00)
+          till: published OrderPlaced(order_id=1)
+          ✗ kitchen failed on OrderPlaced: till is down, so order 1 can't be looked up
+          screen: order 1 preparing
+          ✗ stock failed on OrderPlaced: till is down, so order 1 can't be looked up
+          ✗ loyalty failed on OrderPlaced: till is down, so order 1 can't be looked up
+        explain: The order was taken and announced, but three parts couldn't do anything with it. Nobody makes the latte, the milk isn't counted and Ali gets no points. Only the screen worked, because the order number was all it needed. Asking back tied every subscriber to the till.
+
+  - id: events-that-carry-the-order
+    title: Carry the whole order in the event
+    intro: Carrying on from the last Lab, you're on your `lesson-4` branch. Bring in the change that puts the whole order into `OrderPlaced`, then take the till offline again.
+    prompt: '(.venv) you@laptop:~/learn-eda-practice (lesson-4)$'
+    points: 40
+    steps:
+      - guide: '`git merge --ff-only` moves your branch forward to another commit, as long as that only means adding commits on top (a fast-forward). `lesson-4-done` is the café at the end of this Lesson. Git lists every file the change touches.'
+        task: Type `git merge --ff-only lesson-4-done` and press Enter.
+        hint: Two hyphens before `ff-only`, then the tag name.
+        accept:
+          - git merge --ff-only lesson-4-done
+          - git merge lesson-4-done --ff-only
+          - git merge lesson-4-done
+        output: |
+          Updating 225617a..c79cc04
+          Fast-forward
+           cafe/app.py        |  6 +++---
+           cafe/kitchen.py    | 14 ++++++--------
+           cafe/loyalty.py    | 10 ++++------
+           cafe/messages.py   |  5 +++++
+           cafe/stock.py      |  6 ++----
+           cafe/till.py       |  2 +-
+           tests/test_till.py |  8 ++++++++
+           7 files changed, 29 insertions(+), 22 deletions(-)
+        explain: Your branch now has the change. The kitchen, stock room and loyalty scheme got shorter, because they no longer look anything up. The commit ids are the same on every computer, because the practice repository fixes every author and date.
+
+      - guide: '`git diff` shows the lines that changed between two commits. Adding `-- cafe/messages.py` limits it to that one file. Lines starting with `+` were added.'
+        task: Type `git diff lesson-4-start lesson-4-done -- cafe/messages.py` and press Enter.
+        hint: The start tag, the done tag, then two hyphens and the file name.
+        accept:
+          - git diff lesson-4-start lesson-4-done -- cafe/messages.py
+          - git diff lesson-4-start lesson-4-done cafe/messages.py
+          - git diff lesson-4-start..lesson-4-done -- cafe/messages.py
+        output: |
+          diff --git a/cafe/messages.py b/cafe/messages.py
+          index 620515c..4db8ccb 100644
+          --- a/cafe/messages.py
+          +++ b/cafe/messages.py
+          @@ -45,7 +45,12 @@ class RefundOrder(Command):
+
+           @dataclass(frozen=True)
+           class OrderPlaced(Event):
+          +    """Carries everything a subscriber needs, so none of them has to ask the till."""
+          +
+               order_id: int
+          +    customer: str | None
+          +    items: tuple
+          +    total: int
+
+
+           @dataclass(frozen=True)
+        explain: "`OrderPlaced` gained three fields: the customer, the items and the total. That's event-carried state transfer: the event carries the state that subscribers need."
+
+      - guide: Take the till offline again, with exactly the same order.
+        task: Type `python -m cafe order latte scone --customer Ali --break till` and press Enter.
+        hint: The same command as before, with `--break till` on the end.
+        accept:
+          - python -m cafe order latte scone --customer Ali --break till
+          - python -m cafe order latte scone --break till --customer Ali
+          - python -m cafe order latte scone --customer=Ali --break=till
+        output: |
+          till: received PlaceOrder(items=('latte', 'scone'), customer='Ali')
+          till: order 1 for Ali: latte, scone (£6.00)
+          till: published OrderPlaced(order_id=1, customer='Ali', items=('latte', 'scone'), total=600)
+          kitchen: making latte, scone for order 1
+          kitchen: published OrderReady(order_id=1)
+          screen: order 1 preparing
+          stock: milk 9 left, scones 4 left
+          loyalty: Ali has 12 points
+          screen: order 1 ready to collect
+        explain: 'Everything worked, with the till still offline. The published event now shows the whole order, so every subscriber had what it needed without asking.'
+
+      - guide: Finish by running every test, quietly.
+        task: Type `python -m pytest -q` and press Enter.
+        hint: '`-q` keeps the report short.'
+        accept:
+          - python -m pytest -q
+          - python -m pytest --quiet
+          - pytest -q
+        output: |
+          ................                                                         [100%]
+          16 passed in 0.01s
+        explain: All 16 tests pass, including a new one that places an order with the till down. The time will be a little different on your computer.

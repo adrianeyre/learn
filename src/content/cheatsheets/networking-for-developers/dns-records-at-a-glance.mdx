@@ -1,0 +1,93 @@
+---
+title: DNS Records at a Glance
+description: The DNS record types and what each is for, how TTLs and caching decide when a change shows up, and the order a name is looked up in, with dig examples from the Learn Café's learn-cafe.test zone.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    DiG: '9.20.30'
+    CoreDNS: '1.15.0'
+    Docker Compose: '5.8.1'
+---
+
+## What a record is
+
+**DNS** turns names into the addresses and other facts that programs need. Each fact is a **record**, kept in a **zone** (all the records for one domain, such as `learn-cafe.test`) on that zone's **authoritative** DNS server. `dig +noall +answer` prints records one per line:
+
+```text caption="dig +noall +answer www.learn-cafe.test, run in the toolbox: a CNAME, then the A record it points to (dig separates the columns with tabs)"
+www.learn-cafe.test.  60  IN  CNAME  learn-cafe.test.
+learn-cafe.test.      60  IN  A      172.30.80.10
+```
+
+From left to right: the **name** (the final dot means "this is the full name"), the **TTL** (how many seconds the answer may be cached), the class (`IN`, for Internet, always), the **type** of record and its **value**.
+
+## Record types
+
+| Type      | What it's for                                                   | In the Learn Café (`dig +short NAME TYPE`)    |
+| --------- | --------------------------------------------------------------- | --------------------------------------------- |
+| **A**     | The name's IPv4 address                                         | `learn-cafe.test` → `172.30.80.10`             |
+| **AAAA**  | The name's IPv6 address ("quad A")                              | `ipv6.learn-cafe.test` → `fd00:cafe::10`        |
+| **CNAME** | "This name is another name for…": an alias. Follow it, then look again | `www.learn-cafe.test` → `learn-cafe.test.` |
+| **MX**    | Which server takes the domain's email; lower number is tried first | `learn-cafe.test` → `10 mail.learn-cafe.test.` |
+| **TXT**   | Any text: email rules (SPF), proof that you own a domain, settings | `"v=spf1 mx -all"`, `"opening-hours=07:00-18:00"` |
+| **NS**    | Which DNS servers are authoritative for the zone                | `learn-cafe.test` → `ns.learn-cafe.test.`        |
+| **SOA**   | The zone's own settings: main server, contact, serial number and timers | `ns.learn-cafe.test. hostmaster.learn-cafe.test. 2026120301 3600 600 86400 60` |
+| **PTR**   | Reverse lookup: the name for an address (`dig -x ADDRESS`)      | `dig -x 172.30.80.10` → `learn-cafe-proxy-1.learn-cafe_cafe.` (from Docker's DNS) |
+| **SRV**   | Which host and port offer a service, such as `_sip._tcp.example.com` | not in the café                            |
+| **CAA**   | Which certificate authorities may issue certificates for the domain | not in the café                           |
+
+**CNAME rules.** A name with a CNAME can't have any other record, so the bare domain (`learn-cafe.test`, the zone **apex**) can't be a CNAME: it needs its own A, MX and NS records. Keep CNAME chains short; every link is another lookup.
+
+**No answer?** `NOERROR` with `ANSWER: 0` means the name exists but has no record of that type (`dig learn-cafe.test AAAA`). `NXDOMAIN` means the name doesn't exist at all.
+
+## TTLs and caching
+
+Every answer can be **cached** (remembered) for its TTL in seconds: by the resolver, your computer and your browser. Until the TTL runs out, they don't ask again, so a changed record can take up to one TTL to show up everywhere.
+
+| TTL         | Good for                                                               |
+| ----------- | ---------------------------------------------------------------------- |
+| 60–300      | Records that may change soon: the café uses `$TTL 60`, so a change shows up within a minute |
+| 3600        | Most records, most of the time (one hour)                               |
+| 86400       | Records that hardly ever change, such as NS (one day)                   |
+
+- A cache counts down. The café's DNS server caches names from the internet for up to 30 seconds (`cache 30` in `dns/Corefile`), so `dig +noall +answer example.com` twice, 6 seconds apart, shows `30`, then `24` (the addresses depend on where you are).
+- **Before a planned change**, lower the TTL, wait for the old TTL to run out, make the change, then raise it again.
+- **"No such name" is cached too**, for the last number in the SOA record (60 in the café). Add a record just after someone looked for it, and they keep seeing `NXDOMAIN` until that runs out.
+- Change the SOA **serial** whenever you change a zone, so other DNS servers know to copy it.
+
+## dig for DNS
+
+| Command                                 | What it does                                            |
+| --------------------------------------- | ------------------------------------------------------- |
+| `dig +short learn-cafe.test MX`         | One record type, just the values                        |
+| `dig +noall +answer learn-cafe.test TXT` | The answer lines, with names and TTLs                  |
+| `dig @172.30.80.53 learn-cafe.test`     | Ask one server directly, skipping caches in between      |
+| `dig @127.0.0.1 -p 8053 learn-cafe.test` | From your computer: the café's DNS server's published port |
+| `dig -x 172.30.80.10`                   | Reverse lookup (PTR)                                    |
+| `dig +trace example.com`                | Ask root, then each server in turn, yourself (needs the internet) |
+
+| dig's `status:`    | It means                                                     |
+| ------------------ | ------------------------------------------------------------ |
+| `status: NOERROR`  | It worked (check `ANSWER:` is more than 0)                    |
+| `status: NXDOMAIN` | No such name: check the spelling, or that the record exists   |
+| `status: SERVFAIL` | The server couldn't get an answer: a broken zone or upstream |
+| `status: REFUSED`  | That server won't answer you: ask the right one               |
+
+## Lookup order
+
+When a program asks for `learn-cafe.test`, the first place with an answer wins:
+
+![The order a name is looked up in. A program checks four places in turn and stops at the first answer: 1, its own cache; 2, the hosts file, /etc/hosts; 3, the resolver in /etc/resolv.conf; 4, a DNS server, which for the café is 172.30.80.53. On the internet, a recursive resolver asks a root server, then the .test servers, then the authoritative server for learn-cafe.test. Every answer is cached for its TTL, and dig skips steps 1 and 2.](/cheatsheets/networking-for-developers/dns-lookup-order.svg)
+
+1. **The program's own cache**, if it has one (browsers do).
+2. **The hosts file**, `/etc/hosts` (on Windows, `C:\Windows\System32\drivers\etc\hosts`). `hosts: files dns` in `/etc/nsswitch.conf` means "the file, then DNS".
+3. **The resolver** named in `/etc/resolv.conf`. In a container that's Docker's DNS, `127.0.0.11`: it answers container names such as `menu-1` itself and passes the rest on, in the toolbox to the café's DNS server.
+4. **A DNS server.** The café's, `172.30.80.53`, is **authoritative** for `learn-cafe.test`, so `dig` shows `flags: qr aa` (**a**uthoritative **a**nswer). For other names, a **recursive resolver** asks a **root** server, then the top-level domain's servers, then the authoritative server, caching every answer for its TTL.
+
+`dig` always asks DNS and skips the hosts file; `getent hosts NAME` follows the same order as your programs. When they disagree, look in `/etc/hosts`:
+
+```text caption="In the toolbox, after adding 127.0.0.1 learn-cafe.test to /etc/hosts: programs use the file, dig doesn't"
+toolbox:~# getent hosts learn-cafe.test
+127.0.0.1         learn-cafe.test  learn-cafe.test
+toolbox:~# dig +short learn-cafe.test
+172.30.80.10
+```

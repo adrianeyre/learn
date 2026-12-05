@@ -1,0 +1,161 @@
+---
+title: OpenTelemetry
+description: Learn how OpenTelemetry splits into an API your code calls and an SDK that processes and exports what it records, rename the café's span attributes by OpenTelemetry's semantic conventions, and see why swapping where telemetry goes never touches the services' code.
+estimatedMinutes: 30
+recommendedLessons:
+  - observability/metrics
+  - observability/traces-and-spans
+  - observability/following-a-request-across-services
+  - solid/dependency-inversion
+  - command-line/environment-variables-path
+relatedCheatsheets:
+  - logs-metrics-and-traces-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    OpenTelemetry SDK: '1.45.3'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+Every metric and span the café has made so far has come from **OpenTelemetry**: an open standard, and a set of free libraries in most programming languages, for making telemetry and sending it somewhere. It's run by the Cloud Native Computing Foundation and supported by nearly every monitoring tool, open source and paid. You've used it in the last four Lessons without stopping to look at how it's built. This Lesson looks.
+
+It matters because telemetry outlives tools. A team might start by writing spans to a file, move to an open-source tracing tool such as Jaeger, then to a paid service such as Datadog or Honeycomb. If the code that **makes** telemetry is tied to one tool, every move means changing every service. OpenTelemetry splits the job in two: an **API** that the services call, and an **SDK** that decides what happens to the result, set up in one place. Change the SDK set-up and the services don't notice.
+
+You'll meet the parts of the pipeline (providers, processors, metric readers, exporters and the resource), then the **semantic conventions**: OpenTelemetry's agreed names for common attributes, so that every tool knows that `http.response.status_code` is an HTTP status, which a made-up name like `status` can't promise.
+
+In the Terminal Labs you'll look at the made-up attribute names on a failed order, bring in the tests and code from `lesson-8-done` that rename them by the conventions and add `error.type`, then prove that only one file in the café uses the SDK, and change the café's resource with an environment variable, without touching any code.
+</Overview>
+
+<Step id="api-and-sdk" title="The API and the SDK">
+OpenTelemetry comes in two halves, and the café keeps them apart on purpose.
+
+The **API** is what the services' code calls: `trace.get_tracer`, `start_as_current_span`, `set_attribute`, `metrics.get_meter`, `create_counter` and `propagate.inject`. It's a thin layer that says **what** to record. On its own, the API does nothing at all: with no SDK set up, every span and every measurement is quietly thrown away. That's deliberate. A library can be fully instrumented with the API and cost almost nothing in a program that doesn't collect telemetry.
+
+The **SDK** (software development kit) is the engine behind the API. It decides **what happens** to everything recorded: which spans to keep, when to send them, and where to. It's set up once, when each service starts, and nowhere else.
+
+In the café, only `cafe/telemetry.py` imports the SDK, from packages whose names start `opentelemetry.sdk`. `cafe/orders.py`, `cafe/kitchen.py` and `cafe/context.py` never touch the SDK. They import from the API (and, once this Lesson is done, the list of attribute names you'll meet in Semantic conventions):
+
+```python caption="The OpenTelemetry API imports at the top of cafe/orders.py"
+from opentelemetry import metrics, propagate, trace
+from opentelemetry.trace import SpanKind, Status, StatusCode
+```
+
+This is the same idea as **dependency inversion** in SOLID: the services depend on a small, stable interface (the API), and the details (the SDK and its exporters) are plugged in from outside. The tests use it too. `tests/conftest.py` sets up the SDK with an **in-memory exporter** instead of files, then runs the very same `Orders` and `Kitchen` code.
+</Step>
+
+<Step id="the-pipeline" title="Providers, processors and exporters">
+Inside the SDK, telemetry flows through a short **pipeline**. Here's the café's, in `cafe/telemetry.py`:
+
+```python caption="The café's whole SDK set-up, in setup() in cafe/telemetry.py at lesson-8-done"
+resource = Resource.create({SERVICE_NAME: service, SERVICE_VERSION: VERSION})
+
+exporter = ConsoleMetricExporter(out=open(TELEMETRY / f"{service}-metrics.jsonl", "a"), formatter=one_line)
+reader = PeriodicExportingMetricReader(exporter, export_interval_millis=EXPORT_EVERY_MS)
+metrics.set_meter_provider(MeterProvider(resource=resource, metric_readers=[reader]))
+
+spans = ConsoleSpanExporter(out=open(TELEMETRY / f"{service}-traces.jsonl", "a"), formatter=one_line)
+tracer_provider = TracerProvider(resource=resource)
+# SimpleSpanProcessor exports each span as soon as it ends, which suits a laptop. A busy service would use
+# BatchSpanProcessor instead, which sends spans in batches, in the background.
+tracer_provider.add_span_processor(SimpleSpanProcessor(spans))
+trace.set_tracer_provider(tracer_provider)
+```
+
+Each part has one job:
+
+- A **provider** (`TracerProvider`, `MeterProvider`) is the SDK's factory. When code asks the API for a tracer or a meter, the provider set with `set_tracer_provider` or `set_meter_provider` hands one out.
+- A **span processor** receives each span as it ends and passes it on. **`SimpleSpanProcessor`** exports every span straight away, one at a time, while the request waits: simple, and nothing is lost if the program stops, but slow under load. **`BatchSpanProcessor`** puts spans in a queue and exports them in batches from a background thread, so requests never wait for the network. Busy services use the batch processor.
+- A **metric reader** decides when to collect metrics. **`PeriodicExportingMetricReader`** gathers every metric's latest value every 2 seconds here (`EXPORT_EVERY_MS`) and hands them to its exporter.
+- An **exporter** sends telemetry somewhere. The café's **console exporters** write JSON, one object per line, into files in `telemetry/`. The tests' **in-memory exporter** keeps spans in a Python list.
+
+<PreferenceBlock for="visual" title="Draw the pipeline">
+
+Draw four boxes in a row with arrows between them: **your code (API)**, then **provider**, then **processor or reader**, then **exporter**, and an arrow out of the exporter to a cylinder labelled **telemetry/ files**. Now draw a second, dashed arrow out of the exporter box to a cloud labelled **a real backend**. Only the last box and its arrow change when you move to a real tool.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="the-resource" title="The resource: who sent this?">
+Every span and metric the SDK exports carries a **resource**: a set of attributes describing the program that made it, rather than the work it did. The most important is **`service.name`**, which is how `python -m cafe trace` knows to label a span `orders` or `kitchen`. At `lesson-8-done` each service also says its **`service.version`**, `1.0.0`, so after a release you can compare the new version's telemetry with the old one's.
+
+The SDK adds a few of its own, such as `telemetry.sdk.language = python` and a random `service.instance.id` for each running copy, so two copies of the same service can be told apart.
+
+`Resource.create` also reads two **environment variables**, settings passed to a program by whatever starts it:
+
+- `OTEL_SERVICE_NAME` sets `service.name`;
+- `OTEL_RESOURCE_ATTRIBUTES` adds any others, as `key=value` pairs separated by commas.
+
+So the same code can say `deployment.environment.name=laptop` on your computer and `deployment.environment.name=production` on a server, with no code change. Many of the SDK's settings can be made this way: every name starts with `OTEL_`.
+</Step>
+
+<Step id="made-up-names" title="Made-up names">
+Until now, the café has named its span attributes however it liked: `method`, `path` and `status`. They're clear enough to a person reading this code, but a tool can't know what they mean. Is `status` an HTTP status, an order status or a process's exit code? Another team might call the same thing `http_status`, `statusCode` or `response.code`, and a dashboard built for one service won't work for the next.
+
+In this Terminal Lab you'll start Lesson 8, run the usual orders and draw a failed order's trace with `--attributes`, to see the names as they are now.
+
+<TerminalLab id="made-up-names" />
+</Step>
+
+<Step id="semantic-conventions" title="Semantic conventions">
+OpenTelemetry's answer is the **semantic conventions**: an agreed list of attribute names, and what each one means, for common kinds of work, such as HTTP requests, database queries and messaging. Every tool that understands OpenTelemetry understands these names. Use them, and a tool can draw a chart of HTTP error rates for every service, whoever wrote it.
+
+At `lesson-8-done` the café renames its attributes:
+
+| Before (made up) | After (semantic convention)  | What it means                                           |
+| ---------------- | ---------------------------- | ------------------------------------------------------- |
+| `method`         | `http.request.method`        | the HTTP method, such as `POST`                         |
+| `path`           | `url.path`                   | the path that was asked for, such as `/orders`          |
+| (none)           | `http.route`                 | the route pattern that matched, such as `/orders`       |
+| `status`         | `http.response.status_code`  | the HTTP status code of the answer, such as `201`       |
+| (none)           | `error.type`                 | what kind of error, on a failure: `KeyError`, or `500`  |
+
+`url.path` and `http.route` look the same here, but they differ when a path has an id in it: a request for `/orders/42` has `url.path = /orders/42` but `http.route = /orders/{id}`. Grouping by the route keeps one line on a chart instead of one per order.
+
+The `call kitchen` span, an HTTP **client** span, also gets `url.full`, `server.address` and `server.port`, saying where it called. And `error.type` is the convention for "what kind of failure": on the Kitchen's span it's the exception's name, `KeyError`; on Orders' spans it's the status code the Kitchen sent back.
+
+The names aren't typed by hand. They come from the `opentelemetry-semantic-conventions` package as constants, so a typo is caught by Python:
+
+```python caption="The Orders request span, named by the semantic conventions, in cafe/orders.py at lesson-8-done"
+with self.server.orders.tracer.start_as_current_span(
+    "POST /orders",
+    kind=SpanKind.SERVER,
+    attributes={HTTP_REQUEST_METHOD: "POST", URL_PATH: self.path, HTTP_ROUTE: "/orders"},
+) as span:
+    status, reply = self.server.orders.place(self.read_json())
+    span.set_attribute(HTTP_RESPONSE_STATUS_CODE, status)
+    if status >= 500:
+        span.set_attribute(ERROR_TYPE, str(status))
+        span.set_status(Status(StatusCode.ERROR, reply["error"]))
+```
+
+The café's own attributes, such as `cafe.item` and `cafe.milk`, keep their names. The conventions cover common things; for anything that's yours alone, use your own **namespace** (a prefix such as `cafe.`), so your names never clash with OpenTelemetry's.
+
+In this Terminal Lab you'll bring in the tests and watch them fail, bring in the code and watch them pass, then draw a failed order again and compare.
+
+<TerminalLab id="rename-by-the-conventions" />
+</Step>
+
+<Step id="swap-the-exporter" title="Swap the exporter, not the code">
+Here's the payoff of keeping the API and the SDK apart. Today the café's spans go to files. To send them to a real tracing tool, a team would change **only `cafe/telemetry.py`**:
+
+- swap `ConsoleSpanExporter` and `ConsoleMetricExporter` for **OTLP exporters**. **OTLP** (the OpenTelemetry Protocol) is OpenTelemetry's own format for sending telemetry over the network, and nearly every backend accepts it;
+- swap `SimpleSpanProcessor` for `BatchSpanProcessor`, so requests don't wait for the network;
+- often, send everything to an **OpenTelemetry Collector** first: a separate program that receives telemetry, can filter or enrich it, and forwards it to one or more backends. Changing backend then means changing the Collector's settings, not even `telemetry.py`.
+
+The café doesn't install an OTLP exporter or a Collector, because there's nothing on your laptop for them to send to. But notice what would **not** change: `orders.py`, `kitchen.py` and `context.py`. They'd make exactly the same spans with exactly the same names. The tests already prove it, by running the same service code with an in-memory exporter.
+
+In this Terminal Lab you'll check that only `cafe/telemetry.py` uses the SDK, see the tests' in-memory exporter, then start the café with `OTEL_RESOURCE_ATTRIBUTES` and find the new attribute in a span's raw JSON, with no code changed.
+
+<TerminalLab id="swap-without-changing-the-code" />
+</Step>
+
+<KeyPoints>
+- OpenTelemetry splits into an **API** that your code calls to record telemetry and an **SDK**, set up once, that decides what happens to it. In the café, only `cafe/telemetry.py` uses the SDK.
+- In the SDK, a provider hands out tracers and meters, a span processor (`SimpleSpanProcessor` now, or `BatchSpanProcessor` for busy services) or a metric reader passes telemetry on, and an exporter sends it somewhere.
+- The **resource** says which program sent the telemetry (`service.name`, `service.version`), and `OTEL_RESOURCE_ATTRIBUTES` can add to it without changing code.
+- **Semantic conventions** give common attributes agreed names, such as `http.request.method`, `http.route`, `http.response.status_code` and `error.type`, so every tool understands them. Use your own prefix, such as `cafe.`, for the rest.
+- Moving to a real backend means swapping exporters (usually for OTLP, often through a Collector) in one file. The services' code doesn't change.
+</KeyPoints>

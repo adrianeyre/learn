@@ -1,0 +1,256 @@
+---
+title: CDK in CI/CD
+description: Check every change to the café's CDK app in GitHub Actions. Synthesise it with cdk-nag, run the Jest tests and show reviewers a cdk diff on every pull request, deploy dev with OpenID Connect instead of stored keys, and compare GitHub Actions with CDK Pipelines.
+estimatedMinutes: 20
+recommendedLessons:
+  - ci-cd-with-github-actions/workflows-jobs-steps
+  - ci-cd-with-github-actions/running-tests-on-every-push
+  - ci-cd-with-github-actions/environments-approvals-deployments
+  - ci-cd-with-github-actions/securing-your-pipelines
+  - terraform/terraform-in-ci-cd
+relatedCheatsheets:
+  - cdk-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    aws-cdk-lib: '2.278.0'
+    AWS CDK CLI: '2.1149.0'
+    Node.js: '26.14.0'
+    TypeScript: '7.0.2'
+    Jest: '30.5.2'
+    cdk-nag: '3.1.0'
+    actionlint: '1.7.12'
+    Git: '2.54'
+---
+
+<Overview>
+So far, every check on the café has happened on your own computer: you ran `npx cdk synth`, read `cdk diff` and ran `npm test` yourself. That works when you remember. On a team, someone forgets, someone has a different version of Node.js, and someone deploys a change nobody else has seen. **CI/CD** fixes this: a shared, automatic system runs the same checks, the same way, every time anyone proposes a change.
+
+In this Lesson the café gets a **GitHub Actions workflow**. On every pull request it installs the exact packages with `npm ci`, synthesises every stack with `npx cdk synth --quiet '**'` (which also runs the café's Aspect and cdk-nag from Aspects & cdk-nag), and runs the Jest tests from Testing Your Infrastructure. Once the café is set up in AWS, it also shows reviewers a `cdk diff`, and when a change is merged it deploys the Dev Stage from Environments & Configuration.
+
+A pipeline that can deploy needs a way into AWS. You'll learn how **OpenID Connect (OIDC)** lets the workflow sign in with a short-lived token instead of a stored password, and what to set up in AWS so it can. You won't run the deploy here, because that needs an AWS account, but you'll read every line that does it. Last, you'll compare GitHub Actions with **CDK Pipelines**, the CDK's own way to build a pipeline in AWS, and see when to choose each.
+
+In the Terminal Labs you'll switch to the finished workflow and run the `check` job's three commands yourself, exactly as the runner does. Then you'll read the workflow's triggers and conditions, check it with `actionlint`, and see why `cdk diff` needs to sign in to AWS.
+</Overview>
+
+<Step id="why-check-every-change" title="Why check every change in CI/CD?">
+**CI** stands for **continuous integration**: every change is checked automatically as soon as it's proposed. **CD** stands for **continuous delivery** (or deployment): once a change is accepted, it's released automatically. A **pipeline** is the list of steps the CI/CD system runs, and it runs them on a **runner**, a fresh computer that starts empty for each run and is thrown away afterwards.
+
+Think about Lesson 11's flat white. Imagine a teammate adds it to the menu and runs `npx cdk deploy` from their own laptop. Here's what can go wrong:
+
+- **Nobody saw it.** They could have renamed the orders table by mistake. In Testing Your Infrastructure, `lesson-7-risky` showed that a rename like that synthesises happily but would replace the table and lose every order.
+- **Laptops differ.** Their laptop might have different packages, or a file they forgot to commit, so what's deployed isn't what's in Git.
+- **Checks get skipped.** cdk-nag and the tests only help if someone runs them.
+- **AWS keys live everywhere.** Every person who deploys needs powerful AWS credentials on their own laptop.
+
+A pipeline answers each of these. The change goes through a **pull request**, a request to merge a branch into `main`, so someone reviews it. The runner installs exactly the packages in `package-lock.json`, and only uses the files in Git. Every check runs every time, and a failed check shows a red cross on the pull request. Only the pipeline needs the right to deploy.
+
+There are many CI/CD systems, such as GitHub Actions, GitLab CI/CD, Azure Pipelines and Jenkins, and AWS has its own, CodePipeline. **The café uses GitHub Actions**, and this Lesson recommends it: it's built into GitHub, where the café's code lives, it's free for public repositories (with free minutes for private ones), and AWS publishes an official action to sign in. The commands are the same whichever you use. The CI/CD with GitHub Actions Course teaches workflows in depth, if you'd like more.
+</Step>
+
+<Step id="the-check-job" title="The check job: synth and test every change">
+The café's first job is called `check`. It runs three commands, and you know all of them already:
+
+1. **`npm ci`** installs exactly the versions in `package-lock.json`. Unlike `npm install`, it never changes the lock file, and it starts from an empty `node_modules`, so every run gets the same packages.
+2. **`npx cdk synth --quiet '**'`** synthesises every stack. `'**'` matches every stack, including those inside the `Dev` and `Prod` Stages, so every one of them is checked. You met this in Environments & Configuration. Synthesising also runs the café's Aspect and cdk-nag, so a missing point-in-time recovery or a cdk-nag finding stops the job. `--quiet` skips printing the templates, which nobody would read in a log.
+3. **`npm test`** runs the Jest tests: the fine-grained assertions, the snapshot and the "keeps its logical ID" guard.
+
+Each command finishes with an **exit code**, a number every command returns when it stops: `0` means success, and anything else means something went wrong. A CI step fails when its command's exit code isn't `0`, and the job stops there. None of these three commands need an AWS account, so the `check` job runs for everyone, on every pull request and every push.
+
+At `lesson-12-done`, the café has a workflow file, `.github/workflows/cdk.yml`. In this Terminal Lab, you'll look at its commands and run them yourself, exactly as the runner does.
+
+<TerminalLab id="run-the-check-job" />
+
+<TryIt>
+
+```bash caption="Run the check job's commands before you push"
+npm ci
+npx cdk synth --quiet '**'
+npm test
+```
+
+</TryIt>
+
+Running these before you push saves a round trip: if one fails on your computer, it would fail in the pipeline too.
+</Step>
+
+<Step id="read-the-workflow" title="Read the café's workflow">
+A GitHub Actions **workflow** is a YAML file in the `.github/workflows/` folder of a repository. GitHub reads it and runs it on its own runners. The café's has three parts that matter.
+
+**When it runs** is set by `on:`. This workflow runs for every pull request, and for every push to `main`, which is what happens when a pull request is merged:
+
+```yaml caption="The workflow's triggers, in .github/workflows/cdk.yml"
+on:
+  pull_request:
+  push:
+    branches: [main]
+```
+
+**What it runs** is a list of **jobs**. Each job runs on a fresh runner (`runs-on: ubuntu-latest`) and is a list of **steps**: a step either `uses:` an **action**, a ready-made step someone has published, or `run:`s a command. Here is the `check` job in full:
+
+```yaml caption="The check job: install, synthesise with every check, then test"
+check:
+  name: Synth and test
+  runs-on: ubuntu-latest
+  steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: 26.14.0
+        cache: npm
+    - run: npm ci
+    # '**' selects every stack, including the ones inside the Dev and Prod Stages. A finding fails the job.
+    - run: npx cdk synth --quiet '**'
+    - run: npm test
+```
+
+`actions/checkout` copies the repository onto the runner, and `actions/setup-node` installs Node.js 26.14.0, the version the café uses, with npm's download cache turned on. Each `uses:` names an action by its full **commit id** (the long hexadecimal number), with its version in a comment. A tag such as `v7` can be moved to different code by whoever controls the action; a commit id can't.
+
+The other two jobs, **`diff`** and **`deploy`**, need AWS. Each has an `if:` that decides whether it runs, and `needs: check`, so it waits for `check` to pass first:
+
+- `diff` runs only on pull requests: `github.event_name == 'pull_request'`.
+- `deploy` runs only on a push to `main`: `github.event_name == 'push' && github.ref == 'refs/heads/main'`.
+- Both also need `vars.AWS_ROLE_ARN != ''`: a repository **variable** naming the AWS role to use. Until you set it, GitHub skips them, so the workflow works in a fork with no AWS account at all.
+
+**Who runs one at a time** is set by `concurrency:`. Runs for the same branch queue up, and `cancel-in-progress: false` means a new push never cancels a deploy halfway through, which could leave the café half-changed.
+
+In this Terminal Lab, you'll find the triggers and conditions, check the whole file with **actionlint**, a free tool that finds mistakes in GitHub Actions workflows, and see what happens when `cdk diff` has no way into AWS.
+
+<TerminalLab id="read-and-lint-the-workflow" />
+
+That last error is why the `diff` and `deploy` jobs need to sign in to AWS, and the next Step shows how.
+</Step>
+
+<Step id="diff-for-reviewers" title="Show reviewers a cdk diff">
+Code alone doesn't tell a reviewer what will happen. Renaming one construct can replace the orders table, as you'll see again in Refactoring & Importing. So, on a pull request, the `diff` job runs `cdk diff` against the stacks that are really deployed, and the reviewer reads it as well as the code:
+
+```yaml caption="The diff job's last step: compare the Dev Stage with what's deployed"
+- run: npx cdk diff 'Dev/*' -c "cafe:account=$(aws sts get-caller-identity --query Account --output text)"
+```
+
+`'Dev/*'` selects both stacks in the Dev Stage. The café's `cdk.json` holds a placeholder account, `111111111111`, so `-c cafe:account=…` replaces it for this one command with the real account the job signed in to, which `aws sts get-caller-identity` prints. You used the same trick to deploy in The Café in the Cloud.
+
+When reading a diff, look at the `Resources` section first. `[+]` is new, `[~]` changes and `[-]` is removed. A line ending in `replace` or `destroy` means something will be deleted, so ask why before you approve. The "IAM Statement Changes" table shows any new permissions.
+
+`cdk diff` normally exits with `0` even when it finds differences, so the job passes and the reviewer decides. If you'd rather the pipeline stopped some changes by itself, two real options help:
+
+| Option | What it does |
+| --- | --- |
+| `--fail` | Exit with `1` on any difference |
+| `--fail-on destructive` | Exit with `1` only when a resource would be replaced, deleted or orphaned |
+
+`--fail-on destructive` makes a good guard for a team: a pull request that would replace a table goes red, and someone has to look closely.
+</Step>
+
+<Step id="deploy-with-oidc" title="Deploy with OIDC, not stored keys">
+To deploy, the pipeline must sign in to AWS. The old way was to make an IAM user with a long-lived **access key** and paste it into the repository's secrets. If that key leaks, anyone can use it until someone notices and deletes it.
+
+The café uses **OpenID Connect** (**OIDC**) instead, a standard way for one system to vouch for another. It works like a visitor's badge:
+
+1. `permissions: id-token: write` lets the job ask GitHub for a short-lived, signed **token**. It says "I'm a workflow in this repository, running for this branch or environment".
+2. The `aws-actions/configure-aws-credentials` action hands that token to AWS and asks to use the role in `vars.AWS_ROLE_ARN`.
+3. AWS checks the token's signature and its details against the role's **trust policy**, the rule that says who may use the role. If they match, AWS gives the job temporary credentials that expire within the hour.
+
+```yaml caption="The deploy job signs in with OIDC, then deploys the Dev Stage"
+deploy:
+  name: Deploy (dev)
+  if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AWS_ROLE_ARN != ''
+  needs: check
+  runs-on: ubuntu-latest
+  environment: dev # you can make GitHub wait for someone to approve
+  permissions:
+    contents: read
+    id-token: write # lets the job sign in to AWS with OpenID Connect
+  steps:
+    # … checkout, setup-node and npm ci, as in check …
+    - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+      with:
+        role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+        aws-region: eu-west-2
+    - run: >-
+        npx cdk deploy 'Dev/*' --require-approval never
+        -c "cafe:account=$(aws sts get-caller-identity --query Account --output text)"
+```
+
+Nothing secret is stored in GitHub: the role's ARN is an ordinary variable, and it's useless without a token only GitHub can sign. `--require-approval never` stops `cdk deploy` asking "Do you wish to deploy these changes?", because nobody is at the runner's keyboard to answer. The person approving is in GitHub instead: `environment: dev` lets you add **required reviewers** to the `dev` environment, and the job waits for one of them to click Approve.
+
+To set it up, you'd deploy a small stack once from your laptop. It tells AWS to trust GitHub's tokens, and makes the role, trusted only for your repository's pull requests and its `dev` environment:
+
+```typescript caption="A one-off stack that lets the café's workflow sign in to AWS with OIDC"
+const github = new iam.OidcProviderNative(this, 'GitHub', {
+  url: 'https://token.actions.githubusercontent.com',
+  clientIds: ['sts.amazonaws.com'],
+});
+
+const role = new iam.Role(this, 'GitHubDeployRole', {
+  assumedBy: new iam.WebIdentityPrincipal(github.oidcProviderArn, {
+    StringEquals: { 'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com' },
+    StringLike: {
+      'token.actions.githubusercontent.com:sub': [
+        'repo:YOUR-NAME/learn-cdk-practice:pull_request',
+        'repo:YOUR-NAME/learn-cdk-practice:environment:dev',
+      ],
+    },
+  }),
+});
+
+// The role can only hand over to the CDK's bootstrap roles, which do the real deploying.
+role.addToPolicy(
+  new iam.PolicyStatement({
+    actions: ['sts:AssumeRole'],
+    resources: [`arn:aws:iam::${this.account}:role/cdk-hnb659fds-*`],
+  }),
+);
+```
+
+The `sub` (subject) condition is the important part: a token from another repository, or from a branch that isn't using the `dev` environment, doesn't match, so AWS refuses it. The role itself can do very little: `cdk deploy` uses it only to step into the roles `cdk bootstrap` made in Bootstrap & First Deploy, which do the real work. You don't need to deploy this for the Course. It's here so you know exactly what "set `AWS_ROLE_ARN`" involves.
+
+<PreferenceBlock for="reading-writing" title="Plan your own pipeline">
+
+Pick a project you know, or the café. Write down: which checks should run on every pull request, which Stage the pipeline should deploy on merge, who should approve a deploy to production, and what the role's `sub` condition should allow. Jot your answers in **Take notes**.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="cdk-pipelines-compared" title="GitHub Actions or CDK Pipelines?">
+The CDK has its own way to build a pipeline: **CDK Pipelines** (`aws-cdk-lib/pipelines`). You describe the pipeline in TypeScript, in the same app as the café, and it becomes an AWS CodePipeline that runs inside your AWS account. Because the café already has Stages, it would add them like this:
+
+```typescript caption="The café as a CDK Pipeline: synth, then Dev, then a manual approval before Prod"
+const pipeline = new pipelines.CodePipeline(this, 'Pipeline', {
+  synth: new pipelines.ShellStep('Synth', {
+    input: pipelines.CodePipelineSource.connection('YOUR-NAME/learn-cdk-practice', 'main', {
+      connectionArn: 'arn:aws:codeconnections:eu-west-2:123456789012:connection/YOUR-CONNECTION-ID',
+    }),
+    commands: ['npm ci', "npx cdk synth --quiet '**'", 'npm test'],
+  }),
+});
+
+pipeline.addStage(new CafeStage(this, 'Dev', { env, cafeName: 'Learn Café dev', keepData: false }));
+pipeline.addStage(new CafeStage(this, 'Prod', { env, cafeName: 'Learn Café', keepData: true }), {
+  pre: [new pipelines.ManualApprovalStep('PromoteToProd')],
+});
+```
+
+You deploy it once with `cdk deploy`. After that, every push to `main` runs the pipeline, and the pipeline is **self-mutating**: if you change the pipeline's own code, its first job updates the pipeline, then carries on with the new version. It also publishes the Lambda functions' code and deploys each Stage's stacks in the right order.
+
+The café doesn't build one in this Course, because it would need an AWS account and a connection to GitHub, and it costs a little each month. Here's how the two compare:
+
+| | GitHub Actions (the café's choice) | CDK Pipelines |
+| --- | --- | --- |
+| Where it runs | GitHub's runners | AWS CodePipeline and CodeBuild, in your account |
+| Written in | YAML | TypeScript, in the CDK app |
+| Checks on pull requests | Built in: every PR gets a red or green tick | Not built in: it runs on pushes to a branch |
+| Signing in to AWS | OIDC, with a role you make | Already inside AWS, with roles it makes |
+| Many accounts and Stages | You write a job for each | `addStage` for each, in order, with waves |
+| Cost | Free for public repositories; free minutes, then pay per minute | Pay for CodePipeline and CodeBuild as they run, in your account |
+
+**Choose GitHub Actions** when your code lives in GitHub and you want fast checks on every pull request, one familiar tool for everything, and a simple deploy, like the café. **Choose CDK Pipelines** when you deploy one app to many AWS accounts and Regions, want the pipeline to live in AWS next to what it deploys, and want it described and reviewed in TypeScript like the rest. Many teams use both: GitHub Actions to check pull requests, and CDK Pipelines to deploy.
+</Step>
+
+<KeyPoints>
+- A pipeline runs the same checks on every change, on a fresh runner, from the code in Git, so nothing reaches `main` without being synthesised, tested and reviewed.
+- The café's `check` job runs `npm ci`, `npx cdk synth --quiet '**'` (which runs the Aspect and cdk-nag) and `npm test`; any exit code other than `0` fails it, and none of them need AWS.
+- On pull requests, `cdk diff` shows reviewers what would change in the deployed stacks; `--fail-on destructive` can stop changes that replace or delete resources.
+- OIDC lets a workflow sign in to AWS with a short-lived token, checked against a role's trust policy, so no AWS keys are stored in GitHub.
+- GitHub Actions suits fast pull request checks and simple deploys; CDK Pipelines suits a self-updating pipeline in AWS that deploys Stages to many accounts.
+</KeyPoints>

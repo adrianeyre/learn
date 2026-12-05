@@ -1,0 +1,175 @@
+---
+title: Metrics
+description: Count every order with a counter, time them with a histogram and watch orders in progress with a gauge, using the OpenTelemetry metrics API; read the raw JSON and python -m cafe metrics, and learn why a customer id must never be a metric label.
+estimatedMinutes: 30
+recommendedLessons:
+  - observability/log-context-and-correlation-ids
+  - observability/logs-that-help
+  - observability/what-to-measure
+  - api-design/http-methods-and-status-codes
+relatedCheatsheets:
+  - logs-metrics-and-traces-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    OpenTelemetry SDK: '1.45.3'
+    pytest: '9.2.0'
+    Git: '2.54'
+    curl: '8.7'
+---
+
+<Overview>
+Logs tell you the story of one request. But some questions aren't about one request. How many orders failed in the last hour? Are orders slower than they were yesterday? How many are being made right now? To answer those from logs, you'd have to read and add up every line, every time you asked. **Metrics** answer them directly: they're numbers the service keeps adding up as it goes, and writes out every few seconds.
+
+Metrics are cheap. A million orders make a million log lines, but the count of orders is still one number. That's why dashboards and alerts are nearly always built on metrics: they're small enough to keep for months and quick enough to check every few seconds.
+
+This Lesson teaches the three kinds of metric you'll use most. A **counter** only goes up, like the number of orders. A **gauge** is a reading that goes up and down, like the number of orders being made right now. A **histogram** sorts measurements into buckets, like how long each order took, so you can see the slow ones that an average hides. You'll make all three with the **OpenTelemetry metrics API**, the open standard that most tools now share, and learn about **cardinality**: why labelling a metric with each customer's id would quietly break it.
+
+In the Terminal Labs you'll start Lesson 4, bring in the tests and code from `lesson-4-done`, run the usual 20 orders, then read the metrics two ways: as the raw JSON the OpenTelemetry SDK writes to `telemetry/orders-metrics.jsonl`, and summed up by `python -m cafe metrics`, with `--buckets` to draw each histogram. Finally you'll order two pizzas and see the café keep its metrics small.
+</Overview>
+
+<Step id="three-kinds-of-number" title="Counters, gauges and histograms">
+A **metric** is a number about your service, measured over and over, with a name such as `cafe.orders`. Each time the service writes its metrics out, it writes the latest value, so you can see how the number changes over time.
+
+There are three kinds you'll use most, and each answers a different sort of question:
+
+| Kind          | What it does                                    | Café example                         | Answers                            |
+| ------------- | ----------------------------------------------- | ------------------------------------ | ---------------------------------- |
+| **Counter**   | Only goes up: add 1 each time something happens | `cafe.orders`: every order           | How many? How many per minute?     |
+| **Gauge**     | A reading that goes up and down                 | `cafe.orders.in_progress`: right now | How many right now? How full?      |
+| **Histogram** | Sorts each measurement into a bucket            | `cafe.order.duration`: each order    | How long, usually? How slow, worst? |
+
+A counter that only goes up might seem odd: don't you want to know how many orders there were **this minute**? You do, and you get it by comparing two readings. If the counter said 1,200 at 10:00 and 1,260 at 10:01, there were 60 orders in that minute. Because a counter never goes down, nothing is lost if one reading is missed.
+
+A gauge is like the fuel gauge in a car: you read it, and it might be higher or lower than last time. A histogram is like sorting the day's orders into trays marked "under 25 ms", "under 50 ms", "under 100 ms" and so on, then counting each tray.
+</Step>
+
+<Step id="meters-and-instruments" title="The OpenTelemetry metrics API">
+**OpenTelemetry** is an open standard, and a set of libraries, for making logs, metrics and traces. It comes in two halves, and the café keeps them apart on purpose:
+
+- The **API** is what the services call to record things: "add 1 to this counter". It doesn't decide where anything goes.
+- The **SDK** decides where the numbers go and how often: here, a **console exporter** that writes one line of JSON every 2 seconds to `telemetry/orders-metrics.jsonl`. A real system would send them to a metrics backend instead (such as Prometheus or Datadog), by changing only the SDK set-up.
+
+At `lesson-4-done`, `cafe/telemetry.py` is the only file that uses the SDK. The Orders service only uses the API. It asks for a **meter** (a factory for metrics, named after the code that owns them) and creates its three **instruments**, OpenTelemetry's word for the things that record metrics:
+
+```python caption="Orders creates its instruments in cafe/orders.py at lesson-4-done"
+        meter = metrics.get_meter("cafe.orders", meter_provider=meter_provider)
+        # A counter only goes up: how many orders, by item and by how they turned out.
+        self.orders_counter = meter.create_counter(
+            "cafe.orders", unit="{order}", description="Orders, by item and outcome"
+        )
+        # A histogram keeps every measurement in buckets, so you can ask how many orders took 250 ms or less.
+        self.order_duration = meter.create_histogram(
+            "cafe.order.duration", unit="ms", description="How long each order took, from asking to answer"
+        )
+        # A gauge is a reading that can go up or down, taken each time the metrics are exported.
+        meter.create_observable_gauge(
+            "cafe.orders.in_progress",
+            callbacks=[lambda options: [metrics.Observation(self.in_progress)]],
+            unit="{order}",
+            description="Orders being made right now",
+        )
+```
+
+Each instrument has a name, a **unit** (`ms` for milliseconds; `{order}` means "counted in orders") and a description. The tests pass in their own `meter_provider`, which keeps the metrics in memory where a test can check them.
+
+In this Terminal Lab you'll start Lesson 4, check there are no metrics yet, bring in the tests and watch them fail, then bring in the code and watch every test pass.
+
+<TerminalLab id="add-metrics" />
+</Step>
+
+<Step id="counting-orders" title="Count orders with a counter">
+Every order, however it ends, adds 1 to the counter. The `place` method records it once the order has been answered, turning the HTTP status code into an outcome with `OUTCOMES = {201: "placed", 400: "turned away", 502: "failed"}`:
+
+```python caption="The end of Orders.place in cafe/orders.py at lesson-4-done: one count and one timing for every order"
+        # Only menu items become attribute values: anything a customer types could make endless new time series.
+        item = request.get("item") if request.get("item") in menu.MENU else "not on the menu"
+        self.orders_counter.add(1, {"item": item, "outcome": OUTCOMES[status]})
+        self.order_duration.record(since(started), {"item": item})
+```
+
+The dictionary passed with each measurement holds **attributes** (often called **labels**): extra facts that split one metric into separate counts. With `item` and `outcome`, the café can answer "how many lattes were placed?" and "how many blueberry muffins failed?" from one counter.
+
+Each different set of attribute values makes its own **time series**: its own number, tracked over time. `item=latte outcome=placed` is one time series and `item=blueberry muffin outcome=failed` is another. Keep that idea in mind: it's what the last Step of this Lesson is about.
+
+The outcome comes from the HTTP status code the order was answered with: `201 Created` is placed, `400 Bad Request` is turned away and `502 Bad Gateway` is failed. A counter by outcome is how you'd notice, without reading a single log line, that orders have started failing.
+</Step>
+
+<Step id="timing-orders" title="Time orders with a histogram">
+Every order is also timed, in milliseconds, and recorded in the `cafe.order.duration` histogram. Why not just keep the **average** (the **mean**)? Because the average hides the orders that matter most: the slow ones.
+
+When this Lesson was written, the café's two hot chocolates took about 68 ms (dairy) and 372 ms (oat). Their mean is 220 ms, a time that **neither** order took. One customer had a quick drink, one waited for the oat milk to come from the back room, and the mean describes nobody.
+
+A histogram keeps more than the mean. It has a row of **buckets**, each with an upper limit, and counts how many measurements fell into each. OpenTelemetry's default limits are 0, 5, 10, 25, 50, 75, 100, 250, 500, 750 and 1,000 ms, and on up to 10,000. A 68 ms order goes in the "up to 75" bucket and a 372 ms order in the "up to 500" one.
+
+From the buckets you can read **percentiles**. The **p50** (50th percentile, or **median**) is the time half the orders were quicker than. The **p95** is the time 95% were quicker than: only 1 order in 20 is slower. The p95 and **p99** are where slow paths show up, which is why teams usually set targets on them, rather than on the mean. Because the café only knows which bucket each order fell into, `python -m cafe metrics` shows each percentile as a bucket's upper limit, such as `p95 ≤ 500`.
+
+<PreferenceBlock for="visual" title="Draw the trays">
+
+Draw a row of trays labelled ≤ 25, ≤ 50, ≤ 75, ≤ 100, ≤ 250 and ≤ 500. Drop a counter into a tray for each of these order times: 13, 32, 67, 76, 82, 109, 165, 372, 414 and 426. Now find the tray where you pass the 5th counter (the p50) and the tray holding the 10th (the p95 and above). Then work out the mean, and see which tray it lands in.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="orders-in-progress" title="Watch a gauge go up and down">
+The third instrument, `cafe.orders.in_progress`, is a **gauge**: how many orders are being made right now. It's not added to or recorded like the other two. Instead it's an **observable** gauge: the SDK calls a small function, a **callback**, each time it writes the metrics out, and the callback reads the current value.
+
+```python caption="Keeping count of orders in progress, in Orders.place in cafe/orders.py at lesson-4-done"
+        started = time.perf_counter()
+        with self.lock:
+            self.in_progress += 1
+        try:
+            status, reply = self._place(request, started)
+        finally:
+            with self.lock:
+                self.in_progress -= 1
+```
+
+`self.in_progress` goes up by 1 as each order starts and down by 1 as it ends. The `finally` makes sure it goes down even if something goes wrong, and the **lock** stops two threads changing it at the same moment and losing a count.
+
+While `python load.py` runs, the gauge reads up to 4, because the load script sends 4 orders at a time. Once every order has been answered, it reads 0. A gauge stuck high, or climbing and never falling, is often the first sign that something is jammed: orders are arriving faster than they leave.
+</Step>
+
+<Step id="reading-the-metrics" title="Read the metrics">
+The SDK's console exporter writes all of Orders' metrics as one long line of JSON every 2 seconds, and once more as the service stops. Each line holds **running totals** since the service started, so the last line says it all. That raw JSON is exactly what a real metrics backend would receive. `python -m cafe metrics` reads the last line and sums it up in a table, with `--buckets` to draw each histogram's buckets.
+
+In this Terminal Lab you'll run the 20 orders, stop the café so it writes out its last metrics, then read them: first a piece of the raw JSON, then the summary, then the buckets.
+
+<TerminalLab id="read-the-metrics" />
+
+<TryIt>
+
+```bash caption="See the gauge while orders are still being made: run the load in the background, then read the metrics a few seconds later"
+python -m cafe up
+python load.py --orders 60 > /dev/null &
+sleep 3; python -m cafe metrics cafe.orders.in_progress
+python -m cafe down
+```
+
+</TryIt>
+</Step>
+
+<Step id="cardinality" title="Cardinality: why not label by customer?">
+Every different set of attribute values makes a new time series, and every time series costs memory in the service and storage in the metrics backend, for as long as the metric is kept. The number of different time series a metric has is its **cardinality**.
+
+The café's `cafe.orders` has 9 menu items, plus "not on the menu", and 3 outcomes: at most 10 × 3 = **30** time series. That's small, and it stays small however busy the café gets.
+
+Now imagine adding a `customer` attribute. A café with 50,000 customers would have up to 30 × 50,000 = **1,500,000** time series, and the number grows with every new customer. Metrics backends slow down, run out of memory or start dropping data at that scale, and many charge by the time series. This is called a **cardinality explosion**. Anything that's unique, or nearly unique, makes one: customer ids, order ids, email addresses, correlation IDs, full URLs and timestamps.
+
+That's also why the café never uses what a customer typed as an attribute. Anyone could order "pizza", "PIZZA!!" or a different made-up item every second, and each would make a new time series. So Orders only uses real menu items, and puts everything else under one value: `"not on the menu"`.
+
+Per-customer detail isn't lost: it belongs in **logs** and **traces**, which are built for one-request-at-a-time questions. Metrics tell you **that** something is wrong ("orders over 500 ms went up at 10:15"); logs and traces tell you **who** and **why**. The last Lesson of this Course finds one customer's slow orders exactly that way. The test `test_no_metric_has_a_customer_attribute` keeps the café honest.
+
+In this Terminal Lab you'll order two different things that aren't on the menu, and a tea, and see how many time series they make.
+
+<TerminalLab id="keep-cardinality-low" />
+</Step>
+
+<KeyPoints>
+- Metrics are numbers a service keeps adding up and writes out every few seconds: cheap to keep, and quick to answer "how many?" and "how slow?" across every request.
+- A counter only goes up (orders), a gauge is a reading that goes up and down (orders in progress), and a histogram sorts measurements into buckets (how long each order took).
+- Use percentiles such as p50 and p95 from a histogram, not the mean: the mean hides the slow orders that customers notice.
+- The OpenTelemetry API records metrics; the SDK, set up in one place, decides where they go. The café's console exporter writes them as JSON to `telemetry/orders-metrics.jsonl`.
+- Every set of attribute values is a new time series. Never use a customer id or anything a user types as an attribute: keep cardinality small, and put per-customer detail in logs and traces.
+</KeyPoints>

@@ -1,0 +1,359 @@
+---
+title: Calling APIs from the Shell
+description: Filter the café's JSON with jq, pass values between curl, jq and the shell, script a morning's orders, make failures stop a script with --fail and exit codes, retry a flaky endpoint with --retry and with your own back-off loop, and take a first look at HTTPie.
+estimatedMinutes: 30
+recommendedLessons:
+  - http-and-curl/curl-in-depth
+  - command-line/your-first-shell-script
+  - command-line/pipes-redirection
+  - api-design/idempotency-and-safe-retries
+  - http-and-curl/methods-status-codes
+  - http-and-curl/authentication-on-the-wire
+relatedCheatsheets:
+  - curl-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    curl: '8.23.0'
+    jq: '1.8.2'
+    HTTPie: '3.2.4'
+    Bash: '5.3'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+One `curl` command answers one question. Real jobs take several: place the morning's regular orders, find the ones still waiting, and start the first. Doing that by hand means copying an order number out of one answer and pasting it into the next command, which is slow and easy to get wrong. This Lesson shows you how to make the shell do it for you.
+
+The first tool is **`jq`**, a small program that reads JSON and picks out just the parts you want: one field, a list of names, only the food, or a total. With `jq` you can turn the café's answers into plain values the shell can use, and build JSON safely to send back. Then you'll write a short **script** that makes a series of calls, each one using what the last one returned.
+
+Scripts meet failures that a person at the keyboard would spot at once. You'll learn why `curl` says everything went fine when the café answered `404`, how **`--fail`** and **exit codes** let a script notice and stop, and which failures are worth trying again. The café's coffee machine fails on purpose a couple of times before it works, so you'll **retry** it, first with `curl --retry` and then with a loop of your own that waits a little longer after each failure, called **back-off**. Last, you'll take a first look at **HTTPie**, a friendlier tool for calling APIs by hand.
+
+In five Terminal Labs you'll filter the menu with `jq`, run a script that places three orders, break it on purpose, and retry the coffee machine until it's ready. Start the café first: in the `sample-app` folder, run `docker compose -f compose.http.yaml up --detach --build --wait`. If you don't have `jq`, `docker compose -f compose.http.yaml run --rm tools` opens a shell that has `curl` and `jq`, where `localhost:8000` is the café too.
+</Overview>
+
+<Step id="meet-jq" title="jq: a filter for JSON">
+The café's menu is 897 bytes of JSON. When all you want is one price, reading it by eye is slow, and a script can't read by eye at all. Tools like `grep` work on lines, but JSON isn't about lines: the same data could be written on one line or fifty. You need a tool that understands JSON's shape. That's **`jq`**.
+
+`jq` reads JSON, runs a **filter** on it, and prints the result. The filter describes the path to what you want:
+
+| Filter               | What it picks out                                       |
+| -------------------- | ------------------------------------------------------- |
+| `.`                  | The whole thing, neatly laid out                        |
+| `.currency`          | The value of the `currency` key                         |
+| `.items`             | The value of `items`, here a list of menu items         |
+| `.items[0]`          | The first item in the list (counting starts at 0)       |
+| `.items[0].name`     | The `name` of the first item                            |
+| `.items[]`           | Every item in the list, one after another               |
+| `.items[].name`      | The `name` of every item                                |
+
+You can give `jq` JSON through a pipe, `curl -s URL | jq '.currency'`, or from a file, `jq '.currency' menu.json`. Put the filter in single quotes, so the shell leaves its brackets and quotes alone. Use `-s` on `curl` too, so its progress meter can't get mixed in with the JSON.
+
+By default `jq` prints JSON, so text comes out in double quotes: `"GBP"`. That's right if the result is going into more JSON, but awkward if you want the words. **`-r`** (raw) prints text without the quotes, ready for the shell: `GBP`.
+
+`jq` can do arithmetic too. Prices are in pence, so dividing by 100 gives pounds:
+
+```text caption="The tea's price in pounds"
+you@laptop:~/learn/sample-app$ curl -s http://localhost:8000/api/menu | jq '.items[] | select(.id == "tea") | .price_pence / 100'
+2.5
+```
+
+The `|` inside the filter is `jq`'s own pipe: it feeds the result of one filter into the next, just like the shell's. You'll meet `select` in the next Step.
+
+<PreferenceBlock for="visual" title="Picture jq as a sieve">
+
+Picture the menu as a box of seven cards, each with an id, a name, a category and a price. `.items[]` tips the cards out in a line. `select(.category == "food")` is a sieve that lets only the food cards through. `.name` tears off just the name from each card that's left. Each `|` hands what's left to the next step.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="jq-filters" title="Pick, filter and reshape with jq">
+Paths pick things out. A few more pieces let you choose and reshape them:
+
+| Filter                                   | What it does                                                   |
+| ---------------------------------------- | -------------------------------------------------------------- |
+| `select(.category == "food")`            | Keeps only the items where the test is true                    |
+| `{id, price_pence}`                      | Makes a new, smaller object with just those keys               |
+| `[ … ]`                                  | Collects the results into a list                               |
+| `length`                                 | How many items are in a list                                   |
+| `add`                                    | Adds up a list of numbers                                      |
+| `map(.price_pence)`                      | Applies a filter to every item of a list, giving a new list    |
+| `@csv`                                   | Turns a list, such as `[.id, .name]`, into one line of comma-separated values |
+
+And three options you'll use often:
+
+| Option             | What it does                                                            |
+| ------------------ | ----------------------------------------------------------------------- |
+| `-r`               | Prints text without quotes                                              |
+| `-c`               | Prints each result on one line (compact), handy for long lists          |
+| `--argjson max 300` | Gives the filter a value from outside, as `$max`                       |
+
+Put them together and one line answers a real question. "Which items cost £3 or less?" is `jq -r --argjson max 300 '.items[] | select(.price_pence <= $max) | .name'`. "What would one of every drink cost?" is `jq '[.items[] | select(.category == "drinks") | .price_pence] | add'`.
+
+If a filter's wrong, `jq` says so. Ask for a key that isn't there, like `.colour`, and you get `null`, not an error, so check your spelling when a result is unexpectedly empty.
+
+In this Terminal Lab you'll save the menu once, then ask it a series of questions.
+
+<TerminalLab id="filter-the-menu" />
+</Step>
+
+<Step id="jq-in-the-shell" title="Pass values between jq and the shell">
+A script needs values in **shell variables**, so the next command can use them. **`$( … )`** runs a command and gives you what it printed, and `jq -r` makes sure it's plain text with no quotes. This places an order, keeps its number in `id`, and uses it in the next call:
+
+```text caption="Keep the new order's number in a variable, then use it"
+you@laptop:~/learn/sample-app$ id=$(curl -s --json '{"item": "tea", "customer": "Sam"}' http://localhost:8000/api/orders | jq -r .id)
+you@laptop:~/learn/sample-app$ echo "Order number $id"
+Order number 1
+you@laptop:~/learn/sample-app$ curl -s "http://localhost:8000/api/orders/$id" | jq -r .status
+placed
+```
+
+Notice the URL is in **double** quotes. The shell swaps `$id` for its value inside double quotes, but not inside single ones.
+
+Going the other way, from the shell into JSON, needs care. It's tempting to build the body by gluing text together, but one awkward value breaks it. A regular who calls himself Sam "Flat White" Jones has quotes in his name, and they end the JSON string early:
+
+```text caption="Gluing text into JSON breaks on a name with quotes in it"
+you@laptop:~/learn/sample-app$ customer='Sam "Flat White" Jones'
+you@laptop:~/learn/sample-app$ curl -s --json "{\"item\": \"tea\", \"customer\": \"$customer\"}" http://localhost:8000/api/orders
+{
+  "status": 400,
+  "error": "Bad Request",
+  "message": "The body is not valid JSON: Expecting ',' delimiter: line 1 column 35 (char 34)."
+}
+```
+
+**`jq -n --arg`** builds the JSON for you. `-n` means "start from nothing, don't read any input", and `--arg customer "$customer"` hands the value in as `$customer`, as text. `jq` adds the backslashes the quotes need:
+
+```text caption="jq -n --arg builds valid JSON from any text"
+you@laptop:~/learn/sample-app$ jq -n --arg customer "$customer" '{item: "tea", customer: $customer}'
+{
+  "item": "tea",
+  "customer": "Sam \"Flat White\" Jones"
+}
+you@laptop:~/learn/sample-app$ jq -n --arg customer "$customer" '{item: "tea", customer: $customer}' | curl -s --json @- http://localhost:8000/api/orders
+{
+  "id": 1,
+  "item": "tea",
+  "quantity": 1,
+  "customer": "Sam \"Flat White\" Jones",
+  "status": "placed",
+  "total_pence": 250
+}
+```
+
+(These were run on a fresh café, so the order is number 1 again.) `--arg` always passes text; `--argjson` passes a number, `true` or `false`, or other JSON as it is.
+</Step>
+
+<Step id="script-a-series" title="Script a series of calls">
+Now put it together. Every morning the same three regulars order the same things. Keep the list in a file, one regular per line, and save it in the `sample-app` folder as `regulars.txt`:
+
+```text caption="regulars.txt: one regular and their usual order per line"
+Sam flat-white
+Ali croissant
+Priya tea
+```
+
+Then save this script next to it as `morning-orders.sh`:
+
+```bash caption="morning-orders.sh: place each regular's order, start the first, then list what's waiting"
+#!/usr/bin/env bash
+# Place an order for each regular in regulars.txt, start making the first one, then show what's still waiting.
+set -euo pipefail
+
+CAFE=http://localhost:8000/api
+first_id=""
+
+while read -r customer item; do
+  # jq builds the JSON, so a name with a quote in it can't break the body.
+  body=$(jq -n --arg customer "$customer" --arg item "$item" '{item: $item, customer: $customer}')
+  id=$(curl -sS --fail --json "$body" "$CAFE/orders" | jq -r .id)
+  echo "Order $id: $item for $customer"
+  first_id=${first_id:-$id}
+done < regulars.txt
+
+# The barista starts on the first order.
+curl -sS --fail -X PATCH --json '{"status": "preparing"}' "$CAFE/orders/$first_id" \
+  | jq -r '"Order \(.id) is now \(.status)"'
+
+echo "Still waiting:"
+curl -sS --fail "$CAFE/orders?status=placed" | jq -r '.orders[] | "  #\(.id) \(.item) for \(.customer)"'
+```
+
+Here's what each part does:
+
+| Part                                  | What it does                                                                     |
+| ------------------------------------- | -------------------------------------------------------------------------------- |
+| `set -euo pipefail`                   | Stop at the first command that fails, and treat a typo'd variable as a failure   |
+| `CAFE=…`                              | The API's address in one place, so it's easy to point the script somewhere else  |
+| `while read -r customer item; do`     | Read `regulars.txt` one line at a time, splitting each into two words            |
+| `jq -n --arg …`                       | Build each order's JSON safely                                                   |
+| `curl -sS --fail …` piped into `jq -r .id` | Place the order and keep only its number                                       |
+| `first_id=${first_id:-$id}`           | Remember the first order's number, and never change it after that                |
+| `"Order \(.id) is now \(.status)"`    | A `jq` string with values dropped in: `\( … )` inside a `jq` string              |
+
+Each call uses what an earlier one returned: the `PATCH` needs the first order's number, which only the café knew. That's the point of a script. The `-sS --fail` on every `curl` matters too, and the next Step shows why.
+
+The script places new orders, so running it twice places six. Reset the café first (`curl -X POST http://localhost:8000/api/reset`) whenever you want the numbers to match.
+
+<TerminalLab id="script-the-morning-rush" />
+</Step>
+
+<Step id="exit-codes" title="Make failures count: --fail and exit codes">
+Every command tells the shell how it went with an **exit code**: a number, `0` for success and anything else for a failure. `echo $?` prints the exit code of the last command. `set -e` in a script stops the script as soon as a command exits with anything but `0`. So everything depends on commands telling the truth.
+
+Here's the surprise: **to `curl`, a `404` is a success.** It asked a question and got an answer, so its job went fine and it exits with `0`. The `404` is the café's news, not curl's problem. Without help, a script would carry on as if nothing had gone wrong.
+
+**`--fail`** (or `-f`) changes that. With it, any answer of `400` or more makes `curl` print nothing, show an error and exit with **`22`**. **`--fail-with-body`** does the same, but still prints the body, so you can read the café's message.
+
+| What happened                                      | curl's exit code | What you see                                                |
+| -------------------------------------------------- | ---------------- | ----------------------------------------------------------- |
+| Any answer, even `404` or `500`, without `--fail`  | `0`              | The body                                                    |
+| An answer of `400` or more, with `--fail`          | `22`             | `curl: (22) The requested URL returned error: 404`          |
+| Couldn't connect: nothing is listening             | `7`              | `curl: (7) Failed to connect to localhost:8001 …`           |
+| Took longer than `--max-time`                      | `28`             | `curl: (28) Operation timed out …`                          |
+| Couldn't read a file you named with `@`            | `26`             | `curl: (26) Failed to open/read local data …`               |
+| Too many redirects                                 | `47`             | `curl: (47) Maximum (…) redirects followed`                 |
+
+In a script, use **`-sS --fail`** on every call: no progress meter, but errors still shown, and a non-zero exit code whenever the café says no. With `set -e` and `pipefail`, the script then stops at the first failed call instead of carrying on with bad data. Inside an `if`, you decide what to do instead: `if curl -sS --fail … ; then … else … fi`.
+
+In this Terminal Lab you'll ask for an order that doesn't exist, watch the exit codes, then give the morning script a regular whose usual isn't on the menu.
+
+<TerminalLab id="when-calls-fail" />
+</Step>
+
+<Step id="retry-with-curl" title="Retry a flaky endpoint with --retry">
+Some failures fix themselves. A server that's just restarting, a busy moment, a dropped connection: try again a second later and it works. These are **transient** failures. Others never will: asking for order 99, which doesn't exist, will get `404` however often you ask.
+
+| Worth trying again (transient)                       | Not worth it (permanent)                         |
+| ---------------------------------------------------- | ------------------------------------------------ |
+| `503 Service Unavailable`: busy or starting up       | `400 Bad Request`: fix the body first            |
+| `429 Too Many Requests`: slow down                   | `401` / `403`: fix who you are                   |
+| `500`, `502`, `504`: something went wrong on the way | `404 Not Found`: it isn't there                  |
+| `408` and timeouts: no answer in time                | `422`: the café can't accept what you sent       |
+
+The café's **coffee machine**, `/api/coffee-machine`, is flaky on purpose. It answers `503` with **`Retry-After: 1`** ("try again in 1 second") twice, then `200` once, then starts again. Add `?client=yourname` and you get your own count, so others don't disturb it.
+
+**`--retry N`** makes `curl` try again up to `N` more times after a transient failure. It obeys `Retry-After` when the server sends one. When it doesn't, `curl` waits 1 second, then 2, then 4, doubling each time. Waiting longer after each failure is called **back-off**, and doubling is **exponential back-off**. It gives a struggling server room to recover, instead of hammering it.
+
+| Option                  | What it does                                                                  |
+| ----------------------- | ----------------------------------------------------------------------------- |
+| `--retry 3`             | Up to 3 more tries after a transient failure                                  |
+| `--retry-delay 2`       | Wait 2 seconds between tries instead of backing off                           |
+| `--retry-max-time 30`   | Don't start a new try once 30 seconds have passed                             |
+| `--retry-all-errors`    | Retry **every** error, including ones curl thinks are permanent              |
+| `--retry-connrefused`   | Also retry when nothing is listening yet (handy while a server starts)       |
+
+Two things catch people out. First, `--retry` on its own still exits with `0` if the last try was a `500`, so use it with `--fail` in a script. Second, `--retry-all-errors` really means all: with `--fail` it would retry a `404` too, wasting time on something that won't change. Save it for cases like a server that's still starting.
+
+Retrying is only safe when the request is safe to repeat. A `GET` or a `PUT` can be sent again; a `POST` that times out might already have placed the order. The API Design Course's Idempotency & Safe Retries Lesson shows how an API makes `POST` safe to retry.
+
+The partner API shows `429` working the same way. After 5 calls in 30 seconds it says "slow down" and how long to wait:
+
+```text caption="The sixth partner call in 30 seconds gets 429 with Retry-After: 30"
+you@laptop:~/learn/sample-app$ for i in 1 2 3 4 5 6; do curl -s -o /dev/null -H 'X-API-Key: partner-key-123' -w '%{http_code} Retry-After: %header{retry-after}\n' http://localhost:8000/api/partner/orders; done
+200 Retry-After:
+200 Retry-After:
+200 Retry-After:
+200 Retry-After:
+200 Retry-After:
+429 Retry-After: 30
+```
+
+In this Terminal Lab you'll watch `curl --retry` wait for the coffee machine, back off from a broken report, and keep trying a server that isn't there.
+
+<TerminalLab id="retry-with-curl" />
+</Step>
+
+<Step id="back-off-by-hand" title="Write your own retry loop with back-off">
+`curl --retry` decides for itself what's worth retrying. Sometimes you want to decide: retry a `429` and any `5xx`, give up at once on a `4xx`, and print what's happening so a person watching knows. A short loop does it. Save this as `with-backoff.sh`:
+
+```bash caption="with-backoff.sh: retry 503s, 500s and 429s, waiting twice as long each time; give up at once on anything else"
+#!/usr/bin/env bash
+# Call a URL until it answers 200, waiting twice as long after each failure. Gives up after 4 tries.
+set -uo pipefail
+
+url=$1
+delay=1
+
+for try in 1 2 3 4; do
+  status=$(curl -sS -o answer.json -w '%{http_code}' "$url")
+  case $status in
+    200)
+      jq -r .message answer.json
+      exit 0 ;;
+    000 | 429 | 5??) ;;   # no answer, too many requests or a server error: worth another try
+    *)
+      echo "Got $status, so trying again won't help: $(jq -r .message answer.json)" >&2
+      exit 1 ;;
+  esac
+  if [ "$try" = 4 ]; then
+    break
+  fi
+  echo "Try $try got $status. Waiting ${delay}s..."
+  sleep "$delay"
+  delay=$((delay * 2))
+done
+
+echo "Gave up after $try tries: $(jq -r .message answer.json)" >&2
+exit 1
+```
+
+It uses what you've learned in the last two Lessons. `-o answer.json` saves the body and `-w '%{http_code}'` prints only the status, so the script can test it. `case` sorts the status: `200` is done, `000` (no answer), `429` and any `5??` are worth another try, and anything else is permanent. Each wait doubles: 1, 2, 4 seconds. There's no `-e` in `set -uo pipefail` here, because the script handles failures itself.
+
+Real systems add one more thing: **jitter**, a small random amount added to each wait. If a hundred tills all lost the café at the same moment and all retried after exactly 1, 2 and 4 seconds, they'd all hit it at the same moments again. A random extra second or so spreads them out. And it's polite to honour `Retry-After` when there is one: `-w '%header{retry-after}'` gives you the value.
+
+<TerminalLab id="back-off-by-hand" />
+
+<PreferenceBlock for="hands-on" title="Add Retry-After to the loop">
+
+Change `with-backoff.sh` so that when the answer has a `Retry-After` header, it waits that many seconds instead of `$delay`. Hint: add `%header{retry-after}` to the `-w` text, separated from the status by a space, and split the two with `read -r status retry_after <<< "$(curl …)"`. Try it on `http://localhost:8000/api/coffee-machine?client=you`, which always says 1 second.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="httpie" title="A first look at HTTPie">
+`curl` is everywhere and does everything, which makes it the right tool for scripts. For calling an API by hand, there are friendlier tools, and **HTTPie** is a popular one. Its command is `http`. Install it with `pipx install httpie`, `brew install httpie` or your system's package manager.
+
+HTTPie makes the common things short. `:8000` means `localhost:8000`. `name=value` after the URL becomes a field of a **JSON** body, and sending a body makes it a `POST`. `name:=value` sends a number or `true`/`false` instead of text. And it shows the status line and headers as well as the body, by default, laid out neatly:
+
+```text caption="HTTPie 3.2.4 placing Sam's order: name=value becomes JSON, and quantity:=2 sends a number"
+you@laptop:~/learn/sample-app$ http :8000/api/orders item=tea customer=Sam quantity:=2
+HTTP/1.1 201 CREATED
+Connection: close
+Content-Length: 113
+Content-Type: application/json
+Date: Thu, 03 Dec 2026 18:40:07 GMT
+Location: /api/orders/1
+Server: gunicorn
+Vary: Origin
+
+{
+    "customer": "Sam",
+    "id": 1,
+    "item": "tea",
+    "quantity": 2,
+    "status": "placed",
+    "total_pence": 500
+}
+```
+
+HTTPie sorts the headers and the JSON keys into alphabetical order and colours them in a terminal. A header is `Name:value`, as in `http :8000/api/menu Accept:text/plain`, and `--body` shows only the body.
+
+| Job                         | curl                                                        | HTTPie                                       |
+| --------------------------- | ----------------------------------------------------------- | -------------------------------------------- |
+| Get the menu                | `curl http://localhost:8000/api/menu`                       | `http :8000/api/menu`                        |
+| Place an order              | `curl --json '{"item": "tea", "customer": "Sam"}' URL`      | `http :8000/api/orders item=tea customer=Sam` |
+| Send a header               | `-H 'Accept: text/plain'`                                   | `Accept:text/plain`                          |
+| Show the headers too        | `-i`                                                        | (the default)                                |
+| Fail on `4xx` and `5xx`     | `--fail` (exit code 22)                                     | `--check-status` (exit code 4 for `4xx`, 5 for `5xx`) |
+
+Like `curl`, HTTPie exits with `0` on a `404` unless you ask: `--check-status` makes a `4xx` exit with `4` and a `5xx` with `5`. Use whichever tool you like at the keyboard. In scripts and CI, prefer `curl`: it's already installed almost everywhere, and every option you've learned in this Course works the same on every computer.
+</Step>
+
+<KeyPoints>
+- `jq` filters JSON: `.items[].name` picks values, `select(…)` keeps matches, `{id, price_pence}` reshapes, `length` and `add` count and total, and `-r` prints plain text for the shell.
+- `$(curl … | jq -r .id)` keeps a value from one answer for the next call, and `jq -n --arg` builds JSON safely from any text.
+- A script of calls should use `curl -sS --fail` with `set -euo pipefail`, so a `4xx` or `5xx` gives a non-zero exit code (22) and stops the script instead of carrying on with bad data.
+- Retry only transient failures (`503`, `429`, `5xx`, timeouts), waiting longer each time: `curl --retry` backs off 1, 2, 4 seconds and obeys `Retry-After`, and a hand-written loop lets you choose what to retry.
+- HTTPie (`http :8000/api/orders item=tea`) is friendlier at the keyboard; `curl` is the safer choice in scripts.
+</KeyPoints>

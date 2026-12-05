@@ -1,0 +1,248 @@
+---
+title: Kafka Connect
+description: Move data into and out of Kafka without writing code. Start a Kafka Connect worker, add a sink that copies the café's orders into a file and a source that reads the menu into a topic, and see how connectors, tasks, converters and offsets fit together.
+estimatedMinutes: 20
+recommendedLessons:
+  - kafka/consumers-and-consumer-groups
+  - kafka/schemas-and-serialisation
+  - docker/docker-compose
+relatedCheatsheets:
+  - kafka-concepts-at-a-glance
+  - kafka-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    Docker Compose: '5.8'
+    Apache Kafka: '4.4'
+    curl: '8.7.1'
+---
+
+<Overview>
+Kafka is rarely the only system in a company. Orders end up in databases, files land in cloud storage, and reports are built in data warehouses. **Kafka Connect** is the part of Apache Kafka that moves data between Kafka and all those other systems, without you writing a producer or a consumer. You describe the job in a few lines of JSON, and Connect does the copying.
+
+Why not just write a small program? Because every one of those programs has to solve the same hard problems: reading in batches, retrying after errors, remembering how far it got, and running more copies when the work grows. Connect solves them once, for everyone. In real work you'll meet it whenever a team says "stream every change from our database into Kafka" (change data capture with Debezium) or "keep a copy of every event in S3".
+
+This Lesson builds on the last two. In Consumers & Consumer Groups you saw committed offsets; a sink connector is a consumer group under the hood, and you'll describe it with the same tool. In Schemas & Serialisation you saw serialisers; Connect's **converters** do that job for connectors. Next, Stream Processing goes one step further: instead of just moving events, it works out answers from them as they flow.
+
+There are two Terminal Labs. In the first you'll talk to a Connect worker through its REST API with `curl`, create a sink connector that copies the café's orders into a file, and check its status and its consumer group. In the second you'll create a source connector that turns a menu file into a `menu` topic, add a new item, and watch the connector's offset move.
+</Overview>
+
+<Step id="moving-data" title="Getting data in and out of Kafka">
+The café's till puts every order on the `orders-placed` topic, and the kitchen reads it. But orders are useful in other places too. The accounts team wants them in a file, and later in a database. The menu lives in a file, and the till should learn about new items as soon as they're added.
+
+You could write a little program for each job. But every program must handle the same hard parts: reading in batches, retrying after errors, remembering where it got to, and running more copies when it gets busy.
+
+**Kafka Connect** does those hard parts for you. It's part of Apache Kafka. You don't write a program; you write a few lines of settings, and Connect moves the data. It moves data in two directions:
+
+- A **source connector** reads from another system, such as a file or a database, and writes into a Kafka topic.
+- A **sink connector** reads from a Kafka topic and writes into another system.
+
+```text caption="The two directions, in the café"
+menu.txt ──► source connector ──► menu topic
+orders-placed topic ──► sink connector ──► orders.txt
+```
+
+In this Lesson you'll build one of each. The file `compose.connect.yaml` includes the usual `compose.yaml`, plus one more service called `connect`. Set Compose's `COMPOSE_FILE` variable to it, so every `docker compose` command uses it, then start everything from the `sample-app` folder:
+
+<TryIt>
+
+```bash caption="Tell Compose to use compose.connect.yaml, then start Kafka, the till, the kitchen and a Kafka Connect worker"
+export COMPOSE_FILE=compose.connect.yaml
+docker compose up --detach --wait
+```
+
+</TryIt>
+
+```text caption="The last lines of the output"
+ Container learn-cafe-till-1 Healthy
+ Container learn-cafe-cafe-1 Healthy
+ Container learn-cafe-kafka-1 Healthy
+ Container learn-cafe-kitchen-1 Healthy
+ Container learn-cafe-connect-1 Healthy
+```
+
+The till is already placing a new order every 2 seconds. (On Windows PowerShell, set the variable with `$env:COMPOSE_FILE = "compose.connect.yaml"`.)
+</Step>
+
+<Step id="workers-and-plugins" title="Workers and plugins">
+The `connect` service is a **worker**: a program that runs connectors. Workers come in two modes:
+
+- **Standalone mode**: one worker on its own. It keeps its notes in a local file. It's handy for a quick test, but if it stops, the work stops.
+- **Distributed mode**: one or more workers that share the same `group.id` form a **Connect cluster**. They keep their notes in Kafka topics and share the work out. If one worker stops, the others take over its work. This is how Connect runs in real life, so the café uses it, with just one worker for now.
+
+You talk to a distributed worker through its **REST API**: web addresses that you send requests to, here on port 8083, which Compose opens on your computer. `curl --silent http://localhost:8083/` asks the worker who it is, and it answers with its Kafka version and the id of the Kafka cluster it belongs to.
+
+A connector's code comes in a **plugin**: a Java package that the worker loads when it starts. The worker looks for plugins in the folders or files listed in its **`plugin.path`** setting, and `curl --silent http://localhost:8083/connector-plugins` lists the ones it found.
+
+Kafka comes with two simple file connectors, **FileStreamSink** and **FileStreamSource**, made for learning. Since Kafka 3.2 they aren't loaded unless you ask for them, so the café's worker settings, in `connect/worker.properties`, name their file in `plugin.path`:
+
+```properties caption="The plugin.path line in connect/worker.properties"
+plugin.path=/opt/kafka/libs/connect-file-4.4.0.jar
+```
+
+The worker also finds three `Mirror…` plugins. They're MirrorMaker 2, which copies topics from one Kafka cluster to another. A common surprise: a connector you've installed doesn't appear in the list. That almost always means `plugin.path` doesn't point at it, or the worker wasn't restarted after you added it.
+</Step>
+
+<Step id="sink-connector" title="A sink: copy the orders into a file">
+A **connector** is one running copy of a plugin, with its own name and settings. You describe it in JSON. This is `connect/orders-to-file.json`:
+
+```json caption="connect/orders-to-file.json: a sink connector for the café's orders"
+{
+  "name": "orders-to-file",
+  "config": {
+    "connector.class": "FileStreamSink",
+    "tasks.max": "1",
+    "topics": "orders-placed",
+    "file": "/tmp/orders.txt"
+  }
+}
+```
+
+It says: read the `orders-placed` topic and add each order as a line at the end of `/tmp/orders.txt`, inside the `connect` container. You create it by sending the file to the worker's `/connectors` address with a `POST` request:
+
+```bash caption="Create the orders-to-file sink connector"
+curl --silent --request POST --header "Content-Type: application/json" --data @connect/orders-to-file.json http://localhost:8083/connectors
+```
+
+`--data @connect/orders-to-file.json` sends the file's contents (the `@` means "read this file"), and the header tells the worker it's JSON. The worker answers by echoing the new connector back. That's it: no code. From then on, the sink keeps copying every new order into the file for as long as it runs. You'll do this yourself in the Lab in the next Step.
+</Step>
+
+<Step id="connectors-and-tasks" title="Connectors and tasks">
+A connector doesn't move the data itself. It splits the job into **tasks**, and the tasks do the copying. Each task runs on a worker. In a Connect cluster with several workers, the tasks are spread across them. `tasks.max` sets the most tasks a connector may have.
+
+`GET /connectors/<name>/status` shows a connector's state and each of its tasks. A healthy connector and its tasks are `RUNNING`. If a task hits an error, its state turns to `FAILED` and the status shows why, so this is the first thing to check when data stops moving.
+
+Under the hood, a sink task is a normal Kafka consumer. Its consumer group is called `connect-` followed by the connector's name, so you can look at it with the same `kafka-consumer-groups.sh` tool you used for the kitchen.
+
+Now try the whole thing. In this Lab you'll check the worker and its plugins, create the sink, see orders arrive in the file, and look at its tasks and consumer group:
+
+<TerminalLab id="orders-to-file" />
+
+The one task, `orders-to-file-0`, reads all three partitions. With `tasks.max` set to 3, Connect could start three tasks and give each one partition, just like three kitchen consumers would share them.
+</Step>
+
+<Step id="converters" title="Converters: from bytes to records and back">
+Kafka stores every key and value as plain bytes. Connectors don't work with bytes: they work with **records**, values that Connect understands. A **converter** turns one into the other:
+
+- In a **sink**, the converter turns the bytes from Kafka into records, then the connector writes them out.
+- In a **source**, the connector makes records, then the converter turns them into bytes for Kafka.
+
+Converters are set on the worker, and a connector can override them. The café's orders are already JSON text, so its worker uses the simplest converter, which passes text through as it is:
+
+```properties caption="The converter lines in connect/worker.properties"
+key.converter=org.apache.kafka.connect.storage.StringConverter
+value.converter=org.apache.kafka.connect.storage.StringConverter
+```
+
+Other converters understand more:
+
+- **`JsonConverter`** reads and writes JSON, and can carry a schema inside every message.
+- **Avro**, **Protobuf** and **JSON Schema** converters (from Confluent and others, not part of Apache Kafka) keep the schema in a **schema registry**, as in the Schemas & Serialisation Lesson.
+
+The converter must match what's really in the topic. If a sink uses `JsonConverter` with schemas switched on, but the messages are plain JSON with no schema, its task fails with an error.
+
+<PreferenceBlock for="reading-writing" title="Who does what, as a table">
+
+| Part      | Its job                                                     | In the café                          |
+| --------- | ----------------------------------------------------------- | ------------------------------------ |
+| Worker    | Runs connectors and tasks; offers the REST API              | The `connect` service                |
+| Plugin    | The code for one kind of connector                          | `FileStreamSink`, `FileStreamSource` |
+| Connector | One configured use of a plugin; splits the job into tasks   | `orders-to-file`, `menu-from-file`   |
+| Task      | Does the copying                                            | `orders-to-file-0`                   |
+| Converter | Turns Kafka's bytes into records, and records back to bytes | `StringConverter`                    |
+
+</PreferenceBlock>
+</Step>
+
+<Step id="source-connector" title="A source: read the menu into a topic">
+Now go the other way. The menu will live in a text file, one item per line. A FileStreamSource connector reads each new line and writes it to a topic called `menu`. This is `connect/menu-from-file.json`:
+
+```json caption="connect/menu-from-file.json: a source connector for the café's menu"
+{
+  "name": "menu-from-file",
+  "config": {
+    "connector.class": "FileStreamSource",
+    "tasks.max": "1",
+    "file": "/tmp/menu.txt",
+    "topic": "menu"
+  }
+}
+```
+
+Spot the difference from the sink: a source uses `"topic"` (the one topic to write to) where the sink used `"topics"` (the topics to read from). Mixing them up is a common mistake, and the worker rejects the connector with an error.
+
+You don't need to create the `menu` topic first. The single café broker creates a topic the first time something writes to it, with its default settings. In real clusters that's usually switched off, so you'd create it yourself with the partitions and retention you want.
+
+In this Lab you'll write a menu file inside the `connect` container, create the source connector, read the `menu` topic, then add an item and watch the connector's offset move:
+
+<TerminalLab id="menu-from-file" />
+
+Every line of the file is now an event on a topic, and any app can read it. The till could subscribe to `menu` and learn about new items straight away.
+</Step>
+
+<Step id="connector-offsets" title="Offsets: remembering where each connector got to">
+If a worker restarts, a connector must carry on where it stopped, without missing or repeating anything. So Connect keeps **connector offsets**: how far each connector has got. You read them with `GET /connectors/<name>/offsets`.
+
+For a file, the offset is a **position**: how many bytes of the file it has read. In the Lab the five menu lines took 36 bytes, counting a newline at the end of each. After you added `flat white`, the position moved on by 11 bytes, the length of `flat white` plus its newline. Only the new line went to Kafka; the first five weren't sent again.
+
+A **sink** connector's offsets are different: they're ordinary Kafka offsets for each partition it reads, committed by its consumer group `connect-orders-to-file`, just like the kitchen's.
+
+Where does a distributed worker keep all this? In Kafka itself, in the three topics you saw in the topic list:
+
+- `connect-configs` holds every connector's settings;
+- `connect-offsets` holds source connectors' offsets;
+- `connect-status` holds the `RUNNING` and `FAILED` states you saw in the status.
+
+They're named in `connect/worker.properties`. Because they live in Kafka, any worker in the Connect cluster can pick up a connector where another left off.
+
+```text caption="Where the café's two connectors keep their place"
+                  ┌───────────── Connect worker ────────────┐
+menu.txt ───────► │ menu-from-file   (source, task 0)       │ ───► menu topic
+                  │   offset: position 47 → connect-offsets │
+orders-placed ──► │ orders-to-file   (sink, task 0)         │ ───► orders.txt
+                  │   offsets: group connect-orders-to-file │
+                  └─────────────────────────────────────────┘
+```
+</Step>
+
+<Step id="ecosystem-and-tidy-up" title="The connector ecosystem, and tidy up">
+The file connectors are only for learning. Real Connect clusters use plugins written by other people, and there are hundreds. Common ones copy data to and from:
+
+- **databases**: for example a JDBC connector, which reads or writes tables, or **Debezium**, which turns every change in a database into an event (**change data capture**);
+- **cloud storage**, such as Amazon S3, to keep a copy of every event cheaply;
+- **search engines** and **data warehouses**, so people can search and report on events.
+
+Plugins come from the Kafka project, from companies such as Confluent, and from open-source projects. **Check each plugin's licence and who looks after it** before you use it: some are free and open source and some are not. Managed Kafka services can also run connectors for you, which the Managed Kafka in the Cloud Lesson covers.
+
+Stop everything and delete the data. `COMPOSE_FILE` is still set, so Compose removes the `connect` service too. Then unset the variable, so later Lessons use the normal `compose.yaml` again:
+
+<TryIt>
+
+```bash caption="Stop the café and the Connect worker, delete their data, and forget COMPOSE_FILE"
+docker compose down --volumes
+unset COMPOSE_FILE
+```
+
+</TryIt>
+
+```text caption="The last lines of the output"
+ Volume learn-cafe_kafka-data Removed
+ Volume learn-cafe_cafe-data Removed
+ Network learn-cafe_default Removed
+```
+
+<PreferenceBlock for="listening" title="In one sentence">
+
+Kafka Connect is a ready-made delivery service: you tell a worker, in a few lines of settings, where to collect data and where to drop it, and its connectors and tasks do the carrying, remembering how far they've got.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Kafka Connect moves data between Kafka and other systems with settings, not code: source connectors write into Kafka, and sink connectors read out of it.
+- Workers run connectors, and each connector splits its job into tasks; in distributed mode, workers with the same `group.id` share the tasks and are managed through a REST API.
+- Connector code comes in plugins found through `plugin.path`; since Kafka 3.2 the FileStream connectors must be named there.
+- Converters turn Kafka's bytes into Connect records and back, and must match what is really in the topic.
+- Connect remembers where each connector got to: source offsets in the `connect-offsets` topic, and sink offsets in a consumer group called `connect-<name>`.
+</KeyPoints>

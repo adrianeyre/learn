@@ -1,0 +1,219 @@
+---
+title: Variables, Outputs & Locals
+description: Take the café's name, port and menu out of the code into typed input variables with a validation rule, switch to a weekend menu with a .tfvars file, and print useful values with outputs and locals.
+estimatedMinutes: 20
+recommendedLessons:
+  - docker/running-containers
+  - git/branches
+  - terraform/plan-apply
+  - terraform/modules
+relatedCheatsheets:
+  - hcl-reference
+  - terraform-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Terraform: '1.17.3'
+    Docker provider: '4.7.0'
+    Docker Engine: '29.10'
+    Git: '2.54'
+---
+
+<Overview>
+So far, the café's Terraform code has its values written straight into it. The menu page is always on port 8080, the café is always called Learn Café, and the menu is a fixed HTML file. That's fine for one café with one menu. But on Saturday the café wants a longer menu, a teammate's computer already uses port 8080, and soon there'll be a `dev` copy of the café as well as the real one. Editing the code every time is slow, and easy to get wrong.
+
+This Lesson makes the café's code **reusable**. **Input variables** are the values you can change from outside, such as the port, each with a type and, if you like, a rule about which values are allowed. **`.tfvars` files** hold a set of values, such as the weekend menu, so you can switch between them without touching the code. **Outputs** print useful values, such as the menu's address, after every apply. **Locals** give a name to a value you work out once and use in several places. You'll use all four in every Terraform project you meet, and Lesson 6 builds on them to make modules.
+
+In the Terminal Labs you'll find the port written into `main.tf`, then look at the café's new variables and outputs. You'll make the café, read its outputs, and switch it to the weekend menu with one flag. Finally, you'll watch a validation rule refuse a port that would never work, before anything changes.
+</Overview>
+
+<Step id="why-variables" title="Values written into the code">
+Here's the part of `main.tf` that runs the café's menu page, as Plan & Apply left it:
+
+```hcl caption="The menu container, with its name, port and page written into main.tf, at lesson-4-start"
+resource "docker_container" "menu" {
+  name  = "cafe-menu"
+  image = docker_image.nginx.image_id
+
+  ports {
+    internal = 80
+    external = 8080
+  }
+
+  upload {
+    file    = "/usr/share/nginx/html/index.html"
+    content = file("${path.module}/site/index.html")
+  }
+}
+```
+
+Three things in it are really choices, not facts: the port, `8080`; the café's name, which is inside `site/index.html`; and the menu, which is written out by hand in that same file. Values written straight into code like this are called **hard-coded**.
+
+Hard-coded values cause trouble as soon as anything changes. To serve the weekend menu, someone has to edit an HTML file and remember to change it back on Monday. To run a second copy of the café on another port, someone has to copy the whole file. Every copy is another place to forget to fix.
+
+The answer is the same idea as a function's **parameters** in any programming language. You write the code once, with a gap for each choice, and fill the gaps in when you run it. In Terraform those gaps are **input variables**.
+</Step>
+
+<Step id="input-variables" title="Declare typed input variables">
+An input variable is declared with a `variable` block. By custom, they all go in a file called `variables.tf`, so anyone can see at a glance what they can change. Terraform reads every `.tf` file in the folder, so the file's name doesn't matter to it, only to people.
+
+```hcl caption="The menu port as an input variable, in variables.tf at lesson-4-done"
+variable "menu_port" {
+  description = "The port on your computer that serves the menu page."
+  type        = number
+  default     = 8080
+}
+```
+
+- **`description`** says what the variable is for. Terraform shows it when it asks for a value, and it's the first thing a teammate reads.
+- **`type`** says what kind of value is allowed. Give the wrong kind, such as `menu_port = "eighty"`, and Terraform stops with an error before doing anything.
+- **`default`** is the value used when nobody gives one. A variable with **no default** is **required**: Terraform asks for it, or stops if it can't ask.
+
+You use a variable's value anywhere in the code by writing `var.` and its name. The menu container now says `external = var.menu_port`, and inside a string you write `"http://localhost:${var.menu_port}"`.
+
+Terraform's main **types** are:
+
+| Type             | What it holds                         | A café example                                |
+| ---------------- | ------------------------------------- | --------------------------------------------- |
+| `string`         | Text                                  | `"Learn Café"`                                |
+| `number`         | A whole or decimal number             | `8080`                                        |
+| `bool`           | `true` or `false`                     | `true` if the café is open on Sundays         |
+| `list(string)`   | Values in order, all of the same type | `["Espresso", "Latte"]`                       |
+| `map(number)`    | Names, each with a value              | `{ "Latte" = 320 }`, a price in pence         |
+| `object({...})`  | Named values of different types       | `{ name = "Latte", pence = 320, iced = false }` |
+
+The café's menu is a `map(number)`: each item's name, with its price in pence. Prices are kept in pence, not pounds, because whole numbers never have rounding errors.
+
+<TerminalLab id="read-the-inputs" />
+
+<TryIt>
+
+```bash caption="Look at the changes this Lesson made, file by file"
+git diff lesson-4-start lesson-4-done --stat
+git diff lesson-4-start lesson-4-done -- main.tf
+```
+
+</TryIt>
+</Step>
+
+<Step id="validation" title="Refuse bad values with a validation rule">
+A type stops the wrong kind of value, but not a wrong value of the right kind. `80` is a perfectly good number, but a poor choice for the café's menu. Ports below 1024 are kept for the computer's own services: port 80 is often already used by another web server, and some set-ups, such as Docker running without administrator rights, can't use them at all. If Terraform tried, the apply could fail halfway, after the old container had already been removed.
+
+A **validation rule** catches it first. It goes inside the `variable` block:
+
+```hcl caption="Only allow ports from 1024 to 65535, in variables.tf at lesson-4-done"
+variable "menu_port" {
+  description = "The port on your computer that serves the menu page."
+  type        = number
+  default     = 8080
+
+  validation {
+    condition     = var.menu_port >= 1024 && var.menu_port <= 65535
+    error_message = "The menu port must be a number from 1024 to 65535."
+  }
+}
+```
+
+- **`condition`** is a test that must come out `true`. `&&` means "and": the port must be at least 1024 **and** at most 65535, the highest port there is.
+- **`error_message`** is what Terraform prints when the test fails. Write it for the person who typed the bad value: say what's allowed, in a full sentence.
+
+Terraform checks every rule before it plans any changes, so a bad value never gets as far as your containers. You'll see this one refuse port 80 in the last Terminal Lab. A variable can have several `validation` blocks, one for each rule.
+</Step>
+
+<Step id="locals" title="Name a value once with locals">
+Some values aren't choices for the person running Terraform, but you still want to write them only once. Every name the café uses starts with `cafe`: `cafe-menu`, `cafe-orders`, `cafe-net`, `cafe-orders-data`. If that ever changes, it should change in one place.
+
+A **local value**, or **local**, is a name for a value inside the code. Locals are declared in a `locals` block and used with `local.` (no "s") and their name:
+
+```hcl caption="The café's locals, in main.tf at lesson-4-done"
+locals {
+  # Every container, network and volume starts with this, so you can spot the café's things in docker ps.
+  prefix = "cafe"
+  # The menu page, filled in from the menu variable.
+  menu_page = templatefile("${path.module}/site/menu.html.tmpl", {
+    cafe_name = var.cafe_name
+    menu      = var.menu
+  })
+}
+```
+
+Now the containers say `name = "${local.prefix}-menu"` and `name = "${local.prefix}-orders"`.
+
+The second local, `menu_page`, uses **`templatefile`**, a function that reads a **template**: a file with gaps in it. It fills the gaps from the values you give it and returns the finished text. The menu template replaces `site/index.html`:
+
+```html caption="The heart of the menu page's template, site/menu.html.tmpl at lesson-4-done (shortened)"
+<h1>${cafe_name}</h1>
+<ul>
+%{ for item, pence in menu ~}
+  <li>${item} £${format("%.2f", pence / 100)}</li>
+%{ endfor ~}
+</ul>
+```
+
+`${...}` puts a value in, and `%{ for }` … `%{ endfor }` repeats the line for each item on the menu, turning 320 pence into `3.20`. Terraform always goes through a map's names in **alphabetical order**, so the page lists Blueberry muffin, then Espresso, then Latte, whatever order you wrote them in.
+
+**Locals or variables?** Ask who decides the value. If the person running Terraform should be able to change it, such as the port, make it a variable. If it's a detail of how the code works, such as the name prefix or the finished page, make it a local. Locals can't be set from outside, which keeps them out of the way.
+</Step>
+
+<Step id="outputs" title="Print useful values with outputs">
+After an apply, you usually want to know something: where's the menu page? What's the orders container called? An **output** tells you. Outputs go in `outputs.tf` by custom:
+
+```hcl caption="The menu page's address as an output, in outputs.tf at lesson-4-done"
+output "menu_url" {
+  description = "Open this in a web browser to see the café's menu."
+  value       = "http://localhost:${var.menu_port}"
+}
+```
+
+Terraform prints every output at the end of `apply`, and saves them in the state. `terraform output` prints them again at any time, and `terraform output -raw menu_url` prints just one value with no quotes, ready for a script. Outputs also matter for a bigger reason: in Lesson 6, they're how one piece of Terraform code hands values to another.
+
+From here on the Terminal Labs make real containers, so they use `terraform apply -auto-approve`. **`-auto-approve`** skips the "Enter a value:" question that asks you to type `yes`, so the Lab doesn't need a second answer. In real work, leave it off: read the plan, check it does what you expect, then type `yes`.
+
+<TerminalLab id="apply-with-variables" />
+</Step>
+
+<Step id="tfvars-files" title="Change values with .tfvars files and -var">
+There are several ways to give a variable a value, so you never have to edit a default. A **`.tfvars` file** holds a set of values, one per line, like this weekend menu:
+
+```hcl caption="The weekend's name and menu, weekend.tfvars at lesson-4-done"
+# The weekend menu: terraform apply -var-file=weekend.tfvars
+cafe_name = "Learn Café at the weekend"
+menu = {
+  "Espresso"         = 240
+  "Latte"            = 320
+  "Hot chocolate"    = 300
+  "Cinnamon bun"     = 290
+  "Blueberry muffin" = 260
+}
+```
+
+You choose it with **`-var-file=weekend.tfvars`**. To set just one value, use **`-var`**, as in `-var menu_port=8090`. Terraform also reads two kinds of file without being asked: one called exactly **`terraform.tfvars`**, and any ending **`.auto.tfvars`**. And it reads **environment variables** named `TF_VAR_` and the variable's name, such as `TF_VAR_menu_port=8090`, which is handy in CI/CD.
+
+When the same variable is set in more than one place, the **last one read wins**. Terraform reads them in this order:
+
+1. the `default` in the `variable` block;
+2. `TF_VAR_` environment variables;
+3. `terraform.tfvars`;
+4. `*.auto.tfvars` files, in alphabetical order;
+5. `-var-file` and `-var` on the command line, in the order you typed them.
+
+So `-var` on the command line beats everything else.
+
+One thing to watch: values given with `-var-file` or `-var` only last for that one command. If you apply with the weekend menu, then later run a plain `terraform plan`, the plan will put the weekday menu back. Give the same values every time, or keep them in a file that's always read, such as `terraform.tfvars`.
+
+<TerminalLab id="weekend-menu" />
+
+<PreferenceBlock for="hands-on" title="Make your own tfvars file">
+
+Back on your `lesson-4` branch (`git switch lesson-4`, then `git merge lesson-4-done`), make a file called `terraform.tfvars` with one line: `menu_port = 8090`. Run `terraform plan`. Terraform reads the file without being asked, so the plan moves the menu to port 8090, and the `menu_url` output changes with it. Then try `terraform plan -var menu_port=8095` and see the command line win. Delete the file when you're done, and run `terraform destroy` if you applied anything.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- An input variable is declared with a `variable` block, with a `description`, a `type` such as `string`, `number` or `map(number)`, and an optional `default`, and is used as `var.name`.
+- A `validation` block refuses a bad value, such as port 80, with your own error message, before Terraform plans any changes.
+- A `.tfvars` file holds a set of values, chosen with `-var-file`; `-var` sets one value, and the last value Terraform reads wins.
+- Outputs print useful values, such as the menu's address, after every apply, and `terraform output` shows them again.
+- Locals, used as `local.name`, name a value you work out once inside the code, such as the `cafe` prefix or a page filled in by `templatefile`.
+</KeyPoints>

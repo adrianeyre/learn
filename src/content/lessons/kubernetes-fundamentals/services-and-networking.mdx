@@ -1,0 +1,230 @@
+---
+title: Services & Networking
+description: Give the café Pods one stable name with a Service, call it from inside the cluster and watch it share requests between Pods, and see how labels decide which Pods it uses.
+estimatedMinutes: 20
+recommendedLessons:
+  - kubernetes-fundamentals/deployments-and-replicasets
+  - kubernetes-fundamentals/pods
+  - docker/container-networking
+relatedCheatsheets:
+  - core-objects
+  - kubectl-essentials
+  - troubleshooting
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    kind: '0.33'
+    Kubernetes: '1.37'
+    kubectl: '1.36'
+    curl: '8.23.0'
+---
+
+<Overview>
+In the last Lesson a Deployment kept three copies of the café running, and replaced any Pod that disappeared. That solves one problem but creates another. Every replacement Pod gets a new name and a new IP address, so how does anything find the café? A web page, another app or a teammate's test script can't chase addresses that change every few minutes.
+
+A **Service** is Kubernetes' answer. It gives a group of Pods one name and one IP address that never change, and shares the incoming requests between whichever Pods are healthy right now. It finds those Pods by their **labels**, not by name, so new Pods join it by themselves. Almost every app on Kubernetes sits behind a Service, and when something "can't connect" in real work, the Service and its list of Pods are the first things people check.
+
+This Lesson builds on Pods and Deployments, and the rest of the Course builds on it: the next Lessons give the café settings and storage, and the Ingress Lesson puts a front door for web visitors in front of this same Service.
+
+In the first Terminal Lab you start three café Pods, delete one and watch its address change. In the second you create the café's Service with `kubectl apply`, call it by name with `curl` from a client Pod inside the cluster, watch it share requests between Pods, and take one Pod "off duty" by changing its label.
+</Overview>
+
+<Step id="pod-ips-change" title="Pod IP addresses come and go">
+This Lesson uses the `learn` practice cluster from Lesson 2. If you deleted it, run `kind create cluster --name learn --config kind-cluster.yaml` and then `kind load docker-image learn-cafe:1.0 --name learn` from the `learn/sample-app` folder first.
+
+Start with three copies of the café, run by a Deployment as in the last Lesson. Save this file as `cafe-deployment.yaml` in `learn/sample-app`. Notice the container port has a name, `http`. The Service uses that name later.
+
+```yaml caption="cafe-deployment.yaml: three café Pods with a named port"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cafe
+  labels:
+    app.kubernetes.io/name: learn-cafe
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: learn-cafe
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: learn-cafe
+    spec:
+      containers:
+        - name: cafe
+          image: learn-cafe:1.0
+          ports:
+            - name: http
+              containerPort: 8000
+```
+
+Every Pod gets its own **IP address** inside the cluster, which `kubectl get pods -o wide` shows. Other Pods could call the café at one of those addresses. The trouble is that Pods don't last. A Pod is replaced when it's deleted, when its Node fails, when you scale down and up again, and every time you roll out a new version. The replacement is a brand-new Pod with a new name and, almost always, a new IP address.
+
+So a Pod's address is like a hotel room number: fine for tonight, useless as a postal address. Anything that wants the café needs an address that stays put. In the Lab, see it happen: start the three Pods, note their addresses, delete one, and look again.
+
+<TerminalLab id="pods-come-and-go" />
+</Step>
+
+<Step id="create-a-service" title="Give the Pods one stable address">
+A **Service** is one stable name and IP address in front of a group of Pods. It passes each request on to one of them. The Pods behind it can change; the Service doesn't.
+
+The Sample App has one ready in `k8s/service.yaml`:
+
+```yaml caption="The spec of k8s/service.yaml"
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: learn-cafe
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+```
+
+- `type: ClusterIP` is the default type: an address that works only inside the cluster.
+- The **selector**, `app.kubernetes.io/name: learn-cafe`, says which Pods to use: every ready Pod with that label.
+- `port: 80` is where the Service listens. `targetPort: http` is where it sends requests: the container port named `http`, which is 8000. Naming the port means you can change the number in one place.
+
+When you apply it, Kubernetes gives the Service its own **cluster IP** and starts an **EndpointSlice**: the up-to-date list of Pod addresses the Service sends traffic to.
+
+```text caption="Output of kubectl get service,endpointslices"
+NAME                 TYPE        CLUSTER-IP    EXTERNAL-IP   PORT(S)   AGE
+service/cafe         ClusterIP   10.96.54.29   <none>        80/TCP    5s
+service/kubernetes   ClusterIP   10.96.0.1     <none>        443/TCP   6m12s
+
+NAME                                        ADDRESSTYPE   PORTS   ENDPOINTS                             AGE
+endpointslice.discovery.k8s.io/cafe-7j5bt   IPv4          8000    10.244.1.10,10.244.2.20,10.244.1.11   5s
+endpointslice.discovery.k8s.io/kubernetes   IPv4          6443    172.19.0.3                            6m12s
+```
+
+The three addresses are the three café Pods. Kubernetes updates this list all the time: a new ready Pod is added within a second or two, and a deleted one is taken out. (The `kubernetes` Service is built in; it leads to the cluster's own API.) `kubectl describe service cafe` shows the same facts in one place, including the `Selector` and the `Endpoints`.
+
+A common mistake is a selector that doesn't quite match the Pods' labels, such as a typo in `learn-cafe`. The Service is created without any error, but its EndpointSlice is empty and every call fails. If a Service doesn't answer, check its endpoints first.
+</Step>
+
+<Step id="reach-by-name" title="Call the Service by name">
+Every cluster runs its own **DNS** service, which turns names into IP addresses. Each Service gets a name, so other Pods can simply ask for `cafe`. Nobody needs to know the cluster IP, let alone the Pods' addresses.
+
+To try it you must be inside the cluster. The usual trick is a throwaway **client Pod** from the small `curlimages/curl` image, with a shell you can type into:
+
+```bash caption="Start a throwaway client Pod with a shell"
+kubectl run client --rm -it --restart=Never --image=curlimages/curl:8.23.0 -- sh
+```
+
+From its shell, `curl --silent http://cafe/` calls the café through the Service. Call it a few times and the answers differ:
+
+```text caption="The end of four answers from curl --silent http://cafe/"
+… "served_by":"cafe-595577488c-vvlst"}
+… "served_by":"cafe-595577488c-dm8ns"}
+… "served_by":"cafe-595577488c-vvlst"}
+… "served_by":"cafe-595577488c-p4c4g"}
+```
+
+`served_by` is the name of the Pod that answered. Different Pods answer different requests: the Service is **load balancing**, sharing the work between them. Each request goes to a Pod picked at random, so your order will differ.
+
+The full name of the Service is `cafe.default.svc.cluster.local`: the Service name, then its **namespace** (`default`), then `svc.cluster.local`. Inside the same namespace, `cafe` is enough. From another namespace, use at least `cafe.default`. You'll do all of this in the Lab at the end of the next Step.
+</Step>
+
+<Step id="labels-and-selectors" title="Labels decide who gets traffic">
+A Service doesn't keep a list of Pods you gave it. It looks, all the time, for every ready Pod whose **labels** match its selector. **Labels** are name and value tags you put on objects, such as `app.kubernetes.io/name=learn-cafe`. `kubectl get pods --show-labels` shows them.
+
+That has a useful side effect. Change one Pod's label and it drops out of the Service straight away:
+
+```bash caption="Relabel one café Pod as off-duty"
+kubectl label pod cafe-595577488c-dm8ns app.kubernetes.io/name=off-duty --overwrite
+```
+
+Two things happen. The off-duty Pod's address leaves the EndpointSlice, so the Service stops sending it requests. And the ReplicaSet, which selects Pods by the same label, now counts only two café Pods, so it makes a new one, which joins the Service.
+
+The off-duty Pod is still running, but nothing manages it any more. Teams use this trick to take a misbehaving Pod out of service while they investigate it, without losing its logs or its state.
+
+<PreferenceBlock for="reading-writing" title="Labels and selectors in one sentence each">
+
+A **label** is a tag such as `app.kubernetes.io/name=learn-cafe` stuck on an object. A **selector** is a search such as "every Pod with `app.kubernetes.io/name=learn-cafe`". Deployments, ReplicaSets and Services all find their Pods with a selector, never by name.
+
+</PreferenceBlock>
+
+In the Lab, do everything from the last three Steps: create the Service, call it by name from a client Pod, then take a Pod off duty.
+
+<TerminalLab id="call-the-service" />
+</Step>
+
+<Step id="port-forward" title="Port-forward picks one Pod">
+A ClusterIP Service can't be reached from your own computer. For a quick look, `kubectl port-forward` opens a private tunnel from a port on your computer into the cluster. It keeps running until you stop it, so on your own machine start it in a second terminal:
+
+<TryIt>
+
+```bash caption="In a second terminal: forward port 8000 on your computer to the cafe Service"
+kubectl port-forward service/cafe 8000:80
+```
+
+```bash caption="Back in the first terminal: call the café through the port-forward three times"
+curl --silent http://localhost:8000/
+curl --silent http://localhost:8000/
+curl --silent http://localhost:8000/
+```
+
+</TryIt>
+
+All three answers end with the same `"served_by":"cafe-595577488c-p4c4g"}`. Port-forward picks **one Pod** behind the Service when it starts and sends everything there, so it can't show load balancing. If that Pod is deleted, the port-forward stops working. It's great for testing, but real traffic should go through the Service itself. Press Ctrl+C in the second terminal to stop it.
+</Step>
+
+<Step id="service-types" title="Kinds of Service">
+The `type` field sets who can reach a Service:
+
+- **ClusterIP** (the default): one address inside the cluster only. Right for the café, which other Pods call.
+- **NodePort**: also opens the same port, between 30000 and 32767, on every Node, so you can reach the Service at any Node's address.
+- **LoadBalancer**: also asks a cloud provider for a load balancer with an address on the internet. You'll use this in the Kubernetes in the Cloud Course.
+
+Each type builds on the one before: a LoadBalancer Service is also a NodePort and a ClusterIP Service.
+
+```text caption="Who can reach each type of Service"
+  internet
+     │
+     ▼
+┌───────────────┐  LoadBalancer: a cloud load balancer
+│ load balancer │  with a public address
+└───────┬───────┘
+        ▼
+┌─────────────────────── cluster ───────────────────────┐
+│  Node :31234        Node :31234      NodePort: the    │
+│     │                  │             same port on     │
+│     └───────┬──────────┘             every Node       │
+│             ▼                                         │
+│   Service cafe 10.96.54.29:80        ClusterIP: only  │
+│      │         │         │           inside the       │
+│      ▼         ▼         ▼           cluster          │
+│    Pod       Pod       Pod                            │
+└───────────────────────────────────────────────────────┘
+```
+
+For websites, you usually put one **Ingress** in front of your ClusterIP Services instead of a LoadBalancer for each. It sends visitors to the right Service by web address, and has its own Lesson later in this Course.
+</Step>
+
+<Step id="tidy-up" title="Tidy up">
+Delete the Service and the Deployment. The off-duty Pod no longer belongs to the Deployment, so delete it by its label. Remove the practice file too:
+
+<TryIt>
+
+```bash caption="Delete the Service, the Deployment and the off-duty Pod, then check"
+kubectl delete service cafe
+kubectl delete deployment cafe
+kubectl delete pod --selector app.kubernetes.io/name=off-duty
+rm cafe-deployment.yaml
+kubectl get all
+```
+
+</TryIt>
+
+After a few seconds, `kubectl get all` lists only the built-in `service/kubernetes`. The `learn` cluster keeps running, ready for the next Lesson.
+</Step>
+
+<KeyPoints>
+- Pods get their own IP addresses, but a new Pod gets a new address, so don't rely on them.
+- A Service gives a set of Pods one stable IP address and DNS name, such as `cafe` or `cafe.default.svc.cluster.local`, and shares requests between them.
+- A Service picks its Pods by label selector; a Pod whose labels stop matching drops out of its EndpointSlice.
+- ClusterIP works inside the cluster, NodePort opens a port on every Node, and LoadBalancer asks a cloud provider for an outside address.
+- `kubectl port-forward` reaches just one Pod, so call the Service from inside the cluster to see load balancing.
+</KeyPoints>

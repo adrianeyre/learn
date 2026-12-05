@@ -1,0 +1,265 @@
+---
+title: Secure by Default
+description: Make the safe choice the one that happens when nobody thinks about it. Catch a new endpoint that forgot to ask for a login, make logins the default, replace stack traces with safe errors, log security events without secrets or personal data, and build a secure code review habit.
+estimatedMinutes: 30
+recommendedLessons:
+  - secure-coding/thinking-like-an-attacker
+  - secure-coding/access-control
+  - secure-coding/dependencies-and-supply-chain
+  - api-design/errors-that-help
+relatedCheatsheets:
+  - secure-code-review-checklist
+  - owasp-top-10-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    FastAPI: '0.165.1'
+    pytest: '9.2.0'
+    Git: '2.54'
+    curl: '8.7'
+---
+
+<Overview>
+Over nine Lessons you've fixed the café one weakness at a time. Every fix needed someone to **remember** something: check this field, use a parameter, ask for a login, escape that note. People forget. A new developer joins, a deadline looms, and a new endpoint goes live without the check that every other endpoint has.
+
+**Secure by default** means arranging things so that when someone forgets, the result is still safe. The safe choice is the one that happens on its own, and the risky choice is the one someone has to make on purpose and write down. It's the difference between a door that locks itself when it closes and a door you have to remember to lock.
+
+At `lesson-10-start` the café has just gained a new feature: a plain-text **receipt** for every order. Whoever wrote it forgot to ask for a login, because in the café, asking for a login is something each endpoint has to remember. You'll read Priya's receipt without logging in, then change the café so every endpoint needs a login unless it's on a short public list, and add headers that tell browsers to take the safe choice. Then you'll go beyond the practice repository: make a crash give a safe answer instead of a **stack trace**, keep a **security log** that never holds a password or anyone's email, and finish with a **secure code review** habit that brings the whole Course together.
+
+In the Terminal Labs you'll exploit the forgotten login with `curl`, prove it with a test and fix it, check the new safe headers, see what a stack trace gives away, and then run the café with a safety net that answers every unexpected error safely and writes a security log you can read with `cat`.
+</Overview>
+
+<Step id="make-the-safe-way-the-easy-way" title="Make the safe way the easy way">
+A **default** is what happens when nobody makes a choice. Defaults matter more than almost anything else in security, because most of the time, nobody makes a choice.
+
+There are two ways to protect something:
+
+- **Opt-in**: it's open unless someone remembers to protect it. Every new endpoint has to remember `Depends(current_account)`. Forget once, and it's open to the world.
+- **Opt-out**: it's protected unless someone deliberately opens it. Every new endpoint needs a login unless someone adds it to a public list, in a line a reviewer will see.
+
+Opt-out is **secure by default**. A few more ideas go with it:
+
+- **Fail closed** (or fail safe). When something goes wrong, refuse rather than allow. In Lesson 6 the café refused to start without a secret key, instead of falling back to a guessable one.
+- **Least privilege**. Give each person, program and key only the access it needs. Sam can read Sam's orders, not everyone's; only staff can see the kitchen screen.
+- **Defence in depth**. Use several layers, so one mistake isn't enough for an attacker. If validation misses something, access control still stops it; if both miss, a safe error doesn't give anything away, and the security log shows someone tried.
+
+The best defaults are built into the tools themselves. Python's `sqlite3` gives you parameters, so the safe query is as easy as the unsafe one. FastAPI checks request bodies against your models without being asked. And as you'll see, FastAPI already keeps stack traces away from clients unless you tell it otherwise. Your job is to keep those safe defaults switched on, and to add your own where the tools don't have one.
+</Step>
+
+<Step id="the-forgotten-login" title="Read Priya's receipt without logging in">
+At `lesson-10-start` the café has one new commit: a receipt endpoint, `GET /orders/{order_id}/receipt`, that customers can print or save. It works, and its test passes. But look at how it starts:
+
+```python caption="The receipt endpoint in cafe/app.py at lesson-10-start"
+@app.get("/orders/{order_id}/receipt", response_class=PlainTextResponse)
+def receipt(order_id: int):
+    """A plain-text receipt for an order, for the customer to print or save."""
+    if order_id not in orders:
+        raise Problem(404, "order-not-found", "Order not found", f"There's no order {order_id}.")
+```
+
+Compare it with `get_order` just above it, which has `account: dict = Depends(current_account)`. The receipt has no `account` at all. Nothing asks who's calling, so nothing checks they're logged in, and nothing checks the order is theirs. Lesson 5's fix for orders doesn't help, because it only protects the endpoints that remember to use it.
+
+This is exactly the threat in the café's threat model: "a new endpoint forgets to ask for a login, because logins are opt-in". It's information disclosure: a receipt shows the customer's full name and what they bought.
+
+Remember the rule: you're about to attack **your own local copy**, and nothing else.
+
+In this Terminal Lab you'll start Lesson 10, start the café, and ask for receipts without logging in.
+
+<TerminalLab id="exploit-the-receipt" />
+</Step>
+
+<Step id="login-by-default" title="Make a login the default">
+You could fix the receipt by adding `Depends(current_account)`. That fixes **this** endpoint, and leaves the trap set for the next one. The secure-by-default fix turns the rule round: **every** endpoint needs a login, except a short list that is public on purpose.
+
+```python caption="The public list and the app-wide login check in cafe/app.py at lesson-10-done"
+# The only endpoints anyone can use without logging in.
+PUBLIC = {"/menu", "/menu/search", "/login"}
+
+
+def login_required_unless_public(request: Request, authorization: str | None = Header(None)) -> None:
+    if request.scope["route"].path not in PUBLIC:
+        current_account(authorization)
+
+
+app = FastAPI(title="Learn Café API", dependencies=[Depends(login_required_unless_public)])
+```
+
+`dependencies=[...]` on the `FastAPI` app runs `login_required_unless_public` before **every** endpoint, including ones that don't exist yet. If the endpoint's path isn't in `PUBLIC`, it calls `current_account`, which answers 401 unless there's a valid token. Making something public now means adding it to `PUBLIC`, a one-line change that a reviewer can't miss.
+
+A login isn't the whole story: Sam is logged in, but the receipt for order 2 is Priya's. So the receipt also uses `find_order(order_id, account)`, the same check as `GET /orders/{order_id}`, which gives someone else's order the same 404 as a missing one.
+
+The test is secure by default too. Instead of listing endpoints by hand, it asks the app for **every** route it has and checks each one that isn't public answers 401 without a login. Add an endpoint next year and it's tested automatically:
+
+```python caption="The test that checks every endpoint, in tests/test_defaults.py"
+ENDPOINTS = [
+    (method, route.path) for route in app.routes if isinstance(route, APIRoute) for method in sorted(route.methods)
+]
+
+
+@pytest.mark.parametrize("method, path", [e for e in ENDPOINTS if e[1] not in PUBLIC])
+def test_every_endpoint_needs_a_login_unless_it_is_public(method, path):
+    response = client.request(method, path.replace("{order_id}", "2"))
+    assert response.status_code == 401
+```
+
+In this Terminal Lab you'll stop the café, bring in the test and watch it fail, then bring in the fix and watch every test pass.
+
+<TerminalLab id="test-then-fix" />
+</Step>
+
+<Step id="safe-headers" title="Safe headers, and the attack again">
+The fix at `lesson-10-done` adds one more default. Browsers make some risky choices unless a website tells them not to. A few **response headers**, sent with every answer, tell them to take the safe choice:
+
+| Header                                                       | What it tells the browser                                                       |
+| ------------------------------------------------------------ | ------------------------------------------------------------------------------- |
+| `X-Content-Type-Options: nosniff`                            | believe the `Content-Type`; never guess that some text is really a script       |
+| `X-Frame-Options: DENY`                                      | don't let another website show this page inside its own (a trick called **clickjacking**) |
+| `Referrer-Policy: no-referrer`                               | don't tell other websites which of our pages a link was on                      |
+| `Cache-Control: no-store`                                    | don't keep a copy of the answer, which might be someone's order                 |
+| `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'` | load nothing and run no scripts, so even a note that slipped past escaping can't run |
+
+The last one, the **Content Security Policy** (CSP), is defence in depth for Lesson 7: the kitchen screen escapes every note, **and** the browser is told not to run scripts at all. One middleware adds them all to every answer, so a new endpoint gets them without anyone remembering.
+
+In this Terminal Lab you'll start the fixed café, ask for Priya's receipt without logging in and then as Sam, and look at the headers on the public menu.
+
+<TerminalLab id="replay-the-attack" />
+</Step>
+
+<Step id="safe-errors" title="Safe errors, not stack traces">
+Every program has bugs nobody has found yet. Secure by default means that when one of them crashes the café, the answer is still safe.
+
+When Python hits an error nobody planned for, it can print a **stack trace** (or **traceback**): the list of every function that was running, with the file, the line number and the line of code for each. It's exactly what a developer needs to fix the bug. It's also exactly what an attacker wants: your folder names, your packages and their versions, and the lines of your code around the bug. That's information disclosure, and it shows them where to push next.
+
+Here's a real bug in the café. A token is the account id, a dot and a signature. If the signature has a letter outside plain English, such as the `é` in `C42.café`, `hmac.compare_digest` in `cafe/tokens.py` raises a `TypeError`, and the request crashes. Nobody planted it; it's just a bug.
+
+FastAPI already has a safe default for this: the client gets `500 Internal Server Error` and nothing else, and the stack trace is printed only in the server's own terminal. But one setting, **debug mode** (`debug=True`), sends the whole stack trace to whoever made the request. It's handy while developing, and dangerous if it's ever left on. Never turn it on for anything but your own computer.
+
+The café can do better than a bare `Internal Server Error`, though. Every other error it sends is a Problem Details object, so a crash should be one too. The trick is a **catch-all error handler**: one function that answers every error nobody planned for, with a short, safe message and a random **reference**. The same reference goes in the server's log, so when a customer reports it, you can find the details, and they never see them.
+
+Here is a small file that adds that handler to the café, and a security log you'll meet in the next Step. Save it as `safety_net.py` in your `learn-secure-practice` folder. It isn't part of `lesson-10-done`; it's for you to try.
+
+```python caption="safety_net.py: the café with a safe answer for every unexpected error, and a security log"
+"""The Learn Café with a safety net: a safe answer for every unexpected error, and a security log with no secrets or
+personal details in it. Start it instead of python -m cafe serve, with: python safety_net.py"""
+
+import logging
+import secrets
+
+import uvicorn
+from fastapi import Request
+
+from cafe.app import app
+from cafe.problems import problem_response
+
+# Security events go to their own file, one line each, with the time first.
+logging.basicConfig(filename="security.log", format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("cafe.security")
+
+
+@app.exception_handler(Exception)
+def unexpected_error(request: Request, error: Exception):
+    """Any error nobody planned for. The client gets a short, safe answer with a reference; the server keeps the
+    details (uvicorn prints the whole traceback in the terminal)."""
+    reference = secrets.token_hex(4)  # 8 random characters that link the answer to the log
+    log.error("unexpected-error ref=%s %s %s %s", reference, request.method, request.url.path, type(error).__name__)
+    return problem_response(
+        request,
+        500,
+        "https://cafe.example/problems/unexpected-error",
+        "Something went wrong",
+        f"Something went wrong on our side. If it keeps happening, tell us the reference {reference}.",
+        reference=reference,
+    )
+
+
+# The answers worth a line in the security log: no valid login, not allowed, or too many tries.
+SECURITY_EVENTS = {401: "no-valid-login", 403: "not-allowed", 429: "too-many-attempts"}
+
+
+@app.middleware("http")
+async def security_log(request: Request, call_next):
+    response = await call_next(request)
+    if event := SECURITY_EVENTS.get(response.status_code):
+        # What happened, where and when. Never a header, a token, a password, an email or a name.
+        log.warning("%s %s %s status=%d", event, request.method, request.url.path, response.status_code)
+    return response
+
+
+uvicorn.run(app, host="127.0.0.1", port=8000)
+```
+
+In this Terminal Lab you'll crash the fixed café with a bad token, run it in debug mode to see what a stack trace gives away, then run it with the safety net and crash it again.
+
+<TerminalLab id="safe-errors" />
+
+<PreferenceBlock for="hands-on" title="Fix the bug for real">
+
+The safety net makes the crash safe, but the bug is still there. `hmac.compare_digest` only compares text made of plain English characters, but it compares **bytes** of any kind. In `cafe/tokens.py`, change the comparison in `verify` to `hmac.compare_digest(token.encode(), sign(account_id).encode())`. Restart the café and send `Bearer C42.café` again: you should get a `401 Please log in`, like any other bad token, and `python -m pytest -q` should still pass. Then write a test for it.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="security-logging" title="Log security events, not secrets">
+The café's threat model has one row with no Lesson: "nobody can tell who placed or changed an order (no audit log)". That's **repudiation**, the R in STRIDE. A **security log** is the answer: a record of the events that matter for security, so you can spot an attack while it's happening and work out what happened afterwards.
+
+**Log these**, each with the time, what happened and where:
+
+- Logins that fail, and logins that are locked out for too many tries (the café's 429).
+- Requests turned away for having no valid login (401) or not being allowed (403).
+- Unexpected errors, with their reference.
+- Changes that matter: a new account, a changed password, a refund, a change to who is staff.
+
+**Never log these**:
+
+- **Secrets**: passwords (even wrong ones, which are often nearly right), tokens, `Authorization` headers, API keys, the `CAFE_SECRET_KEY`. Anyone who can read the log could use them.
+- **Personal data** you don't need: names, emails, addresses, card numbers, the notes customers write. Logs are copied, kept for months and read by many people; personal data in them is a leak waiting to happen, and data protection law says to keep only what you need. Even an IP address can count as personal data.
+- **Whole requests or bodies.** It's the easiest way to log a password by accident.
+
+When you need to tell events apart, log an **id** instead of the person: the account id `C42`, not "Sam Okafor, sam@example.com". The `security_log` middleware in `safety_net.py` goes further still: it logs only the event, the method, the path and the status, which is enough to see that someone is trying password after password.
+
+Writing a security log is only half the job. Someone, or something, has to **read** it: an alert when there are 50 failed logins in a minute is what turns a log into a defence.
+
+In this Terminal Lab you'll make the café turn two requests away, read the security log, and check that none of your secrets are in it.
+
+<TerminalLab id="security-log" />
+</Step>
+
+<Step id="a-review-habit" title="A secure code review habit">
+Defaults catch what people forget. A **secure code review** catches what defaults can't: a reviewer reading a change and asking how an attacker would use it. Make it a habit on every pull request, not a special event once a year.
+
+Each Lesson in this Course gives you one question to ask. Together they make the **Secure Code Review Checklist**, the Cheatsheet for this Lesson:
+
+| Ask about the change                                                        | Lesson                                |
+| --------------------------------------------------------------------------- | ------------------------------------- |
+| Does it add a new way in? Is it on the threat model?                         | 1 Thinking Like an Attacker            |
+| Is every new input checked against an allow-list, on the server?            | 2 Never Trust Input                    |
+| Does any input end up in SQL, a shell command or a file path?               | 3 Injection                            |
+| Are passwords hashed with a salt, and do failed logins all look the same?   | 4 Passwords & Authentication           |
+| Does it check the thing asked for belongs to the person asking?             | 5 Access Control                       |
+| Is there a secret in the code, a config file or the git history?            | 6 Secrets & Configuration              |
+| Is everything put into a web page escaped for that page?                    | 7 Cross-Site Scripting & Output Encoding |
+| Can a script repeat it for ever?                                             | 8 Rate Limits & Abuse                  |
+| Does it add or upgrade a package? Is the name right, and is the audit clean? | 9 Dependencies & Supply Chain          |
+| Is it safe if someone forgets? Do errors stay safe and get logged?          | 10 Secure by Default                   |
+
+Three habits make the checklist work:
+
+- **Read the change like an attacker.** For each new endpoint, field or package, ask the attacker's question from Lesson 1: how can I make this do something it shouldn't?
+- **Ask for the test.** A fix without a test can quietly come undone. Every fix in this Course came with a test that failed first.
+- **Prefer a default to a reminder.** If you catch the same mistake twice, don't just comment on it again: change the code so it can't happen, as the café did with logins.
+
+<PreferenceBlock for="reading-writing" title="Review the receipt endpoint">
+
+Go back to the receipt endpoint at `lesson-10-start` and write the review comment you'd leave on its pull request, using the table above. Say what's wrong, why it matters (whose receipt can be read, and by whom), and what you'd ask for: a fix, a test, or a change that makes the mistake impossible next time.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Secure by default means the safe choice happens when nobody thinks about it: make protection opt-out, fail closed, and give least privilege.
+- At `lesson-10-done` every endpoint needs a login unless it's on the `PUBLIC` list, a test checks every route the app has, and every answer carries safe headers.
+- Never send a stack trace to a client. Keep debug mode off, and answer unexpected errors with a short Problem Details and a reference that links to the details in your log.
+- Log security events (failed logins, 401s, 403s, 429s, unexpected errors), but never passwords, tokens, secrets or personal data you don't need, and make sure someone reads the log.
+- Review every change with the Secure Code Review Checklist, ask for the test, and when a mistake repeats, turn the reminder into a default.
+</KeyPoints>

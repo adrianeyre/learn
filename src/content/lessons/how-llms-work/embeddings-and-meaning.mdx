@@ -1,0 +1,165 @@
+---
+title: Embeddings & Meaning
+description: Learn what an embedding is, a list of numbers where similar meanings sit close together, and work out cosine similarity between menu items. Search the café's menu by meaning, recommend items, and find out where embeddings go wrong.
+estimatedMinutes: 25
+recommendedLessons:
+  - how-llms-work/tokens-and-tokenisation
+  - how-llms-work/context-windows
+  - data-structures-and-algorithms/lists-and-arrays
+  - data-structures-and-algorithms/searching-and-sorting
+relatedCheatsheets:
+  - llm-terms-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+A customer types "something sweet with fruit" into the café's app. Nothing on the menu contains those words, so a search that matches words finds nothing. But a person would point straight at the lemon drizzle cake. To do the same, a computer needs a way to compare **meanings**, not spellings.
+
+That's what an **embedding** is: a list of numbers that describes what a piece of text means, so that texts with similar meanings get similar numbers. Embeddings power search by meaning, grouping similar things and "you might also like" recommendations. In the last Lesson they found the dropped messages to bring back into the context window. Inside a language model, every token is turned into an embedding before the model does anything else.
+
+This Lesson explains what the numbers are, how **cosine similarity** measures how close two meanings are, what embeddings are good for, and where they go wrong. It doesn't teach how to search millions of them quickly: that's in the Retrieval-Augmented Generation (RAG) Course, and Data Structures & Algorithms covers lists of numbers and searching in general.
+
+In five short Terminal Labs you'll run `python -m cafe embed` to read the Practice Model's embeddings and compare a latte with a flat white and with carrot cake, rank the menu with `python -m cafe nearest`, bring in `python -m cafe recommend` and its tests, and find a search that puts the nut cakes first for a customer who asked for a cake without nuts.
+</Overview>
+
+<Step id="meaning-as-numbers" title="Meaning as numbers">
+Computers are good at numbers and bad at meaning. So, to compare meanings, we turn text into numbers in a way that keeps the meaning.
+
+Imagine describing every menu item with a few scores from 0 to 1: how much is it a drink? How much coffee is in it? How sweet is it? A latte scores high on drink, coffee and milk, and low on sweet. A carrot cake scores high on sweet and baked, and has some nuts. Write those scores down in a fixed order and you have a list of numbers, one for each thing you're scoring. That list is an **embedding**, and each position in it is a **dimension**.
+
+The useful part is what follows: **things with similar meanings get similar lists**. A latte and a flat white have nearly the same scores. A latte and a carrot cake have almost nothing in common. If you think of each list as a point in space, similar things sit close together, and the menu forms groups: the coffees in one corner, the cakes in another, the nut items close together.
+
+The Practice Model's embeddings are made to be readable. Each café word has **8 named dimensions**: drink, coffee, milk, sweet, baked, nuts, fruit and savoury. They were set by hand, and a text's embedding is the average of its words' embeddings.
+
+A real **embedding model** is different in two big ways. It learns its numbers from huge amounts of text instead of having them written by hand, and it uses hundreds or thousands of dimensions, none of which has a name. You can't point at one and say "this is sweetness". But the idea is exactly the same: similar meaning, nearby numbers.
+
+<PreferenceBlock for="visual" title="Picture the menu as a map">
+
+Picture a map where every menu item is a pin. Pins close together mean similar things: the latte, flat white and cappuccino are almost on top of each other, the cakes are a short walk away, and the soup is off on its own. A real embedding is the same map, but with hundreds of directions instead of two.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="reading-an-embedding" title="Reading an embedding">
+`python -m cafe embed "TEXT"` prints the Practice Model's embedding of some text: one row of numbers, one column for each of the 8 dimensions.
+
+Text with more than one word is the **average** of its words. "flat white" is the average of "flat" (a strong coffee word) and "white" (a milky word). Words the Practice Model doesn't know, such as "a", "the" or "with", are **skipped**, and the command tells you which. Remember that: it matters later.
+
+For Ask the Café, these are the numbers the app would store for every menu item, worked out once and kept, so a customer's question only needs one new embedding.
+
+In this Terminal Lab you'll start Lesson 6 and read the embeddings of two drinks.
+
+<TerminalLab id="read-an-embedding" />
+</Step>
+
+<Step id="cosine-similarity" title="Cosine similarity">
+To say how close two embeddings are, the most common measure is **cosine similarity**. Picture each embedding as an arrow from the centre of the map to its point. Cosine similarity looks at the **angle** between the two arrows:
+
+| Cosine similarity | The arrows                 | What it means                     |
+| ----------------- | -------------------------- | --------------------------------- |
+| 1                 | Point the same way          | Very similar in meaning           |
+| Around 0.5        | Point somewhat apart        | Something in common               |
+| 0                 | At right angles             | Nothing in common                 |
+
+It only cares about direction, not length: doubling every number in an embedding makes its arrow longer but points it the same way, so the similarity doesn't change.
+
+Under the hood it's a short sum: multiply the two lists number by number and add them up, then divide by the length of each arrow. You never need to do it by hand, but it's only a few lines of Python:
+
+```python caption="practice_model/embeddings.py: cosine similarity multiplies two embeddings number by number, then divides by their lengths"
+def cosine_similarity(a: tuple[float, ...], b: tuple[float, ...]) -> float:
+    """How alike two embeddings are, from -1 to 1 (0 if either is all zeros)."""
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
+    size_a = math.sqrt(sum(x * x for x in a))
+    size_b = math.sqrt(sum(y * y for y in b))
+    if size_a == 0 or size_b == 0:
+        return 0.0
+    return dot / (size_a * size_b)
+```
+
+An embedding is just a list of numbers in a fixed order, the kind of list the Data Structures & Algorithms Course looks at in [Lists & Arrays](/courses/data-structures-and-algorithms/lists-and-arrays/).
+
+Give `embed` two texts and it prints both embeddings and the cosine similarity between them. In this Terminal Lab you'll compare a latte with a flat white, a carrot cake and a pot of tea.
+
+<TerminalLab id="compare-meanings" />
+</Step>
+
+<Step id="searching-by-meaning" title="Searching by meaning">
+Once every menu item has an embedding, searching by meaning is simple:
+
+1. Turn the customer's words into an embedding.
+2. Work out the cosine similarity between it and every menu item.
+3. Sort the items, most similar first.
+
+That's what `python -m cafe nearest "TEXT"` does. It's called **semantic search**: search by meaning rather than by matching words. "something sweet with fruit" doesn't share a single word with "lemon drizzle cake", but their embeddings point nearly the same way, so the cake comes top.
+
+With fifteen menu items, comparing against every one is instant. With millions of documents it isn't, and checking every item one by one is the slow linear search from [Searching & Sorting](/courses/data-structures-and-algorithms/searching-and-sorting/). Searching huge sets of embeddings quickly, with special indexes, is taught in the Retrieval-Augmented Generation (RAG) Course.
+
+In this Terminal Lab you'll search the menu for three things a customer might type.
+
+<TerminalLab id="search-the-menu" />
+</Step>
+
+<Step id="what-embeddings-are-good-for" title="What embeddings are good for">
+Anything that needs "find things like this" can use embeddings. The three big uses:
+
+| Use                 | What it does                                     | In Ask the Café                                         |
+| ------------------- | ------------------------------------------------ | ------------------------------------------------------- |
+| **Search**          | Finds the items closest to a question            | "something sweet with fruit" finds the lemon drizzle cake |
+| **Grouping**        | Puts items that sit close together in groups     | Coffees, cakes and nut items form their own groups      |
+| **Recommendations** | Suggests the items nearest to one you chose      | "With a latte, you might also like..."                  |
+
+The same idea also feeds models the right information. Retrieval in Lesson 5 brought back the dropped messages nearest to the question, and the RAG Course uses it to find the right page of the café's allergen sheets.
+
+`lesson-6-done` adds `python -m cafe recommend ITEM`. It looks up the item, ranks the menu by how near each item is to it, leaves out the item itself, and returns the top three:
+
+```python caption="cafe/recommend.py: recommend returns the three menu items nearest in meaning, not counting the item itself"
+def recommend(name: str, count: int = 3) -> list[str]:
+    """The count menu items most similar to this one, not counting itself."""
+    item = find_item(name)
+    if item is None:
+        raise ValueError(f"There's no {name} on the menu.")
+    return [other for _, other in ranked(item["about"]) if other != item["name"]][:count]
+```
+
+Look closely at what it suggests with a carrot cake: the almond croissant and the banana bread, both with nuts. The nut items group together, which is exactly what embeddings are meant to do. But "similar" isn't "safe", and a recommendation shown to a customer with a nut allergy needs checking against the menu's real allergen list, in code.
+
+In this Terminal Lab you'll bring in `lesson-6-done`, try two recommendations and run their tests.
+
+<TerminalLab id="you-might-also-like" />
+</Step>
+
+<Step id="the-limits" title="Where embeddings go wrong">
+Embeddings measure how alike two pieces of text are. They don't understand what the text **says**. A customer types "a cake without nuts". The Practice Model doesn't know the word "without", so it skips it, and what's left is "cake" and "nuts". The top three are the almond croissant, the carrot cake and the banana bread: every item on the menu with nuts, for someone who asked for no nuts.
+
+Real embedding models do know the word "without", and handle it better than this. But they still struggle with negation ("not", "no", "without"), with numbers, and with small words that change the meaning completely. "A coffee with milk" and "a coffee with no milk" come out very close, because almost all of their words are the same.
+
+The other limits to know:
+
+- **Similar isn't relevant.** In Lesson 5, retrieval brought back the soup message for a question about cake, because bread is close to cake.
+- **Similar isn't true or safe.** An embedding can't tell you whether a cake contains nuts. For allergens, the café must check the menu's facts in code.
+- **You can't read real embeddings.** The Practice Model's 8 named dimensions are a teaching aid. A real model's hundreds or thousands of dimensions have no names, so when a result looks wrong, you can't simply look at a number to see why.
+- **Embeddings from different models don't mix.** Each model makes its own map. Compare embeddings only with others from the same model.
+
+In this Terminal Lab you'll search for a cake without nuts, see why it goes wrong, and try a coffee with no milk.
+
+<TerminalLab id="find-the-limits" />
+
+<PreferenceBlock for="reading-writing" title="Write the rule for Ask the Café">
+
+Write two or three sentences for Martin: what Ask the Café should use embeddings for, and what it must never trust them for. Use the "a cake without nuts" search as your example. Jot your answer in **Take notes**.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- An embedding is a list of numbers that describes what text means, so similar meanings sit close together; real ones have hundreds or thousands of unnamed dimensions, learned from text.
+- Cosine similarity compares the direction of two embeddings: 1 is very similar, 0 is nothing in common. A latte and a flat white score 0.97; a latte and carrot cake score 0.07.
+- Embeddings power search by meaning, grouping and recommendations: "something sweet with fruit" finds the lemon drizzle cake with no words in common.
+- Embeddings measure similarity, not truth: "a cake without nuts" puts the nut cakes first, so allergens must be checked in code.
+- Searching huge sets of embeddings quickly is the RAG Course's job, and lists and searching are covered in Data Structures & Algorithms.
+</KeyPoints>

@@ -1,0 +1,311 @@
+---
+title: Templates & Values
+description: Turn the café's fixed manifests into templates. Fill gaps from values.yaml and from the release, use functions such as quote, default and nindent, turn parts on and off with if, share names and labels with helpers, render everything with helm template, and keep dev and prod differences in their own small values files.
+estimatedMinutes: 30
+recommendedLessons:
+  - helm-and-gitops/writing-your-first-chart
+  - helm-and-gitops/installing-upgrading-releases
+  - kubernetes-fundamentals/configmaps-and-secrets
+  - kubernetes-fundamentals/storage
+  - helm-and-gitops/dependencies-hooks
+  - helm-and-gitops/promoting-between-environments
+relatedCheatsheets:
+  - chart-template-reference
+  - helm-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Helm: '4.3.2'
+    kind: '0.33.0'
+    Kubernetes: '1.37.0'
+    kubectl: '1.36.1'
+    Git: '2.54'
+---
+
+<Overview>
+At the end of the last Lesson, the café's chart could only be installed once per namespace, and dev and prod would have been identical, because every name and setting in it was fixed. This Lesson fixes both. You'll turn the café's manifests into **templates**: YAML with gaps that Helm fills in from **values** and from facts about the release, such as its name.
+
+Templates are what make a chart worth having. One chart, written once, can make a small dev environment and a bigger prod one, and the differences between them live in two short files that anyone can read in a minute. That's the whole promise of Helm from the first Lesson, and this is where you build it.
+
+You'll learn Helm's template language one piece at a time: reading values with `{{ .Values... }}`, passing them through **functions** such as `quote` and `nindent`, turning whole objects on and off with `if`, and sharing names and labels between templates with **helpers** in `_helpers.tpl`. After every change, you'll render the chart with `helm template` and read what comes out, so you always know what Helm will send.
+
+In three Terminal Labs you'll fill your first gaps in the café's ConfigMap, render the finished templates with different values, then install dev and prod side by side from one chart with `values-dev.yaml` and `values-prod.yaml`, and commit the result.
+</Overview>
+
+<Step id="templates-have-gaps" title="Templates: YAML with gaps">
+A Helm template is a normal manifest with **gaps** in it. A gap is written between double curly brackets, `{{ }}`, and Helm replaces it with a value when it renders the chart. Here's the café's ConfigMap with its first three gaps:
+
+```yaml caption="charts/learn-cafe/templates/configmap.yaml, with three gaps"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-config
+  labels:
+    app.kubernetes.io/name: learn-cafe
+data:
+  GREETING: {{ .Values.cafe.greeting | quote }}
+  CAFE_NAME: {{ .Values.cafe.name | quote }}
+```
+
+Inside the brackets, a name starting with a dot reads from one of Helm's **built-in objects**:
+
+| Object         | Holds                                             | Example                     |
+| -------------- | ------------------------------------------------- | --------------------------- |
+| `.Values`      | The values: `values.yaml`, then `-f` files and `--set` | `.Values.cafe.greeting` |
+| `.Release`     | Facts about this release                          | `.Release.Name` is `cafe`, `.Release.Namespace` is `cafe-dev` |
+| `.Chart`       | Everything in `Chart.yaml`                        | `.Chart.AppVersion` is `1.0` |
+| `.Template`    | The template being rendered                       | `.Template.BasePath`        |
+
+Each dot goes one level deeper, the same way a YAML key does. `.Values.cafe.greeting` means "in the values, inside `cafe`, the `greeting`".
+
+Helm's template language is Go's (Helm is written in Go), with over 70 extra functions from a library called Sprig. You only need a handful of them for most charts, and this Lesson teaches those.
+</Step>
+
+<Step id="values-yaml" title="values.yaml: the defaults">
+Every gap that reads `.Values` needs a value to read. The chart's `values.yaml` holds the **defaults**: what you get if nobody says otherwise. For the ConfigMap's gaps, it needs a `cafe` section:
+
+```yaml caption="charts/learn-cafe/values.yaml, with the café's settings"
+# Settings the café reads from its ConfigMap.
+cafe:
+  name: Learn Café
+  greeting: Welcome to the Learn Café, now on Kubernetes!
+```
+
+A good `values.yaml` is also the chart's manual. People read it to find out what they can change, so a few habits help:
+
+- **Group** related settings under one key, such as `cafe:`, `image:` or `persistence:`.
+- Put a short **comment** above each group saying what it does.
+- Choose defaults that **work**: `helm install` with no values at all should give a sensible café.
+- Only make something a value if it really changes between installs. A setting nobody ever changes is easier to read in the template itself.
+
+The finished chart has values for the replica count, the image, the café's settings, the admin token, storage, the Service, the Ingress, autoscaling, and CPU and memory. Everything else, such as the health checks and the security settings, stays fixed in the templates, so dev and prod can never drift apart on them.
+</Step>
+
+<Step id="helm-template" title="Render the chart with helm template">
+You met `helm template` in the last Lesson. Now that the chart has gaps, it's your best friend: it renders the chart on your computer and prints the result, so you can see exactly what each gap became, without a cluster.
+
+```bash caption="Render one template, with the release name cafe"
+helm template cafe charts/learn-cafe --show-only templates/configmap.yaml
+```
+
+| Option             | Does                                                         |
+| ------------------ | ------------------------------------------------------------ |
+| `cafe` (first argument) | The release name, so `.Release.Name` is `cafe`          |
+| `--show-only FILE` | Render just one template (`-s` for short)                    |
+| `--set KEY=VALUE`  | Change a value for this render only                          |
+| `-f FILE`          | Add a values file                                            |
+| `--namespace NS`   | Set `.Release.Namespace`                                     |
+
+When a gap reads a value that doesn't exist, the result depends on how deep it goes. A missing value at the end of the path, such as `.Values.cafe.colour`, quietly renders as nothing. A missing value **in the middle** of the path, such as `.Values.cafe.greeting` when there's no `cafe` at all, is an error, which you'll see in this Lab. Rendering after every change catches both.
+
+In this Terminal Lab you'll render the ConfigMap before and after you add its gaps, then change the values and the release name to see the gaps change.
+
+<TerminalLab id="first-gaps" />
+</Step>
+
+<Step id="functions-and-pipelines" title="Functions and pipelines">
+A value often needs a little work before it fits into the YAML. **Functions** do that work, and a **pipe**, `|`, passes a value into one, just as it does in a terminal. These are the ones the café's chart uses:
+
+| Function         | Does                                                      | Example                                            |
+| ---------------- | --------------------------------------------------------- | -------------------------------------------------- |
+| `quote`          | Wraps a value in double quotes                            | `{{ .Values.cafe.name \| quote }}` → `"Learn Café"` |
+| `default`        | Uses a fallback if the value is empty                     | `{{ .Values.image.tag \| default .Chart.AppVersion }}` |
+| `toYaml`         | Turns a whole section of values back into YAML            | `{{ toYaml .Values.resources }}`                   |
+| `nindent N`      | Starts a new line and indents every line by N spaces     | `{{- toYaml .Values.resources \| nindent 12 }}`   |
+| `printf`         | Joins values into one string                              | `{{ printf "%s:%s" "learn-cafe" "1.0" }}`          |
+| `sha256sum`      | Makes a fingerprint of some text                          | Used to restart Pods when the ConfigMap changes    |
+
+`quote` matters more than it looks. YAML guesses types: `1.0` becomes a number, `yes` becomes `true`. Quoting text values means they stay text, which is what a ConfigMap needs.
+
+`toYaml` and `nindent` work as a pair for whole sections. The café's Deployment takes its CPU and memory straight from values:
+
+```yaml caption="Part of templates/deployment.yaml"
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+```
+
+The **dash** in `{{-` removes the spaces and line break before the gap, and `nindent 12` puts a fresh line break back, then indents the section by 12 spaces, so it lines up under `resources:`. YAML cares about indentation, so getting this number right is the most common fix you'll make to a template. A dash at the end, `-}}`, trims what comes after.
+</Step>
+
+<Step id="if-and-with" title="Turning parts on and off with if and with">
+Some objects are only wanted sometimes. The café only needs a HorizontalPodAutoscaler if autoscaling is on, and an Ingress only if the cluster has an Ingress controller. An `if` around a whole template makes that a choice:
+
+```yaml caption="templates/hpa.yaml: only made when autoscaling.enabled is true"
+{{- if .Values.autoscaling.enabled }}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "learn-cafe.fullname" . }}
+spec:
+  minReplicas: {{ .Values.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.autoscaling.maxReplicas }}
+  ...
+{{- end }}
+```
+
+`if` works inside a template too, with an `else`. With storage turned off, the café keeps its orders in a temporary folder instead of a volume:
+
+```yaml caption="Part of templates/deployment.yaml"
+        - name: data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "learn-cafe.fullname" . }}-data
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+```
+
+The Deployment only sets `replicas` when the autoscaler isn't doing that job: `{{- if not .Values.autoscaling.enabled }}`.
+
+`with` is a short form of `if` for one value. Inside it, a single dot, `.`, means that value:
+
+```yaml caption="Part of templates/ingress.yaml: ingressClassName only if one is set"
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+```
+
+An empty string, `0`, `false`, an empty list and a missing value all count as "off". The café's values file sets `ingress.enabled: false` and `autoscaling.enabled: false`, so by default the chart makes five objects, not seven.
+</Step>
+
+<Step id="helpers" title="Helpers: write it once, use it everywhere">
+Every template needs the same name, the same labels and the same selector. Writing them out seven times means seven places to make a mistake. A **helper** is a named piece of template, written once with `define` in `_helpers.tpl`, and used anywhere with `include`.
+
+The café's chart has these helpers. Most started life in `helm create`'s starter chart, rewritten for the café:
+
+```text caption="charts/learn-cafe/templates/_helpers.tpl, in short"
+{{- define "learn-cafe.fullname" -}}
+{{- default .Release.Name .Values.fullnameOverride | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{- define "learn-cafe.labels" -}}
+helm.sh/chart: {{ include "learn-cafe.chart" . }}
+{{ include "learn-cafe.selectorLabels" . }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end }}
+
+{{- define "learn-cafe.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "learn-cafe.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{- define "learn-cafe.image" -}}
+{{- printf "%s:%s" .Values.image.repository (.Values.image.tag | default .Chart.AppVersion) }}
+{{- end }}
+```
+
+| Helper                       | Makes                                                     | For release `cafe`       |
+| ---------------------------- | --------------------------------------------------------- | ------------------------ |
+| `learn-cafe.fullname`        | The start of every object's name: the release's name     | `cafe`, `cafe-config`, `cafe-data` |
+| `learn-cafe.labels`          | The standard labels for every object                      | `app.kubernetes.io/instance: cafe`, and others |
+| `learn-cafe.selectorLabels`  | The labels a Service and Deployment use to find Pods      | name and instance        |
+| `learn-cafe.image`           | The image, with the tag defaulting to `appVersion`        | `learn-cafe:1.0`         |
+
+Every template then uses them the same way:
+
+```yaml caption="templates/service.yaml"
+metadata:
+  name: {{ include "learn-cafe.fullname" . }}
+  labels:
+    {{- include "learn-cafe.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "learn-cafe.selectorLabels" . | nindent 4 }}
+```
+
+The dot after the helper's name passes everything the template can see (`.Values`, `.Release` and so on) into the helper. This is what fixes the last Lesson's problem: the release `cafe-2` now makes `cafe-2`, `cafe-2-config` and `cafe-2-secret`, and its Service only finds Pods labelled `instance: cafe-2`, so two releases can share a namespace.
+
+Templating every file by hand is a lot of typing. After the first Lab, you can type the rest from this Lesson, or take the finished templates from the tag `lesson-5-done` with `git restore`, then read them. In this Terminal Lab you'll render the finished templates with different release names and values, and watch `if` and the helpers at work.
+
+<TerminalLab id="helpers-and-render" />
+</Step>
+
+<Step id="dev-and-prod-values" title="dev and prod values files">
+Now each environment needs only a small file with **its differences** from the defaults. The café keeps them next to `values.yaml`:
+
+```yaml caption="charts/learn-cafe/values-dev.yaml"
+# The dev environment: only what's different from values.yaml. Small, so it's cheap to run.
+replicaCount: 1
+
+cafe:
+  greeting: Welcome to the Learn Café (dev)!
+
+persistence:
+  size: 256Mi
+```
+
+```yaml caption="charts/learn-cafe/values-prod.yaml"
+# The prod environment: only what's different from values.yaml. More Pods and more memory.
+replicaCount: 3
+
+cafe:
+  greeting: Welcome to the Learn Café!
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
+```
+
+Helm **merges** values in a fixed order, and a later one wins:
+
+1. The chart's `values.yaml`.
+2. Each `-f` file, in the order you give them.
+3. Each `--set`, in order.
+
+Merging is key by key. `values-dev.yaml` changes only `cafe.greeting`, so `cafe.name` still comes from `values.yaml`. That's why the environment files stay short: say only what's different, and a reviewer can see every difference between dev and prod at a glance.
+
+```bash caption="Install dev and prod from one chart"
+helm install cafe charts/learn-cafe -n cafe-dev --create-namespace -f charts/learn-cafe/values-dev.yaml --wait
+helm install cafe charts/learn-cafe -n cafe-prod --create-namespace -f charts/learn-cafe/values-prod.yaml --wait
+```
+
+Keep `--set` for trying things out. A setting that matters belongs in a values file in Git, where it's reviewed, recorded, and passed on every upgrade, so the values trap from Lesson 3 can't catch you. Later in this Course, Argo CD reads these same two files.
+
+In this Terminal Lab you'll render dev and prod side by side, install both, and commit the chart.
+
+<TerminalLab id="dev-and-prod" />
+
+<PreferenceBlock for="hands-on" title="Find every difference at once">
+
+Render both environments to files and compare them: `helm template cafe charts/learn-cafe -f charts/learn-cafe/values-dev.yaml > /tmp/dev.yaml`, the same for prod, then `diff /tmp/dev.yaml /tmp/prod.yaml`. Every line in the output is a difference you chose, and nothing else.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="how-it-fits" title="How it fits together">
+Here's how a template becomes a manifest:
+
+1. Helm **merges** the values: `values.yaml`, then each `-f` file, then each `--set`.
+2. It **renders** every file in `templates/`, filling each gap from `.Values`, `.Release` and `.Chart`, running functions such as `quote` and `nindent`, and calling helpers from `_helpers.tpl` with `include`.
+3. `if` and `with` leave out parts, or whole objects, that are turned off.
+4. The result is plain YAML: `helm template` prints it, and `helm install` sends it to the cluster.
+
+| Piece                 | Where it lives                     | The café's example                               |
+| --------------------- | ---------------------------------- | ------------------------------------------------ |
+| A gap                 | Any template                       | `replicas: {{ .Values.replicaCount }}`          |
+| A function            | Inside a gap, after a pipe         | `{{ .Values.cafe.name \| quote }}`               |
+| An `if`               | Around a part or a whole template  | `{{- if .Values.autoscaling.enabled }}`          |
+| A helper              | `templates/_helpers.tpl`           | `{{ include "learn-cafe.fullname" . }}`          |
+| Defaults              | `values.yaml`                      | `replicaCount: 2`                                |
+| One environment       | `values-dev.yaml`, `values-prod.yaml` | `replicaCount: 1` and `replicaCount: 3`       |
+
+The chart is now version `0.2.0`, because it changed in a way people can use: it has values. In the next Lesson, you'll add a Redis cache that only prod installs, and a check that runs after every install and upgrade.
+
+<PreferenceBlock for="listening" title="Say how a value travels">
+
+Read this aloud: "`values-prod.yaml` says `replicaCount: 3`. It **overrides** the default in `values.yaml`. The Deployment's template has a **gap**, `.Values.replicaCount`, and Helm **renders** it as `replicas: 3`." If you can trace one value from a file to the cluster, you can trace any of them.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A template is YAML with gaps in `{{ }}`, filled from `.Values`, `.Release` and `.Chart` when the chart is rendered.
+- Functions such as `quote`, `default`, `toYaml` and `nindent` shape a value through a pipe; `{{-` trims the space before a gap.
+- `if` and `with` turn parts of a template, or whole objects, on and off from values.
+- Helpers in `_helpers.tpl` are written once with `define` and used with `include`, so every object shares the same name, labels and selector.
+- `helm template` renders the chart without a cluster; `values-dev.yaml` and `values-prod.yaml` hold only each environment's differences, merged over `values.yaml`, with `-f` files and then `--set` winning.
+</KeyPoints>

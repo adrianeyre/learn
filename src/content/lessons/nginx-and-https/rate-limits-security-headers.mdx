@@ -1,0 +1,214 @@
+---
+title: Rate Limits & Security Headers
+description: Protect the café's orders with limit_req and a burst, see a client that asks too fast get 429 Too Many Requests, add Content-Security-Policy, X-Content-Type-Options and Referrer-Policy and check them with curl -I, hide Nginx's version with server_tokens off, and refuse big uploads with client_max_body_size.
+estimatedMinutes: 25
+recommendedLessons:
+  - secure-coding/rate-limits-and-abuse
+  - secure-coding/secure-by-default
+  - http-and-curl/headers-content-types
+  - http-and-curl/methods-status-codes
+  - nginx-and-https/caching-compression
+relatedCheatsheets:
+  - nginx-config-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    nginx: '1.30.8'
+    curl: '8.23.0'
+    ab: '2.3'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+Nginx stands at the café's front door, so it's the best place to stop trouble before it reaches the app. A script that places a thousand orders a second, a browser tricked into running someone else's code, a visitor who learns exactly which version of Nginx you run and looks up its weaknesses, an upload so big it fills the app's memory: each of these can be stopped, or made much harder, with a few lines of Nginx config.
+
+This Lesson adds four protections. First, a **rate limit** on `/api/orders` with **`limit_req`**: each client may place about one order a second, with a short **burst** allowed, and anyone faster gets **`429 Too Many Requests`**. Second, three **security headers**, `Content-Security-Policy`, `X-Content-Type-Options` and `Referrer-Policy`, which tell browsers to take the safe choice, and one gotcha with `add_header` that catches almost everyone. Third, **`server_tokens off`**, which stops Nginx saying its version. Last, **`client_max_body_size`**, which refuses a request body that's too big with `413` before the app sees a byte of it.
+
+Why rate limits matter, and how to choose one, is taught in Secure Coding's [Rate Limits & Abuse](/courses/secure-coding/rate-limits-and-abuse/). Here you'll build one in Nginx. In three Terminal Labs you'll send orders too fast and watch the 429s arrive, read the security headers with `curl -I`, and post a photo that's too big. Start with `scripts/nginx-lesson.sh 9` in the `sample-app` folder, or carry on from Caching & Compression.
+</Overview>
+
+<Step id="limit-req-zone" title="Count each client's requests with limit_req_zone">
+At the start of this Lesson, nothing stops a client asking as fast as it likes. Ten orders requests in a row, as fast as a shell loop can send them, all get through:
+
+```text caption="Ten requests for /api/orders at the start of this Lesson"
+200 200 200 200 200 200 200 200 200 200
+```
+
+That's fine for ten. For ten thousand, from a broken script or an attacker, the app would spend all its time on one client while real customers waited. A **rate limit** is a rule like "at most one request a second for each client". The ideas behind it, such as the **token bucket**, are in [Rate Limits & Abuse](/courses/secure-coding/rate-limits-and-abuse/). Nginx's version takes two directives.
+
+The first makes a **zone**, a shared memory area where Nginx keeps a count for each client. Like `proxy_cache_path`, it goes outside every `server` block, in `http`:
+
+```nginx caption="Make a zone called orders: outside the server blocks, in this Lesson's end config"
+# Each client address may make 1 request a second to /api/orders, on average. 10 MB holds about 160,000 addresses.
+limit_req_zone $binary_remote_addr zone=orders:10m rate=1r/s;
+```
+
+| Part                  | What it means                                                                                                     |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `$binary_remote_addr` | The **key**: whose count this is. Here, the client's IP address, stored in a short binary form to save memory     |
+| `zone=orders:10m`     | The zone's name, `orders`, and 10 MB of memory for the counts                                                     |
+| `rate=1r/s`           | One request a second for each key, on average. `r/m` means a minute: `30r/m` is one every 2 seconds              |
+
+A zone on its own limits nothing. It only says how to count. The next Step switches it on, for the orders only.
+
+The key decides who shares a limit. Everyone behind one office's internet connection has the same IP address, so they share one count. The key can be anything Nginx knows, such as an API key header, `$http_x_api_key`; Rate Limits & Abuse weighs up limiting each IP address against limiting each user.
+</Step>
+
+<Step id="limit-req-burst" title="Allow a burst, then answer 429">
+**`limit_req`** switches a zone on in a `location`. The café limits only placing and listing orders, so the menu and the pages are never slowed:
+
+```nginx caption="Limit /api/orders in this Lesson's end config"
+    # Allow a burst of 5 extra requests at once, then 1 a second. Past that, answer 429 Too Many Requests.
+    location = /api/orders {
+        limit_req zone=orders burst=5 nodelay;
+        limit_req_status 429;
+        proxy_pass http://cafe;
+    }
+```
+
+| Part                   | What it means                                                                                                                  |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `zone=orders`          | Use the `orders` zone's counts and rate                                                                                         |
+| `burst=5`              | Allow up to 5 requests more than the rate, all at once. People click twice, and a page may load a few things together           |
+| `nodelay`              | Send the burst on straight away. Without it, Nginx holds the extra requests back and lets one through each second               |
+| `limit_req_status 429` | Answer `429 Too Many Requests` when the limit is hit. Nginx's default is `503 Service Unavailable`, which wrongly says the server is broken |
+
+So a client gets one request, plus a burst of 5: six straight away. After that, one more each second, as the burst slots free up. Everything past that is turned away with a 429, and never reaches the app.
+
+Why 429, not the default 503? `429` is a 4xx code: it says "you're asking too fast", so a well-behaved client waits and tries again. A `503` says "I'm broken", which sends people looking for a fault in the server. Status codes are covered in HTTP & curl's [Methods & Status Codes](/courses/http-and-curl/methods-status-codes/).
+
+In this Terminal Lab you'll put this Lesson's end config in place, send ten requests in a loop, see the 429s, and then send five slowly, one a second, which all get through.
+
+<TerminalLab id="rate-limit-orders" />
+
+<PreferenceBlock for="hands-on" title="Load-test it with ab">
+
+The tools shell also has **`ab`**, ApacheBench, which sends many requests at once. Twenty requests, five at a time, to the orders:
+
+```bash caption="Send 20 requests, 5 at a time, in the tools shell"
+ab -n 20 -c 5 https://localhost:8443/api/orders | grep -E 'Complete|Failed|Non-2xx'
+```
+
+```text caption="What ab counted"
+Complete requests:      20
+Failed requests:        14
+Non-2xx responses:      14
+```
+
+Six got through, one plus the burst of 5, and the other 14 were 429s (`ab` calls them failed because their length differs from the first answer's). `ab` doesn't check certificates, so it needs no `--cacert`.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="security-headers" title="Add security headers">
+Browsers make some risky choices unless a website tells them not to. A few **response headers** tell them to take the safe choice. The Secure Coding Course adds them in the app, in [Secure by Default](/courses/secure-coding/secure-by-default/); adding them in Nginx puts them on every answer, the café's pages and pictures too, without changing the app.
+
+```nginx caption="Security headers in the HTTPS server block of this Lesson's end config"
+    # Security headers, on every answer (always: errors too).
+    add_header Content-Security-Policy "default-src 'self'; frame-ancestors 'self'" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+```
+
+| Header                                                            | What it tells the browser                                                                                           |
+| ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `Content-Security-Policy: default-src 'self'; frame-ancestors 'self'` | Load scripts, pictures and styles only from this website (`'self'`), and let only this website show the page in a frame. A script someone sneaks into a page from elsewhere won't run |
+| `X-Content-Type-Options: nosniff`                                 | Believe the `Content-Type`; never guess that a file is really something else, such as a script                       |
+| `Referrer-Policy: strict-origin-when-cross-origin`                | When a link goes to another website, tell it only `https://localhost:8443`, never the full path the visitor was on   |
+| `Strict-Transport-Security` (from Real Certificates)              | Only ever reach this website over HTTPS                                                                              |
+
+The **Content Security Policy** (CSP) is the strongest, and the easiest to get wrong: a policy that's too strict can stop a site's own scripts or fonts loading. The café's pages use only their own files, so `default-src 'self'` suits them. A real site builds its policy up carefully, and can try it first with `Content-Security-Policy-Report-Only`, which reports what it would block without blocking anything.
+
+`always` matters here. Without it, `add_header` only adds headers to successful answers and redirects (such as `200`, `301` and `304`), and the café's error pages, such as the 429 you just saw, would go out without them.
+
+In this Terminal Lab you'll read the headers on a page, on the API and on a picture.
+
+<TerminalLab id="check-the-headers" />
+</Step>
+
+<Step id="add-header-gotcha" title="The add_header gotcha">
+Here's the trap. `add_header` directives are **inherited**: a `location` gets the ones from its `server`, but **only if it has no `add_header` of its own**. As soon as a `location` adds one header, it loses every header from the `server` block.
+
+Say someone wanted the café's downloads to save as files rather than open in the browser, and added this:
+
+```nginx caption="A downloads location with its own add_header (not in the café's config)"
+    location /downloads/ {
+        add_header Content-Disposition attachment;
+    }
+```
+
+`nginx -t` is happy, and the downloads now save as files. But look at what else changed:
+
+```text caption="curl -I for /downloads/allergens.txt with that location in place"
+HTTP/2 200
+server: nginx
+date: Fri, 04 Dec 2026 15:07:08 GMT
+content-type: text/plain; charset=utf-8
+content-length: 109
+last-modified: Fri, 04 Dec 2026 14:55:53 GMT
+etag: "6b12d479-6d"
+content-disposition: attachment
+accept-ranges: bytes
+```
+
+`content-disposition` is there, but HSTS, the CSP, `nosniff` and `Referrer-Policy` have all gone, without a warning. There are three ways to avoid it:
+
+- **Keep every `add_header` in the `server` block**, as the café does. Even `X-Cache-Status` from Caching & Compression is set there, not in the menu's `location`. (`expires` isn't an `add_header`, so the pictures' `location` keeps everything.)
+- **Repeat the server's headers** in any `location` that needs its own. It works, but it's easy to forget one when a header changes later.
+- **Use `add_header_inherit merge;`** in the `location`, in newer Nginx such as 1.30. It keeps the server's headers and adds the location's own. With it, that same request gets all five headers back.
+
+Whichever you choose, check the headers with `curl -I` after every change: it's the only way to see a header that's quietly gone missing.
+
+<PreferenceBlock for="reading-writing" title="Spot the missing headers">
+
+Look at a config you know, or at the café's. For each `location`, write down whether it has an `add_header` of its own. Every one that does loses the server's headers: list which ones, and decide whether to move its header up to the `server`, repeat the others, or use `add_header_inherit merge;`.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="server-tokens" title="Hide the version with server_tokens off">
+Until now, every answer said exactly which Nginx answered: `server: nginx/1.30.8`. Nginx's own error pages say it too, at the bottom. An attacker who knows the version can look up the weaknesses of that version and try just those.
+
+```nginx caption="In the HTTPS server block: don't say the version"
+    # Don't say which version of Nginx this is, in the Server header or on error pages.
+    server_tokens off;
+```
+
+| Where                               | At the start of this Lesson                   | With `server_tokens off`        |
+| ----------------------------------- | --------------------------------------------- | ------------------------------- |
+| The `Server` header                 | `server: nginx/1.30.8`                        | `server: nginx`                 |
+| The bottom of Nginx's error pages   | `<hr><center>nginx/1.30.8</center>`          | `<hr><center>nginx</center>`   |
+
+It still says `nginx`, and it can't stop someone guessing: this hides a clue, it doesn't fix a weakness. The real protection is keeping Nginx up to date. But there's no reason to hand out the version to everyone who asks. You saw `server: nginx` in the last two Labs, and on the 429 page.
+
+The café sets it in the HTTPS `server`. The plain HTTP `server` only sends redirects, and still says the version; to hide it everywhere, set `server_tokens off;` once in the `http` block instead.
+</Step>
+
+<Step id="body-size" title="Refuse big uploads with client_max_body_size">
+The café's feedback form, `POST /api/feedback`, takes a message and a photo. Without a limit, someone could send a huge file, and the app would read every byte before deciding it didn't want it. **`client_max_body_size`** sets the biggest request body Nginx accepts. Anything bigger gets **`413 Request Entity Too Large`** straight from Nginx, and the app never sees it.
+
+```nginx caption="Body size limits in this Lesson's end config"
+    # No request body may be bigger than 1 MB (the default is also 1m), and feedback (below) only 8 KB.
+    client_max_body_size 1m;
+
+    location = /api/feedback {
+        client_max_body_size 8k;
+        proxy_pass http://cafe;
+    }
+```
+
+The `server` allows 1 MB, which is also Nginx's default, but writing it down makes it clear. The feedback `location` sets its own, smaller limit: 8 KB, enough for a message and a small picture. The tighter limit sits on the one route that takes uploads, so you choose a size for each.
+
+Nginx checks the `Content-Length` header as soon as the request arrives, so a too-big upload is turned away before Nginx has read it, let alone sent it on. At the start of this Lesson, the 11 KB latte photo was accepted with a `201 Created`. In this Terminal Lab you'll send it again and get a 413, then send the café's small logo, which gets through.
+
+<TerminalLab id="limit-the-body" />
+</Step>
+
+<KeyPoints>
+- `limit_req_zone $binary_remote_addr zone=orders:10m rate=1r/s;` (in `http`) counts each client's requests, and `limit_req zone=orders burst=5 nodelay;` switches it on for one `location`: one request a second, plus a burst of 5 straight away.
+- Set `limit_req_status 429;` so a client that asks too fast gets `429 Too Many Requests`, not the default 503; a loop of curls shows six 200s, then 429s.
+- `add_header … always;` in the `server` adds `Content-Security-Policy`, `X-Content-Type-Options: nosniff` and `Referrer-Policy` to every answer, errors too; check them with `curl -I`, because a `location` with its own `add_header` silently loses the server's.
+- `server_tokens off;` makes the `Server` header and error pages say `nginx` instead of `nginx/1.30.8`; it hides a clue, and keeping Nginx up to date is still the real protection.
+- `client_max_body_size` (1 MB by default) refuses a bigger request body with `413` before the app sees it; set a tighter limit, such as `8k`, on the routes that take uploads.
+</KeyPoints>

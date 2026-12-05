@@ -1,0 +1,280 @@
+---
+title: Deploying to EKS (AWS)
+description: Describe an EKS cluster in a file and create it with eksctl, push the café image to ECR, deploy the Sample App and open it to the internet with a cloud load balancer, then delete everything you made.
+estimatedMinutes: 30
+recommendedLessons:
+  - kubernetes-fundamentals/services-and-networking
+  - kubernetes-fundamentals/configmaps-and-secrets
+  - docker/registries-and-tags
+  - kubernetes-cloud/container-registries
+  - kubernetes-cloud/managed-kubernetes-explained
+relatedCheatsheets:
+  - eks
+lastVerified:
+  date: 2026-12-05
+  tools:
+    eksctl: '0.225'
+    AWS CLI: '2.39'
+    Docker Engine: '29.10'
+    kubectl: '1.36'
+    Kubernetes: '1.37'
+cloud: true
+---
+
+<CostCallout>
+
+This Lesson creates real things in AWS that cost money while they exist: an **EKS cluster**, two **EC2** servers as its Nodes, their disks, a **load balancer**, a small disk for the café and an **ECR** repository. Expect it to cost **roughly £0.20–£0.25 an hour** in total. The cluster fee is $0.10 (about 8p) an hour. Each `t3.medium` Node costs about $0.05 (4p) an hour. The load balancer costs about 2p an hour. The Nodes' disks and public IP addresses add a few pence more.
+
+EKS has no free tier of its own, but new AWS customers get Free Tier credits that can pay for a short run like this. Prices change, so check the [EKS pricing page](https://aws.amazon.com/eks/pricing/), the [EC2 pricing page](https://aws.amazon.com/ec2/pricing/on-demand/) and the [Elastic Load Balancing pricing page](https://aws.amazon.com/elasticloadbalancing/pricing/). Do the Lesson in one sitting and always finish with the Clean-up Step. The Terminal Labs cost nothing, so you can practise there first.
+
+</CostCallout>
+
+<Overview>
+In this Lesson the café moves to **EKS** (Amazon Elastic Kubernetes Service), AWS's managed Kubernetes. AWS runs the control plane, and a **managed node group** gives you two EC2 servers as Nodes, which AWS creates, updates and replaces for you. By the end the café has a public web address on AWS that anyone can visit.
+
+AWS is the biggest cloud provider, so EKS is one of the most common places you'll meet Kubernetes at work. It asks a little more of you than GKE Autopilot: you choose the Nodes, and you add the storage driver yourself. You'll describe the whole cluster in one **config file** and create it with **eksctl**, the official EKS tool, which builds the network, the cluster and the Nodes for you with CloudFormation. Keeping the cluster in a file is a habit real teams rely on, because the file can be read, reviewed, shared and used again.
+
+It builds on Container Registries (pushing the café to ECR) and follows Deploying to GKE, so you'll see what's the same on every cloud (the café's files and every `kubectl` command) and what's different (the tools, the storage set-up and a load balancer with a hostname instead of an IP address). The next Lesson does the same on Azure with AKS.
+
+There are two Terminal Labs. In the first you check your AWS identity, read the config file, create the cluster with `eksctl` and look at its Nodes and StorageClasses. In the second you deploy the café, check its EBS volume, change its Service to a `LoadBalancer` and visit it with `curl`. Each Lab explains every command before you type it. If you have an AWS account, each Step also has the real commands, and the Clean-up Step deletes everything.
+</Overview>
+
+<Step id="get-ready" title="Get ready and push the café image">
+You need two command-line tools. The **AWS CLI**, `aws`, talks to every AWS service, and you set it up in the Container Registries Lesson. **eksctl** is the official tool for creating EKS clusters; install it by following the [eksctl installation guide](https://docs.aws.amazon.com/eks/latest/eksctl/installation.html).
+
+`aws sts get-caller-identity` shows which **account** and user you're signed in as. If it says it can't find credentials, run `aws configure` (or `aws login`) first. Save your **account ID** (the 12-digit number that names your AWS account) in a variable, because the registry's address includes it. This Lesson uses the London region, `eu-west-2`, for everything.
+
+The cluster will pull the café image from **ECR**. The Container Registries Lesson cleaned up after itself, so make the `learn-cafe` repository again, sign Docker in with a 12-hour password from `aws ecr get-login-password`, then build for **x86-64** Nodes with `--platform linux/amd64` and push. `docker push` finishes with the image's **digest**, its unique `sha256:` fingerprint.
+
+<TryIt title="Run it in your own AWS account">
+
+```bash caption="Check who you're signed in as, save your account ID and check eksctl is installed"
+aws sts get-caller-identity
+export ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+echo $ACCOUNT_ID
+eksctl version
+```
+
+```bash caption="Make the learn-cafe repository, sign Docker in, then build and push the café image"
+aws ecr create-repository --repository-name learn-cafe --region eu-west-2
+aws ecr get-login-password --region eu-west-2 | docker login --username AWS --password-stdin $ACCOUNT_ID.dkr.ecr.eu-west-2.amazonaws.com
+cd learn/sample-app
+docker build --platform linux/amd64 --tag $ACCOUNT_ID.dkr.ecr.eu-west-2.amazonaws.com/learn-cafe:1.0 .
+docker push $ACCOUNT_ID.dkr.ecr.eu-west-2.amazonaws.com/learn-cafe:1.0
+```
+
+</TryIt>
+
+If you're only doing the Labs, you can skip this Step's commands: the Labs start with the image already pushed.
+</Step>
+
+<Step id="describe-cluster" title="Describe the cluster in a file">
+eksctl can make a cluster from flags alone, but a **config file** records exactly what you asked for, so you can read it, share it and use it again to delete the cluster. Save this as `eks-cluster.yaml` in `learn/sample-app`:
+
+```yaml caption="eks-cluster.yaml: an EKS cluster with two Nodes and storage for the café"
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+metadata:
+  name: learn
+  region: eu-west-2
+vpc:
+  nat:
+    gateway: Disable
+managedNodeGroups:
+  - name: cafe-nodes
+    instanceType: t3.medium
+    desiredCapacity: 2
+addonsConfig:
+  autoApplyPodIdentityAssociations: true
+addons:
+  - name: eks-pod-identity-agent
+  - name: aws-ebs-csi-driver
+    configurationValues: '{"defaultStorageClass":{"enabled":true}}'
+```
+
+Here's what each part does:
+
+- **`managedNodeGroups`** asks for a **managed node group**: two EC2 servers that AWS creates, updates and replaces for you. A `t3.medium` has 2 CPUs and 4 GiB of memory. That's the smallest common size with room for the café beside the Pods every EKS Node runs for networking and storage, and it's cheap.
+- **`nat: gateway: Disable`** saves money. eksctl puts the Nodes in public **subnets** (parts of the cluster's private network that can reach the internet directly), so they don't need a **NAT gateway**, which would cost about 4p an hour more. Real clusters usually keep Nodes in private subnets behind one.
+- **`aws-ebs-csi-driver`** lets the cluster make **EBS volumes**: AWS's network disks. New EKS clusters don't have a working **default StorageClass**, so without it the café's storage claim would wait for ever. `defaultStorageClass` makes one, called `ebs-csi-default-sc`.
+- **`autoApplyPodIdentityAssociations`** and **`eks-pod-identity-agent`** give the storage driver the AWS permissions it needs to make disks. The Cloud Identity & Access Lesson explains how.
+</Step>
+
+<Step id="create-cluster" title="Create the cluster with eksctl">
+`eksctl create cluster -f eks-cluster.yaml` creates the cluster from the file. It takes **15–20 minutes**, so it's a good time for a cup of tea. eksctl prints each thing as it happens, with a time and an `[ℹ]` at the start of each line. Behind the scenes it uses **CloudFormation**, AWS's tool for creating resources from templates: one **stack** for the cluster and its network (a **VPC**, subnets and an internet gateway), one for the Nodes, and more for the add-ons' permissions. It ends with `EKS cluster "learn" in "eu-west-2" region is ready`.
+
+eksctl also adds the cluster to your **kubeconfig** file as a new **context**, and makes it the current one. Its name is your AWS user, `@`, the cluster's name and the region, such as `learner@learn.eu-west-2.eksctl.io`.
+
+Then check the cluster with `kubectl`, exactly as on kind. There are two Nodes, both `Ready`, named after their private IP addresses, such as `ip-192-168-23-117.eu-west-2.compute.internal`. `kubectl get storageclass` shows `ebs-csi-default-sc (default)`, made by the storage driver. You may also see `gp2`, an older class that EKS no longer makes the default. Walk through it in the Lab:
+
+<TerminalLab id="create-eks-cluster" />
+
+<TryIt title="Run it in your own AWS account">
+
+```bash caption="Create the EKS cluster described in eks-cluster.yaml, then check kubectl is connected"
+eksctl create cluster -f eks-cluster.yaml
+kubectl config current-context
+kubectl get nodes
+kubectl get storageclass
+```
+
+</TryIt>
+
+If you still have your kind cluster, `kubectl config use-context kind-learn` switches back to it later.
+
+<PreferenceBlock for="reading-writing" title="What AWS looks after, and what you look after">
+
+| Part of the cluster                     | Who looks after it on EKS                      |
+| --------------------------------------- | ---------------------------------------------- |
+| Control plane (API server, etcd…)       | AWS                                            |
+| Nodes in a managed node group           | AWS creates and updates; you choose type/count |
+| Add-ons such as the storage driver      | You choose; AWS installs and updates           |
+| Your Deployments, Services and Pods     | You                                            |
+
+</PreferenceBlock>
+</Step>
+
+<Step id="deploy-cafe" title="Deploy the café">
+You apply the same Sample App files you used on kind. The Deployment names the image `learn-cafe:1.0`, which only exists on your computer, so you point it at the image in ECR with `kubectl set image`. The Nodes are allowed to pull from ECR in your account, because eksctl gave them that permission.
+
+There's one more thing to change, and it matters. The café keeps its orders on a **PersistentVolumeClaim**, and EKS makes a real **EBS volume** for it. That disk is **ReadWriteOnce**: it can be plugged into **only one Node at a time**. On kind every Pod shared one Node, so two café Pods could share the disk. Here there are two Nodes, and a second Pod on the other Node would get stuck with a **Multi-Attach error**. So you make two changes:
+
+- `kubectl scale` runs **one** café Pod instead of two.
+- `kubectl patch` changes how the Deployment updates its Pods to **Recreate**. Normally it starts each new Pod **before** stopping the old one (a **rolling update**), so the new Pod could land on the other Node and wait for ever for a disk the old Pod still holds. Recreate stops the old Pod first, so it lets go of the disk, and then starts the new one. The cost is a short gap in service during each update.
+
+<TryIt title="Run it in your own AWS account">
+
+```bash caption="Apply the café's files, run one Pod, make it recreate on updates, and use the image from ECR"
+kubectl apply -f k8s/configmap.yaml -f k8s/secret.yaml -f k8s/pvc.yaml -f k8s/deployment.yaml -f k8s/service.yaml
+kubectl scale deployment/cafe --replicas=1
+kubectl patch deployment cafe --patch '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}'
+kubectl set image deployment/cafe cafe=$ACCOUNT_ID.dkr.ecr.eu-west-2.amazonaws.com/learn-cafe:1.0
+kubectl rollout status deployment/cafe --timeout=10m
+```
+
+</TryIt>
+
+`kubectl apply` prints a line for each object it creates, such as `deployment.apps/cafe created`. For a moment the first Pods show `ErrImagePull`, because they asked for `learn-cafe:1.0`. That's expected, and they're replaced once you set the image. The rollout ends with `deployment "cafe" successfully rolled out`.
+
+If it seems stuck, `kubectl get pvc` tells you why. `cafe-data` should be `Bound`. If it's `Pending` with no events, the cluster has no default StorageClass: check `kubectl get storageclass` again.
+
+You'll do all of this in the Lab in the next Step, together with opening the café to the internet.
+</Step>
+
+<Step id="expose-cafe" title="Open the café to the internet">
+The café's Service is type `ClusterIP`: reachable only from inside the cluster. Change it to type **`LoadBalancer`** and Kubernetes asks AWS for a **cloud load balancer**: a public address that sends visitors' requests on to your Nodes, and from there to the café's Pod.
+
+At first `EXTERNAL-IP` says `<pending>`. After a minute or so the address appears. On EKS it's a **hostname**, not an IP address: a long name ending in `eu-west-2.elb.amazonaws.com`. That's why the command that saves it reads `.hostname` where the GKE Lesson read `.ip`. (On kind it stays `<pending>` for ever, because there's no cloud to ask.)
+
+The new name can take **a few minutes** to start working. If `curl` says it `Could not resolve host`, wait a minute and try again. Then the café answers with the same JSON as it did on kind: the welcome message, the menu, and `served_by`, the name of the Pod that answered. You can open the same address in a web browser, from any device. The café is on the internet.
+
+Walk through the whole deployment in the Lab, from `kubectl apply` to your first visit:
+
+<TerminalLab id="deploy-and-expose-on-eks" />
+
+<TryIt title="Run it in your own AWS account">
+
+```bash caption="Change the café's Service to type LoadBalancer and watch for its public address"
+kubectl patch service cafe --patch '{"spec":{"type":"LoadBalancer"}}'
+kubectl get service cafe --watch
+```
+
+```bash caption="Save the load balancer's hostname and ask the café for its welcome"
+export CAFE_HOST=$(kubectl get service cafe --output jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+curl http://$CAFE_HOST/
+```
+
+</TryIt>
+
+<PreferenceBlock for="hands-on" title="Place an order through the load balancer">
+
+Orders go through the load balancer too, and the Pod saves them on the EBS volume:
+
+```bash caption="Place an order through the load balancer, then list the orders"
+curl --request POST --header 'Content-Type: application/json' --data '{"item": "tea", "customer": "Sam"}' http://$CAFE_HOST/orders
+curl http://$CAFE_HOST/orders
+```
+
+Try `kubectl rollout restart deployment/cafe`, wait for `kubectl rollout status deployment/cafe`, then list the orders again. The new Pod reads the same disk, so Sam's tea is still there.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="look-around" title="See what AWS made for you">
+One `eksctl` command and two `kubectl` changes made many real AWS resources. Have a look at some of them:
+
+<TryIt title="Run it in your own AWS account">
+
+```bash caption="List the node group, the café's volume, the load balancer and eksctl's CloudFormation stacks"
+eksctl get nodegroup --cluster learn --region eu-west-2
+kubectl get pv
+aws elb describe-load-balancers --region eu-west-2 --query "LoadBalancerDescriptions[].DNSName"
+aws cloudformation list-stacks --region eu-west-2 --stack-status-filter CREATE_COMPLETE --query "StackSummaries[].StackName"
+```
+
+</TryIt>
+
+- **The node group.** `cafe-nodes`, with the instance type `t3.medium` and a desired size of 2.
+- **A persistent volume.** It's bound to `default/cafe-data`, with the StorageClass `ebs-csi-default-sc`. Behind it is an EBS volume in your account.
+- **A Classic Load Balancer.** Its DNS name matches the café's `EXTERNAL-IP`. Without extra add-ons, EKS makes this older kind of AWS load balancer for a `LoadBalancer` Service. The Cloud Load Balancers & Ingress Lesson shows the newer kinds.
+- **CloudFormation stacks.** Their names start with `eksctl-learn-`: the cluster, the node group and the add-ons' permissions.
+
+The load balancer and the EBS volume aren't in eksctl's stacks: Kubernetes asked for them. That's why the Clean-up Step deletes the Kubernetes objects that own them **before** it deletes the cluster.
+</Step>
+
+<CleanUpStep id="clean-up" title="Clean up everything">
+If you only did the Labs, there's nothing to clean up. If you ran the commands in your own account, delete everything in the right order. First delete the café's Service, so AWS removes the load balancer. Then delete the Deployment and the storage claim, so AWS deletes the EBS volume. If you deleted the cluster first, the volume could be left behind, still costing money.
+
+<TryIt>
+
+```bash caption="Delete the Service (and its load balancer), the Deployment and the storage claim (and its volume)"
+kubectl delete service cafe
+kubectl delete -f k8s/deployment.yaml -f k8s/pvc.yaml
+```
+
+</TryIt>
+
+Wait a minute, then check the load balancer has gone. The command should print `[]`; if not, wait and try again:
+
+<TryIt>
+
+```bash caption="Check that the load balancer has gone"
+aws elb describe-load-balancers --region eu-west-2 --query "LoadBalancerDescriptions[].DNSName"
+```
+
+</TryIt>
+
+Now delete the cluster. eksctl deletes its CloudFormation stacks: the Nodes, the add-ons' permissions, the cluster and its network. `--wait` waits until everything is really gone and reports any problem. `--disable-nodegroup-eviction` stops the storage driver's safety rules from holding up the Nodes' removal. This takes **10–15 minutes**. Then delete the ECR repository; `--force` deletes the image inside it too.
+
+<TryIt>
+
+```bash caption="Delete the cluster and everything eksctl made, then the ECR repository and its image"
+eksctl delete cluster -f eks-cluster.yaml --wait --disable-nodegroup-eviction
+aws ecr delete-repository --repository-name learn-cafe --region eu-west-2 --force
+```
+
+</TryIt>
+
+Finally, check nothing is left, tidy up the file and point kubectl back at your kind cluster, if you still have it:
+
+<TryIt>
+
+```bash caption="Check that no clusters or café volumes are left, then remove the file and switch kubectl back to kind"
+eksctl get cluster --region eu-west-2
+aws ec2 describe-volumes --region eu-west-2 --filters Name=tag:kubernetes.io/created-for/pvc/name,Values=cafe-data --query "Volumes[].VolumeId"
+rm eks-cluster.yaml
+kubectl config use-context kind-learn
+```
+
+</TryIt>
+
+`eksctl get cluster` should say no clusters were found, and the volume check should print `[]`. If a delete ever fails, open CloudFormation in the AWS console and delete any stacks whose names start with `eksctl-learn-`. The image is still on your own computer, which costs nothing. Next time you could describe all of this in code with a tool such as **Terraform**, so it's easy to create and delete again.
+</CleanUpStep>
+
+<KeyPoints>
+- EKS is AWS's managed Kubernetes: AWS runs the control plane, and a managed node group gives you EC2 Nodes that AWS creates and updates.
+- `eksctl create cluster -f` builds the cluster, network and Nodes with CloudFormation and adds the cluster to your kubeconfig. Keep the file to delete it again.
+- New EKS clusters need the EBS CSI driver and a default StorageClass before a storage claim can be bound.
+- A ReadWriteOnce disk plugs into one Node at a time, so the café runs one Pod with the Recreate strategy.
+- A `LoadBalancer` Service gets a public hostname from AWS. Delete it and the storage claim before the cluster, then delete the cluster with `--wait`.
+</KeyPoints>

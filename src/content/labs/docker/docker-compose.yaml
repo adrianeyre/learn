@@ -1,0 +1,269 @@
+# Terminal Labs for Docker › Docker Compose. See docs/templates/labs.yaml.
+labs:
+  - id: compose-up
+    title: Start the café and its database
+    intro: You’re in the `cafe-compose` folder, with the `compose.yaml` and `.env` files from this Lesson. Both images, `learn-cafe:1.0` and `postgres:19.0-alpine`, are already on your computer. Type `cat compose.yaml` at any time to see the file.
+    prompt: you@laptop:~/cafe-compose$
+    points: 40
+    steps:
+      - guide: '`docker compose up` reads `compose.yaml` and creates everything in it: networks, volumes and containers. `--detach` runs the services in the background, like `docker run --detach`. `--wait` holds on to your prompt until every service is running and healthy.'
+        task: Type `docker compose up --detach --wait` to start the whole project.
+        hint: It’s `docker compose`, two words, not the old `docker-compose`. `-d` is the short form of `--detach`.
+        accept:
+          - docker compose up --detach --wait
+          - docker compose up -d --wait
+          - docker compose up --wait --detach
+          - docker compose up --wait -d
+        output: |2
+           Network cafe-compose_default Created
+           Volume cafe-compose_db-data Created
+           Volume cafe-compose_cafe-data Created
+           Container cafe-compose-db-1 Created
+           Container cafe-compose-cafe-1 Created
+           Container cafe-compose-db-1 Started
+           Container cafe-compose-db-1 Healthy
+           Container cafe-compose-cafe-1 Started
+           Container cafe-compose-cafe-1 Healthy
+        explain: Compose made a network, two volumes and two containers, all starting with the project name `cafe-compose`. Because of `depends_on` with `service_healthy`, it started `db` and waited for it to be **Healthy** before it started `cafe`.
+      - guide: '`docker compose ps` lists the containers in this project only, with the service each one belongs to and its health. Plain `docker ps` would list every container on your computer.'
+        task: Type `docker compose ps`.
+        hint: 'Remember the space: `docker compose ps`.'
+        accept:
+          - docker compose ps
+          - docker compose ps --all
+          - docker compose ps -a
+        output: |
+          NAME                  IMAGE                  COMMAND                  SERVICE   CREATED          STATUS                    PORTS
+          cafe-compose-cafe-1   learn-cafe:1.0         "gunicorn --bind 0.0…"   cafe      11 seconds ago   Up 5 seconds (healthy)    0.0.0.0:8000->8000/tcp, [::]:8000->8000/tcp
+          cafe-compose-db-1     postgres:19.0-alpine   "docker-entrypoint.s…"   db        11 seconds ago   Up 11 seconds (healthy)   5432/tcp
+        explain: Container names follow the pattern **project-service-number**, so the café is `cafe-compose-cafe-1`. The café publishes port 8000; the database’s `5432/tcp` has no arrow, so only containers on the project’s network can reach it.
+      - guide: The `ports` setting in `compose.yaml` published the café on port 8000, just like `--publish 8000:8000`. Visit it with `curl`.
+        task: Type `curl http://localhost:8000/`.
+        hint: Check the colon before `8000` and the slash at the end.
+        accept:
+          - curl http://localhost:8000/
+          - curl http://localhost:8000
+          - curl localhost:8000/
+          - curl localhost:8000
+        output: |
+          {"cafe":"Learn Caf\u00e9","menu":["coffee","tea","hot chocolate","cake","toast"],"message":"Welcome to the Learn Caf\u00e9!","served_by":"8853acd63b95"}
+        explain: "The café answers with its welcome message and menu. `\\u00e9` is how JSON writes the letter é. `served_by` is the café container’s hostname: the start of its container ID."
+      - guide: You never created a network, but Compose did. `docker network ls` lists every network on your computer, so you can spot the one Compose made.
+        task: Type `docker network ls`.
+        hint: '`docker network list` works too.'
+        accept:
+          - docker network ls
+          - docker network list
+        output: |
+          NETWORK ID     NAME                   DRIVER    SCOPE
+          dc97d538b0e5   bridge                 bridge    local
+          bdd9393d419e   cafe-compose_default   bridge    local
+          eef12916dcdc   host                   host      local
+          05f3fb708467   none                   null      local
+        explain: '`cafe-compose_default` is the project’s **default network**: a user-defined bridge network, named **project_default**. Every service joins it, so the services can find each other by name, just like containers on `cafe-net` in the Container Networking Lesson.'
+      - guide: '`docker compose exec` runs a command inside a service’s running container. You name the service (`cafe`), then the command. `getent hosts db` asks the system to look up the name `db`, the same way the café would before connecting to it.'
+        task: Type `docker compose exec cafe getent hosts db` to look up `db` from inside the café.
+        hint: The service name, `cafe`, comes straight after `exec`.
+        accept:
+          - docker compose exec cafe getent hosts db
+        output: |
+          172.20.0.2      db
+        explain: Docker’s DNS turned the service name `db` into the database container’s IP address on `cafe-compose_default`. A real app would read an address such as `db:5432` from a setting and connect, with no ports published for the database at all.
+      - guide: The database’s health check runs `pg_isready`, a small PostgreSQL tool that reports whether the database accepts connections. Run it yourself with `exec`, this time in the `db` service. `--username postgres` says which database user to check as.
+        task: Type `docker compose exec db pg_isready --username postgres`.
+        hint: This time the service is `db`. `-U postgres` is the short form of `--username postgres`.
+        accept:
+          - docker compose exec db pg_isready --username postgres
+          - docker compose exec db pg_isready -U postgres
+          - docker compose exec db pg_isready --username=postgres
+        output: |
+          /var/run/postgresql:5432 - accepting connections
+        explain: This is exactly what Docker runs every 5 seconds to decide that `db` is healthy. Leave the project running for the next Lab.
+    extras:
+      - accept:
+          - cat compose.yaml
+        output: |
+          services:
+            cafe:
+              image: learn-cafe:1.0
+              ports:
+                - '8000:8000'
+              volumes:
+                - cafe-data:/data
+              depends_on:
+                db:
+                  condition: service_healthy
+
+            db:
+              image: postgres:19.0-alpine
+              environment:
+                POSTGRES_PASSWORD: ${DB_PASSWORD:?put DB_PASSWORD in .env}
+              volumes:
+                - db-data:/var/lib/postgresql
+              healthcheck:
+                test: ['CMD', 'pg_isready', '--username', 'postgres']
+                interval: 5s
+                timeout: 3s
+                retries: 10
+
+          volumes:
+            cafe-data:
+            db-data:
+      - accept:
+          - cat .env
+        output: |
+          DB_PASSWORD=change-me
+  - id: change-and-restart
+    title: Change, stop and restart the project
+    intro: 'The project from the last Lab is still running. You’ve added an `environment` section with `GREETING: Welcome to the Compose Café!` to the `cafe` service in `compose.yaml` (type `cat compose.yaml` to check). Now apply the change, save an order, and see what survives `docker compose down`.'
+    prompt: you@laptop:~/cafe-compose$
+    points: 40
+    steps:
+      - guide: To apply a change, run `docker compose up` again. Compose compares `compose.yaml` with what’s running and replaces only the containers whose settings changed.
+        task: Type `docker compose up --detach --wait` to apply your change.
+        hint: Press the up arrow to find it, or `-d` is the short form of `--detach`.
+        accept:
+          - docker compose up --detach --wait
+          - docker compose up -d --wait
+          - docker compose up --wait --detach
+          - docker compose up --wait -d
+        output: |2
+           Container cafe-compose-db-1 Running
+           Container cafe-compose-cafe-1 Recreate
+           Container cafe-compose-cafe-1 Recreated
+           Container cafe-compose-cafe-1 Started
+           Container cafe-compose-cafe-1 Healthy
+        explain: 'Only `cafe` changed, so only `cafe` was **recreated**: removed and started again with the new setting. The database said `Running` and kept going the whole time.'
+      - guide: Visit the café again to see the new greeting.
+        task: Type `curl http://localhost:8000/`.
+        hint: The up arrow brings back earlier commands.
+        accept:
+          - curl http://localhost:8000/
+          - curl http://localhost:8000
+          - curl localhost:8000/
+          - curl localhost:8000
+        output: |
+          {"cafe":"Learn Caf\u00e9","menu":["coffee","tea","hot chocolate","cake","toast"],"message":"Welcome to the Compose Caf\u00e9!","served_by":"4c317bae7bbd"}
+        explain: The message is the new `GREETING`, and `served_by` has changed too, because this is a brand-new container.
+      - guide: Now save an order, so there’s some data to look after. `--request POST` sends data instead of just reading, `--header` says the data is JSON, and `--data` is the order itself.
+        task: 'Type `curl --request POST http://localhost:8000/orders --header ''Content-Type: application/json'' --data ''{"item": "cake", "customer": "Priya"}''`.'
+        hint: Put single quotes around the header and around the JSON, so the shell keeps the spaces and double quotes inside them.
+        accept:
+          - 'curl --request POST http://localhost:8000/orders --header ''Content-Type: application/json'' --data ''{"item": "cake", "customer": "Priya"}'''
+          - 'curl --request POST http://localhost:8000/orders --header ''Content-Type: application/json'' -d ''{"item": "cake", "customer": "Priya"}'''
+          - 'curl --request POST http://localhost:8000/orders -H ''Content-Type: application/json'' --data ''{"item": "cake", "customer": "Priya"}'''
+          - 'curl --request POST http://localhost:8000/orders -H ''Content-Type: application/json'' -d ''{"item": "cake", "customer": "Priya"}'''
+          - 'curl -X POST http://localhost:8000/orders --header ''Content-Type: application/json'' --data ''{"item": "cake", "customer": "Priya"}'''
+          - 'curl -X POST http://localhost:8000/orders --header ''Content-Type: application/json'' -d ''{"item": "cake", "customer": "Priya"}'''
+          - 'curl -X POST http://localhost:8000/orders -H ''Content-Type: application/json'' --data ''{"item": "cake", "customer": "Priya"}'''
+          - 'curl -X POST http://localhost:8000/orders -H ''Content-Type: application/json'' -d ''{"item": "cake", "customer": "Priya"}'''
+          - 'curl --request POST http://localhost:8000/orders --data ''{"item": "cake", "customer": "Priya"}'' --header ''Content-Type: application/json'''
+          - 'curl --request POST http://localhost:8000/orders --data ''{"item": "cake", "customer": "Priya"}'' -H ''Content-Type: application/json'''
+          - 'curl --request POST http://localhost:8000/orders -d ''{"item": "cake", "customer": "Priya"}'' --header ''Content-Type: application/json'''
+          - 'curl --request POST http://localhost:8000/orders -d ''{"item": "cake", "customer": "Priya"}'' -H ''Content-Type: application/json'''
+          - 'curl -X POST http://localhost:8000/orders --data ''{"item": "cake", "customer": "Priya"}'' --header ''Content-Type: application/json'''
+          - 'curl -X POST http://localhost:8000/orders --data ''{"item": "cake", "customer": "Priya"}'' -H ''Content-Type: application/json'''
+          - 'curl -X POST http://localhost:8000/orders -d ''{"item": "cake", "customer": "Priya"}'' --header ''Content-Type: application/json'''
+          - 'curl -X POST http://localhost:8000/orders -d ''{"item": "cake", "customer": "Priya"}'' -H ''Content-Type: application/json'''
+          - 'curl --request POST --header ''Content-Type: application/json'' --data ''{"item": "cake", "customer": "Priya"}'' http://localhost:8000/orders'
+          - 'curl -X POST -H ''Content-Type: application/json'' -d ''{"item": "cake", "customer": "Priya"}'' http://localhost:8000/orders'
+        output: |
+          {"customer":"Priya","id":1,"item":"cake","placed_at":"2026-12-02T15:04:16+00:00"}
+        explain: The café saved order 1 in `orders.json`, in its `/data` folder. Compose mounted the `cafe-compose_cafe-data` volume there, so the file lives in the volume, not in the container.
+      - guide: '`docker compose down` stops and removes the project’s containers and its network. It leaves the volumes alone.'
+        task: Type `docker compose down`.
+        hint: 'Two words after `docker`: `compose down`.'
+        accept:
+          - docker compose down
+        output: |2
+           Container cafe-compose-cafe-1 Removed
+           Container cafe-compose-db-1 Removed
+           Network cafe-compose_default Removed
+        explain: Compose removed the café first, because it depends on `db`, then the database, then the network. Nothing about volumes, because `down` keeps them.
+      - guide: '`docker volume ls` lists the volumes on your computer. Check that the project’s two volumes are still there.'
+        task: Type `docker volume ls`.
+        hint: '`docker volume list` works too.'
+        accept:
+          - docker volume ls
+          - docker volume list
+          - docker volume ls --filter name=cafe-compose
+        output: |
+          DRIVER    VOLUME NAME
+          local     cafe-compose_cafe-data
+          local     cafe-compose_db-data
+        explain: Both volumes outlived `docker compose down`, with the project name in front so they never clash with another project’s volumes.
+      - guide: Start the project again with the same `up` command. Compose will make new containers and a new network, and reuse the volumes it finds.
+        task: Type `docker compose up --detach --wait`.
+        hint: The up arrow saves typing.
+        accept:
+          - docker compose up --detach --wait
+          - docker compose up -d --wait
+          - docker compose up --wait --detach
+          - docker compose up --wait -d
+        output: |2
+           Network cafe-compose_default Created
+           Container cafe-compose-db-1 Created
+           Container cafe-compose-cafe-1 Created
+           Container cafe-compose-db-1 Started
+           Container cafe-compose-db-1 Healthy
+           Container cafe-compose-cafe-1 Started
+           Container cafe-compose-cafe-1 Healthy
+        explain: 'This time there are no `Volume … Created` lines: the volumes already exist, so Compose plugged the new containers into them.'
+      - guide: '`GET /orders` lists every order the café has saved. If the volume kept its data, Priya’s cake will still be there.'
+        task: Type `curl http://localhost:8000/orders`.
+        hint: The address ends in `/orders`.
+        accept:
+          - curl http://localhost:8000/orders
+          - curl localhost:8000/orders
+        output: |
+          {"orders":[{"customer":"Priya","id":1,"item":"cake","placed_at":"2026-12-02T15:04:16+00:00"}]}
+        explain: Priya’s cake survived, even though both containers were removed and replaced. The data lives in the `cafe-compose_cafe-data` volume.
+      - guide: For a truly clean start, add `--volumes` to `down`. It removes the named volumes too, so the data is gone for good.
+        task: Type `docker compose down --volumes` to remove everything.
+        hint: '`-v` is the short form of `--volumes`.'
+        accept:
+          - docker compose down --volumes
+          - docker compose down -v
+        output: |2
+           Container cafe-compose-cafe-1 Removed
+           Container cafe-compose-db-1 Removed
+           Volume cafe-compose_cafe-data Removed
+           Volume cafe-compose_db-data Removed
+           Network cafe-compose_default Removed
+        explain: Containers, volumes and network are all gone. The images are still on your computer, so `docker compose up` would start again from empty volumes.
+    extras:
+      - accept:
+          - cat compose.yaml
+        output: |
+          services:
+            cafe:
+              image: learn-cafe:1.0
+              environment:
+                GREETING: Welcome to the Compose Café!
+              ports:
+                - '8000:8000'
+              volumes:
+                - cafe-data:/data
+              depends_on:
+                db:
+                  condition: service_healthy
+
+            db:
+              image: postgres:19.0-alpine
+              environment:
+                POSTGRES_PASSWORD: ${DB_PASSWORD:?put DB_PASSWORD in .env}
+              volumes:
+                - db-data:/var/lib/postgresql
+              healthcheck:
+                test: ['CMD', 'pg_isready', '--username', 'postgres']
+                interval: 5s
+                timeout: 3s
+                retries: 10
+
+          volumes:
+            cafe-data:
+            db-data:
+      - accept:
+          - cat .env
+        output: |
+          DB_PASSWORD=change-me

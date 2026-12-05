@@ -1,0 +1,209 @@
+labs:
+  - id: send-a-trace
+    title: Send an order with your own trace id
+    intro: You're in the Sample App's `sample-app` folder. You'll start Lesson 7's stack, see how the café is told where to send its spans, then place an order with a trace id you chose and fetch its trace from Tempo.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 30
+    steps:
+      - guide: "`scripts/monitoring-lesson.sh 7` resets the stack and starts it from Lesson 7's starting point, `monitoring/lessons/07-traces-with-tempo.env`. It turns on the kitchen's fault switch so every ticket takes 0.4 seconds longer: a slow hop to find."
+        task: Type `scripts/monitoring-lesson.sh 7` and press Enter.
+        hint: The script is in the `scripts` folder. Put a space before the 7.
+        accept:
+          - scripts/monitoring-lesson.sh 7
+          - ./scripts/monitoring-lesson.sh 7
+        output: |
+          › docker compose -f compose.monitoring.yaml down --volumes
+          › docker compose -f compose.monitoring.yaml --env-file monitoring/lessons/07-traces-with-tempo.env up --detach --build --wait
+           Network learn-cafe-monitoring_default Created
+           Container learn-cafe-monitoring-kitchen-1 Healthy
+           Container learn-cafe-monitoring-cafe-1 Healthy
+           Container learn-cafe-monitoring-otel-collector-1 Healthy
+           Container learn-cafe-monitoring-loki-1 Healthy
+           Container learn-cafe-monitoring-pager-1 Healthy
+           Container learn-cafe-monitoring-traffic-1 Healthy
+           Container learn-cafe-monitoring-alertmanager-1 Healthy
+           Container learn-cafe-monitoring-prometheus-1 Healthy
+           Container learn-cafe-monitoring-grafana-1 Healthy
+           Container learn-cafe-monitoring-tempo-1 Healthy
+          ✓ Lesson 7 is ready: Grafana http://localhost:3000, Prometheus http://localhost:9090
+        explain: The whole stack is up, fresh, and the kitchen is slow on purpose.
+
+      - guide: Set `COMPOSE_FILE` so the next `docker compose` commands use the monitoring stack's file.
+        task: Type `export COMPOSE_FILE=compose.monitoring.yaml`.
+        hint: No spaces around the `=`.
+        accept:
+          - export COMPOSE_FILE=compose.monitoring.yaml
+        output: ''
+        explain: Set.
+
+      - guide: The OpenTelemetry SDK reads its settings from environment variables whose names start with `OTEL_`. `docker compose exec cafe env` prints the café container's variables, and `grep OTEL` keeps only those lines.
+        featured: true
+        task: Type `docker compose exec cafe env | grep OTEL`.
+        hint: '`|` sends the output of `env` into `grep`.'
+        accept:
+          - docker compose exec cafe env | grep OTEL
+          - docker compose exec cafe env | grep OTEL_
+        output: |
+          OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
+          OTEL_SERVICE_NAME=cafe
+        explain: Two settings switch tracing on. Every span the café makes is labelled `service.name=cafe` and sent over OTLP to the Collector on port 4318. The café doesn't know Tempo exists.
+
+      - guide: Open a shell in the `tools` container, which has `curl` and `jq` and is on the stack's network.
+        task: Type `docker compose run --rm tools`.
+        hint: '`run --rm tools`, with nothing after it.'
+        accept:
+          - docker compose run --rm tools
+        output: |2
+           Container learn-cafe-monitoring-tools-run-50d60bbf117d Creating
+           Container learn-cafe-monitoring-tools-run-50d60bbf117d Created
+        explain: You're in a shell inside the tools container, in its `/monitoring` folder.
+
+      - prompt: '50d60bbf117d:/monitoring#'
+        guide: 'Place an order, as a customer would, but add your own `traceparent` header with `-H`. The café will make its spans part of your trace, `4bf92f3577b34da6a3ce929d0e0e4736`, instead of starting a new one.'
+        task: 'Type `curl -s http://cafe:8000/orders --json ''{"item": "tea", "customer": "Sam"}'' -H ''traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01''`.'
+        hint: Put the JSON and the header each in single quotes.
+        accept:
+          - 'curl -s http://cafe:8000/orders --json ''{"item": "tea", "customer": "Sam"}'' -H ''traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01'''
+          - 'curl -s http://cafe:8000/orders -H ''traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01'' --json ''{"item": "tea", "customer": "Sam"}'''
+        output: |
+          {"customer":"Sam","id":5,"item":"tea","placed_at":"2026-12-03T21:03:23+00:00"}
+        explain: The order went through, after a short wait for the slow kitchen. Behind the scenes the café passed your trace id on to the kitchen in its own `traceparent` header, and both sent their spans to the Collector.
+
+      - guide: 'Wait a few seconds for the spans to reach Tempo. `/api/traces/<trace id>` fetches a whole trace. Tempo answers with JSON: a list of **batches** (one per service), each holding spans. The `jq` filter collects every span into one list and counts them.'
+        task: "Type `curl -s http://tempo:3200/api/traces/4bf92f3577b34da6a3ce929d0e0e4736 | jq '[.batches[].scopeSpans[].spans[]] | length'`."
+        hint: Put the jq filter in single quotes.
+        accept:
+          - "curl -s http://tempo:3200/api/traces/4bf92f3577b34da6a3ce929d0e0e4736 | jq '[.batches[].scopeSpans[].spans[]] | length'"
+        output: |
+          5
+        explain: Five spans under your trace id, from both services. Tempo stored the café's two spans and the kitchen's three as one trace, because they all carried the same id.
+
+      - guide: Leave the tools container.
+        task: Type `exit`.
+        hint: Just the word `exit`.
+        accept:
+          - exit
+        output: |
+          exit
+        explain: Back on your computer, in `sample-app`. `--rm` deleted the tools container.
+
+  - id: find-the-slow-hop
+    title: Find the slow hop between the café and the kitchen
+    intro: Customers say orders are slow. You'll check the span metrics, search Tempo for slow orders with TraceQL, and read one trace's waterfall to find the span that takes the time.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: "Start with metrics. The Collector turns every span into **span metrics** in Prometheus. This query gives the 95th percentile duration, in milliseconds, of each service's `POST` server spans over the last 2 minutes."
+        task: 'Type `docker compose run --rm promtool query instant http://prometheus:9090 ''histogram_quantile(0.95, sum by (le, service_name, span_name) (rate(traces_span_metrics_duration_milliseconds_bucket{span_kind="SPAN_KIND_SERVER", span_name=~"POST /.*"}[2m])))''`.'
+        hint: Put the whole query in single quotes, after Prometheus's address.
+        accept:
+          - 'docker compose run --rm promtool query instant http://prometheus:9090 ''histogram_quantile(0.95, sum by (le, service_name, span_name) (rate(traces_span_metrics_duration_milliseconds_bucket{span_kind="SPAN_KIND_SERVER", span_name=~"POST /.*"}[2m])))'''
+        output: |2
+           Container learn-cafe-monitoring-promtool-run-7f02b6c1d9e4 Creating
+           Container learn-cafe-monitoring-promtool-run-7f02b6c1d9e4 Created
+          {service_name="kitchen", span_name="POST /tickets"} => 487.5 @[1796331875.713]
+          {service_name="cafe", span_name="POST /orders"} => 487.5 @[1796331875.713]
+        explain: Both are slow, at nearly half a second. But the café waits for the kitchen on every order, so this can't tell you which one is really slow. (Both show 487.5 because the 95th percentile falls in the same histogram bucket, 250–500 ms.) Time for traces.
+
+      - guide: Open a shell in the tools container.
+        task: Type `docker compose run --rm tools`.
+        hint: '`run --rm tools`, with nothing after it.'
+        accept:
+          - docker compose run --rm tools
+        output: |2
+           Container learn-cafe-monitoring-tools-run-50d60bbf117d Creating
+           Container learn-cafe-monitoring-tools-run-50d60bbf117d Created
+        explain: You're in the tools container.
+
+      - prompt: '50d60bbf117d:/monitoring#'
+        guide: "Tempo's search API takes a TraceQL query in `q`. `-G` with `--data-urlencode` adds it to the address safely, spaces and all. The query asks for traces with an `/orders` span that took over 300 ms, and `limit=3` keeps three. `jq` prints each trace's id, root span and total time."
+        task: "Type `curl -s -G http://tempo:3200/api/search --data-urlencode 'q={ span.http.route = \"/orders\" && duration > 300ms }' --data-urlencode limit=3 | jq -r '.traces[] | \"\\(.traceID) \\(.rootTraceName) \\(.durationMs)ms\"'`."
+        hint: The TraceQL query goes in single quotes after `q=`, and uses double quotes around `/orders`.
+        accept:
+          - "curl -s -G http://tempo:3200/api/search --data-urlencode 'q={ span.http.route = \"/orders\" && duration > 300ms }' --data-urlencode limit=3 | jq -r '.traces[] | \"\\(.traceID) \\(.rootTraceName) \\(.durationMs)ms\"'"
+        output: |
+          b163158dc07753ace16f9c3c260b247b POST /orders 444ms
+          e68e823307c7c22e2f29555557016bf0 POST /orders 443ms
+          4460516d056c2f9b4ea98b82c71afc2 POST /orders 463ms
+        explain: Three slow orders, each over 400 ms. (The last id has only 31 characters, because Tempo drops a leading zero.) Pick the first one and look inside it.
+
+      - guide: Are any orders fast? Change `>` to `<` and leave off the limit. This time `jq` just counts the traces.
+        task: 'Type `curl -s -G http://tempo:3200/api/search --data-urlencode ''q={ span.http.route = "/orders" && duration < 300ms }'' | jq ''.traces | length''`.'
+        hint: The same search with `<` instead of `>`, and `jq '.traces | length'` at the end.
+        accept:
+          - 'curl -s -G http://tempo:3200/api/search --data-urlencode ''q={ span.http.route = "/orders" && duration < 300ms }'' | jq ''.traces | length'''
+        output: |
+          0
+        explain: Not one. Every order is slow, so this is a steady problem, not bad luck for a few customers.
+
+      - guide: '`lessons/07-traces-with-tempo/show-trace.sh` fetches a trace and prints it as a text **waterfall**: each span under its parent, with its service, when it started after the trace began, and how long it took.'
+        task: Type `bash lessons/07-traces-with-tempo/show-trace.sh b163158dc07753ace16f9c3c260b247b`.
+        hint: You're already in `/monitoring`, so the path starts at `lessons/`.
+        accept:
+          - bash lessons/07-traces-with-tempo/show-trace.sh b163158dc07753ace16f9c3c260b247b
+          - lessons/07-traces-with-tempo/show-trace.sh b163158dc07753ace16f9c3c260b247b
+        output: |
+          SPAN                              SERVICE  STARTS    TOOK
+          POST /orders                      cafe     0 ms      444 ms
+            POST kitchen:8000/tickets       cafe     0.1 ms    443.1 ms
+              POST /tickets                 kitchen  1 ms      441 ms
+                fault: delay                kitchen  1 ms      400.1 ms
+                make hot chocolate          kitchen  401.4 ms  40.2 ms
+        explain: "Read it from the top. The café's `POST /orders` took 444 ms, but 443 of those were spent waiting for its call to the kitchen. In the kitchen, `fault: delay` took 400 ms on its own, and the real work, `make hot chocolate`, only started after it and took 40 ms. The slow hop is the kitchen's delay span: it has the most **self time**."
+
+      - guide: Leave the tools container.
+        task: Type `exit`.
+        hint: Just the word `exit`.
+        accept:
+          - exit
+        output: |
+          exit
+        explain: Back on your computer, in `sample-app`.
+
+  - id: from-trace-to-logs
+    title: Jump from a trace to its logs, and back
+    intro: You know which span is slow. Now you'll find the log lines the trace wrote, using its trace id, then go the other way, from slow orders in the logs to their traces.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 30
+    steps:
+      - guide: 'Every log line carries its trace id as structured metadata in Loki. `{service_name=~".+"}` searches every service, `| trace_id="…"` keeps one trace''s lines, and `--forward` prints the oldest first. Use the trace from your own order.'
+        task: 'Type `docker compose run --rm logcli query --quiet --forward --output raw ''{service_name=~".+"} | trace_id="4bf92f3577b34da6a3ce929d0e0e4736"''`.'
+        hint: Put the whole LogQL query in single quotes.
+        accept:
+          - 'docker compose run --rm logcli query --quiet --forward --output raw ''{service_name=~".+"} | trace_id="4bf92f3577b34da6a3ce929d0e0e4736"'''
+          - 'docker compose run --rm logcli query --quiet --forward -o raw ''{service_name=~".+"} | trace_id="4bf92f3577b34da6a3ce929d0e0e4736"'''
+        output: |2
+           Container learn-cafe-monitoring-logcli-run-8a3d5e0f2c71 Creating
+           Container learn-cafe-monitoring-logcli-run-8a3d5e0f2c71 Created
+          {"time": "2026-12-03T21:03:23.835Z", "level": "info", "service": "kitchen", "msg": "ticket made", "ticket": 5, "item": "tea", "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736", "span_id": "a79acc54a301eaec"}
+          {"time": "2026-12-03T21:03:23.835Z", "level": "info", "service": "kitchen", "msg": "request", "method": "POST", "path": "/tickets", "route": "/tickets", "status": 201, "duration_ms": 421.0, "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736", "span_id": "a79acc54a301eaec"}
+          {"time": "2026-12-03T21:03:23.836Z", "level": "info", "service": "cafe", "msg": "order placed", "order_id": 5, "item": "tea", "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736", "span_id": "1f54a1bf6c91ef22"}
+          {"time": "2026-12-03T21:03:23.837Z", "level": "info", "service": "cafe", "msg": "request", "method": "POST", "path": "/orders", "route": "/orders", "status": 201, "duration_ms": 424.2, "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736", "span_id": "1f54a1bf6c91ef22"}
+        explain: Your order's whole story in the logs. The kitchen made ticket 5 (a tea) in 421 ms, then the café placed order 5 for Sam's tea, in 424.2 ms. The same trace id you chose ties all four lines to the trace.
+
+      - guide: "When you click **Logs for this span** in Grafana, it runs this query for you: the span's service, and the trace's id. Try it for the kitchen's span in the slow trace you read in the last Lab."
+        task: 'Type `docker compose run --rm logcli query --quiet --output raw ''{service_name="kitchen"} | trace_id="b163158dc07753ace16f9c3c260b247b"''`.'
+        hint: This time the selector is `{service_name="kitchen"}`.
+        accept:
+          - 'docker compose run --rm logcli query --quiet --output raw ''{service_name="kitchen"} | trace_id="b163158dc07753ace16f9c3c260b247b"'''
+          - 'docker compose run --rm logcli query --quiet -o raw ''{service_name="kitchen"} | trace_id="b163158dc07753ace16f9c3c260b247b"'''
+        output: |2
+           Container learn-cafe-monitoring-logcli-run-c94f07a2b6e8 Creating
+           Container learn-cafe-monitoring-logcli-run-c94f07a2b6e8 Created
+          {"time": "2026-12-03T21:04:13.106Z", "level": "info", "service": "kitchen", "msg": "ticket made", "ticket": 31, "item": "hot chocolate", "trace_id": "b163158dc07753ace16f9c3c260b247b", "span_id": "4e6836c525c81f81"}
+          {"time": "2026-12-03T21:04:13.106Z", "level": "info", "service": "kitchen", "msg": "request", "method": "POST", "path": "/tickets", "route": "/tickets", "status": 201, "duration_ms": 440.9, "trace_id": "b163158dc07753ace16f9c3c260b247b", "span_id": "4e6836c525c81f81"}
+        explain: Ticket 31, a hot chocolate, in 440.9 ms, matching the 441 ms `POST /tickets` span in the waterfall. Its `span_id` is the kitchen's server span, so you know exactly which span wrote it.
+
+      - guide: "Now the other way. Start from the logs: find café orders that took over 300 ms, and print each one's duration and trace id. `line_format` rewrites each line from its fields."
+        task: 'Type `docker compose run --rm logcli query --quiet --limit 3 --output raw ''{service_name="cafe"} | json | route="/orders" | duration_ms > 300 | line_format "{{.duration_ms}} {{.trace_id}}"''`.'
+        hint: The fields inside `line_format` are written `{{.name}}`, inside double quotes.
+        accept:
+          - 'docker compose run --rm logcli query --quiet --limit 3 --output raw ''{service_name="cafe"} | json | route="/orders" | duration_ms > 300 | line_format "{{.duration_ms}} {{.trace_id}}"'''
+          - 'docker compose run --rm logcli query --quiet --limit 3 -o raw ''{service_name="cafe"} | json | route="/orders" | duration_ms > 300 | line_format "{{.duration_ms}} {{.trace_id}}"'''
+        output: |2
+           Container learn-cafe-monitoring-logcli-run-1e7b3c90a4d5 Creating
+           Container learn-cafe-monitoring-logcli-run-1e7b3c90a4d5 Created
+          446.0 d4c77b4af3696a12ab8d1b36af8e51e0
+          413.9 95d706f2a3e4b11b7f26270814ea68cc
+          463.5 557f8454b318eceaac02a49eae1f19c6
+        explain: Three slow orders and the trace id of each. Any one of them can go straight into `show-trace.sh` or Grafana's trace view. In Grafana, Loki's **View trace** link does this jump with one click.

@@ -1,0 +1,221 @@
+---
+title: Pods
+description: Write a Pod for the café, look inside it, reach it from your computer and label it, then run two containers in one Pod that share a network and a folder.
+estimatedMinutes: 20
+recommendedLessons:
+  - kubernetes-fundamentals/cluster-anatomy
+  - kubernetes-fundamentals/what-is-kubernetes
+  - docker/running-containers
+relatedCheatsheets:
+  - kubectl-essentials
+  - core-objects
+  - troubleshooting
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    kind: '0.33'
+    Kubernetes: '1.37'
+    kubectl: '1.36'
+---
+
+<Overview>
+A **Pod** is the smallest thing Kubernetes runs. Kubernetes never runs a container on its own: it always wraps it in a Pod, which gives the container an IP address in the cluster and a place on a Node. Most Pods hold one container, but a Pod can hold a few that work closely together, sharing a network and folders.
+
+Everything else you meet in this Course is built on Pods. Deployments make and replace Pods, Services send traffic to Pods, and ConfigMaps and volumes plug into Pods. So when an app on Kubernetes misbehaves, you nearly always end up looking at a Pod: reading its log, checking its events, or running a command inside it. The commands in this Lesson are the ones engineers type every day.
+
+In the last two Lessons you made Pods with one-line commands. Now you write one properly, as a **manifest**: a YAML file that describes what you want, which you can keep in Git and apply again and again. You'll inspect the Pod, reach it from your computer, label it, and see why a Pod on its own isn't enough for a real app. That sets up the next Lesson, Deployments & ReplicaSets.
+
+There are two Terminal Labs. In the first you create the café Pod from its file, look inside it with `describe`, `logs` and `exec`, label it, and delete it. In the second you run a Pod with two containers and prove that they share a folder and a network.
+</Overview>
+
+<Step id="write-a-pod" title="Write your first Pod">
+A **Pod** is a wrapper around one or more containers. It's what the scheduler places on a Node, and it gets its own IP address inside the cluster.
+
+This Lesson uses the `learn` practice cluster you made earlier. If you deleted it, go into the `learn/sample-app` folder and make it again, then load the café image into it:
+
+<TryIt>
+
+```bash caption="Only if you deleted it: create the learn cluster again and load the café image"
+kind create cluster --name learn --config kind-cluster.yaml
+kind load docker-image learn-cafe:1.0 --name learn
+```
+
+</TryIt>
+
+You describe a Pod in a **manifest**: a YAML file that says what you want. Save this one as `cafe-pod.yaml` in your `learn/sample-app` folder:
+
+```yaml caption="cafe-pod.yaml: a Pod that runs the café image"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cafe
+  labels:
+    app.kubernetes.io/name: learn-cafe
+spec:
+  containers:
+    - name: cafe
+      image: learn-cafe:1.0
+      ports:
+        - containerPort: 8000
+```
+
+Read it from the top. Every manifest has the same four parts:
+
+- `apiVersion` and `kind` say what to make: a Pod, from version 1 of the core API.
+- `metadata` gives it a name, `cafe`, and a **label**, a `key=value` tag you'll use later to find it.
+- `spec` (short for specification) describes what you want: here, one container called `cafe`, from the `learn-cafe:1.0` image, listening on port 8000.
+
+YAML uses indentation to show what belongs to what, so the spaces matter. A common mistake is a tab or a missing space, which gives an error like `error converting YAML to JSON`. Then you hand the file to the cluster:
+
+```bash caption="Create the Pod described in cafe-pod.yaml"
+kubectl apply -f cafe-pod.yaml
+```
+</Step>
+
+<Step id="look-inside" title="Look inside the Pod">
+Three commands help you see what a Pod is doing. They're the first things to try whenever a Pod misbehaves.
+
+`kubectl describe pod cafe` prints a full report: the Pod's Node, IP address, labels, each container's state, and the recent **events** at the bottom:
+
+```text caption="Part of the output of kubectl describe pod cafe"
+Node:             learn-worker2/172.19.0.3
+Labels:           app.kubernetes.io/name=learn-cafe
+Status:           Running
+IP:               10.244.2.10
+Containers:
+  cafe:
+    Image:          learn-cafe:1.0
+    Port:           8000/TCP
+    State:          Running
+    Ready:          True
+    Restart Count:  0
+Events:
+  Type    Reason     Age   From               Message
+  ----    ------     ----  ----               -------
+  Normal  Scheduled  12s   default-scheduler  Successfully assigned default/cafe to learn-worker2
+  Normal  Pulled     11s   kubelet            spec.containers{cafe}: Container image "learn-cafe:1.0" already present on machine and can be accessed by the pod
+  Normal  Created    11s   kubelet            spec.containers{cafe}: Container created
+  Normal  Started    11s   kubelet            spec.containers{cafe}: Container started
+```
+
+`kubectl logs cafe` shows what the container printed, and `kubectl exec cafe -- hostname` runs a command inside it, just like `docker logs` and `docker exec`. The `--` separates kubectl's own options from the command to run inside. `hostname` prints `cafe`, because inside a Pod the hostname is the Pod's name.
+
+When a Pod won't start, `describe` is usually the most useful: the events say what went wrong, such as `ErrImagePull` when the image can't be found. When it starts but behaves oddly, `logs` is the place to look.
+</Step>
+
+<Step id="reach-the-pod" title="Reach the Pod from your computer">
+A Pod's IP address only works inside the cluster. To visit it from your own computer for testing, use **port forwarding**: kubectl listens on a port on your computer and passes everything through to the Pod.
+
+```bash caption="Forward port 8000 on your computer to port 8000 in the café Pod"
+kubectl port-forward pod/cafe 8000:8000
+```
+
+It prints `Forwarding from 127.0.0.1:8000 -> 8000` and keeps running until you press Ctrl+C, so you visit the café from a second terminal window:
+
+```text caption="Output of curl http://localhost:8000/ through the port forward"
+{"cafe":"Learn Caf\u00e9","menu":["coffee","tea","hot chocolate","cake","toast"],"message":"Welcome to the Learn Caf\u00e9!","served_by":"cafe"}
+```
+
+`served_by` is `cafe`: the name of the Pod that answered. Port forwarding is a tool for testing and fixing things, not for real visitors. It goes through your kubectl, and stops when you close it. Real visitors reach Pods through Services and Ingress, in later Lessons.
+
+<PreferenceBlock for="hands-on" title="Try port forwarding on your own cluster">
+
+Port forwarding needs two terminal windows, so try it on your own cluster. Create the Pod with `kubectl apply -f cafe-pod.yaml`. In a second terminal, run `kubectl port-forward pod/cafe 8000:8000`. Back in the first, run `curl http://localhost:8000/`, then `kubectl logs cafe --tail=1` to see your visit at the end of the café's log. Press Ctrl+C in the second terminal to stop forwarding, and `kubectl delete pod cafe` when you're done.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="labels" title="Label your Pods">
+A **label** is a `key=value` tag on an object. Your Pod already has one from its manifest: `app.kubernetes.io/name=learn-cafe`. You can add more at any time with `kubectl label`:
+
+```bash caption="Add the label stage=practice to the café Pod"
+kubectl label pod cafe stage=practice
+```
+
+Labels don't change how a Pod runs. They're for finding things. A **selector** picks out objects by their labels: `kubectl get pods --selector stage=practice` (or `-l stage=practice`) lists only the Pods with that label, and `--show-labels` adds a column with every label on each Pod.
+
+This matters far more than it looks. Kubernetes objects find each other by labels, not by names. A Deployment finds its Pods with a selector, and so does a Service. Get a label wrong, by a typo or a different spelling, and the Service simply finds no Pods, with no error. The `app.kubernetes.io/name` key is a widely used convention, so tools and people know what it means.
+</Step>
+
+<Step id="lifecycle" title="A Pod's life, and its end">
+Every Pod has a **phase** that sums up where it is in its life:
+
+- **Pending**: accepted, but its containers aren't running yet. It may be waiting for a Node, or for its image to download.
+- **Running**: on a Node, with at least one container running.
+- **Succeeded**: every container finished its job and stopped without errors.
+- **Failed**: every container stopped, and at least one stopped with an error.
+- **Unknown**: the control plane can't reach the Pod's Node.
+
+The café is a web server, so it stays `Running` until you stop it. What happens when you delete it? A Pod made on its own like this, a **bare Pod**, has nothing watching over it. If it's deleted, or its Node breaks, nobody makes a new one. That's why you'll rarely create bare Pods for real apps.
+
+Now put the last four Steps together. In the Lab, create the café Pod from `cafe-pod.yaml`, look inside it, label it, then delete it and see that it stays gone:
+
+<TerminalLab id="cafe-pod" />
+
+In the next Lesson, a **Deployment** keeps the right number of café Pods running for you.
+</Step>
+
+<Step id="two-containers" title="Two containers in one Pod">
+Most Pods hold one container. Sometimes a small helper container, called a **sidecar**, sits beside the main one, for example to collect logs or refresh files. Containers in the same Pod share two things:
+
+- **A network.** They share one IP address, so they reach each other on `localhost`.
+- **Volumes.** A **volume** is a folder that containers in the Pod can mount. An **emptyDir** volume starts empty when the Pod starts, and is deleted with the Pod.
+
+This Pod runs the café plus a `checker` sidecar. Every 5 seconds the checker visits the café's `/healthz` on `localhost` and adds the answer to a file in a shared `emptyDir` volume. Save it as `cafe-with-checker.yaml`:
+
+```yaml caption="cafe-with-checker.yaml: the café and a checker sidecar sharing a volume"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cafe-with-checker
+  labels:
+    app.kubernetes.io/name: learn-cafe
+spec:
+  volumes:
+    - name: shared
+      emptyDir: {}
+  containers:
+    - name: cafe
+      image: learn-cafe:1.0
+      ports:
+        - containerPort: 8000
+      volumeMounts:
+        - name: shared
+          mountPath: /shared
+    - name: checker
+      image: curlimages/curl:8.23.0
+      command: ['sh', '-c']
+      args:
+        - while true; do curl --silent http://localhost:8000/healthz >> /shared/checks.log; sleep 5; done
+      volumeMounts:
+        - name: shared
+          mountPath: /shared
+```
+
+`volumes` declares the shared folder once for the whole Pod. Each container then mounts it with `volumeMounts`, here at `/shared` in both. With two containers, commands such as `kubectl exec` and `kubectl logs` need `--container` (or `-c`) to say which one you mean.
+
+```text caption="The cafe-with-checker Pod"
++---------------- Pod: cafe-with-checker (one IP address) ----------------+
+|                                                                         |
+|  +-- container: cafe --+   localhost:8000   +-- container: checker --+  |
+|  | gunicorn, port 8000 | <----------------- | curl every 5 seconds   |  |
+|  +---------------------+                    +------------------------+  |
+|             |                                           |               |
+|             +-------- /shared (emptyDir volume) --------+               |
+|                           checks.log                                    |
++-------------------------------------------------------------------------+
+```
+
+Run the Pod in the Lab, prove the two containers share the folder and the network, then delete it. The cluster stays, ready for the next Lesson:
+
+<TerminalLab id="two-containers" />
+</Step>
+
+<KeyPoints>
+- A Pod is the smallest thing Kubernetes runs: a wrapper around one or more containers, described in a YAML manifest.
+- kubectl describe, logs, exec and port-forward let you inspect a Pod, read its output, run commands in it and reach it from your computer.
+- Labels are key=value tags; selectors use them to pick out groups of Pods.
+- A bare Pod that is deleted does not come back, which is why real apps use Deployments.
+- Containers in one Pod share a network (they meet on localhost) and can share volumes such as an emptyDir.
+</KeyPoints>

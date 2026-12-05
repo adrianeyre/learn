@@ -1,0 +1,118 @@
+# Question Pool for Redis & Caching › Persistence & Durability (PRD §5.6).
+questions:
+  - prompt: Why does Redis need persistence at all?
+    options:
+      - text: It keeps its data in memory, which is emptied whenever Redis stops
+        correct: true
+      - text: It keeps its data on disk, which is too slow without it
+      - text: Without it, keys expire after an hour
+      - text: Without it, redis-cli can't connect
+    explanation: Memory only holds data while the program runs, so Redis writes to disk to be able to load its data again when it starts. Persistence has nothing to do with expiry or connecting.
+
+  - prompt: The café's Redis has `save 3600 1 300 100 60 10000`. One key changes, and nothing else happens. When does Redis take a snapshot by itself?
+    options:
+      - text: After an hour
+        correct: true
+      - text: After 5 minutes
+      - text: After a minute
+      - text: Straight away
+    explanation: The rules are pairs of "seconds, changes". With only 1 change, only `3600 1` is met, so the snapshot comes after an hour. `300 100` needs 100 changes and `60 10000` needs 10,000.
+
+  - prompt: What is the difference between `BGSAVE` and `SAVE`?
+    options:
+      - text: '`BGSAVE` writes the snapshot in a child process while Redis keeps answering; `SAVE` makes every client wait until it finishes'
+        correct: true
+      - text: '`BGSAVE` saves the AOF; `SAVE` saves the RDB'
+      - text: '`BGSAVE` saves to a backup server; `SAVE` saves locally'
+      - text: There is none; they are two names for the same command
+    explanation: Both write `dump.rdb`. `BGSAVE` forks a child to do it in the background, which is why you should use it on a busy server; `SAVE` blocks everything until it's done.
+
+  - prompt: AOF is off. `orders:next-id` was 100 at the last snapshot, then `INCR` made it 101. Redis is restarted with `docker compose restart redis`. What does `GET orders:next-id` answer afterwards?
+    options:
+      - text: '`"101"`, because a clean stop saves a final snapshot first'
+        correct: true
+      - text: '`"100"`, because the save rules hadn''t fired'
+      - text: '`(nil)`, because a restart empties Redis'
+      - text: '`"102"`, because the INCR is run again'
+    explanation: A clean stop gives Redis time to save a last snapshot ("Saving the final RDB snapshot before exiting"), and it loads that snapshot when it starts.
+
+  - prompt: The same thing happens, but this time with `docker compose kill redis`. What does `GET orders:next-id` answer after Redis starts again?
+    options:
+      - text: '`"100"`: the change since the last snapshot is lost'
+        correct: true
+      - text: '`"101"`: a crash saves a snapshot too'
+      - text: '`(nil)`: a crash deletes `dump.rdb`'
+      - text: An error until you run `BGSAVE`
+    explanation: Killing Redis is a crash, so it gets no chance to save. It loads the last snapshot on disk, from before the `INCR`. `dump.rdb` itself is untouched.
+
+  - prompt: How does the append-only file (AOF) keep data safe?
+    options:
+      - text: It writes down every command that changes data, and replays them when Redis starts
+        correct: true
+      - text: It saves a full copy of the data every second
+      - text: It copies the data to a second Redis server
+      - text: It stops Redis from being killed
+    explanation: AOF is a log of changes, like a diary, rather than a photo of the data. Replaying it rebuilds the data. Copying to another server is replication, which is different.
+
+  - prompt: AOF is on with `appendfsync everysec`. Roughly how much can a crash lose?
+    options:
+      - text: About the last second of changes
+        correct: true
+      - text: Nothing at all
+      - text: Up to an hour of changes
+      - text: Everything since the last `BGREWRITEAOF`
+    explanation: '`everysec` forces the AOF onto the disk once a second, so at most about a second of writes may still be waiting in the operating system. Only `always` loses almost nothing, at a big cost in speed.'
+
+  - prompt: Which `appendfsync` setting makes Redis wait for the disk after every write?
+    options:
+      - text: '`always`'
+        correct: true
+      - text: '`everysec`'
+      - text: '`no`'
+      - text: '`yes`'
+    explanation: '`always` fsyncs after every write: almost nothing is lost, but every write is slower. `everysec` is the default, `no` leaves it to the operating system, and `yes` is a value for `appendonly`, not `appendfsync`.'
+
+  - prompt: A Redis full of data has AOF off. Someone changes `redis.conf` to `appendonly yes` and restarts it. Why does the data seem to vanish?
+    options:
+      - text: Redis starts from a new, empty AOF and ignores `dump.rdb`
+        correct: true
+      - text: Restarting always deletes the data
+      - text: '`appendonly yes` turns off memory'
+      - text: The AOF is written to a different server
+    explanation: With AOF on, Redis loads the AOF instead of the RDB file, and there wasn't one yet. The safe way is `CONFIG SET appendonly yes` while Redis runs, which writes an AOF from the data in memory, and then change `redis.conf`.
+
+  - prompt: Why might a team turn on both RDB snapshots and AOF?
+    options:
+      - text: AOF loses the least in a crash, and RDB gives compact files that are easy to back up
+        correct: true
+      - text: Redis refuses to start with only one of them
+      - text: Two copies make Redis twice as fast
+      - text: RDB makes AOF lose nothing at all
+    explanation: Each covers the other's weak spot. AOF keeps crash losses to about a second; a single `dump.rdb` is quick to load and simple to copy somewhere safe. Redis starts fine with either, or neither.
+
+  - prompt: The café's Redis holds `menu:all`, a cached copy of the kitchen's menu. Redis is lost completely. What happens?
+    options:
+      - text: The menu service asks the kitchen again; it's slow for a moment, then cached again
+        correct: true
+      - text: The menu is gone for good
+      - text: The café must restore a backup before anyone can see the menu
+      - text: The menu service stops working until AOF is turned on
+    explanation: A cache holds copies. The kitchen's database is the source of truth, so a lost cache only costs some slow requests while it fills again.
+
+  - prompt: Which of the café's data should Redis **not** be the only copy of?
+    options:
+      - text: Customers' loyalty points
+        correct: true
+      - text: The cached menu, `menu:all`
+      - text: A rate limiter's counter for one 10-second window
+      - text: A stampede lock that expires after 5 seconds
+    explanation: Loyalty points can't be rebuilt from anywhere else, so they belong in a database, with Redis holding copies at most. The cache, the counters and the lock are fine to lose.
+
+  - prompt: Even with AOF on, why shouldn't Redis be the only place important data lives?
+    options:
+      - text: It can still lose the last second in a crash, replicas copy data after Redis says OK, and a mistake like FLUSHALL is copied too
+        correct: true
+      - text: AOF is deleted every time Redis restarts
+      - text: Redis can only hold data for an hour
+      - text: Redis can't store numbers safely
+    explanation: Redis is built to be fast first. Small losses are possible in a crash or a failover, and replication copies mistakes as quickly as data. A database as the source of truth, and tested backups somewhere else, cover that.

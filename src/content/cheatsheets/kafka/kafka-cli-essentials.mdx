@@ -1,0 +1,115 @@
+---
+title: Kafka CLI Essentials
+description: The Kafka command-line tools for topics, sending and reading events, offsets, consumer groups and the cluster, run in the Sample App's kafka container.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Apache Kafka: '4.4'
+    Docker Engine: '29.10'
+    Docker Compose: '5.8'
+---
+
+## Where the tools are
+
+Kafka's tools are shell scripts in `/opt/kafka/bin` inside the `apache/kafka` image. Every tool needs `--bootstrap-server`: the address of any broker. Inside the Sample App's `kafka` container, that's `localhost:9092`.
+
+
+```bash caption="Start Kafka, the till, the kitchen and the café"
+cd learn/sample-app
+docker compose up --detach --wait
+```
+
+```bash caption="A shortcut: kafka TOOL runs a Kafka tool in the kafka container, with --bootstrap-server added"
+kafka() { docker compose exec kafka /opt/kafka/bin/"$1" --bootstrap-server localhost:9092 "${@:2}"; }
+kafka kafka-topics.sh --version
+```
+
+The tables below use this shortcut. On the three-broker cluster, use `docker compose --file compose.cluster.yaml exec kafka-1` instead. When you're done, `docker compose down --volumes` stops everything and deletes Kafka's data.
+
+## Topics
+
+| Command | What it does |
+| --- | --- |
+| `kafka kafka-topics.sh --list` | List the topics |
+| `kafka kafka-topics.sh --describe --topic orders-placed` | Show each partition's leader, replicas and ISR |
+| `kafka kafka-topics.sh --create --topic table-bookings --partitions 3 --replication-factor 1` | Create a topic |
+| `kafka kafka-topics.sh --create --topic menu-prices --config cleanup.policy=compact` | Create a compacted topic: keep the latest value per key |
+| `kafka kafka-topics.sh --alter --topic table-bookings --partitions 6` | Add partitions (you can never remove them) |
+| `kafka kafka-topics.sh --describe --under-replicated-partitions` | List partitions missing a replica |
+| `kafka kafka-topics.sh --delete --topic table-bookings` | Delete a topic and all its events |
+
+## Topic settings
+
+| Command | What it does |
+| --- | --- |
+| `kafka kafka-configs.sh --describe --entity-type topics --entity-name orders-placed` | Show the settings changed on a topic |
+| `kafka kafka-configs.sh --alter --entity-type topics --entity-name orders-placed --add-config retention.ms=86400000` | Keep events for 1 day |
+| `kafka kafka-configs.sh --alter --entity-type topics --entity-name orders-placed --delete-config retention.ms` | Go back to the default |
+
+## Send events
+
+```bash caption="Type one event per line; press Ctrl+D to stop"
+kafka kafka-console-producer.sh --topic orders-placed
+```
+
+```bash caption="Send a key and a value: everything before the colon is the key"
+kafka kafka-console-producer.sh --topic orders-placed --reader-property parse.key=true --reader-property key.separator=:
+```
+
+```bash caption="Pipe events in: -T stops Docker waiting for a terminal"
+printf 'Ali:coffee\nBea:tea\n' | docker compose exec -T kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic orders-placed --reader-property parse.key=true --reader-property key.separator=:
+```
+
+Set any producer setting with `--command-property`, for example `--command-property acks=all`.
+
+## Read events
+
+| Add to `kafka kafka-console-consumer.sh --topic orders-placed` | What it does |
+| --- | --- |
+| (nothing) | Read only new events, until Ctrl+C |
+| `--from-beginning` | Start from the oldest event |
+| `--max-messages 3` | Stop after 3 events |
+| `--partition 2 --offset 5` | Read one partition from offset 5 |
+| `--group practice` | Read as a consumer group, and commit its offsets |
+| `--timeout-ms 5000` | Give up after 5 seconds with no new event |
+| `--isolation-level read_committed` | Skip events from aborted transactions |
+| `--formatter-property print.key=true` | Show the key; also `print.partition`, `print.offset`, `print.timestamp`, `print.headers` |
+
+## Offsets
+
+| Command | What it does |
+| --- | --- |
+| `kafka kafka-get-offsets.sh --topic orders-placed` | Show each partition's next offset (its end) |
+| `kafka kafka-get-offsets.sh --topic orders-placed --time earliest` | Show each partition's oldest offset |
+
+## Consumer groups
+
+| Command | What it does |
+| --- | --- |
+| `kafka kafka-consumer-groups.sh --list` | List the groups |
+| `kafka kafka-consumer-groups.sh --describe --group kitchen` | Show each partition's committed offset, end and **lag** |
+| `kafka kafka-consumer-groups.sh --describe --group kitchen --members --verbose` | Show which member reads which partitions |
+| `kafka kafka-consumer-groups.sh --describe --group kitchen --state` | Show the group's state, such as `Stable` or `Empty` |
+| `kafka kafka-consumer-groups.sh --delete --group practice` | Delete a group that has no members |
+
+Reset offsets only when the group has no running members: stop its consumers first. `--dry-run` shows the change; `--execute` makes it.
+
+| Add to `kafka kafka-consumer-groups.sh --reset-offsets --group practice --topic orders-placed` | Moves the group to |
+| --- | --- |
+| `--to-earliest --execute` | The oldest event: read everything again |
+| `--to-latest --execute` | The end: skip everything so far |
+| `--shift-by -2 --execute` | 2 events back in each partition |
+| `--to-datetime 2026-12-02T09:00:00.000 --execute` | The first event at or after a time |
+
+Use `--topic orders-placed:0` for just partition 0, with `--to-offset 1`.
+
+## The cluster
+
+| Command | What it does |
+| --- | --- |
+| `docker compose exec kafka /opt/kafka/bin/kafka-cluster.sh cluster-id --bootstrap-server localhost:9092` | Show the cluster's id |
+| `docker compose exec kafka /opt/kafka/bin/kafka-cluster.sh list-endpoints --bootstrap-server localhost:9092` | List the brokers (add `--include-fenced-brokers`) |
+| `kafka kafka-metadata-quorum.sh describe --status` | Show the KRaft controllers and the leader |
+| `kafka kafka-leader-election.sh --election-type preferred --all-topic-partitions` | Give leadership back to preferred leaders |
+| `kafka kafka-configs.sh --describe --entity-type brokers --entity-name 1 --all` | Show every setting of broker 1 |
+| `kafka kafka-transactions.sh list` | List transactional producers |

@@ -1,0 +1,149 @@
+---
+title: Repositories & Domain Services
+description: Keep whole Orders in a repository that looks like a simple collection, and put work that no single object owns, such as planning a restock, in a domain service named in the café's own words.
+estimatedMinutes: 20
+recommendedLessons:
+  - ddd/aggregates-and-invariants
+  - ddd/hexagonal-architecture-ports-and-adapters
+  - solid/dependency-inversion
+relatedCheatsheets:
+  - ddd-building-blocks
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+In the last Lesson the café's Order became an aggregate: a tray with a guard at its edge, keeping its own rules. That leaves two questions every real system has to answer. Where are the Orders kept once they're placed, so you can find Order 2 again tomorrow? And where does work go that doesn't belong to any one object, such as working out how much milk to buy?
+
+DDD has a building block for each. A **repository** is like a librarian's shelf: you hand it a whole Order and it stores it; you ask for Order 2 by number and it hands you the whole Order back. Code that uses it never knows whether the shelf is a Python dictionary, a file or a database. A **domain service** is like a service desk beside the shelf, for work that needs several things and belongs to none of them. In the café, planning a restock needs the Stockroom, which knows what's left, and the supplier's Catalogue, which knows the pack sizes. Neither should own it.
+
+You'll meet both in almost every business system: "repository" classes that load and save things, and services that do the jobs in between. Knowing what belongs in each, and what doesn't, stops your domain from turning into plain data with all its rules spread round a pile of services.
+
+In the first Terminal Lab you'll see the Till's plain list of Orders replaced by an `OrderRepository`. In the second you'll store Orders and fetch them again by number in the Python shell. In the third you'll see a domain service turn "the café is low on croissants" into "buy 2 boxes of 12".
+</Overview>
+
+<Step id="where-do-orders-live" title="Where do Orders live?">
+At the start of this Lesson, placed Orders live in a plain Python list inside the Till:
+
+```python caption="The Till at lesson-6-start, in cafe/ordering/till.py"
+class Till:
+    def __init__(self):
+        self.orders = []
+
+    def place_order(self, customer, menu_items):
+        """Place a Customer's Order for some Menu Items."""
+        order = Order(len(self.orders) + 1, customer)
+        for code in menu_items:
+            order.add(code, MENU[code])
+        order.place()
+        self.orders.append(order)
+        return order
+```
+
+That works while the program is running, but it causes three problems:
+
+- **The Till decides how Orders are stored.** If the café wants to keep Orders in a file or a database, the Till has to change, even though placing an Order hasn't changed at all.
+- **There's no way to find an Order by its number.** Anyone who wants Order 2 has to search the list themselves.
+- **Numbering is mixed up with storage.** "The next number is how long the list is" only works for a list.
+
+The Till's real job is the café's job: placing Orders. Keeping them is a different job.
+</Step>
+
+<Step id="repositories" title="A repository: a shelf for whole aggregates">
+A **repository** gives the rest of the code the feeling that every Order is in one simple collection, kept in memory. You **add** a whole Order, you **get** a whole Order back by its number, and you ask it for the **next number**. How and where the Orders are really kept is hidden behind it.
+
+```python caption="The OrderRepository at lesson-6-done, in cafe/ordering/repository.py"
+class OrderRepository(Protocol):
+    def next_number(self) -> int: ...
+
+    def add(self, order: Order) -> None: ...
+
+    def get(self, number: int) -> Order: ...
+```
+
+A **`Protocol`** is Python's way of describing a shape: "anything with these three methods". It has no code of its own. `InMemoryOrderRepository` is one class with that shape, which keeps Orders in a dictionary for as long as the program runs. The Till is now handed a repository, and only ever calls those three methods, so another class with the same shape, one that saves to a file, could be handed in instead without changing the Till. That's the Dependency Inversion Principle from the SOLID Course, and Hexagonal Architecture, two Lessons on, builds on it.
+
+Three rules make a repository a DDD repository, not just a place to put data:
+
+- **One repository per aggregate**, for its root. There's an `OrderRepository`, but no `OrderLineRepository`. Lines only ever come and go inside their Order.
+- **Whole aggregates in, whole aggregates out.** You never fetch half an Order, or save one line on its own. Every Order you get back still has its guard, so its rules still hold.
+- **It speaks the domain's language.** `get(number)` raises `OrderNotFound`, "there's no Order 3", not a database error.
+
+In this Terminal Lab you'll start the Lesson, then move to `lesson-6-done` and see what changed.
+
+<TerminalLab id="put-orders-on-the-shelf" />
+
+Now use the shelf yourself. In this Terminal Lab you'll place two Orders through a Till, then ask the repository for them by number.
+
+<TerminalLab id="fetch-an-order" />
+</Step>
+
+<Step id="work-no-one-owns" title="A domain service: work no one object owns">
+The café also needs to restock. At `lesson-6-start`, the Stockroom raised a Purchase Order for a fixed "reorder amount", such as "12 pieces of croissant", whatever was actually left. But the supplier doesn't sell 12 pieces: it sells **packs**, such as a box of 12 croissants or a 2 litre bottle of milk. And the café wants to fill up to a **Full Level**, not just buy a fixed amount.
+
+So working out a restock needs two things:
+
+- **the Stockroom**, which knows how much of each Ingredient is left, and which are running low;
+- **the Catalogue**, which knows how the supplier packs each Ingredient.
+
+Which one should do the sum? If the Stockroom did it, it would have to know about the supplier's packs. If the Catalogue did it, it would have to know the café's stock. Neither is right. Work like this, an important step in the business that **no single entity or value object owns**, goes in a **domain service**:
+
+```python caption="The plan_restock domain service at lesson-6-done, in cafe/supplies/restocking.py"
+def plan_restock(stockroom, catalogue):
+    """The Purchase Orders that bring every Ingredient that's running low back up to its Full Level."""
+    purchase_orders = []
+    for ingredient in stockroom.running_low():
+        pack = catalogue[ingredient]
+        shortfall = stockroom.shortfall(ingredient)
+        packs = -(-shortfall.amount // pack.size.amount)  # whole packs, rounded up
+        purchase_orders.append(PurchaseOrder(ingredient, packs, pack))
+    return purchase_orders
+```
+
+A good domain service has three marks:
+
+- **It's named in the café's words.** "Plan a restock" is something the stockroom manager would say. Its results are value objects from the glossary: `Pack` and `PurchaseOrder`.
+- **It has no state of its own.** It keeps nothing between calls. The same Stockroom and Catalogue always give the same plan, which makes it easy to test.
+- **It lives in the domain**, here in the Supplies bounded context, next to the objects it works with.
+
+The sum itself is simple. With 3 croissants left and a Full Level of 16, the café is 13 short. Boxes hold 12, so 13 needs 2 boxes, rounded up, because the supplier doesn't sell part of a box.
+
+In this Terminal Lab you'll compare the café before and after, run the service's tests and plan a restock yourself.
+
+<TerminalLab id="plan-a-restock" />
+
+<PreferenceBlock for="hands-on" title="Plan with a different catalogue">
+
+At `lesson-6-done`, open `python -q` and run `from cafe.supplies import Pack, Quantity, Stockroom, plan_restock`. Make a Stockroom, use one croissant, then call `plan_restock` with your own catalogue: `{"croissant": Pack("single croissant", Quantity(1, "pieces"))}`. You should get 13 single croissants. Then try a box of 6. The Stockroom didn't change at all: only the catalogue did.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="not-everything-is-a-service" title="Not everything is a service">
+Once you've met services, it's tempting to put everything in one. Resist it. If an Order's rules lived in an `OrderService` and the Order were just a bag of data, you'd be back where the last Lesson started: anyone could change the data, and the rules would only hold if everyone remembered to call the service. A model made of data with no behaviour, and all its rules in services, is called an **anaemic domain model**. It's a common way for DDD to go wrong.
+
+Ask one question: **does one object already own this?**
+
+- **Adding a latte to an Order** needs only the Order, so it's a method on the Order: `order.add(...)`.
+- **Is milk running low?** needs only the Stockroom, so it's `stockroom.running_low()`.
+- **Planning a restock** needs the Stockroom and the Catalogue, and belongs to neither, so it's a domain service: `plan_restock(...)`.
+
+It also helps to tell a domain service apart from two other kinds of "service" you'll see in code:
+
+- **An application service** runs one use case from start to finish, but holds no business rules itself. The café's `Cafe.place_order` is one: it asks the Till to place the Order, then tells Loyalty and Supplies, then calls `plan_restock` and records each Purchase Order.
+- **An infrastructure service** does technical work, such as sending an email or writing a file. It isn't part of the domain at all.
+
+Repositories and domain services both keep the domain clean, in different ways. A repository keeps storage out of the domain. A domain service keeps the domain's own rules in the domain, even when no one object can hold them.
+</Step>
+
+<KeyPoints>
+- A repository makes every aggregate of one kind look like a simple collection: add a whole Order, get a whole Order back by its number.
+- Have one repository per aggregate root, such as `OrderRepository`, never one for the parts inside an aggregate.
+- Describe the repository's shape, here with a `Protocol`, so the Till works with `InMemoryOrderRepository` or any other storage without changing.
+- A domain service holds an important piece of work that no single object owns, such as `plan_restock(stockroom, catalogue)`. It's named in the domain's words and keeps no state.
+- Keep rules in the objects that own them. Putting every rule in services leaves an anaemic domain model.
+</KeyPoints>

@@ -1,0 +1,201 @@
+---
+title: When TDD Is Hard (and What to Do)
+description: Pin down the café's old, untested end-of-day report with a characterisation test, find a seam, pull out a function you can test, and learn when not to test-drive at all.
+estimatedMinutes: 22
+recommendedLessons:
+  - tdd/test-driving-a-bug-fix
+  - solid/refactoring-with-solid
+relatedCheatsheets:
+  - the-tdd-cycle-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+Every Lesson so far has started with a test, because the loyalty card was new. Real work is often different. You open a file that was written years ago, it has no tests, and everyone is scared to touch it. You can't write the test first for code that already exists. So what do you do?
+
+This Lesson is about the places where TDD is hard: old code with no tests, code that does its work the moment it's imported, global state, screens, experiments and slow outside systems. The Learn Café has one of these: an end-of-day report, written long before the loyalty card, that adds up the day's sales. You'll make it safe to change in small steps. First you pin down what it does today with a **characterisation test**. Then you find a **seam**, pull the sums out into a function, and test that function properly.
+
+This is the last Lesson of the Course. It uses everything before it: red, green, refactor, small steps, good test names and test-driving a bug fix. It ends with honest advice on when not to test-drive, and where to go next.
+
+In three Terminal Labs you'll run the old report and see that just importing it prints the report, look at the test that pins it down, then check that the refactored report still prints exactly the same thing, with new tests to show for it.
+</Overview>
+
+<Step id="where-tdd-is-hard" title="Where TDD is hard">
+TDD works best when code is small, pure and new. A **pure function** takes some values in, hands a value back, and touches nothing else: no files, no screen, no clock. Lots of real code isn't like that. Here are the places TDD gets hard:
+
+- **Legacy code.** Michael Feathers, in _Working Effectively with Legacy Code_, put it simply: **legacy code is code without tests**. It might be ten years old or written last week. Without tests, every change is a guess.
+- **Code that runs on import.** If a file does its work at the top level, just importing it into a test runs it: it opens files, prints, or worse.
+- **Global state.** Values shared by everything, such as a module-level `total`, leak from one test into the next.
+- **Screens.** What looks right is hard to write down as a test, and screen code changes often.
+- **Exploring.** When you don't know yet what to build, you can't write a test for it.
+- **Slow or outside systems.** A real payment service or a big database makes tests slow and flaky.
+
+You've already met some answers: test doubles for outside systems in Test Doubles, and passing in time and randomness in Testing at the Edges. This Lesson tackles the hardest one, legacy code, and the rest of the list along the way.
+</Step>
+
+<Step id="meet-the-old-report" title="Meet the old report">
+At `lesson-10-start`, the café's old end-of-day report has been added to the Practice Repository. It reads the day's sales from `data/sales.csv` and prints a summary. Here it is, all of it:
+
+```python caption="The old end-of-day report, in legacy/daily_report.py at lesson-10-start"
+# The café's end-of-day report. Written years ago, never tested, and everyone is scared to touch it.
+import csv
+
+f = open("data/sales.csv")
+rows = list(csv.reader(f))
+f.close()
+total = 0
+drinks = 0
+cards = {}
+for r in rows[1:]:
+    total = total + float(r[3])
+    drinks = drinks + int(r[2])
+    if r[1] != "":
+        if r[1] in cards:
+            cards[r[1]] = cards[r[1]] + int(r[2])
+        else:
+            cards[r[1]] = int(r[2])
+print("LEARN CAFE - END OF DAY")
+print("Drinks sold: " + str(drinks))
+print("Takings: £" + str(round(total, 2)))
+best = ""
+most = 0
+for c in cards:
+    if cards[c] > most:
+        most = cards[c]
+        best = c
+print("Loyalty cards used: " + str(len(cards)))
+print("Best customer: " + best + " (" + str(most) + " drinks)")
+```
+
+There are no functions at all. Every line sits at the top level of the file, so it all runs the moment Python loads the file, whether you're running the report or just importing it into a test. It opens a real file, uses top-level variables, and prints to the screen. You can't call "just the sums" in a test, because there's no "just the sums" to call.
+
+The café wants to change this report. Before anyone does, the team needs a safety net.
+
+In this Terminal Lab you'll run the report, look at the top of the file, and see what happens when you only import it.
+
+<TerminalLab id="run-the-old-report" />
+</Step>
+
+<Step id="pin-it-down" title="Pin it down with a characterisation test">
+A **characterisation test** pins down what code does _today_, right or wrong. You don't write it from what the code _should_ do. You run the code, record what it prints, and write a test that fails if that ever changes. It's also called a **golden master** or an **approval test**: the recorded output is the "approved" answer.
+
+Because importing the report runs it, the test doesn't import it. It runs it the way the café does, as a separate program, using Python's `subprocess` module, and compares what it prints with an approved copy saved in `tests/approved/daily_report.txt`:
+
+```python caption="The characterisation test, in tests/test_daily_report_characterisation.py at lesson-10-characterised"
+APPROVED = Path(__file__).parent / "approved" / "daily_report.txt"
+
+
+def test_the_report_prints_exactly_what_it_printed_before():
+    result = subprocess.run(
+        [sys.executable, "-m", "legacy.daily_report"], capture_output=True, text=True, check=True
+    )
+
+    assert result.stdout == APPROVED.read_text()
+```
+
+Look closely at the approved output and you'll spot a bug: `Takings: £47.7`. It should say `£47.70`. **Don't fix it while you characterise.** The test's job is to describe today's behaviour exactly, bugs and all. If you fixed the bug at the same time, you couldn't tell a slip in your refactoring from the fix. Write the bug down, and fix it later, test-first, the way Test-Driving a Bug Fix showed you.
+
+In this Terminal Lab you'll see what the commit added and run the characterisation test.
+
+<TerminalLab id="pin-down-the-report" />
+</Step>
+
+<Step id="find-a-seam" title="Find a seam and pull out a function">
+With the safety net in place, you can change the code in small, safe steps. The first step is to find a **seam**: a place where you can split the code, so you can test one part without running the rest. In the old report, the seam is between the sums (adding up drinks, takings and cards) and everything around them (opening the file and printing).
+
+So the sums move into a pure function, `summarise(rows)`: rows in, a summary out, no files and no printing. The file reading and printing move into `main()`, and `main()` only runs when the file is run as a program, thanks to Python's `if __name__ == "__main__":` line. Now importing the file does nothing at all.
+
+```python caption="The extracted function and main, in legacy/daily_report.py at lesson-10-done"
+def summarise(rows):
+    """Add up one day of sales rows: time, card, drinks, paid."""
+    drinks_by_card = Counter()
+    for _, card, drinks, _ in rows:
+        if card:
+            drinks_by_card[card] += int(drinks)
+    best, most = drinks_by_card.most_common(1)[0] if drinks_by_card else ("", 0)
+    return {
+        "drinks": sum(int(drinks) for _, _, drinks, _ in rows),
+        "takings": round(sum(float(paid) for _, _, _, paid in rows), 2),
+        "cards": len(drinks_by_card),
+        "best": best,
+        "most": most,
+    }
+
+
+def main():
+    with open("data/sales.csv") as f:
+        rows = list(csv.reader(f))[1:]
+    day = summarise(rows)
+    print("LEARN CAFE - END OF DAY")
+    print("Drinks sold: " + str(day["drinks"]))
+    print("Takings: £" + str(day["takings"]))
+    print("Loyalty cards used: " + str(day["cards"]))
+    print("Best customer: " + day["best"] + " (" + str(day["most"]) + " drinks)")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+`summarise` is easy to test: hand it a couple of rows and check what comes back. No files, no `subprocess`, and each test runs in a blink.
+
+```python caption="One of the new unit tests, in tests/test_daily_report.py at lesson-10-done"
+def test_sales_without_a_card_are_not_loyalty_customers():
+    rows = [["08:15", "", "2", "5.40"]]
+
+    day = summarise(rows)
+
+    assert (day["cards"], day["best"], day["most"]) == (0, "", 0)
+```
+
+Notice the order. The characterisation test came first and stayed green through the whole change; the unit tests came with the new function. From here on, the report can grow test-first like the rest of the café's code. The `£47.7` bug is next: a failing unit test for `summarise` or the printed line, then the fix, then the approved output is updated on purpose.
+
+In this Terminal Lab you'll check every test passes and the report prints exactly what it printed before.
+
+<TerminalLab id="pull-out-a-function" />
+
+<PreferenceBlock for="hands-on" title="Fix the £47.7 bug, test-first">
+
+On a branch from `lesson-10-done`, fix the takings so they always show two places of pence. Write a failing test first (for example, that the report shows `Takings: £47.70`). Make it pass, perhaps with `format_price` from `loyalty/money.py` and takings counted in pence. The characterisation test will now fail, as it should: the output changed on purpose. Update `tests/approved/daily_report.txt`, check `git diff` shows only that one line changed, and run every test.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="when-not-to-tdd" title="When not to test-drive">
+TDD is a tool, not a rule. Be honest about when it doesn't pay:
+
+- **Spikes.** When you don't know how something works, such as a new library, write a quick experiment with no tests to find out. That's a **spike**. Then throw it away and build the real thing test-first, now that you know what to build.
+- **Throwaway scripts.** A script you'll run once to tidy some files doesn't need a test suite. If it starts being run every week, it's not throwaway any more: add tests.
+- **Screens.** Test-drive the logic behind a screen, as you did with the till's lines, and keep the code that draws it thin.
+
+When you do write tests, **keep the suite fast**. This Practice Repository runs 31 tests in well under a second, so you can run them after every tiny change. Tests that start real programs, like the characterisation test, are slower; keep them few, and push the detail into fast unit tests of pure functions. A suite that takes minutes is a suite people stop running.
+</Step>
+
+<Step id="what-next" title="What you've learned, and what's next">
+Over this Course you've test-driven the Learn Café's loyalty card from an empty project to a till you can run. You've practised:
+
+- the **red, green, refactor** loop, failing for the right reason and taking small steps;
+- faking it and **triangulating** with a second example;
+- naming tests after what they check, and **arrange, act, assert**;
+- **stubs, mocks and fakes** for the till's devices, and passing in time, randomness and files;
+- reproducing a bug with a failing test before fixing it;
+- working **outside-in** from an acceptance test;
+- and making untested code safe to change.
+
+TDD helps most where code changes often, the rules are fiddly, and mistakes are costly: prices, rewards, money and anything with lots of cases. It also leaves you with a design made of small pieces that are easy to test.
+
+That design is the subject of the **SOLID Principles** Course, which uses the same café. Its Refactoring with SOLID Lesson is a good next step: it relies on a safety net of tests, just like the one you built here.
+</Step>
+
+<KeyPoints>
+- Legacy code is code without tests; TDD is hard there, and with code that runs on import, global state, screens, spikes and slow systems.
+- A characterisation test (golden master) pins down what code does today, bugs and all; don't fix bugs while you characterise.
+- Find a seam, pull out a pure function such as `summarise`, and test it directly.
+- Change old code in small steps, with the characterisation test green the whole way.
+- Skip TDD for spikes and throwaway scripts, and keep your suite fast so people keep running it.
+</KeyPoints>

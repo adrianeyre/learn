@@ -1,0 +1,129 @@
+---
+title: Grafana Stack at a Glance
+description: What Prometheus, Alertmanager, Loki, Tempo, Grafana and the OpenTelemetry Collector each do, how they connect in the Learn Café's Sample App, and their key commands and query languages, PromQL, LogQL and TraceQL, on Docker Compose and Kubernetes.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Prometheus: '3.16.0'
+    Alertmanager: '0.35.1'
+    Loki: '3.7.11'
+    logcli: '3.7.11'
+    Tempo: '3.1.1'
+    Grafana: '13.3.2'
+    OpenTelemetry Collector Contrib: '0.166.0'
+    Docker Compose: '5.8'
+    kind: '0.33'
+    kubectl: '1.36'
+---
+
+## The parts
+
+| Part | Does | Data in · asked with · address |
+| --- | --- | --- |
+| **Prometheus** | Stores **metrics**; runs recording and alerting rules | **Pulls** (scrapes `/metrics` every 10 s) · PromQL · `prometheus:9090` |
+| **Alertmanager** | Groups, routes, silences and inhibits firing alerts | Prometheus sends alerts · `amtool` · `alertmanager:9093` |
+| **Loki** | Stores **logs**, indexing only a few labels | Pushed over OTLP · LogQL · `loki:3100` |
+| **Tempo** | Stores **traces**, found by trace id | Pushed over OTLP · TraceQL · `tempo:3200` |
+| **Grafana** | Dashboards and Explore over every store, linked | Reads data sources · all three · `grafana:3000` |
+| **OpenTelemetry Collector** | Receives, processes and exports telemetry | OTLP on 4317 and 4318, log files · `otel-collector` |
+
+## How they connect
+
+```text caption="The café's telemetry: who sends to whom"
+café, kitchen ─ spans ─▶ Collector ─▶ Tempo
+café, kitchen ─ logs ──▶ Collector ─▶ Loki
+Collector ─ span metrics ─▶ Prometheus
+Prometheus ─ scrapes /metrics ─▶ café, kitchen
+Prometheus ─ alerts ─▶ Alertmanager ─▶ pager
+Grafana ─ reads ─▶ Prometheus, Loki, Tempo
+```
+
+In the Collector, a **receiver** takes data in, a **processor** changes it (`batch`, `memory_limiter`, sampling), an **exporter** sends it out, and a **connector** (`span_metrics`) turns one signal into another; a **pipeline** joins them for each signal. In Grafana, a trace id in a log line opens the trace in Tempo.
+
+## Start and stop
+
+From `sample-app`, after `export COMPOSE_FILE=compose.monitoring.yaml`:
+
+| Command | What it does |
+| --- | --- |
+| `docker compose up --detach --build --wait` | Start the café, kitchen and stack |
+| `docker compose ps` | What's running, on which ports |
+| `docker compose logs --tail 2 pager` | The last alerts the pager got |
+| `scripts/monitoring-lesson.sh 6` | Start a Lesson afresh |
+| `docker compose down --volumes` | Stop, and delete the data |
+
+The tools below run as `docker compose run --rm TOOL …` (paths start in `monitoring/`). `curl` commands run in `docker compose run --rm tools`, a shell on the stack's network.
+
+## Prometheus
+
+| Command | What it does |
+| --- | --- |
+| `promtool check config prometheus/prometheus.yml` | Check the config |
+| `promtool check rules prometheus/rules/cafe-alerts.yml` | Check a rule file |
+| `promtool test rules prometheus/tests/cafe-slo.test.yml` | Run rule unit tests |
+| `promtool query instant http://prometheus:9090 'up'` | Run one PromQL query |
+| `curl -X POST http://prometheus:9090/-/reload` | Re-read config and rules |
+| `curl -s http://prometheus:9090/api/v1/targets` | Targets; also `/api/v1/alerts` |
+
+```promql caption="PromQL: the café's error ratio over 5 minutes"
+sum(rate(http_requests_total{job="cafe", status=~"5.."}[5m]))
+  / sum(rate(http_requests_total{job="cafe"}[5m]))
+```
+
+## Alertmanager
+
+| Command | What it does |
+| --- | --- |
+| `amtool check-config alertmanager/alertmanager.yml` | Check the config |
+| `amtool config routes test --config.file=alertmanager/alertmanager.yml severity=ticket team=cafe` | Which receiver gets these labels |
+| `amtool alert query` | Firing alerts |
+| `amtool silence add alertname=CafeErrorBudgetBurnSlow --duration=1h --comment="Fixing the café"` | Silence it for an hour |
+| `amtool silence query`, `amtool silence expire ID` | List silences; end one early |
+| `curl -X POST http://alertmanager:9093/-/reload` | Re-read the config |
+
+## Loki
+
+| Command | What it does |
+| --- | --- |
+| `logcli labels service_name` | One label's values (`cafe`, `kitchen`) |
+| `logcli series --since=15m --analyze-labels '{service_name=~".+"}'` | Streams per label |
+| `logcli query --since=15m --limit=2 '{service_name="cafe"} \| json \| status >= 500'` | Find lines |
+| `logcli instant-query 'sum by (service_name) (count_over_time({service_name=~".+"} \| json \| level="error" [15m]))'` | Count lines |
+
+```logql caption="LogQL: filter by text; parse JSON, compare and reformat; lines a second"
+{service_name="cafe"} |= "kitchen could not"
+{service_name="cafe"} | json | status >= 500
+  | line_format "{{.status}} {{.path}} {{.trace_id}}"
+sum by (service_name) (rate({service_name=~".+"} [1m]))
+```
+
+Labels choose **streams**, so keep them low-cardinality; ids go in the line or structured metadata (`trace_id`).
+
+## Tempo
+
+`curl -s -G http://tempo:3200/api/search --data-urlencode 'q=QUERY'` searches; `curl -s http://tempo:3200/api/traces/TRACE_ID` fetches one trace.
+
+```text caption="TraceQL: kitchen spans over 50 ms, and traces with an error"
+{ resource.service.name = "kitchen" && duration > 50ms }
+{ status = error }
+```
+
+## The Collector and Grafana
+
+| Command | What it does |
+| --- | --- |
+| `otel-collector validate --config=/etc/otelcol/config.yaml` | Check the Collector's config |
+| `curl -s http://otel-collector:8888/metrics \| grep otelcol_exporter_sent` | Spans and logs sent on |
+| `curl -s http://grafana:3000/api/datasources` | Data sources |
+| `curl -s 'http://grafana:3000/api/search?type=dash-db'` | Dashboards (from JSON files) |
+
+## On Kubernetes
+
+| Command | What it does |
+| --- | --- |
+| `kind create cluster --name learn-monitoring --config monitoring/k8s/kind.yaml` | A one-Node cluster |
+| `kind load docker-image learn-cafe:monitoring --name learn-monitoring` | Copy in the café's image |
+| `kubectl apply -k monitoring` | Namespaces `cafe` and `monitoring` |
+| `kubectl -n monitoring port-forward svc/grafana 3000:3000` | Grafana on `localhost:3000` |
+
+Pods opt in to scraping with `prometheus.io/scrape: "true"`; kube-state-metrics and cAdvisor report on Kubernetes itself; the Collector DaemonSet reads `/var/log/pods` and sends events to Loki as `service_name="kubernetes-events"`.

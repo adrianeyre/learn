@@ -1,0 +1,220 @@
+---
+title: Scaling & Self-healing
+description: Watch Kubernetes restart a crashed container, keep an unready Pod away from customers and replace a lost Pod, then measure CPU with metrics-server and let a HorizontalPodAutoscaler add café Pods under real load.
+estimatedMinutes: 25
+recommendedLessons:
+  - kubernetes-fundamentals/deployments-and-replicasets
+  - kubernetes-fundamentals/services-and-networking
+  - kubernetes-fundamentals/configmaps-and-secrets
+  - kubernetes-fundamentals/storage
+relatedCheatsheets:
+  - kubectl-essentials
+  - core-objects
+  - troubleshooting
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10'
+    kind: '0.33'
+    Kubernetes: '1.37'
+    kubectl: '1.36'
+    metrics-server: '0.9'
+    curl: '8.23.0'
+---
+
+<Overview>
+Things go wrong. A program crashes at three in the morning, a new version ships with a bug, or lunchtime brings ten times the usual customers. On a single server, each of those means someone gets woken up. Much of the reason teams run Kubernetes is that it copes with all three by itself: it **self-heals**, fixing what breaks, and it **scales**, adding or removing Pods as the work changes.
+
+Self-healing works at two levels. The kubelet on each Node restarts a container that stops or stops answering, and a ReplicaSet replaces a whole Pod that's lost. **Probes**, the health checks in the café's Deployment, tell Kubernetes when a container is stuck or not ready for customers yet, which also stops a broken release from reaching anyone. Scaling uses a **HorizontalPodAutoscaler** (HPA), which watches CPU use and changes the number of replicas for you.
+
+This is the last Lesson of the Course, and it uses everything before it: the café's Deployment from Lesson 5, its Service, its settings and its storage claim. The next step after this is the Kubernetes in the Cloud Course, which runs the same files on GKE, EKS and AKS.
+
+In the first Terminal Lab you crash a café container with `kill 1`, delete a Pod, and roll out a broken readiness probe, watching Kubernetes deal with each one. In the second you install metrics-server, add the café's HPA, start a load generator and watch the café grow from two Pods to five.
+</Overview>
+
+<Step id="run-the-cafe" title="Run the café with health checks">
+This Lesson uses the `learn` cluster from Lesson 2. If you deleted it, run `kind create cluster --name learn --config kind-cluster.yaml` and `kind load docker-image learn-cafe:1.0 --name learn` from `learn/sample-app` first. You start the café with the Sample App's files, as in the last Lessons.
+
+`k8s/deployment.yaml` gives the café two **probes**: health checks that the **kubelet** (the Kubernetes agent on each Node) runs again and again. Both ask the café for the page `/healthz`, which answers "ok". It also asks for a little CPU, which matters later:
+
+```yaml caption="The probes and CPU request in k8s/deployment.yaml"
+readinessProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  periodSeconds: 5
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  initialDelaySeconds: 5
+  periodSeconds: 10
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+```
+
+- The **readiness probe** asks "are you ready for customers?" every 5 seconds. Until it passes, the Pod gets no requests from its Service.
+- The **liveness probe** asks "are you still working?" every 10 seconds, starting 5 seconds after the container starts. If it fails 3 times in a row, the kubelet kills the container and starts a fresh one.
+- The **CPU request** of `50m` is the share of a processor the scheduler sets aside for each Pod. The autoscaler measures against it.
+
+Without probes, Kubernetes only knows whether the program is running, not whether it works.
+</Step>
+
+<Step id="restart-a-container" title="Two levels of self-healing">
+When a container's main program stops, the kubelet starts the container again **inside the same Pod**, because a Pod's **restart policy** is `Always` unless you say otherwise. The Pod keeps its name, but its **restart count** goes up:
+
+```text caption="Output of kubectl get pods a few seconds after one café container was stopped"
+NAME                    READY   STATUS    RESTARTS     AGE
+cafe-68b959678f-gp9pd   1/1     Running   1 (4s ago)   13s
+cafe-68b959678f-v8dfs   1/1     Running   0            13s
+```
+
+`kubectl describe pod` shows the stopped container under `Last State`, with a reason and an **exit code**: `0` if the program stopped politely, something else, with the reason `Error`, for a real crash. Kubernetes restarts it either way.
+
+An app can also **hang**: still running, but stuck and no longer answering. Nothing stops, so nothing restarts by itself. That's what the liveness probe is for: it notices that `/healthz` has stopped answering and has the container restarted.
+
+If a container keeps crashing, the kubelet waits a little longer each time before trying again, up to five minutes. `kubectl get pods` then shows the status **CrashLoopBackOff**. That's your sign to read what the crashed container printed with `kubectl logs --previous`.
+
+The second level is the Pod. A lost Pod, deleted or on a Node that failed, is replaced by its **ReplicaSet** with a new Pod, with a new name, as you saw in Lesson 5:
+
+- a stopped or stuck **container** is restarted by the kubelet, in the same Pod;
+- a lost **Pod** is replaced by its ReplicaSet, with a new name.
+</Step>
+
+<Step id="readiness" title="Keep unready Pods away from customers">
+A readiness probe protects customers from Pods that are running but not ready, such as one still starting up, or a buggy new version. To see it, you'll roll out a broken probe on purpose. Save this small **patch** (a list of changes) as `bad-probe.yaml` in `learn/sample-app`. It points the readiness probe at a page the café doesn't have:
+
+```yaml caption="bad-probe.yaml: point the readiness probe at a missing page"
+spec:
+  template:
+    spec:
+      containers:
+        - name: cafe
+          readinessProbe:
+            httpGet:
+              path: /not-here
+```
+
+`kubectl patch deployment cafe --patch-file bad-probe.yaml` changes the Pod template, which starts a rolling update. The new Pod starts, but it never becomes ready: it shows `0/1` under `READY`. Its address is left out of the Service's endpoints, so it gets no customers. The kubelet doesn't restart it either: a failing readiness probe means "not yet", not "broken". `kubectl events --types=Warning` shows why:
+
+```text caption="Output of kubectl events --types=Warning (only the new Pod's lines)"
+LAST SEEN           TYPE      REASON      OBJECT                      MESSAGE
+20s (x2 over 20s)   Warning   Unhealthy   Pod/cafe-74d5c4754c-ztsjh   Readiness probe failed: Get "http://10.244.2.6:8000/not-here": dial tcp 10.244.2.6:8000: connect: connection refused
+5s (x3 over 15s)    Warning   Unhealthy   Pod/cafe-74d5c4754c-ztsjh   Readiness probe failed: HTTP probe failed with statuscode: 404
+```
+
+The first failure came while the café was still starting. After that the page simply isn't there: `404` means "not found". Better still, the rollout stops. The Deployment has `maxUnavailable: 0`, so it won't remove an old Pod until a new one is ready, and this one never will be. The old Pods keep serving, and customers never notice.
+
+<PreferenceBlock for="reading-writing" title="Liveness or readiness?">
+
+| Probe         | The question it asks           | When it keeps failing                                    |
+| ------------- | ------------------------------ | -------------------------------------------------------- |
+| **Liveness**  | "Are you still working?"       | The kubelet restarts the container; RESTARTS goes up     |
+| **Readiness** | "Are you ready for customers?" | The Service stops sending it requests; READY shows `0/1` |
+
+Many apps use the same health page for both, as the café does. Busy real apps often make the readiness check stricter, for example "can I reach my database?", because a restart wouldn't fix that.
+
+</PreferenceBlock>
+
+In the Lab, try all three: crash a container, delete a Pod, then roll out the broken probe and fix it.
+
+<TerminalLab id="break-and-heal" />
+</Step>
+
+<Step id="metrics" title="Scale by hand, then measure CPU">
+`kubectl scale deployment cafe --replicas=4` changes the number of Pods by hand, as in Lesson 5. In this Lesson all four would land on one Node. The café saves orders on its **ReadWriteOnce** storage claim, which only one Node at a time may use, so every café Pod has to run on that Node. That's fine for practice, but it means the Pods share one Node's CPU.
+
+Scaling by hand also means someone has to watch the café all day. Kubernetes can do it for you, but first it needs to measure how busy each Pod is. That's the job of **metrics-server**, a small add-on that asks every Node's kubelet how much **CPU** (processor time) and memory each Pod uses. kind doesn't include it, so you install it from its official file, in the `kube-system` **namespace** where the cluster's own Pods live:
+
+```bash caption="Install metrics-server 0.9.1 and let it trust kind's kubelets"
+kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.9.1/components.yaml
+kubectl patch deployment metrics-server --namespace kube-system --type json --patch '[{"op": "add", "path": "/spec/template/spec/containers/0/args/-", "value": "--kubelet-insecure-tls"}]'
+```
+
+The patch adds one setting, `--kubelet-insecure-tls`. kind's kubelets use security certificates that metrics-server can't check, so without it metrics-server refuses to collect anything. That's fine on a practice cluster on your own computer, but never use it on a real one.
+
+About a minute later, `kubectl top` shows the readings:
+
+```text caption="Output of kubectl top nodes"
+NAME                  CPU(cores)   CPU(%)   MEMORY(bytes)   MEMORY(%)
+learn-control-plane   66m          0%       712Mi           8%
+learn-worker          11m          0%       206Mi           2%
+learn-worker2         18m          0%       381Mi           4%
+```
+
+CPU is counted in **millicores**: `1000m` is one whole processor core. If you see `error: Metrics API not available`, metrics-server isn't ready yet: wait a little longer and try again.
+</Step>
+
+<Step id="autoscale" title="Scale automatically under load">
+A **HorizontalPodAutoscaler**, or **HPA**, changes a Deployment's replicas for you. "Horizontal" means it adds more Pods, rather than making each Pod bigger. The Sample App's `k8s/hpa.yaml` sets one up for the café:
+
+```yaml caption="The rules in k8s/hpa.yaml"
+scaleTargetRef:
+  apiVersion: apps/v1
+  kind: Deployment
+  name: cafe
+minReplicas: 1
+maxReplicas: 5
+metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 70
+```
+
+In words: keep the café's average CPU use near **70% of what each Pod requested**, with never fewer than 1 Pod and never more than 5. Each café Pod requests `50m`, so 70% is about `35m` per Pod. That's why the Deployment must have a CPU request: without one, the HPA has nothing to measure against, and `TARGETS` shows `<unknown>` for ever.
+
+The HPA checks every 15 seconds. When a lunchtime rush pushes CPU use far above the target, it works out how many Pods would bring the average back to 70%, and adds them within a minute or so:
+
+```text caption="Output of kubectl get hpa cafe --watch during a rush (some lines left out)"
+NAME   REFERENCE         TARGETS         MINPODS   MAXPODS   REPLICAS   AGE
+cafe   Deployment/cafe   cpu: 2%/70%     1         5         2          31s
+cafe   Deployment/cafe   cpu: 120%/70%   1         5         2          60s
+cafe   Deployment/cafe   cpu: 150%/70%   1         5         4          75s
+cafe   Deployment/cafe   cpu: 81%/70%    1         5         4          2m15s
+cafe   Deployment/cafe   cpu: 80%/70%    1         5         5          2m31s
+cafe   Deployment/cafe   cpu: 64%/70%    1         5         5          3m21s
+```
+
+Removing Pods is slower on purpose. The HPA has a **scale-down stabilisation window** of 5 minutes: before it removes Pods, it checks it wouldn't have needed them at any time in the last 5 minutes. A café that's quiet for a moment between two rushes keeps its Pods, instead of throwing them away and making them again. Adding Pods has no such wait, because being too slow under load is worse. Once the window has passed, the HPA scales right down to `minReplicas`.
+
+While an HPA is in charge, it owns the number of replicas. If you apply `k8s/deployment.yaml` again, its `replicas: 2` resets the count, and the HPA soon changes it back. Many teams leave `replicas` out of the Deployment file once they add an HPA. When an HPA doesn't do what you expect, `kubectl describe hpa cafe` lists every change it made and why under `Events`.
+
+In the Lab, install metrics-server, add the HPA and start the rush.
+
+<TerminalLab id="autoscale-the-cafe" />
+</Step>
+
+<Step id="tidy-up" title="Delete the cluster, and what's next">
+This is the last Lesson of the Course, so you can delete the whole practice cluster. That removes the café, metrics-server, the HPA, the storage claim and the three Nodes in one go. Remove the patch file too:
+
+<TryIt>
+
+```bash caption="Remove the patch file and delete the learn cluster"
+rm bad-probe.yaml
+kind delete cluster --name learn
+```
+
+</TryIt>
+
+```text caption="Output of kind delete cluster"
+Deleting cluster "learn" ...
+Deleted nodes: ["learn-worker" "learn-worker2" "learn-control-plane"]
+```
+
+Your Sample App files are all still there, unchanged, and `learn-cafe:1.0` is still in Docker. To practise again, make a new cluster with `kind create cluster --name learn --config kind-cluster.yaml` and load the image.
+
+**What's next?** You've run the café on Kubernetes from start to finish: Pods, Deployments, Services, settings, storage, Ingress, and now self-healing and scaling. The **Kubernetes in the Cloud** Course takes the same `k8s/` files to managed Kubernetes on Google Cloud (GKE), AWS (EKS) and Azure (AKS). There, the cloud runs the control plane for you, metrics-server usually comes ready-installed, and a **cluster autoscaler** can even add whole Nodes when the Pods don't fit.
+</Step>
+
+<KeyPoints>
+- Kubernetes heals at two levels: the kubelet restarts a stopped or stuck container in the same Pod (the restart count goes up), and a ReplicaSet replaces a lost Pod with a new one.
+- A liveness probe restarts a container that keeps failing it; a readiness probe keeps a Pod out of its Service until it's ready, which also stops a broken rollout from reaching customers.
+- `kubectl scale` changes the replicas by hand; a HorizontalPodAutoscaler changes them for you, between `minReplicas` and `maxReplicas`, to keep CPU near a target.
+- An HPA needs metrics-server to measure CPU, and a CPU request on each Pod, because it measures use as a percentage of the request.
+- An HPA adds Pods within a minute or so, but waits about 5 minutes before removing them, so a short quiet spell doesn't cost you Pods you're about to need.
+</KeyPoints>

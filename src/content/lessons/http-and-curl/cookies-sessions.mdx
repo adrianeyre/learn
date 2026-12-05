@@ -1,0 +1,233 @@
+---
+title: Cookies & Sessions
+description: Read a Set-Cookie header and every attribute on it (Expires, Max-Age, Path, Secure, HttpOnly and SameSite), keep a signed-in session going across requests with curl's cookie jar (-c and -b), sign out properly, and see how a session works on top of stateless HTTP.
+estimatedMinutes: 30
+recommendedLessons:
+  - http-and-curl/headers-content-types
+  - secure-coding/passwords-and-authentication
+  - secure-coding/cross-site-scripting-and-output-encoding
+  - networking-for-developers/load-balancers
+  - networking-for-developers/tls-https
+  - http-and-curl/authentication-on-the-wire
+  - http-and-curl/cors
+relatedCheatsheets:
+  - curl-essentials
+  - http-headers-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    curl: '8.23.0'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+HTTP forgets you after every request. You saw that in How the Web Talks: Sam signed in to the café's loyalty scheme, and the very next request still got "Sign in first". Yet every shop you use online keeps you signed in and remembers your basket. The trick is a **session**: the server gives the client a ticket, and the client shows it with every request. On the web, that ticket travels in a **cookie**.
+
+This Lesson shows exactly how. You'll read the **`Set-Cookie`** header the server uses to hand over the ticket, and every **attribute** that comes with it: how long to keep it (`Expires` and `Max-Age`), which addresses to send it to (`Path`), and three safety settings (`Secure`, `HttpOnly` and `SameSite`). You'll see the **`Cookie`** header the client uses to give it back. Then you'll make `curl` behave like a browser, with a **cookie jar**: `-c` saves cookies to a file and `-b` sends them back, so a whole session works from the terminal.
+
+You'll use this whenever you test a website or API that has a sign-in. It's also how you debug the "I keep getting logged out" kind of bug, and it explains a lot about web security: a session id works like a password while it lasts, so how a cookie is set decides how easy it is to steal.
+
+In three Terminal Labs you'll sign Sam in and read the `Set-Cookie` header, keep Sam's session in a cookie jar while filling a basket, and then sign out and check that the old ticket really stopped working. Start the café first: in the `sample-app` folder, run `docker compose -f compose.http.yaml up --detach --build --wait`.
+</Overview>
+
+<Step id="sessions-on-stateless-http" title="A session is a ticket the client keeps">
+HTTP is **stateless**: the server treats every request on its own. A **session** is a way to build a longer conversation on top, made of many separate requests, without changing that rule. It has two halves:
+
+1. **The server keeps a list of sessions.** When Sam signs in, the café makes up a long, random **session id** and writes a row in its session list: this id belongs to Sam, and it runs out in an hour.
+2. **The client keeps the id and shows it every time.** The café sends the id back in the answer. From then on, every request the client sends carries the id, and the café looks it up: "ah, that's Sam".
+
+| What                         | Where it lives               | At the café                                      |
+| ---------------------------- | ---------------------------- | ------------------------------------------------ |
+| The session id               | The client, in a cookie      | `5647b9d1efb6ef3631d90a3234ac71a6`               |
+| Who it belongs to, and until when | The server's session list | Sam, until one hour after signing in             |
+| Sam's basket                 | The server's own data        | Two croissants and a flat white                  |
+
+Think of a cloakroom. You hand over your coat and get a numbered ticket. The cloakroom doesn't remember your face; it just looks up the number. Lose the ticket and you can't get your coat. Give it to someone else and they get your coat. That last part matters: **anyone holding the id is Sam** as far as the café can tell. That's why this Lesson ends with keeping it safe.
+
+The server is still stateless in the way that counts: each request makes sense on its own, because it carries the id. If the session list is kept in a shared database, any copy of the café's server can answer any request. (Some sites keep the session list in the memory of one server instead, and then need "sticky sessions" to send each visitor back to the same server: the Load Balancers Lesson in Networking for Developers explains why that's usually a worse idea.)
+
+There's another way you'll meet: a **signed token**, where the server puts "this is Sam, until 7pm" in the ticket itself and signs it so it can't be changed, and keeps no list at all. It still travels in a cookie or a header. The Authentication on the Wire Lesson covers tokens. Everything in this Lesson works the same for both.
+</Step>
+
+<Step id="set-cookie" title="Set-Cookie hands over the ticket">
+The server gives the client a cookie with the **`Set-Cookie`** response header. Here is the one the café sends when Sam signs in:
+
+```text caption="The café's session cookie, from the sign-in answer"
+Set-Cookie: cafe_session=5647b9d1efb6ef3631d90a3234ac71a6; Expires=Thu, 03 Dec 2026 19:34:17 GMT; Max-Age=3600; Secure; HttpOnly; Path=/api; SameSite=Lax
+```
+
+Read it in two parts, split at the first `;`:
+
+- **The cookie itself**: a **name**, `=`, and a **value**. The name is `cafe_session` and the value is the session id. This is the only part that ever comes back to the server.
+- **The attributes**: everything after the first `;`, separated by `; `. They're instructions to the client about **how to keep** the cookie: how long, for which addresses, and how carefully. Some have a value (`Max-Age=3600`) and some are just a word that switches something on (`Secure`).
+
+A few rules about `Set-Cookie`:
+
+- **One cookie per header.** A server that sets three cookies sends three `Set-Cookie` lines. They're never joined with commas like other headers, because the dates in `Expires` already have commas in them.
+- **Setting a cookie with the same name, path and site replaces it.** That's how a server changes a cookie, and how it deletes one, as you'll see when Sam signs out.
+- **Only an answer can set a cookie.** The client can't make up a cookie and get it "set"; it can only send back what it has.
+
+The café makes a **new session id every time** someone signs in, even if it's Sam again. That stops a trick called **session fixation**, where an attacker gives you an id they already know and waits for you to sign in with it.
+
+In this Terminal Lab you'll sign Sam in, look at the `Set-Cookie` header, try a wrong PIN, and send the id back by hand.
+
+<TerminalLab id="read-set-cookie" />
+</Step>
+
+<Step id="cookie-attributes" title="Attributes say how long, where and how safely">
+Each attribute answers one question for the client. These are the ones you'll see most:
+
+| Attribute            | The café's value                | What it tells the client                                                                 |
+| -------------------- | ------------------------------- | ---------------------------------------------------------------------------------------- |
+| `Expires`            | `Thu, 03 Dec 2026 19:34:17 GMT` | Throw the cookie away at this date and time                                              |
+| `Max-Age`            | `3600`                          | Throw it away after this many **seconds** (here, one hour). Wins if `Expires` is there too |
+| `Path`               | `/api`                          | Only send it to addresses whose path starts with `/api`                                  |
+| `Domain`             | (not sent)                      | Also send it to sub-domains, e.g. `shop.example.com`. Left out, it goes to this host only |
+| `Secure`             | on                              | Only send it over HTTPS, so nobody on the network can read it                            |
+| `HttpOnly`           | on                              | Don't let JavaScript on the page read it                                                 |
+| `SameSite`           | `Lax`                           | Don't send it on requests started by **other** websites, except plain link clicks        |
+
+**How long.** A cookie with `Expires` or `Max-Age` is a **persistent cookie**: the browser keeps it, even after a restart, until that time. A cookie with neither is a **session cookie**, and it's thrown away when the browser closes. (A "session cookie" here means "lasts one browser session"; the café's cookie holds a session id but is persistent. The names clash, sorry.) The café sends both `Expires` and `Max-Age` because very old clients only understand `Expires`. When both are there, `Max-Age` wins.
+
+**Where.** With no `Domain`, the cookie only goes back to the exact host that set it, `localhost`. `Path=/api` narrows it further: it goes to `/api/basket` but not to `/healthz`. Keeping a cookie to the fewest addresses that need it is a good habit.
+
+**How safely.** The last three are the safety catches:
+
+- **`Secure`** keeps the id off plain HTTP, where anyone on the same café Wi-Fi could read it. (Browsers and `curl` treat `http://localhost` as safe, so the café's practice cookie still works without HTTPS.)
+- **`HttpOnly`** means a script on the page can't read the cookie with `document.cookie`. If an attacker manages to sneak a script onto the page, it still can't copy the session id. The browser still sends the cookie with requests.
+- **`SameSite`** decides whether the cookie goes along on requests that **another website** starts. `Strict` never sends it then; `Lax` (the café's choice, and what Chrome assumes when a cookie doesn't say) sends it only when you click a plain link to the site; `None` always sends it, and must come with `Secure`. This stops a trick called **cross-site request forgery**, where a page on another site quietly makes your browser post a form to the café, with your cookie attached.
+
+<PreferenceBlock for="visual" title="Picture the cookie as a cloakroom ticket">
+
+Picture the `Set-Cookie` header as a cloakroom ticket with small print on the back. The front says `cafe_session` and the number. The back says: "valid for one hour (`Max-Age`), show at the `/api` counter only (`Path`), only hand it over indoors (`Secure`), keep it in your inside pocket where no one can see it (`HttpOnly`), and don't let strangers send you to the counter with it (`SameSite`)". When you hand the ticket over, you show only the front.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="cookie-header" title="The Cookie header sends it back">
+The client sends a cookie back in the **`Cookie`** request header. It's much shorter than `Set-Cookie`, because it holds only the name and the value:
+
+```text caption="The request headers for Sam's basket, with the session cookie"
+> GET /api/basket HTTP/1.1
+> Host: localhost:8000
+> User-Agent: curl/8.23.0
+> Accept: */*
+> Cookie: cafe_session=5647b9d1efb6ef3631d90a3234ac71a6
+>
+```
+
+The attributes **never** go back. They were instructions for the client, and the client has already followed them by deciding to send this cookie to this address. So the server can't tell from a `Cookie` header when the cookie expires or whether it was `HttpOnly`. That's why the café also keeps the expiry time in its own session list, and checks it every time.
+
+If a client holds several cookies for an address, it sends them all in **one** `Cookie` header, separated by `; `, like `Cookie: cafe_session=5647…; theme=dark`.
+
+Before each request, the client picks which cookies to send. It checks each one it holds:
+
+| Check                       | The café's session cookie is sent only if…                       |
+| --------------------------- | ---------------------------------------------------------------- |
+| Host (and `Domain`)         | the request goes to `localhost`                                  |
+| `Path`                      | the path starts with `/api`                                      |
+| `Expires` / `Max-Age`       | it hasn't run out yet                                            |
+| `Secure`                    | the request uses HTTPS (or is to `localhost`)                    |
+| `SameSite`                  | the request wasn't started by another website (with `Lax`, a link click is fine) |
+
+A browser does all this by itself, for every request. `curl` does it too, but only once you give it somewhere to keep cookies, as the next Step shows. Until then, `-b 'name=value'` sends exactly the `Cookie` header you type, which is what you did in How the Web Talks and in the last Lab.
+</Step>
+
+<Step id="cookie-jar" title="Keep a session with curl -c and -b">
+Copying a session id by hand works, but it's slow and easy to get wrong. A **cookie jar** is a file where `curl` keeps cookies for you, the way a browser does:
+
+| Option                | Long form                | What it does                                                                     |
+| --------------------- | ------------------------ | -------------------------------------------------------------------------------- |
+| `-c cookies.txt`      | `--cookie-jar`           | After the request, **write** every cookie curl knows about to `cookies.txt`      |
+| `-b cookies.txt`      | `--cookie`               | Before the request, **read** cookies from `cookies.txt` and send the ones that match |
+| `-b 'name=value'`     | `--cookie`               | Send exactly this cookie. curl treats the text as a cookie if it has an `=` in it, and as a file name if not |
+| `-b cookies.txt -c cookies.txt` |                | Read the jar, then save it again, so any new or changed cookies are kept         |
+
+So a session in `curl` is: sign in with `-c` to fill the jar, then send `-b` with every request after that. When an answer might change a cookie (such as signing out), use both, with the same file.
+
+The jar is a plain text file in an old format first used by the Netscape browser. Each cookie is one line with seven fields separated by tabs:
+
+```text caption="Sam's cookie in curl's jar, after signing in"
+#HttpOnly_localhost	FALSE	/api	TRUE	1796326458	cafe_session	5647b9d1efb6ef3631d90a3234ac71a6
+```
+
+| Field | Value                              | Means                                                                    |
+| ----- | ---------------------------------- | ------------------------------------------------------------------------ |
+| 1     | `#HttpOnly_localhost`              | The host. The `#HttpOnly_` in front records the `HttpOnly` attribute     |
+| 2     | `FALSE`                            | Not for sub-domains (no `Domain` attribute)                              |
+| 3     | `/api`                             | The `Path`                                                               |
+| 4     | `TRUE`                             | `Secure`                                                                 |
+| 5     | `1796326458`                       | When it expires, in seconds since 1 January 1970 (19:34:18 GMT that day) |
+| 6, 7  | `cafe_session`, `5647…`            | The name and the value                                                   |
+
+`SameSite` isn't stored, because it only matters inside a browser, where one website can start a request to another. `curl` never does that.
+
+In this Terminal Lab you'll sign Sam in with a cookie jar, look inside it, then fill Sam's basket without typing the session id once.
+
+<TerminalLab id="keep-a-session" />
+
+<PreferenceBlock for="hands-on" title="Two members, two jars">
+
+Each cookie jar is like a separate browser. Sign Ali in too, with `-c ali.txt` and `--json '{"member": "ali", "pin": "2468"}'`, then ask for `/api/basket` with `-b ali.txt` and with `-b cookies.txt`. Same address, two different baskets, because each request carries a different ticket. The next Lab starts this way.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="path-expiry-sign-out" title="Path, expiry and signing out">
+A session ends in one of three ways, and a good site handles all three.
+
+**The cookie isn't sent.** `Path=/api` means the cookie only goes to `/api` addresses. Ask the café's `/healthz` with the jar and `curl` leaves the `Cookie` header off. The session still exists; this request just doesn't carry it, so it's anonymous.
+
+**The cookie runs out.** After `Max-Age` seconds, the client throws the cookie away and stops sending it. The café also writes the end time in its session list, so even a client that ignored `Max-Age` (or an attacker with a copied id) gets "Sign in first" after an hour.
+
+**The member signs out.** Signing out has to do two things:
+
+1. **The server forgets the session.** The café deletes the row from its session list. This is the part that really matters: from now on, that id means nothing, even if someone copied it.
+2. **The server tells the client to delete the cookie.** There's no "delete cookie" header. Instead, the server sets the same cookie again, with an empty value and an expiry in the past:
+
+```text caption="Clearing the cookie: same name and Path, empty value, Max-Age=0"
+Set-Cookie: cafe_session=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; Secure; HttpOnly; Path=/api; SameSite=Lax
+```
+
+The name, `Path` and host must match the cookie being cleared, or the client treats it as a different cookie and keeps the old one. `Max-Age=0` means "already expired", and the date in 1970 says the same thing to old clients. With `-b cookies.txt -c cookies.txt`, `curl` reads the jar, sends the cookie, sees it expire, and saves a jar without it.
+
+A site that only clears the cookie, but keeps the session on the server, hasn't really signed you out: anyone who copied the id can carry on. In this Terminal Lab you'll check both halves, with Ali signed in at the same time to show that one sign-out doesn't touch anyone else's session.
+
+<TerminalLab id="end-a-session" />
+</Step>
+
+<Step id="keeping-sessions-safe" title="A session id is a password">
+While it lasts, a session id lets anyone who holds it act as Sam, with no PIN. So treat it like a password. Here's what the café does, and what you should do in your own code and when you use `curl`:
+
+| Risk                                                    | Defence                                                          |
+| ------------------------------------------------------- | ---------------------------------------------------------------- |
+| Someone guesses an id                                   | Make ids long and random: 128 bits or more from a secure random source |
+| Someone reads it on the network                         | HTTPS everywhere, and `Secure` on the cookie                     |
+| A script sneaked onto the page copies it                | `HttpOnly`                                                       |
+| Another website makes the browser send it               | `SameSite=Lax` or `Strict`                                       |
+| An attacker gets you to sign in with an id they know    | A new id at every sign-in                                        |
+| A copied id works for ever                              | A short `Max-Age`, an expiry on the server, and a real sign-out  |
+
+Your `curl` cookie jar holds live session ids in plain text, so look after it too:
+
+- **Never commit it.** Add `cookies.txt` (or `*.cookies`) to your project's `.gitignore`, and delete jars when you've finished.
+- **Never paste it.** `curl -v` prints the `Cookie` header in full. Cut the id out before you share verbose output in a chat, a ticket or a bug report.
+- **Sign out when you're done**, with `-b cookies.txt -c cookies.txt`, so the id stops working on the server too.
+
+The café's practice ids are made from a counter and a secret key, so that the Labs give the same output every time. That's still unguessable without the key, but a real app should use its language's secure random generator, such as Python's `secrets.token_urlsafe(32)`. The Passwords & Authentication Lesson in Secure Coding goes deeper into sessions, tokens and logging out.
+
+<PreferenceBlock for="reading-writing" title="Explain it to a new barista">
+
+Write a short note for a new barista who asks: "If the website forgets everyone after each request, how does it know Sam is signed in?" Use the words **session id**, **`Set-Cookie`** and **`Cookie`**. Then add one sentence on why signing out must delete the session on the server, not just the cookie.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- HTTP is stateless, so a session is built on top: the server keeps a list of session ids and who they belong to, and the client sends its id with every request.
+- `Set-Cookie: name=value` hands the client a cookie, and the attributes after it say how to keep it: `Expires`/`Max-Age` (how long), `Path`/`Domain` (where to send it), `Secure`, `HttpOnly` and `SameSite` (how safely).
+- The client sends back only `name=value` in the `Cookie` header, and only to addresses that match the cookie's host, `Path`, expiry and `Secure` setting.
+- `curl -c cookies.txt` saves cookies to a jar and `-b cookies.txt` sends them back; use both with the same file when an answer may change a cookie.
+- Signing out must forget the session on the server and clear the cookie with `Max-Age=0`; a session id is as good as a password while it lasts, so never commit or share a cookie jar.
+</KeyPoints>

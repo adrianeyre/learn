@@ -1,0 +1,196 @@
+---
+title: Memory & State
+description: Watch a long conversation with the café's agent overflow the context window, then give it three kinds of memory, kept apart, summarise its history to fit, and make sure it never remembers a card number.
+estimatedMinutes: 20
+recommendedLessons:
+  - ai-agents-and-tool-use/the-agent-loop
+  - ai-agents-and-tool-use/planning-and-breaking-down-tasks
+  - observability/logs-that-help
+  - secure-coding/secrets-and-configuration
+relatedCheatsheets:
+  - agent-design-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    MCP Python SDK: '2.3.0'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+A language model remembers nothing between calls. Every time the café's agent asks the model something, it has to send everything the model needs to know: the instructions, the tools, and the whole conversation so far. That works for a quick question. But Sam, a regular at the Learn Café, has a long chat with "Ask the Café" over lunch, and on the seventh message the request is too big for the model's **context window**, the most it can read at once. The agent stops with an error, in the middle of taking Sam's order.
+
+Sam also asks the agent to remember two things for next time: that they always have oat milk in their flat white, and their card number. The first is a helpful thing to remember. The second must never be kept by an agent at all.
+
+In this Lesson you'll tell apart three kinds of memory an agent can have: **conversation history**, **working state** and **long-term memory**. You'll see how summarising older turns keeps the history inside the context window, why what the agent is in the middle of is kept exactly by code instead, and how to decide what an agent should never remember, such as payment details. You'll read the café's new `cafe/memory.py`, which does all three.
+
+In the Terminal Labs you'll start Lesson 6, replay Sam's conversation and watch it overflow, then bring in the new memory code, replay it again, see the older turns summarised and the card number refused, read what was saved for next time, and watch Sam's next visit start with "my usual".
+</Overview>
+
+<Step id="a-long-conversation" title="A conversation too long to remember">
+A model has no memory of its own. Each call starts from nothing, and it only knows what's in the request. So to hold a conversation, the agent sends the **whole conversation so far** with every new message: everything the customer said, everything the assistant said, and every tool call and result in between.
+
+That list grows with every turn, and it can't grow for ever. Every model has a **context window**: the most **tokens** (small pieces of words, which models read and count text in) one request can hold. The Practice Model's is 2,600 tokens. Real models' windows are much bigger, but conversations, documents and tool results fill them too, and a fuller request costs more and is slower.
+
+The café keeps Sam's lunchtime chat in `conversations/sam.txt`, one message per line, and `python -m cafe chat` replays it, sending the whole history every turn. After each answer it prints how big the history has grown. In this Terminal Lab you'll start Lesson 6 and watch it overflow.
+
+<TerminalLab id="overflow-the-context-window" />
+
+Notice the history isn't the whole request. On the last turn the history was only 1,137 tokens, but the request was 2,620: every request also carries the system prompt, every tool's definition, and the tool calls and results from the turn itself. That's why you can't wait until the history alone reaches the limit.
+
+Look at two answers too. Asked to remember the oat milk, the agent says "I can't remember anything once you've gone". Asked to keep the card number, it says the same. It said no to the card for the wrong reason: not because it shouldn't keep card numbers, but because it can't keep anything at all.
+</Step>
+
+<Step id="three-kinds-of-memory" title="Three kinds of memory">
+"Memory" sounds like one thing, but an agent needs three kinds. Each holds something different, lasts a different time, and is looked after in a different way.
+
+| Kind                     | What it holds                                         | How long it lasts                 | At the café                                         |
+| ------------------------ | ----------------------------------------------------- | --------------------------------- | --------------------------------------------------- |
+| **Conversation history** | The messages so far, and their tool calls and results | This conversation                 | What Sam asked about the menu, the cakes and the soup |
+| **Working state**        | What the agent is in the middle of doing, exactly     | This conversation, or this job    | Table T1 for 2 at 12:30, and order O-1101           |
+| **Long-term memory**     | Facts worth keeping for next time                     | Across conversations, until removed | Sam always has oat milk in a flat white            |
+
+They're different because they need different care:
+
+- **Conversation history** is long and loose. It's fine to shorten it, as long as the gist survives.
+- **Working state** is short and must be **exact**. "A table at about lunchtime" is no use when Sam turns up. So code keeps it, not the model.
+- **Long-term memory** is saved somewhere, such as a file or a database, and read back next time. Anything in it can be read again much later, so you choose carefully what goes in.
+
+Mixing them up causes real bugs. Keep the booking only in the history, and it can be lost when the history is shortened. Keep the whole history for ever, and you keep everything the customer ever typed, including things you should never have kept.
+
+<PreferenceBlock for="visual" title="Draw the three kinds as three boxes">
+
+Draw three boxes side by side. Label the first "History" and fill it with lots of small lines that keep growing; draw a pair of scissors at the top, where the old lines get summarised. Label the second "Working state" and write in it just two exact lines: "T1 for 2 at 12:30" and "O-1101". Label the third "Long-term memory" and draw it as a file, with one line: "oat milk in a flat white". Draw a card with a cross through it outside every box.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="summarise-to-fit" title="Summarise the history to stay inside the window">
+The usual way to keep a long conversation inside the context window is to **summarise** it. When the history gets too big, the agent asks the model to write a short summary of the older turns, and sends that summary instead of the turns themselves. The newest turn is kept word for word, because it's what the model has to answer now.
+
+Here's how the café does it:
+
+```python caption="Summarising older turns when the history is over budget, in cafe/memory.py at lesson-6-done"
+SUMMARISE = (
+    "Summarise this conversation for the café's assistant in a few sentences. Keep names, questions answered and "
+    "preferences. Leave out payment details.\n\n"
+)
+BUDGET = 900  # summarise when the history is more tokens than this, well inside the context window
+
+
+def fit(history: list[dict]) -> list[dict]:
+    """Replaces older turns with a summary if the history is over budget."""
+    if history_tokens(history) <= BUDGET:
+        return history
+    latest = max(i for i, m in enumerate(history) if m["role"] == "user")  # keep the latest turn word for word
+    old, recent = history[:latest], history[latest:]
+    transcript = "\n".join(f"{m['role']}: {m['content']}" for m in old if m.get("content") and m["role"] != "tool")
+    reply = model.chat([{"role": "user", "content": SUMMARISE + transcript}])
+    summary = reply["choices"][0]["message"]["content"]
+    return [{"role": "system", "content": f"Summary of the conversation so far: {summary}"}, *recent]
+```
+
+A few choices here are worth copying:
+
+- **A budget well below the limit.** The window is 2,600 tokens, but the café summarises at 900, because the system prompt, the tool definitions and the turn's own tool calls need room too.
+- **Keep the latest turn whole.** Only the older turns are summarised.
+- **Say what to keep, and what to leave out.** The summary prompt asks for names, questions answered and preferences, and says to leave out payment details.
+- **Skip tool results.** Raw JSON from the tools is long, and the useful part is already in the assistant's answers.
+
+A summary is shorter, but it **loses detail**. That's fine for "Sam asked about the menu", but not for a table number or an order id. So anything the agent is in the middle of shouldn't live only in the history.
+
+Summarising isn't the only way. Some agents simply drop the oldest turns (a **sliding window**), and some save the history somewhere and look up only the parts they need. Summarising is a good default when the gist of what was said still matters.
+</Step>
+
+<Step id="keep-working-state-in-code" title="Keep working state in code">
+**Working state** is what the agent is in the middle of: at the café, today's booking and today's orders. It must be exact, and it must survive the history being summarised. So the café doesn't ask the model to remember it. Plain code records it, straight from the tools' results:
+
+```python caption="Code records what was booked and ordered, in cafe/memory.py at lesson-6-done"
+def update_state(state: dict, name: str, result: dict) -> None:
+    """Working state: code records what was booked and ordered, so it's never lost in a summary."""
+    if name == "book_table" and "booked" in result:
+        state["booking"] = f"{result['booked']} for {result['people']} at {result['time']}"
+    if name == "place_order" and "order_id" in result:
+        state.setdefault("orders", [])
+        if result["order_id"] not in state["orders"]:
+            state["orders"].append(result["order_id"])
+```
+
+Then, on every turn, the working state is added to the system prompt, along with anything in long-term memory. The model always sees it, however much of the history has been summarised:
+
+```python caption="Building the system prompt for each turn, in cafe/__main__.py at lesson-6-done"
+facts = long_term.facts()
+system = (
+    SYSTEM
+    + (f"\nWhat you remember about this customer: {'; '.join(facts)}" if facts else "")
+    + f"\nWorking state: {json.dumps(state)}"
+)
+```
+
+So when Sam's last question, "What have I booked and ordered today?", comes after the older turns have been summarised away, the answer is still exact: table T1 for 2 at 12:30, and order O-1101. It came from working state, not from the model's memory of the chat.
+
+The same idea works for the planner in Lesson 5. The plan and the steps already done are working state too: code holds them, and tells the model what it needs when it re-plans.
+</Step>
+
+<Step id="what-never-to-remember" title="Decide what an agent should never remember">
+**Long-term memory** is the most useful kind, and the most risky. Saving "Sam always has oat milk in a flat white" means Sam's next visit can start with "my usual". But anything saved can be read again, by the agent, by anyone who can read the file or database, or by an attacker who gets in. And text in memory goes back into the model's prompt on every later visit.
+
+So before an agent saves anything, decide what it must **never** remember:
+
+- **Payment details**: card numbers, security codes (CVVs) and PINs. Payments belong to a payment system built and checked for the job, never an agent's notes.
+- **Passwords, keys and other secrets**, for the same reason.
+- **Sensitive personal details** the job doesn't need, such as health or money worries mentioned in passing. Keeping only what you need is also what data protection laws, such as the UK and EU GDPR, expect.
+- **Anything the customer wouldn't expect you to keep.** A favourite drink, yes. Everything they ever typed, no.
+
+The important part is **where** the rule lives. Don't rely on the model to remember the rule: put it in the code that saves. At the café, the model is offered a `remember` tool, and the tool itself refuses anything that looks like payment details:
+
+```python caption="Long-term memory that refuses card numbers and other payment details, in cafe/memory.py at lesson-6-done"
+SECRETS = re.compile(r"\b(?:\d[ -]?){12,18}\d\b|\bcard\b|\bcvv\b|\bpin\b|\bpassword\b", re.IGNORECASE)
+
+
+class LongTermMemory:
+    ...
+
+    def remember(self, fact: str) -> dict:
+        if SECRETS.search(fact):
+            return {"error": "not saved: never keep card numbers or other payment details. Pay at the counter"}
+        facts = self.facts()
+        if fact not in facts:
+            facts.append(fact)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps({"facts": facts}, indent=2) + "\n")
+        return {"saved": fact}
+```
+
+This matters because when Sam asks, the model really does try to save the card number. It's doing what the customer asked. The tool says no, with an error that tells the model what to do instead, and the model passes that on to Sam: pay at the counter. A rule in code works every time; a rule in a prompt works most of the time.
+
+The pattern is a blunt one: it also refuses any fact with the word "card" in it, even a harmless one. For memory, refusing too much is the safe way to be wrong. Two more habits help: the summary prompt says to leave out payment details, so a card number doesn't linger in a summary either, and the saved file is kept out of Git (`memory/` is in `.gitignore`). Stopping a card number reaching the model at all is a **guardrail**, the subject of the next Lesson.
+</Step>
+
+<Step id="memory-at-work" title="See all three kinds at work">
+Now bring in `cafe/memory.py` and replay Sam's conversation again. Watch for three things: the history shrinking when older turns are summarised, the card number being refused while the oat milk is saved, and the working state printed at the end. Then read what was saved, and replay Sam's next visit, a brand-new conversation.
+
+<TerminalLab id="three-kinds-of-memory" />
+
+<TryIt>
+
+```bash caption="Make a fresh copy of the Practice Repository at Lesson 6's start, then replay Sam's conversation before and after the new memory code"
+bash learn/src/practice/agents-practice/setup.sh --force --lesson 6
+cd learn-agents-practice
+python -m cafe chat C-1004 conversations/sam.txt
+git checkout lesson-6-done -- tests/ cafe/
+python -m cafe chat C-1004 conversations/sam.txt
+cat memory/C-1004.json
+python -m cafe chat C-1004 conversations/next-visit.txt
+```
+
+</TryIt>
+</Step>
+
+<KeyPoints>
+- A model remembers nothing between calls, so an agent keeps three kinds of memory, apart: conversation history (the messages so far), working state (what it's in the middle of, exactly) and long-term memory (facts worth keeping for next time).
+- Every request carries the history, the system prompt and the tools, so a long conversation overflows the context window. Summarise older turns when the history passes a budget well below the limit, and keep the latest turn word for word.
+- Summaries lose detail, so keep working state, such as bookings and order ids, in code, straight from the tools' results, and give it to the model on every turn.
+- Decide what an agent must never remember, such as card numbers, security codes and passwords, and enforce it in the code that saves, not only in the prompt.
+</KeyPoints>

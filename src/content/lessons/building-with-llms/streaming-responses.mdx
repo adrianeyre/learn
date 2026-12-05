@@ -1,0 +1,197 @@
+---
+title: Streaming Responses
+description: Make "Ask the Café" feel fast by showing its answer as it's written. See why streaming cuts the wait for the first words but not the total, read a streamed reply chunk by chunk and join it up, and handle a stream that stops part-way or that the customer cancels.
+estimatedMinutes: 20
+recommendedLessons:
+  - building-with-llms/your-first-model-call
+  - building-with-llms/tool-calling
+  - building-with-llms/errors-retries-and-rate-limits
+  - concurrency-and-async/async-and-await
+  - http-and-curl/headers-content-types
+relatedCheatsheets:
+  - production-llm-call-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+Ask "Ask the Café" what you can have for breakfast and nothing happens for two seconds. Then the whole answer appears at once. Two seconds doesn't sound long, but staring at an empty screen feels much longer, and plenty of people give up or tap the button again.
+
+A model writes its answer a few characters at a time, from start to finish. Without streaming, your app waits until the very last piece is written before it shows anything. With **streaming**, the provider sends each piece as soon as it's written, and your app shows it straight away. The answer takes just as long to finish, but the first words arrive in a fraction of a second, and the customer can start reading. It's why chat apps show replies appearing word by word.
+
+Streaming brings new jobs too. Your code has to read the pieces, join them into the full answer, and notice how it ended. And a stream can stop part-way: the connection drops, or the customer presses Stop. Both need handling, so nobody mistakes half an answer for a whole one, and so the provider stops writing words nobody will read.
+
+In two Terminal Labs you'll time the breakfast answer with and without streaming, then stop a stream yourself, cut one off on purpose, and read the code that joins the pieces up.
+</Overview>
+
+<Step id="why-streaming-feels-faster" title="Why streaming feels faster">
+A model doesn't produce its answer all at once. It writes one **token** at a time, each one a small piece of text such as "For", " brea" or "kfas", until it's done. The How LLMs Work Course explains why. The Practice Model copies a real model's pace: about 0.3 seconds before the first token, then a steady trickle after that.
+
+Two times matter to the person waiting:
+
+- **Time to first token**: how long until the first words appear.
+- **Total time**: how long until the whole answer has arrived.
+
+Without streaming, both are the same, because your app sees nothing until the end. With streaming, the total time doesn't change at all, but the time to first token drops to almost nothing. For the breakfast question, that's 0.3 seconds instead of 2.
+
+```text caption="python -m cafe ask --timing, then with --stream, at lesson-7-done"
+[whole answer after 2.0s]
+[first words after 0.3s, whole answer after 2.0s]
+```
+
+That's why streaming *feels* faster even though it isn't. People start reading after 0.3 seconds, and they read more slowly than the model writes, so they rarely catch up with it. Long answers gain the most. A one-word reply, such as a label from `classify`, gains nothing, and neither does an answer your code must check in full before anyone sees it, such as an order that Lesson 5's validation has to pass.
+
+In this Terminal Lab you'll start Lesson 7, feel the two-second wait, take the finished streaming code, and time the same question both ways.
+
+<TerminalLab id="first-words-sooner" />
+</Step>
+
+<Step id="chunks-and-deltas" title="A stream is a run of chunks">
+Ask for a stream by adding `stream=True` to the request. Instead of one response, you get an **iterator**: something you loop over, which hands you one **chunk** at a time as each arrives.
+
+Each chunk looks like a small response. Where a normal response has a whole `message`, a chunk has a **delta**: just the new piece since the last chunk. Here are the first three chunks and the last one for "What time do you open?":
+
+```text caption="Four of the 23 chunks the Practice Model streams for 'What time do you open?'"
+{"id": "pm-af14686eb0", "object": "chat.completion.chunk", "model": "practice-model-1", "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]}
+{"id": "pm-af14686eb0", "object": "chat.completion.chunk", "model": "practice-model-1", "choices": [{"index": 0, "delta": {"content": "We"}, "finish_reason": null}]}
+{"id": "pm-af14686eb0", "object": "chat.completion.chunk", "model": "practice-model-1", "choices": [{"index": 0, "delta": {"content": " open"}, "finish_reason": null}]}
+{"id": "pm-af14686eb0", "object": "chat.completion.chunk", "model": "practice-model-1", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 466, "completion_tokens": 21, "total_tokens": 487, "prompt_tokens_details": {"cached_tokens": 0}}}
+```
+
+Three things to notice:
+
+- **The first chunk** says who's speaking (`"role": "assistant"`) and has no text yet.
+- **The middle chunks** each carry a small piece of `content`. Join them all, in order, and you get the full answer: "We" + " open" + … = "We open at 7:30am Monday to Friday, and at 9am on Saturday and Sunday."
+- **The last chunk** has an empty delta and the **`finish_reason`**, which is `null` in every chunk until this one. It's the same stop reason you met in the first Lesson: `stop` for a finished answer, `length` if it hit `max_tokens`, `tool_calls` if the model wants a tool. The **`usage`**, the token counts you pay for, also comes at the very end, because nobody knows how many tokens the answer took until it's finished.
+
+If a stream ends and you never saw a `finish_reason`, the answer isn't finished, whatever it looks like. That matters in the last Step.
+</Step>
+
+<Step id="on-the-wire" title="On the wire: server-sent events">
+Over HTTP, a streamed reply is one response that stays open while the model writes. The provider sends it as **server-sent events** (SSE): a simple text format, with the `Content-Type` header `text/event-stream`, where each chunk is a line starting `data: `, followed by a blank line. A final `data: [DONE]` says the stream is over. The HTTP & curl Course explains headers and content types.
+
+```text caption="What a streamed reply looks like on the wire (shortened)"
+data: {"choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]}
+
+data: {"choices": [{"index": 0, "delta": {"content": "We"}, "finish_reason": null}]}
+
+data: {"choices": [{"index": 0, "delta": {"content": " open"}, "finish_reason": null}]}
+
+data: [DONE]
+```
+
+The Practice Model hands chunks straight to your code, but the Practice Repository also has a client for a real model, in `practice_model/remote.py`. It asks for a stream, and for the usage at the end, like this:
+
+```python caption="Asking for a stream in practice_model/remote.py"
+        if stream:
+            body["stream"] = True
+            body["stream_options"] = {"include_usage": True}
+```
+
+and reads the events like this:
+
+```python caption="_events in practice_model/remote.py"
+def _events(response: Any) -> Iterator[dict[str, Any]]:
+    """Reads server-sent events: lines of `data: {...}`, ending with `data: [DONE]`."""
+    with response:
+        for raw in response:
+            line = raw.decode().strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                return
+            yield json.loads(data)
+    raise StreamCutOff("the stream ended without [DONE]")
+```
+
+It reads the response line by line, skips anything that isn't a `data:` line, stops at `[DONE]`, and turns every other line into a chunk with `json.loads`. Because it uses `yield`, it's a **generator**: each chunk goes to your code as soon as its line arrives, not after the whole reply. And if the connection ends without `[DONE]`, it raises `StreamCutOff`, the same error the Practice Model raises, so the café's code handles both in the same way.
+
+This code reads one stream at a time, which is fine for a command-line tool. A web server answering many customers at once would read each stream with **async** code (`async for chunk in stream:`), so one slow answer doesn't hold up the others. The Concurrency & Async Course teaches that in [Async & Await](/courses/concurrency-and-async/async-and-await/); the chunks themselves are exactly the same.
+</Step>
+
+<Step id="read-the-stream" title="Read the stream and join it up">
+`lesson-7-done` adds `_read_stream` to `cafe/assistant.py`. It reads the chunks, passes each piece of text on as it arrives, and builds the whole message at the end:
+
+```python caption="_read_stream in cafe/assistant.py at lesson-7-done"
+def _read_stream(
+    messages: list[dict[str, Any]],
+    settings: dict[str, Any],
+    on_text: Callable[[str], None] | None,
+    stop_after: int | None,
+) -> tuple[dict[str, Any], str, dict[str, Any]]:
+    """Read a streamed reply chunk by chunk, passing each piece of text on as it arrives, and join it up."""
+    chunks: Iterator[dict[str, Any]] = complete(messages, stream=True, **settings)
+    text, calls, finish, usage, pieces = "", [], "cut", {"prompt_tokens": 0, "completion_tokens": 0}, 0
+    try:
+        for chunk in chunks:
+            if chunk.get("usage"):
+                usage = chunk["usage"]
+            if not chunk["choices"]:
+                continue
+            delta, reason = chunk["choices"][0]["delta"], chunk["choices"][0]["finish_reason"]
+            if delta.get("content"):
+                text += delta["content"]
+                pieces += 1
+                if on_text:
+                    on_text(delta["content"])
+                if stop_after is not None and pieces >= stop_after:
+                    raise KeyboardInterrupt  # the customer pressed Stop
+            calls.extend(delta.get("tool_calls") or [])
+            if reason:
+                finish = reason
+    except StreamCutOff:
+        finish = "cut"
+    except KeyboardInterrupt:
+        finish = "stopped"
+    finally:
+        close = getattr(chunks, "close", None)
+        if close:
+            close()  # stop reading, so the provider can stop generating
+    message: dict[str, Any] = {"role": "assistant", "content": text or None}
+    if calls:
+        message["tool_calls"] = [{k: v for k, v in c.items() if k != "index"} for c in calls]
+    return message, finish, usage
+```
+
+Taking it a piece at a time:
+
+- **Join the text.** Each delta's `content` is added to `text`, and also handed to `on_text`, a **callback**: a function the caller passes in to be called with each piece. The command line's callback prints it straight away, without a new line, so the words appear one after another. A web app's callback would send it on to the browser.
+- **Keep the usage and the finish reason** when they arrive. Some providers send the usage in a chunk with an empty `choices` list, which is why the code checks for usage first and then skips chunks with no choices.
+- **Collect tool calls too.** Streaming and tools work together: if the model asks for `menu_price`, the tool calls arrive in deltas, and the loop in `ask` runs them just as in the last Lesson. Each call carries an `index` saying which call it belongs to. Many real providers send a tool call's arguments in several pieces with the same `index`, to be joined like the text; the Practice Model sends each call in one piece.
+- **Start by assuming the worst.** `finish` begins as `"cut"`, and only a real `finish_reason` from the model changes it. So a stream that simply stops is never mistaken for a finished answer.
+
+`ask` uses the joined-up message exactly as before, so everything else, such as tools and the trace, works the same with or without `--stream`. Ask for a price with `--stream` and the first words take 0.6 seconds instead of 0.3, because there are two model calls: the first asks for the tool and the second streams the answer.
+
+<PreferenceBlock for="visual" title="Draw the stream as a conveyor belt">
+
+Draw a conveyor belt running from the model to the customer's screen, with small boxes on it: the first box is empty with a label "role: assistant", then boxes holding "For", " brea", "kfas", "t"… and a last box holding only a tag, "finish_reason: stop", and a receipt, "usage". Under the belt, draw a jar labelled `text` that every box with words drops its piece into. The answer is whatever is in the jar when the tag arrives.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="when-a-stream-stops" title="When a stream stops part-way, or the customer presses Stop">
+A normal reply either arrives or doesn't. A stream can stop in the middle, and that happens in two quite different ways.
+
+**The stream is cut off.** The network drops, the provider fails part-way, or a proxy closes a connection it thinks has been open too long. Your code gets part of an answer, then an error, and never sees a `finish_reason`. `_read_stream` catches `StreamCutOff` and marks the answer `"cut"`. The customer has already seen the first few words, so you can't quietly hide them; instead the app says what happened: "[The answer was cut off. Please ask again.]" What you must never do is treat half an answer as a whole one: don't save it, cache it or act on it, and never place half an order. Trying again automatically is the job of the next Lesson, Errors, Retries & Rate Limits.
+
+**The customer cancels.** They've read enough, or they asked the wrong question, and press Stop. In the app, `--stop-after N` plays the customer pressing Stop after N pieces, and it raises `KeyboardInterrupt`, the same exception Python raises when you press Ctrl+C. The answer is marked `"stopped"` and the app prints "[Stopped.]".
+
+Either way, the `finally` block runs and **closes the stream**. That matters more than it looks. With a real provider, closing the stream closes the HTTP connection, which tells the provider to stop generating. If you just stopped *reading* but left the connection open, the model could carry on writing a long answer nobody will see. Even so, closing isn't free: tokens the model had already generated before it noticed may still be billed, so the usage for a cancelled answer may be more than the words you showed.
+
+In this Terminal Lab you'll press Stop on the breakfast answer, cut a stream off on purpose, read how `_read_stream` handles both, and run the tests.
+
+<TerminalLab id="when-a-stream-stops" />
+</Step>
+
+<KeyPoints>
+- Streaming doesn't make the answer finish sooner, but it cuts the wait for the first words: 0.3 seconds instead of 2 for the breakfast answer, so the customer can start reading straight away.
+- A stream is a run of chunks, sent over HTTP as server-sent events (`data: {...}` lines ending with `data: [DONE]`); each chunk's delta holds the new piece of text, and the last brings the `finish_reason` and the usage.
+- Read a stream by looping over the chunks, passing each piece on as it arrives and joining them into the full answer; tool calls arrive in deltas too.
+- With no `finish_reason`, the answer isn't finished: say it was cut off, and never save, cache or act on half an answer.
+- When the customer cancels, close the stream so the provider stops generating; tokens it had already generated may still be billed.
+</KeyPoints>

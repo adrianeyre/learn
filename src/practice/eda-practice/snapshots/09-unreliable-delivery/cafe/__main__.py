@@ -1,0 +1,126 @@
+"""Run the café from the command line.
+
+    python -m cafe order latte scone --customer Ali
+    python -m cafe order latte --break loyalty      pretend the loyalty scheme is down
+    python -m cafe order latte --deliver twice      deliver every event twice (or: newest-first)
+    python -m cafe restock milk 5
+    python -m cafe refund 1
+    python -m cafe points Ali                       work out Ali's points from the event store
+    python -m cafe goodwill Ali 10 "Latte was cold"  give points to say sorry
+    python -m cafe log                              print every event in the store
+    python -m cafe dashboard                        show the dashboard (the read model)
+    python -m cafe project                          bring the dashboard up to date from new events
+    python -m cafe rebuild                          throw the dashboard away and rebuild it from every event
+    python -m cafe reset                            delete the event store and dashboard, and start again
+    python -m cafe messages                         list every command and event, and who gets it
+    python -m cafe rush 6 --baristas 2              a morning rush: publish/subscribe and a work queue
+    python -m cafe checkout latte croissant --style choreography --sold-out croissant
+                                                    pay first, then reserve stock; refund if it's sold out
+"""
+
+import argparse
+import json
+import os
+import sys
+
+from cafe import dashboard
+from cafe.app import build_cafe
+from cafe.bus import NoHandler
+from cafe.catalogue import print_catalogue
+from cafe.checkout import choreography, orchestration
+from cafe.messages import GiveGoodwillPoints, PlaceOrder, RefundOrder, RestockItem
+from cafe.rush import rush
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="python -m cafe", description="Run the Learn Café.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    order = commands.add_parser("order", help="place an order at the till")
+    order.add_argument("items", nargs="+")
+    order.add_argument("--customer", help="the customer's name, for loyalty points")
+    order.add_argument("--break", dest="broken", action="append", default=[], help="pretend a part is down")
+    order.add_argument("--deliver", choices=["in-order", "twice", "newest-first"], default="in-order")
+    restock = commands.add_parser("restock", help="add stock to the stock room")
+    restock.add_argument("thing")
+    restock.add_argument("amount", type=int)
+    refund = commands.add_parser("refund", help="refund an order")
+    refund.add_argument("order_id", type=int)
+    commands.add_parser("messages", help="list every command and event, and who receives it")
+    rush_parser = commands.add_parser("rush", help="a morning rush of drink orders")
+    rush_parser.add_argument("orders", type=int)
+    rush_parser.add_argument("--baristas", type=int, choices=[1, 2, 3], default=1)
+    pay = commands.add_parser("checkout", help="take payment, reserve stock and make the order, as a saga")
+    pay.add_argument("items", nargs="+")
+    pay.add_argument("--style", choices=["choreography", "orchestration"], required=True)
+    pay.add_argument("--sold-out", action="append", default=[], help="pretend an item has run out")
+    points = commands.add_parser("points", help="a customer's loyalty points, from the event store")
+    points.add_argument("customer")
+    goodwill = commands.add_parser("goodwill", help="give a customer points to say sorry")
+    goodwill.add_argument("customer")
+    goodwill.add_argument("points", type=int)
+    goodwill.add_argument("reason")
+    commands.add_parser("log", help="print every event in the event store")
+    commands.add_parser("dashboard", help="show the dashboard, from dashboard.json only")
+    commands.add_parser("project", help="apply new events to the dashboard")
+    commands.add_parser("rebuild", help="rebuild the dashboard from every event")
+    commands.add_parser("reset", help="delete the event store and the dashboard")
+    args = parser.parse_args(argv)
+    store = os.environ.get("CAFE_STORE", "cafe-events.jsonl")
+    board = os.environ.get("CAFE_DASHBOARD", "dashboard.json")
+
+    if args.command == "checkout":
+        styles = {"choreography": choreography.checkout, "orchestration": orchestration.checkout}
+        try:
+            styles[args.style](args.items, args.sold_out)
+        except ValueError as error:
+            print(f"Sorry: {error}")
+            return 1
+        return 0
+    if args.command == "rush":
+        rush(args.orders, args.baristas)
+        return 0
+    if args.command == "reset":
+        for path in (store, board):
+            if os.path.exists(path):
+                os.remove(path)
+        print(f"Deleted {store} and {board}: the café starts again with no events")
+        return 0
+    if args.command == "dashboard":
+        dashboard.show(board)  # the query side reads only its own model, never the event store
+        return 0
+    cafe = build_cafe(store, getattr(args, "deliver", "in-order"))
+    if args.command == "points":
+        print(f"{args.customer} has {cafe['loyalty'].points(args.customer)} points")
+        return 0
+    if args.command in ("project", "rebuild"):
+        if args.command == "rebuild" and os.path.exists(board):
+            os.remove(board)
+        dashboard.project(cafe["bus"].store, board)
+        return 0
+    if args.command == "log":
+        for record in cafe["bus"].store.records:
+            print(record["id"], record["type"], json.dumps(record["data"]))
+        return 0
+    bus = cafe["bus"]
+    if args.command == "messages":
+        print_catalogue(bus)
+        return 0
+    for part in getattr(args, "broken", []):
+        cafe[part].down = True
+    try:
+        if args.command == "order":
+            bus.send(PlaceOrder(tuple(args.items), args.customer))
+        elif args.command == "restock":
+            bus.send(RestockItem(args.thing, args.amount))
+        elif args.command == "goodwill":
+            bus.send(GiveGoodwillPoints(args.customer, args.points, args.reason))
+        elif args.command == "refund":
+            bus.send(RefundOrder(args.order_id))
+    except (NoHandler, RuntimeError, ValueError) as error:
+        print(f"Sorry: {error}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,167 @@
+# Terminal Labs for Docker › Container Security Basics. See docs/templates/labs.yaml.
+labs:
+  - id: who-runs-it
+    title: Find out who runs the container
+    intro: 'You have two images on your computer: the plain `python:3.15.2-slim` image, and the Learn Café, `learn-cafe:1.0`, whose Dockerfile ends with `USER 10001`. You’ll see which user each one runs as, and what that user is allowed to do.'
+    prompt: you@laptop:~$
+    points: 30
+    steps:
+      - guide: 'Anything you type after the image name in `docker run` replaces the image’s usual command. `id` is a small Linux command that prints who you are: your user ID (**uid**), your group ID (**gid**) and your groups. `--rm` deletes the container when it finishes.'
+        task: Type `docker run --rm python:3.15.2-slim id` to see who the Python image runs as.
+        hint: '`id` goes after the image name, separated by a space.'
+        accept:
+          - docker run --rm python:3.15.2-slim id
+          - docker container run --rm python:3.15.2-slim id
+        output: |
+          uid=0(root) gid=0(root) groups=0(root)
+        explain: User 0 is **root**, the admin user who is allowed to do anything. Most images run as root unless their Dockerfile says otherwise.
+      - guide: Now ask the café image the same question.
+        task: Type `docker run --rm learn-cafe:1.0 id`.
+        hint: Only the image name changes from the last command.
+        accept:
+          - docker run --rm learn-cafe:1.0 id
+          - docker container run --rm learn-cafe:1.0 id
+        output: |
+          uid=10001(cafe) gid=10001(cafe) groups=10001(cafe)
+        explain: The café runs as user 10001, called `cafe`, because its Dockerfile switches to that user with `USER 10001`. It isn’t root.
+      - guide: '`touch` creates an empty file. `/etc` is the folder that holds the system’s settings, so only root should be able to write there. Try it in the Python image, as root.'
+        task: Type `docker run --rm python:3.15.2-slim touch /etc/hacked`.
+        hint: There’s a space between `touch` and `/etc/hacked`.
+        accept:
+          - docker run --rm python:3.15.2-slim touch /etc/hacked
+          - docker container run --rm python:3.15.2-slim touch /etc/hacked
+        output: ''
+        explain: 'No output means it worked: root could change a system folder. If an attacker broke into an app running as root, they could change anything in the container too.'
+      - guide: Try the same thing in the café, which runs as user 10001.
+        task: Type `docker run --rm learn-cafe:1.0 touch /etc/hacked`.
+        hint: Press the up arrow and change the image name.
+        accept:
+          - docker run --rm learn-cafe:1.0 touch /etc/hacked
+          - docker container run --rm learn-cafe:1.0 touch /etc/hacked
+        output: |
+          touch: cannot touch '/etc/hacked': Permission denied
+        explain: An ordinary user can’t write to `/etc`. An attacker who broke into the café would get the same limited rights as the user it runs as.
+      - guide: 'For an image you didn’t build, you can choose the user when you run it. `--user 10001:10001` means user ID 10001 and group ID 10001. Give both: with only the user, the group stays as root’s group, 0.'
+        task: Type `docker run --rm --user 10001:10001 python:3.15.2-slim id`.
+        hint: '`--user` goes before the image name. `-u` is the short form.'
+        accept:
+          - docker run --rm --user 10001:10001 python:3.15.2-slim id
+          - docker container run --rm --user 10001:10001 python:3.15.2-slim id
+          - docker run --rm -u 10001:10001 python:3.15.2-slim id
+          - docker run --user 10001:10001 --rm python:3.15.2-slim id
+        output: |
+          uid=10001 gid=10001 groups=10001
+        explain: 'The same Python image, now without root. There are no names in brackets because this image has no user called 10001, and that’s fine: Linux only cares about the number.'
+      - guide: Check the new user really has fewer rights, with the same `touch` test.
+        task: Type `docker run --rm --user 10001:10001 python:3.15.2-slim touch /etc/hacked`.
+        hint: The same command as the last Step, with `touch /etc/hacked` instead of `id`.
+        accept:
+          - docker run --rm --user 10001:10001 python:3.15.2-slim touch /etc/hacked
+          - docker container run --rm --user 10001:10001 python:3.15.2-slim touch /etc/hacked
+          - docker run --rm -u 10001:10001 python:3.15.2-slim touch /etc/hacked
+          - docker run --user 10001:10001 --rm python:3.15.2-slim touch /etc/hacked
+        output: |
+          touch: cannot touch '/etc/hacked': Permission denied
+        explain: Refused, just like the café. `--user` is a quick fix for images you didn’t build; `USER` in the Dockerfile is better, because then the image is safe by default.
+  - id: lock-down-the-cafe
+    title: Lock down the café
+    intro: You’ll take powers away from a container, then run the café with every safety option from this Step and check it still works, while an attacker’s favourite tricks don’t.
+    prompt: you@laptop:~$
+    points: 40
+    steps:
+      - guide: '`chown` changes who owns a file or folder. Changing ownership needs one of root’s **capabilities**, called `CAP_CHOWN`. First try it as root, with Docker’s normal capabilities. `nobody` is a user that exists in every Debian image.'
+        task: Type `docker run --rm python:3.15.2-slim chown nobody /tmp`.
+        hint: The command `chown nobody /tmp` goes after the image name.
+        accept:
+          - docker run --rm python:3.15.2-slim chown nobody /tmp
+          - docker container run --rm python:3.15.2-slim chown nobody /tmp
+        output: ''
+        explain: 'No output: it worked. Docker gives containers a short list of capabilities by default, and `CAP_CHOWN` is on it.'
+      - guide: '`--cap-drop ALL` takes away every capability, so even root loses its special powers. Most apps, including the café, need none of them.'
+        task: Type `docker run --rm --cap-drop ALL python:3.15.2-slim chown nobody /tmp`.
+        hint: '`--cap-drop ALL` goes before the image name. `ALL` is in capitals.'
+        accept:
+          - docker run --rm --cap-drop ALL python:3.15.2-slim chown nobody /tmp
+          - docker container run --rm --cap-drop ALL python:3.15.2-slim chown nobody /tmp
+          - docker run --rm --cap-drop=ALL python:3.15.2-slim chown nobody /tmp
+          - docker run --cap-drop ALL --rm python:3.15.2-slim chown nobody /tmp
+        output: |
+          chown: changing ownership of '/tmp': Operation not permitted
+        explain: The user is still root, but without the capability, root can’t do it. Dropping capabilities protects you even in images that run as root.
+      - guide: Now run the café with every option. `--read-only` makes the container’s own files read-only. `--tmpfs /tmp` adds a small scratch folder in memory. `--volume cafe-data:/data` keeps the orders in a volume. `--cap-drop ALL` removes every capability, and `--security-opt no-new-privileges` stops any program from gaining more rights than it started with.
+        task: Type `docker run --detach --name cafe --publish 8000:8000 --read-only --tmpfs /tmp --volume cafe-data:/data --cap-drop ALL --security-opt no-new-privileges learn-cafe:1.0`.
+        hint: It’s long, so check each option has two hyphens. “Show me” fills it in for you.
+        accept:
+          - docker run --detach --name cafe --publish 8000:8000 --read-only --tmpfs /tmp --volume cafe-data:/data --cap-drop ALL --security-opt no-new-privileges learn-cafe:1.0
+          - docker run --detach --name cafe --publish 8000:8000 --read-only --tmpfs /tmp -v cafe-data:/data --cap-drop ALL --security-opt no-new-privileges learn-cafe:1.0
+          - docker run --detach --name cafe -p 8000:8000 --read-only --tmpfs /tmp --volume cafe-data:/data --cap-drop ALL --security-opt no-new-privileges learn-cafe:1.0
+          - docker run --detach --name cafe -p 8000:8000 --read-only --tmpfs /tmp -v cafe-data:/data --cap-drop ALL --security-opt no-new-privileges learn-cafe:1.0
+          - docker run -d --name cafe --publish 8000:8000 --read-only --tmpfs /tmp --volume cafe-data:/data --cap-drop ALL --security-opt no-new-privileges learn-cafe:1.0
+          - docker run -d --name cafe --publish 8000:8000 --read-only --tmpfs /tmp -v cafe-data:/data --cap-drop ALL --security-opt no-new-privileges learn-cafe:1.0
+          - docker run -d --name cafe -p 8000:8000 --read-only --tmpfs /tmp --volume cafe-data:/data --cap-drop ALL --security-opt no-new-privileges learn-cafe:1.0
+          - docker run -d --name cafe -p 8000:8000 --read-only --tmpfs /tmp -v cafe-data:/data --cap-drop ALL --security-opt no-new-privileges learn-cafe:1.0
+          - docker run --detach --name cafe --publish 8000:8000 --read-only --tmpfs /tmp --volume cafe-data:/data --cap-drop=ALL --security-opt=no-new-privileges learn-cafe:1.0
+          - docker run --detach --name cafe --publish 8000:8000 --read-only --tmpfs /tmp --volume cafe-data:/data --cap-drop ALL --security-opt no-new-privileges:true learn-cafe:1.0
+          - docker container run --detach --name cafe --publish 8000:8000 --read-only --tmpfs /tmp --volume cafe-data:/data --cap-drop ALL --security-opt no-new-privileges learn-cafe:1.0
+        output: |
+          b582fb076809d6dd4d2bc96c7b2d31455f6a20cf48c23620e537ef41b2886dbe
+        explain: The café started. Docker made the `cafe-data` volume for you, because it didn’t exist yet.
+      - guide: A locked-down app is no use if it’s broken. Check the café’s health.
+        task: Type `curl http://localhost:8000/healthz`.
+        hint: Check the colon before `8000`.
+        accept:
+          - curl http://localhost:8000/healthz
+          - curl localhost:8000/healthz
+        output: |
+          {"status":"ok"}
+        explain: The café answers normally. It never needed root’s powers or to change its own files.
+      - guide: Saving an order writes to `/data`. That’s the volume, which isn’t read-only, so it should still work. `--request POST` sends data, `--header` says it’s JSON, and `--data` is the order.
+        task: 'Type `curl --request POST --header ''Content-Type: application/json'' --data ''{"item": "tea", "customer": "Sam"}'' http://localhost:8000/orders`.'
+        hint: Single quotes go around the header and around the JSON.
+        accept:
+          - 'curl --request POST --header ''Content-Type: application/json'' --data ''{"item": "tea", "customer": "Sam"}'' http://localhost:8000/orders'
+          - 'curl -X POST -H ''Content-Type: application/json'' -d ''{"item": "tea", "customer": "Sam"}'' http://localhost:8000/orders'
+          - 'curl --request POST http://localhost:8000/orders --header ''Content-Type: application/json'' --data ''{"item": "tea", "customer": "Sam"}'''
+          - 'curl -X POST http://localhost:8000/orders -H ''Content-Type: application/json'' -d ''{"item": "tea", "customer": "Sam"}'''
+          - 'curl --request POST --header ''Content-Type: application/json'' --data ''{"item": "tea", "customer": "Sam"}'' localhost:8000/orders'
+          - 'curl -X POST -H ''Content-Type: application/json'' -d ''{"item": "tea", "customer": "Sam"}'' localhost:8000/orders'
+        output: |
+          {"customer":"Sam","id":1,"item":"tea","placed_at":"2026-12-02T15:20:41+00:00"}
+        explain: Order 1 is saved in the volume. Only the places you chose, `/data` and `/tmp`, can be written to.
+      - guide: '`docker exec` runs a command inside a running container. Pretend to be an attacker who got in, and try to add a file to the café’s code folder, `/app`.'
+        task: Type `docker exec cafe touch /app/hacked`.
+        hint: The container name, `cafe`, comes straight after `exec`.
+        accept:
+          - docker exec cafe touch /app/hacked
+          - docker container exec cafe touch /app/hacked
+        output: |
+          touch: cannot touch '/app/hacked': Read-only file system
+        explain: '“Read-only file system”: nobody can change the app or add tools to it, not even by mistake.'
+      - guide: 'The `/tmp` folder is a **tmpfs**: it lives in memory and vanishes when the container stops. Programs that need a scratch space can still use it.'
+        task: Type `docker exec cafe touch /tmp/scratch`.
+        hint: The same as the last command, with `/tmp/scratch` instead of `/app/hacked`.
+        accept:
+          - docker exec cafe touch /tmp/scratch
+          - docker container exec cafe touch /tmp/scratch
+        output: ''
+        explain: 'No output: writing to `/tmp` works. Read-only everywhere else, with a little scratch space, is a safe pattern for most apps.'
+      - guide: Time to tidy up. Force-remove the café container.
+        task: Type `docker rm --force cafe`.
+        hint: '`-f` is the short form of `--force`.'
+        accept:
+          - docker rm --force cafe
+          - docker rm -f cafe
+          - docker container rm --force cafe
+          - docker container rm -f cafe
+        output: |
+          cafe
+        explain: The container and its `/tmp` scratch space are gone. The `cafe-data` volume, with Sam’s order, is still there.
+      - guide: '`docker volume rm` deletes a volume and everything in it.'
+        task: Type `docker volume rm cafe-data`.
+        hint: Remove the container first, or Docker says the volume is in use.
+        accept:
+          - docker volume rm cafe-data
+          - docker volume remove cafe-data
+        output: |
+          cafe-data
+        explain: Everything from this Lab is gone. Your `learn-cafe:1.0` image stays for the rest of the Lesson.

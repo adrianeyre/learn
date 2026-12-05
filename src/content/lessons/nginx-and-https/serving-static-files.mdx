@@ -1,0 +1,198 @@
+---
+title: Serving Static Files
+description: Serve the Learn Café's web pages, pictures and CSS from disk with root and index, fall back with try_files, see how Nginx picks a Content-Type from mime.types, show the café's own 404 page with error_page, and keep directory listings off.
+estimatedMinutes: 25
+recommendedLessons:
+  - nginx-and-https/what-nginx-does
+  - http-and-curl/headers-content-types
+  - http-and-curl/methods-status-codes
+  - http-and-curl/caching-conditional-requests
+relatedCheatsheets:
+  - nginx-config-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    nginx: '1.30.8'
+    curl: '8.23.0'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+A **static file** is a file a web server sends exactly as it is on disk: a web page, a picture, a style sheet, a text file. Nothing is worked out for each visitor, so the same file goes to everyone. Static files are the job Nginx does best. It can send them far faster than an app, and it frees the app to do the real work, such as taking orders.
+
+In this Lesson Nginx stops answering every path with the same welcome and starts serving the Learn Café's real website: its home page, menu, logo, latte photo and style sheet, all from the `nginx/html/` folder. You'll learn how **`root`** turns a path into a file, how **`index`** picks the page for a folder, and how **`try_files`** looks for a file, then a folder, then falls back to a page or a `404`. You'll see how Nginx picks the **`Content-Type`** for each file from its ending, add the café's own "not on the menu" page for missing files, and see why folder listings stay switched off.
+
+These few directives are in almost every Nginx config you'll read. Getting them wrong shows up quickly: pages that download instead of opening, pictures that don't show, a plain grey `404 Not Found`, or a list of every file in a folder you meant to keep quiet.
+
+In the Terminal Labs you'll put this Lesson's config in place with `cp`, test and reload it, then use `curl` to fetch pages, read their headers, ask for files that aren't there, and briefly turn on a directory listing to see what it gives away. If you're starting here, run `scripts/nginx-lesson.sh 2` in the `sample-app` folder first: it puts this Lesson's starting config in place and starts Nginx and the café at `http://localhost:8080/`.
+</Overview>
+
+<Step id="where-files-live" title="Paths become files with root">
+When a request arrives, Nginx needs to know which file on disk it's asking for. The **`root`** directive gives the folder where the website's files start. Nginx adds the request's path to the end of it, and that's the file:
+
+| Request path       | `root`                    | The file Nginx looks for                    |
+| ------------------ | ------------------------- | ------------------------------------------- |
+| `/menu.html`       | `/usr/share/nginx/html`   | `/usr/share/nginx/html/menu.html`           |
+| `/css/styles.css`  | `/usr/share/nginx/html`   | `/usr/share/nginx/html/css/styles.css`      |
+| `/images/logo.svg` | `/usr/share/nginx/html`   | `/usr/share/nginx/html/images/logo.svg`     |
+
+So the folders inside the website are folders on disk too: `/images/` is the `images` folder. Nginx calls the path of the request **`$uri`**, a **variable** (a name that stands for a value that changes with each request). The file is always `root` + `$uri`.
+
+The café's pages are in `sample-app/nginx/html/` on your computer. Compose shares that folder with the Nginx container as `/usr/share/nginx/html`, the folder the Nginx image uses for websites, so that's the `root` you'll write. Think of `root` as the café's shelf: every path is directions to one item on it.
+
+Nginx only serves what's under `root`. A path such as `/../etc/passwd` can't climb out of it: Nginx tidies the path first, so `..` never goes above `root`. That's why `root` should be a folder holding only the website, never a whole disk or your app's code.
+</Step>
+
+<Step id="root-and-index" title="Serve the café's pages with root and index">
+A path that ends in `/`, such as the home page `/`, names a folder, not a file. The **`index`** directive says which file to send for a folder: with `index index.html;`, a request for `/` gets `/usr/share/nginx/html/index.html`.
+
+This Lesson's end config swaps Lesson 1's `return 200` for the café's website. Read it from the top:
+
+```nginx caption="sample-app/nginx/lessons/02-serving-static-files/end/default.conf: this Lesson's end point"
+# Nginx & HTTPS › Serving Static Files: the end point.
+# This file is included inside the `http { … }` block of /etc/nginx/nginx.conf.
+server {
+    listen 8080;
+    server_name localhost;
+
+    # The café's web pages live here (sample-app/nginx/html on your computer).
+    root /usr/share/nginx/html;
+    index index.html;
+    charset utf-8;
+
+    location / {
+        # The file, then the folder (and its index.html), and if neither exists, a 404.
+        try_files $uri $uri/ =404;
+    }
+
+    # Show the café's own "not on the menu" page instead of Nginx's plain one.
+    error_page 404 /404.html;
+    location = /404.html {
+        internal;
+    }
+
+    # Folders without an index.html, such as /downloads/, are never listed: autoindex is off (the default).
+}
+```
+
+`root`, `index` and `charset` sit in the `server` block, not inside a `location`. A directive set in an outer block is **inherited** by every block inside it, so every `location` in this server uses the same `root`. Set it once, high up, and it can't be forgotten in a new `location`.
+
+The rest of this Lesson explains `try_files`, `charset`, `error_page` and directory listings one at a time. In this Terminal Lab you'll see the starting config answer every path with the same welcome, put the end config in place, and fetch the café's real home page and menu.
+
+<TerminalLab id="serve-the-pages" />
+</Step>
+
+<Step id="try-files" title="try_files: a file, a folder, or a fallback">
+**`try_files`** lists places to look, in order, and uses the first one that exists. The last item is the **fallback**, used when nothing before it was found. The café's `location /` has:
+
+```nginx caption="The try_files line in the café's location /"
+        try_files $uri $uri/ =404;
+```
+
+For each request, Nginx tries:
+
+1. **`$uri`**: is there a file at `root` + the path? For `/menu.html`, yes, so Nginx sends it.
+2. **`$uri/`**: is there a folder? For `/images`, yes. A folder's address should end in `/`, so Nginx answers `301 Moved Permanently` with `Location: http://localhost:8080/images/`, and the browser asks again with the slash. For a folder with a `/`, Nginx sends its `index` file.
+3. **`=404`**: nothing found, so answer with status `404 Not Found`. The `=` means "answer with this status code"; it isn't a file.
+
+The fallback doesn't have to be an error. It can be a page:
+
+```nginx caption="A fallback page instead of a 404, for a single-page app"
+        try_files $uri $uri/ /index.html;
+```
+
+A **single-page app** (one written in React or Vue, say) has one real page, `index.html`, and its JavaScript draws a different screen for each path. A visitor who opens `/orders/7` directly needs `index.html`, not a `404`, so the fallback sends it. The café's website has real pages for each path, so it keeps `=404`: a mistyped path should say "not found", not quietly show the home page.
+
+Without `try_files`, Nginx just tries `$uri` and answers `404` itself. Writing it out makes the order clear, and later Lessons use the same pattern to send a request to the app when there's no file.
+
+In this Terminal Lab you'll ask for a file, a path that isn't there, and a folder without its slash, and match each answer to the part of `try_files` that gave it.
+
+<TerminalLab id="try-files" />
+</Step>
+
+<Step id="content-types" title="How Nginx picks a Content-Type">
+Every answer says what kind of thing its body is, in the **`Content-Type`** header: `text/html` for a web page, `text/css` for a style sheet, `image/jpeg` for a photo. These names are called **MIME types**. The browser trusts them: a page sent as `text/plain` shows as raw code, and a style sheet sent with the wrong type is ignored. (`Content-Type` itself is taught in HTTP & curl's [Headers & Content Types](/courses/http-and-curl/headers-content-types/).)
+
+Nginx doesn't look inside a file to decide. It looks at the **file ending** (the extension), and finds it in a list, `/etc/nginx/mime.types`, which the main `nginx.conf` pulls in:
+
+```nginx caption="How nginx.conf picks Content-Types, from sample-app/nginx/nginx.conf"
+http {
+    include       /etc/nginx/mime.types;
+    default_type  application/octet-stream;
+```
+
+`mime.types` is a `types { … }` block with one line per type: the MIME type, then the endings that get it.
+
+```nginx caption="Three lines from /etc/nginx/mime.types in the Nginx container"
+    text/css                                         css;
+    image/jpeg                                       jpeg jpg;
+    image/svg+xml                                    svg svgz;
+```
+
+A file whose ending isn't in the list gets **`default_type`**: here `application/octet-stream`, which means "just bytes". A browser saves a file like that instead of showing it, which is the safe choice for something Nginx doesn't recognise.
+
+One more directive changes the header: **`charset utf-8;`** in your server adds `; charset=utf-8` to text types such as `text/html` and `text/plain`. It tells the browser how to turn the bytes into letters, so the menu's `£` and `Crème brûlée` show properly.
+
+So the steps are: take the ending, look it up in `mime.types`, use `default_type` if it isn't there, then add the `charset` for text. In this Terminal Lab you'll read the `Content-Type` of the café's style sheet, photo and logo, and find their lines in `mime.types`.
+
+<TerminalLab id="content-types" />
+
+<PreferenceBlock for="reading-writing" title="Predict the Content-Type">
+
+Write down the `Content-Type` you'd expect for each of these, then check with `curl -I`: `/index.html`, `/downloads/allergens.txt`, `/images/latte.jpg`. (Answers: `text/html; charset=utf-8`, `text/plain; charset=utf-8` and `image/jpeg`, with no charset, because a photo isn't text.)
+
+</PreferenceBlock>
+</Step>
+
+<Step id="custom-404" title="The café's own 404 page">
+When a file isn't there, Nginx sends its own plain page: a grey `404 Not Found` with the Nginx version under it. It works, but it doesn't look like the café, and it doesn't help a lost visitor find their way back.
+
+**`error_page`** swaps that page for one of yours. It names one or more status codes, then the path of the page to show:
+
+```nginx caption="The café's 404 page, from this Lesson's end config"
+    error_page 404 /404.html;
+    location = /404.html {
+        internal;
+    }
+```
+
+When a request ends in a `404`, Nginx quietly fetches `/404.html` from `root` and sends it as the body. The status stays `404`, so browsers and search engines still know the page wasn't found; only the body changes. The café's `404.html` says "Sorry, that's not on the menu", with a link back home.
+
+The second part is a `location` just for `/404.html`. The `=` makes it an **exact match**: it only matches that one path (you'll meet all the kinds of `location` in Lesson 4). **`internal`** means this location is only for Nginx's own use, for an `error_page` or a redirect inside Nginx. A visitor who types `/404.html` themselves gets a `404`, so the error page never shows up as a normal `200` page in search results.
+
+The same directive handles other errors. Lesson 10 adds the café's "The kitchen is busy" page, `50x.html`, for `502`, `503` and `504`.
+
+In this Terminal Lab you'll find the `error_page` lines in your config, ask for a page that isn't there, and ask for `/404.html` directly.
+
+<TerminalLab id="custom-404" />
+</Step>
+
+<Step id="directory-listings" title="Keep directory listings off">
+What happens when someone asks for a folder that has no `index.html`? The café's `downloads` folder holds `allergens.txt` and `opening-hours.txt`, but no index. `try_files` finds the folder with `$uri/`, there's no index file to send, and Nginx has two choices:
+
+- **`autoindex off;`**, the default: refuse with `403 Forbidden`, and write `directory index of … is forbidden` in the error log.
+- **`autoindex on;`**: make a web page listing every file in the folder, with its size and date. This is a **directory listing**.
+
+A listing is handy on a download server, but on a website it gives away more than you meant to: old backups, half-finished pages, a `.env` file with passwords someone copied in by mistake. Attackers look for listings on purpose. So keep `autoindex` off, and link to the files you want people to have. The files themselves still work: `/downloads/allergens.txt` is sent as normal; only the list of the folder is refused.
+
+You'll turn a listing on for a minute to see what it shows. `autoindex` can go in the `http` block, and every `.conf` file in `conf.d/` is pulled into `http`, so a one-line file there switches it on for the whole site:
+
+```nginx caption="nginx/conf.d/listing.conf: turns on directory listings, for this Lab only"
+autoindex on;
+```
+
+In this Terminal Lab you'll see `/downloads/` refused, find why in the error log, turn listings on and see the folder's files, then remove the file and check the folder is refused again.
+
+<TerminalLab id="directory-listings" />
+
+When you've finished, your config matches this Lesson's end point. Leave Nginx running for the next Lesson, Reverse-Proxying the Sample App, or stop everything with `docker compose -f compose.nginx.yaml down`.
+</Step>
+
+<KeyPoints>
+- `root /usr/share/nginx/html;` sets the folder a website starts in: Nginx serves the file at `root` + the request's path (`$uri`), and `index index.html;` picks the file to send for a folder, such as `/`.
+- `try_files $uri $uri/ =404;` tries the file, then the folder, then falls back: to a status such as `=404`, or to a page such as `/index.html` for a single-page app.
+- Nginx picks the `Content-Type` from the file's ending, using the list in `mime.types`; an ending it doesn't know gets `default_type` (`application/octet-stream`), and `charset utf-8;` adds the charset to text types.
+- `error_page 404 /404.html;` shows the café's own page while keeping the `404` status, and `internal` stops visitors opening the error page directly.
+- A folder with no index file gives `403 Forbidden` while `autoindex` is off, the default; keep it off, because a directory listing shows every file in the folder.
+</KeyPoints>

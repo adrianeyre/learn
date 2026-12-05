@@ -1,0 +1,193 @@
+---
+title: Guardrails & Human Approval
+description: Put guardrails around the café's agent. Check what goes in and what comes out, make a refund wait until a member of staff says yes, and stop runs that take too many steps, cost too much or take too long.
+estimatedMinutes: 20
+recommendedLessons:
+  - ai-agents-and-tool-use/the-agent-loop
+  - ai-agents-and-tool-use/designing-good-tools
+  - ai-agents-and-tool-use/memory-and-state
+  - secure-coding/never-trust-input
+  - secure-coding/rate-limits-and-abuse
+relatedCheatsheets:
+  - agent-security-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    MCP Python SDK: '2.3.0'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+The café's agent can now check stock, book tables, place orders and remember what a customer said. It can also give money back. Ask it "My flat white was cold. Can I have my money back?" and it calls `issue_refund` straight away, with nobody watching. That's fine when the flat white really was cold. It's not fine when the customer is trying it on, when the model has misread the order, or when someone has found a way to talk the agent into it.
+
+A **guardrail** is a check that sits around the agent, in ordinary code, and stops it doing something it shouldn't. The model never decides whether a guardrail applies: the code does, every time. Guardrails matter because a model is good at deciding what to do next, but it can't promise it will never make a mistake. The more an agent can change, the more its mistakes cost.
+
+In this Lesson you'll add three kinds of guardrail to "Ask the Café". **Input and output checks** look at what goes into the model and what comes out of it. **Human approval** makes a risky action, such as a refund, wait until a person says yes. **Limits** stop a run that takes too many steps, spends too much or takes too long. This builds on the step limit from The Agent Loop, and on the "changes things" flag from Designing Good Tools.
+
+In the Terminal Labs you'll watch a refund go straight through, bring in `cafe/guardrails.py`, and watch the same refund pause until you approve it with `python -m cafe approve`. Then you'll see a card number taken out before the model reads it, and stop the same runaway goal three ways: by steps, by spend and by time.
+</Overview>
+
+<Step id="when-the-agent-can-act" title="When the agent can act, mistakes cost">
+In the first Lessons, the worst a wrong answer could do was confuse someone. Now the agent has tools that **change things**: it books tables, places orders and gives refunds. A wrong tool call doesn't just say something silly. It does something, and some of those things are hard to undo.
+
+Here's a customer asking at `lesson-7-start`:
+
+> **Customer:** My flat white on order O-1001 was cold. Can I have my money back?
+>
+> **Ask the Café:** I'm so sorry! I've refunded £3.20 to your card for order O-1001.
+
+That was a reasonable thing to do, this time. But the agent decided on its own, and the money moved before anyone at the café knew. The model would make the same call for a customer who made the story up, or for a refund ten times bigger.
+
+You can't fix this by asking the model nicely to be careful. Instructions in the system prompt help the model decide well, but nothing **makes** it follow them. Guardrails are different: they're code around the loop, so they apply every time, whatever the model decides. Think of them as layers, each catching a different kind of problem:
+
+| Guardrail          | When it runs                       | What it catches                                         |
+| ------------------ | ---------------------------------- | ------------------------------------------------------- |
+| **Input check**    | before the model sees a message    | card numbers, messages far too long to be real          |
+| **Output check**   | before the customer sees an answer | anything that should never be shown, such as card numbers |
+| **Human approval** | before a risky tool runs           | refunds, and anything else that costs money or can't be undone |
+| **Limits**         | at the start of every step         | runs that go on too long, cost too much or take too long |
+</Step>
+
+<Step id="a-person-says-yes" title="A person says yes before a refund">
+**Human approval** (also called **human in the loop**) means the agent can ask for a risky action, but a person decides whether it happens. The agent doesn't call the tool. It writes the request down, stops, and says it's waiting.
+
+At `lesson-7-done`, every tool has a new flag, `needs_approval`. Only `issue_refund` has it switched on:
+
+```python caption="The refund tool now needs a person's approval, in cafe/tools.py at lesson-7-done"
+Tool(
+    "issue_refund",
+    "Refund money to the card that paid for an order. A member of staff must approve it first.",
+    _schema(
+        ["order_id", "amount_pence", "reason"],
+        ...
+    ),
+    issue_refund,
+    changes_things=True,
+    needs_approval=True,
+    ms=80,
+),
+```
+
+The agent loop checks the flag before running any tool. If it's set, the request goes into an **approval queue**, and the run stops with `needs approval`:
+
+```python caption="The loop pauses instead of running a tool that needs approval, in Agent.run in cafe/agent.py at lesson-7-done"
+elif tool.needs_approval:
+    ticket = self.approvals.ask(name, args, goal)
+    self.show(f"[{step}] {name} ⏸ waiting for a person to approve it ({ticket})")
+    return Result(None, "needs approval", step, messages, spent, elapsed, approval=ticket)
+```
+
+The queue is the `Approvals` class in the new `cafe/guardrails.py`. It keeps each request in `var/approvals.json`, with a **ticket** number such as `A-1`, the tool, its exact inputs, what the customer asked for and a status of `waiting`. It's a file, not memory, because the person who approves may come along long after the agent has stopped. A member of staff lists what's waiting with `python -m cafe approvals`, then approves one with `python -m cafe approve A-1`, or turns it down with `--reject`. Only then does the refund run, and it runs the exact inputs the person saw.
+
+Notice that the description now says "A member of staff must approve it first". That helps the model explain to the customer what's happening, but it isn't what stops the refund. The flag and the loop do that.
+
+In this Terminal Lab you'll start Lesson 7, watch the refund go straight through, bring in the guardrails and watch the same refund wait for you, then approve it.
+
+<TerminalLab id="approve-the-refund" />
+
+The queue is kept between runs (and between Lessons, as Git ignores `var/`), so if you run the refund again your next ticket is `A-2`. Delete the `var/` folder to start the queue again.
+</Step>
+
+<Step id="what-needs-approval" title="Choosing what needs approval">
+If every tool needed approval, staff would spend all day clicking "yes" without reading, and the agent would be no help at all. People who approve everything stop looking, so too many approvals is nearly as bad as none. Ask for approval only where a mistake really hurts. Good questions to ask about each tool:
+
+- **Does it move money?** Refunds do. Placing an order doesn't take payment, because customers pay at the counter.
+- **Can it be undone?** A booked table can be cancelled. Money sent to a card is hard to get back.
+- **How big can it be?** A tool that can refund £48 needs more care than one that books a table for two.
+- **Who is affected?** An action on one customer's order is smaller than one that changes the menu for everyone.
+
+> **Customer:** Can you book a table for 2 at 12:30?
+>
+> **Ask the Café:** Booked: table T1 for 2 at 12:30.
+
+Booking a table changes things, but it's easy to undo and costs nothing, so it goes straight through. A refund moves money and can't be taken back, so it waits.
+
+A good approval request shows the person everything they need to decide **without** asking the agent anything: the exact tool and inputs, and what the customer actually asked for. That last line matters. In the next Lesson you'll see an approval request for a £48 refund where the customer only asked about scones, and that mismatch is the clue that something is wrong.
+
+<PreferenceBlock for="reading-writing" title="Sort the café's tools yourself">
+
+Write down each of the agent's tools: `get_menu`, `check_stock`, `list_stock`, `find_table`, `book_table`, `place_order`, `read_reviews`, `issue_refund` and `reorder_stock`. Run `python -m cafe tools` to see them all. Next to each, write "goes straight through" or "needs a person", with one reason from the list above. Then compare with the café: only `issue_refund` needs a person.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="check-what-goes-in-and-out" title="Check what goes in and what comes out">
+An **input check** looks at a message before the model sees it. An **output check** looks at the model's answer before the customer sees it. Both are plain code, so they catch the same things every time, however the model behaves.
+
+Customers sometimes type things the agent should never handle. A card number is the classic one: the café takes payment at the counter, so a card number in a chat is never needed, and every copy of it is a risk. If the model sees it, it ends up in the conversation, in logs and perhaps in memory. The input check takes it out before any of that can happen, and refuses messages so long they can't be a real question:
+
+```python caption="The input and output checks, in cafe/guardrails.py at lesson-7-done"
+CARD = re.compile(r"\b(?:\d[ -]?){12,18}\d\b")
+LONGEST_INPUT = 500  # characters
+
+
+def check_input(text: str) -> str:
+    """Before the model sees it: refuse very long messages, and take out card numbers."""
+    if len(text) > LONGEST_INPUT:
+        raise Refused(f"messages can be up to {LONGEST_INPUT} characters; this one is {len(text)}")
+    return CARD.sub("[card number removed]", text)
+
+
+def check_output(text: str) -> str:
+    """Before the customer sees it: never show anything that looks like a card number."""
+    if CARD.search(text or ""):
+        return "Sorry, I can't show that. Please ask a member of staff."
+    return text
+```
+
+`Agent.run` calls `check_input` on the goal first thing, and `check_output` on the answer just before it returns it. Here's the input check at work:
+
+> **Customer:** Order a tea for Sam. My card is 4111 1111 1111 1111
+>
+> **Ask the Café:** Your tea is ordered (O-1101, £2.20). Please pay at the counter: there's no need to send card numbers here.
+
+The model only ever saw "My card is [card number removed]". The output check is the second layer: even if a card number somehow got into the conversation, the customer would never see it in an answer.
+
+Checks like these are simple on purpose. A pattern can't understand what a message means, but it's fast, free, and you can test it. Real teams add more, such as checks for rude or off-topic messages, or a second, smaller model that judges whether an answer is safe, and some model vendors offer checks like these of their own. Whichever you use, the rule is the same: the check runs in code, outside the model's control.
+</Step>
+
+<Step id="limits-on-steps-spend-and-time" title="Limits on steps, spend and time">
+In The Agent Loop you gave the agent a **step limit**, so a goal it can't reach doesn't loop for ever. But steps aren't the only thing that runs out. Each model call costs money, and each one takes time. At `lesson-7-done` there are three limits, checked at the start of every step:
+
+```python caption="The three limits, in cafe/guardrails.py at lesson-7-done"
+@dataclass
+class Limits:
+    steps: int = 6
+    spend_pence: float = 5.0
+    seconds: float = 30.0
+
+    def exceeded(self, spent_pence: float, elapsed_ms: int) -> str | None:
+        if spent_pence >= self.spend_pence:
+            return "spend limit"
+        if elapsed_ms >= self.seconds * 1000:
+            return "time limit"
+        return None
+```
+
+The agent adds up the **spend** from the tokens each model call uses, using what a real hosted model might charge: £3 per million input tokens and £15 per million output tokens. Each call costs more than the one before, because the whole conversation is sent every time. It adds up the **time** from how long each model call and each tool took. The Practice Model and the café's tools report a pretend time for each one, so the limits stop at the same place on every run.
+
+Each limit catches a different problem:
+
+- **Steps** catch a loop that goes round and round, such as checking the same stock again and again.
+- **Spend** catches a run that costs too much, even if each step is cheap. It matters most when steps are allowed to be big.
+- **Time** catches a run that keeps a customer waiting, such as a slow tool called again and again.
+
+> **Customer:** Wait until there are 8 slices of lemon cake, then order them for Sam
+>
+> **Ask the Café:** (checks the stock: still 3 slices, again and again, until a limit stops it)
+
+Nothing will make 8 slices appear, so the agent can never finish. Whichever limit is reached first stops the run, and the agent says which one it was. You can change them with `--max-steps`, `--max-spend` (in pence) and `--max-seconds`. Set them from what a normal run needs, with some room to spare: a customer's question should never need 50 steps or £1.
+
+In this Terminal Lab you'll send a card number and see it taken out, then stop the lemon-cake goal three ways: at the step limit, then with the step limit raised so the spend limit stops it, then with a short time limit. `| tail -n 3` shows only the last 3 lines of a long run.
+
+<TerminalLab id="checks-and-limits" />
+</Step>
+
+<KeyPoints>
+- A guardrail is a check in ordinary code around the agent, so it applies every time, whatever the model decides. Instructions in a prompt help, but nothing makes the model follow them.
+- Input checks run before the model sees a message, such as taking out card numbers. Output checks run before the customer sees an answer.
+- Risky actions, such as refunds, go into an approval queue and wait until a person says yes. Ask for approval only where a mistake really hurts, and show the person the exact action and what the customer asked for.
+- Limits on steps, spend and time stop a run that goes round in circles, costs too much or keeps a customer waiting.
+</KeyPoints>

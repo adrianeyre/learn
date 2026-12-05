@@ -1,0 +1,118 @@
+# Question Pool for Redis & Caching › Cache Invalidation (PRD §5.6).
+questions:
+  - prompt: At `lesson-6-start`, you change the flat white's price with a PUT, and the next GET still shows the old price with `X-Served-From cache`. Why?
+    options:
+      - text: Changing the kitchen didn't touch the copy in Redis, and a cache hit never checks the kitchen
+        correct: true
+      - text: The PUT request failed, so the kitchen still has the old price
+      - text: Redis automatically copies every change from the kitchen, but slowly
+      - text: curl kept its own copy of the answer
+    explanation: The PUT answered with the new price, so the kitchen changed. Redis is a separate copy that nothing updated, and cache-aside only asks the kitchen on a miss, so the old copy keeps being served until it expires or is deleted. Redis knows nothing about the kitchen, and curl doesn't cache.
+
+  - prompt: Which best describes **stale data** in a cache?
+    options:
+      - text: A cached copy that no longer matches the data it was copied from
+        correct: true
+      - text: A key that has expired and been deleted
+      - text: Data that has never been cached
+      - text: A copy that takes a long time to read from Redis
+    explanation: Stale means out of date. An expired key isn't stale, it's gone (a miss), and an uncached key is also just a miss. Redis reads are fast whether the data is right or not.
+
+  - prompt: The café caches the menu with a 60-second TTL and nothing else. A price changes. What is the longest customers can see the old price?
+    options:
+      - text: About 60 seconds, until the copy expires
+        correct: true
+      - text: Not at all, because the TTL deletes the copy when the price changes
+      - text: Until Redis restarts
+      - text: Forever, until someone runs DEL
+    explanation: A TTL limits how stale a copy can get. It doesn't know about the change; it simply deletes the copy when its time is up, so the next request misses and fetches the new price. It never lasts forever, because every copy expires.
+
+  - prompt: What does a shorter TTL cost?
+    options:
+      - text: More cache misses, so the database is asked more often
+        correct: true
+      - text: More memory in Redis
+      - text: Staler data
+      - text: Nothing at all
+    explanation: Copies expire sooner, so more requests miss and go to the database. In return, data is less stale. Shorter TTLs usually mean *less* memory, not more, because copies are kept for less time.
+
+  - prompt: In `change_price`, why does the café delete the cached copies **after** changing the kitchen, not before?
+    options:
+      - text: If it deleted first, another request could miss in between, read the old price from the kitchen and cache it again
+        correct: true
+      - text: Redis refuses to delete a key while the kitchen is busy
+      - text: Deleting first would delete the price from the kitchen too
+      - text: The order doesn't matter at all
+    explanation: Between a delete and the kitchen's change, a read would miss, fetch the old price and put a fresh stale copy back, with a full TTL. Changing the source first closes that gap. Redis and the kitchen are separate, so a `DEL` in Redis never touches the kitchen.
+
+  - prompt: Why do most caches **delete** a copy when data changes, instead of writing the new value into the cache?
+    options:
+      - text: A delete can't leave a wrong value behind; the next read rebuilds the copy from the database
+        correct: true
+      - text: Redis can't overwrite a key that has a TTL
+      - text: Writing to Redis is much slower than deleting
+      - text: Deleting also updates the database
+    explanation: If two changes race, writing copies can leave the older value in Redis last. Deleting just causes a miss, and the next read builds the copy with the usual code. `SET` overwrites keys with a TTL without trouble, and speed isn't the reason.
+
+  - prompt: '`change_price` deletes `menu:item:2` but forgets `menu:all`. What do customers see after the flat white goes up to £3.40?'
+    options:
+      - text: The item page shows £3.40, but the full menu still shows £3.20 until `menu:all` expires
+        correct: true
+      - text: Both show £3.40 straight away
+      - text: Both show £3.20 until they expire
+      - text: The full menu shows an error
+    explanation: Explicit invalidation only fixes the copies you delete. `menu:item:2` misses and fetches £3.40, but `menu:all` is still a hit holding £3.20. The TTL fixes it in the end, which is why caches keep one as a safety net.
+
+  - prompt: Some prices are also changed by hand, straight in the kitchen's database, without going through the menu service. Which invalidation keeps those fresh?
+    options:
+      - text: The TTL, because the menu service never hears about those changes
+        correct: true
+      - text: Explicit invalidation in `change_price`
+      - text: The stampede lock
+      - text: Nothing can; the copies stay stale forever
+    explanation: Explicit invalidation only runs when the change goes through code that deletes the copies. Changes the menu service never sees can only be fixed by the copies expiring. The lock is about misses, not freshness.
+
+  - prompt: What is a **cache stampede**?
+    options:
+      - text: Many requests missing on the same key at once and all asking the database for it
+        correct: true
+      - text: Redis running out of memory and evicting keys
+      - text: Two services writing different values to the same key
+      - text: A cache serving old data after a change
+    explanation: When a popular key goes cold, every request that arrives before it's rebuilt misses, and they all hit the database together. Eviction, conflicting writes and stale data are different problems.
+
+  - prompt: At `lesson-6-start`, ten requests arrive at once for a cold menu. How many times is the kitchen asked?
+    options:
+      - text: '10'
+        correct: true
+      - text: '1'
+      - text: '0'
+      - text: '2'
+    explanation: 'Plain cache-aside has no protection, so every request misses and asks the kitchen; `/stats` showed `{"kitchen_queries": 10}`. With the lock at `lesson-6-done`, it dropped to 1.'
+
+  - prompt: Why does the stampede lock use `SET lock:menu:all 1 NX EX 5`, not just `SET lock:menu:all 1`?
+    options:
+      - text: '`NX` lets only one request create the lock, and `EX 5` removes it if that request crashes'
+        correct: true
+      - text: '`NX` makes the lock faster, and `EX 5` makes the menu expire in 5 seconds'
+      - text: Without `NX EX`, Redis refuses keys that start with `lock:`
+      - text: '`EX 5` makes the other requests wait exactly 5 seconds'
+    explanation: Plain `SET` succeeds for everyone, so every request would think it had the lock. `NX` answers `(nil)` to all but the first. `EX 5` is a safety net, so a crashed winner can't block the menu forever. It sets the lock's TTL, not the menu's, and the others stop waiting as soon as the copy appears.
+
+  - prompt: With the café's lock, what do the requests that **don't** get the lock do?
+    options:
+      - text: Check Redis every 0.1 seconds and answer from the cache as soon as the copy appears
+        correct: true
+      - text: Answer with an error straight away
+      - text: Ask the kitchen anyway
+      - text: Wait for the copy's full 60-second TTL
+    explanation: They wait for the winner's copy while the lock is there. Only if the lock vanishes without a copy (the winner crashed) does a waiting request ask the kitchen itself, so nobody waits forever.
+
+  - prompt: The café caches a hundred menu items at the same moment, all with a 60-second TTL. What does adding **jitter** do?
+    options:
+      - text: Gives each copy a slightly different TTL, so they don't all expire, and miss, at the same moment
+        correct: true
+      - text: Deletes the copies at random when prices change
+      - text: Makes Redis answer slightly slower to protect the kitchen
+      - text: Locks each key for a random time
+    explanation: Copies made together with the same TTL all expire together, causing many misses at once. A random few seconds either way spreads the expiries out. It has nothing to do with deleting on change, Redis's speed or locks.

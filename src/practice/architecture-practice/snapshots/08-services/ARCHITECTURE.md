@@ -1,0 +1,32 @@
+# How the café's app is built
+
+The café is three modules, split by _part of the café_, not by technical job. Loyalty now runs as a **service** of
+its own: a separate process that Ordering calls over HTTP.
+
+| Module                      | Looks after                                | Its tables         |
+| --------------------------- | ------------------------------------------ | ------------------ |
+| Ordering (`cafe/ordering/`) | The menu and the orders customers place    | `menu`, `orders`   |
+| Loyalty (`cafe/loyalty/`)   | Customers' stamps and free drinks          | `loyalty_cards`    |
+| Supplies (`cafe/supplies/`) | The stockroom, recipes and what to reorder | `recipes`, `stock` |
+
+Each module's `__init__.py` is its **public interface**. Other modules may only use what it exports: never its
+`service`, `store` or `http` files. The contracts in `.importlinter` check this on every change: run `lint-imports`. Inside a module, the layers from before are still there, just smaller: `http.py`
+(presentation), `service.py` (rules and use cases) and `store.py` (data).
+
+Ordering is told about Loyalty and Supplies when the café starts (`cafe/app.py`), and calls them when an order is
+placed. Loyalty and Supplies don't know about each other, or about Ordering.
+
+## Processes
+
+| Process   | Port | Runs                                                                  |
+| --------- | ---- | --------------------------------------------------------------------- |
+| `router`  | 8000 | The front door (`cafe/router.py`): sends each request on to a service |
+| `cafe`    | 8001 | Ordering and Supplies                                                 |
+| `loyalty` | 8002 | Loyalty                                                               |
+
+Ordering talks to Loyalty through `LoyaltyClient`, which has the same methods as `Loyalty`, so Ordering's code
+hardly changed. What did change: an order and its stamps can no longer be saved in one transaction, and if the
+loyalty service is down, placing an order fails.
+
+Shared by every module: `cafe/web.py` (HTTP plumbing), `cafe/money.py` (prices) and `cafe/database.py` (one SQLite
+file, `data/cafe.db`).

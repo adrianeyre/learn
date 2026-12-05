@@ -1,0 +1,156 @@
+---
+title: Versioning & Breaking Changes
+description: Tell the changes that break an API's clients from the ones that don't, compare URL, header and media-type versioning, then serve the café's /v1 and /v2 side by side and deprecate /v1 with a sunset date.
+estimatedMinutes: 20
+recommendedLessons:
+  - api-design/request-and-response-shapes
+  - api-design/idempotency-and-safe-retries
+  - api-design/contracts-with-openapi
+  - event-driven-architecture/event-schemas-and-versioning
+relatedCheatsheets:
+  - api-design-checklist
+  - http-status-codes-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    FastAPI: '0.165.1'
+    pytest: '9.2.0'
+    Git: '2.54'
+    curl: '8.7'
+---
+
+<Overview>
+The moment someone else uses your API, every URL, field and status code becomes a **promise**. The café's till, its kitchen screen and a delivery app were all written by reading the ordering API's answers. If the API renames a field tomorrow, code that reads the old name stops working, and the people who wrote that code may not even know yet. A change that makes existing clients stop working is called a **breaking change**.
+
+APIs still have to change. The café's delivery app wants to show the customer's name on each order, not just an id like `C42`. This Lesson shows how to change an API without leaving anyone stranded. First you'll learn which changes break clients and which don't, so you can make most changes safely with no fuss at all. Then, for the changes that must break things, you'll learn **versioning**: keeping the old shape of the API running for old clients while new clients use the new shape. You'll compare three ways to do it, in the URL, in a header or in the media type, and see why the café puts the version in the URL. Finally, you'll see how to **deprecate** an old version: warn its clients it's going away, and tell them the date it stops, its **sunset**.
+
+Every public API you'll use, from payments to maps, has a versioning and deprecation policy, and every team that runs one has had to decide what counts as breaking. This Lesson builds on Request & Response Shapes, where the café's responses got their shapes. The next Lesson, Contracts with OpenAPI, adds a test that catches a breaking change before it ships.
+
+In the Terminal Labs you'll look at an order at the start of the Lesson, bring in the change that serves `/v1` and `/v2` side by side, run its tests, and call both versions with `curl` to see the deprecation headers and the redirect from the old URLs.
+</Overview>
+
+<Step id="a-promise-to-every-client" title="Every field is a promise">
+Here's one of the café's orders at the start of this Lesson. Every client that shows an order reads these fields by name: the till reads `customer_id` to print the receipt, and the kitchen screen reads `lines` to know what to make.
+
+<TerminalLab id="one-shape-for-every-client" />
+
+The API has one shape for an order, and every client depends on it. There's also no `/v2` yet: the café's URLs have no version in them at all. That was fine while nothing needed to break. Now the delivery app wants each order to name its customer, and the café would like to replace `customer_id` with a small object:
+
+```json caption="The order shape the café wants, with the customer named"
+{"id": 1, "customer": {"id": "C42", "name": "Sam Okafor"}, "lines": [...], "status": "collected"}
+```
+
+If the API simply started answering like this, the till would look for `customer_id`, find nothing, and print a receipt with no customer on it, or crash. That is a breaking change.
+</Step>
+
+<Step id="breaking-and-non-breaking" title="Breaking and non-breaking changes">
+A good test for any change is: **would a client that worked yesterday, and hasn't changed, still work today?** If yes, it's **non-breaking**, also called **backwards compatible**. If no, it's breaking.
+
+Changes that **don't** break clients:
+
+- **Adding a new field to a response**, such as a `ready_at` time on an order. Old clients just ignore a field they don't know about.
+- **Adding a new, optional field to a request**, with a sensible default when it's missing, like Lesson 7's `Idempotency-Key` header.
+- **Adding a new URL or method**, such as `GET /v2/menu`. Nobody was calling it before.
+- **Accepting more than before**, such as a larger maximum for `limit`.
+
+Changes that **do** break clients:
+
+- **Removing or renaming a field**, such as `customer_id` becoming `customer`. Code that reads the old name gets nothing.
+- **Changing a field's type or meaning**, such as sending `"amount": 3.2` as a number instead of `"3.20"` as a string, or pounds instead of pence.
+- **Making an optional request field required**, or **accepting less than before**. Requests that used to work are now refused.
+- **Changing or removing a URL, a method or a status code**, such as answering a new order with `200` instead of `201`.
+- **Adding a new value to a list of choices**, such as a new order `status` of `"refunded"`. This one surprises people: a client that handles every status it knows may crash on one it has never seen.
+
+Non-breaking changes only work if clients play their part: they must **ignore fields they don't know**, rather than failing on them. This is called being a **tolerant reader**. Ask the people who write your clients to be tolerant readers, and say so in your documentation.
+
+So the first rule of versioning is: **don't need it**. Most changes can be made by adding. The café could simply add `customer` next to `customer_id` and change nothing else. It only needs a new version because it wants to remove `customer_id` from the shape for good.
+</Step>
+
+<Step id="three-ways-to-version" title="Three ways to say which version">
+When a change must break things, the API keeps serving the old shape to old clients and the new shape to new ones. Each request then needs to say which version it wants. There are three common ways:
+
+| Where the version goes | What a request for version 2 looks like             |
+| ---------------------- | --------------------------------------------------- |
+| In the URL             | `GET /v2/orders/1`                                  |
+| In a header            | `GET /orders/1` with `Api-Version: 2`               |
+| In the media type      | `GET /orders/1` with `Accept: application/vnd.cafe.v2+json` |
+
+**URL versioning** puts the version at the start of the path. You can see it in every link, log line and bug report, and try it in a browser or with plain `curl`. Each version can have its own documentation. The downside is that the same order now has two URLs, `/v1/orders/1` and `/v2/orders/1`, though both still name the same resource.
+
+**Header versioning** keeps the URLs the same and sends the version in a custom header. The URLs stay tidy, but the version is invisible: you can't paste a link to version 2, and every client, test and tool must remember to send the header. Any **cache**, a store of answers that saves asking the server again, must be told that answers differ by that header, or it may hand version 1 to a version 2 client.
+
+**Media-type versioning** uses the `Accept` header, which already says what format the client wants back. The client asks for "the café's order, version 2, as JSON". It's the most precise, because each kind of resource can have its own versions, but it's also the hardest to read, test and explain, and it has the same caching problem as a header.
+
+**The café uses URL versioning.** Its clients are a till, a kitchen screen and a delivery app, written by small teams, and its developers debug with `curl` and server logs. Seeing `/v1` or `/v2` in every request makes it obvious which version each client uses, and FastAPI can give each version its own section of the API's documentation. Whichever style you choose, version the **whole API**, not each URL separately, and only make a new version for a breaking change: adding a field is never a reason for `/v3`.
+</Step>
+
+<Step id="v1-and-v2-side-by-side" title="/v1 and /v2 side by side">
+At `lesson-8-done`, the café serves both versions at once:
+
+- **`/v1`** is the API exactly as it was, with `customer_id`, moved under `/v1`. Old clients keep working.
+- **`/v2`** is the same except for one breaking change: an order has `"customer": {"id", "name"}` instead of `customer_id`.
+- **The old, unversioned URLs**, such as `/orders/1`, answer **`308 Permanent Redirect`** to the same URL under `/v1`. A **redirect** is an answer that says "it's over there instead", with the new URL in the `Location` header. `308` means "this has moved for good, so send the same request, with the same method and body, to the new URL". Its older cousin `301` lets clients turn a `POST` into a `GET`, which would lose a new order's body.
+
+Both versions share one set of orders and one copy of the café's rules. Version 2 doesn't copy version 1's code. It calls version 1 and changes only the shape of the answer:
+
+```python caption="Turning a version 1 order into a version 2 order, in cafe/v2.py at lesson-8-done"
+def to_v2(order: Order) -> OrderV2:
+    customer = {"id": order.customer_id, "name": CUSTOMERS.get(order.customer_id, {}).get("name", "")}
+    return OrderV2(**order.model_dump(exclude={"customer_id"}), customer=customer)
+
+
+@router.get("/orders/{order_id}", response_model=OrderV2)
+def get_order(order_id: int):
+    return to_v2(v1.get_order(order_id))
+```
+
+So an order placed through `/v2` can be read through `/v1`, and the other way round. If a rule changes, such as how a total is worked out, it changes once, for both versions.
+
+Stop the server first: press **Ctrl+C** in the first terminal. Then, in that same terminal, bring in the change and run its tests.
+
+<TerminalLab id="two-versions-side-by-side" />
+</Step>
+
+<Step id="deprecate-with-a-sunset-date" title="Deprecate the old version, with a sunset date">
+Running two versions for ever is costly: every fix must be checked in both. So the café **deprecates** `/v1`: it still works, but its clients are told it's going away, and when. The API says so on **every** `/v1` answer, using three standard headers:
+
+- **`Deprecation: @1796083200`** says this version is deprecated, and since when. `@` followed by a number is a moment in time, counted in seconds since the start of 1970. This one is 1 December 2026.
+- **`Sunset: Wed, 30 Jun 2027 23:59:59 GMT`** is the date `/v1` stops working. After that, the café plans to answer `410 Gone`, which means "this has gone for good".
+- **`Link: </v2>; rel="successor-version"`** says where to go instead: the version that replaces it.
+
+```python caption="Every /v1 answer says it's deprecated, in cafe/v1.py at lesson-8-done"
+def deprecation_headers(response: Response):
+    response.headers["Deprecation"] = "@1796083200"  # 1 December 2026, as seconds since 1970 (RFC 9745)
+    response.headers["Sunset"] = "Wed, 30 Jun 2027 23:59:59 GMT"  # when /v1 stops working (RFC 8594)
+    response.headers["Link"] = '</v2>; rel="successor-version"'
+
+
+router = APIRouter(prefix="/v1", tags=["v1"], deprecated=True, dependencies=[Depends(deprecation_headers)])
+```
+
+The `dependencies` list makes FastAPI run `deprecation_headers` for every `/v1` route, and `deprecated=True` marks them as deprecated in the API's documentation. Start the server again and call both versions.
+
+<TerminalLab id="call-both-versions" />
+
+Headers alone aren't enough, because nobody reads headers by accident. A good deprecation plan also:
+
+1. **Announces it early,** in the documentation, the changelog and a message to every client's developers, with the sunset date. Months, not days.
+2. **Writes a short migration guide:** "read `customer.id` instead of `customer_id`".
+3. **Watches the server logs** to see who still calls `/v1`, and contacts them before the sunset date.
+4. **Switches it off on the sunset date,** answering `410 Gone` with a Problem Details error that points to `/v2`.
+
+<PreferenceBlock for="hands-on" title="Follow a redirect with a POST">
+
+With the server running at `lesson-8-done`, place an order at the old URL, with no version, and add `-L` so `curl` follows the redirect: `curl -i -L -X POST http://127.0.0.1:8000/orders -H 'Content-Type: application/json' -d '{"customer_id": "C7", "lines": [{"item_id": "tea"}]}'`. You'll see two answers: the `308 Permanent Redirect` to `/v1/orders`, then `201 Created` for order 24 with the deprecation headers. Because it's a `308`, `curl` sent the same `POST` and the same body again. The first terminal's log shows both requests.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A breaking change makes a client that worked yesterday stop working: removing or renaming a field, changing its type or meaning, requiring something new, or changing a URL or status code.
+- Adding is usually safe: new response fields, optional request fields and new URLs don't break tolerant readers, which ignore fields they don't know.
+- Versions can go in the URL, a header or the media type. The café uses the URL, `/v1` and `/v2`, because it's visible, easy to test with `curl` and simple to document.
+- Serve old and new versions side by side from one set of rules, and send old unversioned URLs on with `308 Permanent Redirect`.
+- Deprecate an old version with the `Deprecation`, `Sunset` and `Link` headers, plus an announcement, a migration guide and a watch on who still uses it.
+</KeyPoints>

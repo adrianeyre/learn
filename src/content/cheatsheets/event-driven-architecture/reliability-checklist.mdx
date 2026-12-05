@@ -1,0 +1,83 @@
+---
+title: Reliability Checklist
+description: What to check before an event-driven system goes live. Delivery, duplicates, ordering, versions, dead letters, tracing and lag, each with the Learn Café command that shows it.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+---
+
+## Before you go live
+
+| ✓ | Check | Why | See it in the café |
+| --- | --- | --- | --- |
+| ☐ | You know your broker's **delivery guarantee** | At-most-once loses messages; at-least-once repeats them; exactly-once is rare and costly | `python -m cafe order tea --deliver twice` |
+| ☐ | Every consumer is **idempotent** | At-least-once means every event can arrive twice | The kitchen says "already handled evt-0001, skipping it" |
+| ☐ | Handled ids are saved **with the work** | A crash between the two loses one or repeats the other | `cafe/inbox.py` (kept in memory in the café) |
+| ☐ | You know what **order** is promised | Kafka keeps order only within one partition of one topic | `python -m cafe order tea --deliver newest-first` |
+| ☐ | Consumers cope with **late events** | A state should never move backwards | The screen ignores a late "preparing" |
+| ☐ | Every event has a **version** | So a reader knows which shape it's reading | `python -m cafe log` prints `OrderPlaced v2` |
+| ☐ | Old versions have **upcasters** | Stored events never change | `cafe/upcasters.py` |
+| ☐ | Readers are **tolerant** | Unknown new fields are ignored, not errors | `tests/test_versions.py` |
+| ☐ | Failed deliveries become **dead letters** | So they're kept, not lost | `python -m cafe dead-letters` |
+| ☐ | Someone watches dead letters and can **retry** | Dead letters pile up quietly | `python -m cafe retry` |
+| ☐ | Every event has a **correlation id** | To follow one order through every part | `python -m cafe trace 1` |
+| ☐ | Events are published **only if the change was saved** | Otherwise the database and the events disagree | The outbox pattern (below) |
+| ☐ | You watch **consumer lag** | A slow consumer falls further behind without failing | Kafka shows it as LAG for each consumer group |
+
+## Delivery guarantees
+
+| Guarantee | What can happen | You need |
+| --- | --- | --- |
+| **At most once** | A message may be lost, never repeated | To accept losing some messages |
+| **At least once** | A message is never lost, but may be repeated | Idempotent consumers (the usual choice) |
+| **Exactly once** | Each message has its effect once | Broker and consumer support, inside one system only |
+
+## Duplicates and late events
+
+Make the second delivery do nothing: remember the event id, or make the change safe to repeat ("set status to ready", not "add one to the count"). For order, key events by what must stay in order (the café keys by correlation id, so one order's events share a partition), and never let a late event move state backwards.
+
+## Changing an event's shape
+
+- **Safe**: adding an optional field. Tolerant readers ignore what they don't know.
+- **Breaking**: renaming or removing a field, or changing its type. Raise the version and write an upcaster.
+- Never guess data an old version didn't record: the café's upcaster sets an unknown price to `None`.
+
+```python caption="An upcaster turns a version 1 OrderPlaced into version 2 as it's read"
+def order_placed_1_to_2(data):
+    return {**data, "items": [[item, None] for item in data["items"]]}
+
+
+UPCASTERS = {("OrderPlaced", 1): order_placed_1_to_2}
+
+
+def upcast(record):
+    record, version = dict(record), record.get("version", 1)
+    while (record["type"], version) in UPCASTERS:
+        record["data"] = UPCASTERS[record["type"], version](record["data"])
+        version += 1
+    record["version"] = version
+    return record
+
+
+old = {"id": "evt-0001", "type": "OrderPlaced", "data": {"order_id": 1, "items": ["tea"], "total": 200}}
+print(upcast(old))
+# {'id': 'evt-0001', 'type': 'OrderPlaced', 'data': {'order_id': 1, 'items': [['tea', None]], 'total': 200}, 'version': 2}
+```
+
+## When something goes wrong
+
+```bash caption="Find a failed delivery, follow the order, and try again"
+python -m cafe order latte --break kitchen
+python -m cafe trace 1
+python -m cafe dead-letters
+python -m cafe retry
+```
+
+1. **Trace** the flow by its correlation id: which events happened, and which didn't?
+2. Read the **dead letter**: which part failed, on which event, and why?
+3. Fix the cause, then **retry**. Idempotent consumers make a retry safe.
+
+## The outbox pattern
+
+Saving a change and publishing its event are two separate writes, and a crash can happen between them. With an **outbox**, the event is saved in the same database transaction as the change, and a separate relay publishes it afterwards, at least once. The café's event store plays this role: every event is saved before it's delivered.

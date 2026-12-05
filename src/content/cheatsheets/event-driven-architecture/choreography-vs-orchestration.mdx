@@ -1,0 +1,79 @@
+---
+title: Choreography vs Orchestration
+description: Two ways to run a saga, a business process made of steps in different parts. How each works, how they undo a failed step, and how to choose, using the Learn Café's pay-first checkout.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+---
+
+## What is a saga?
+
+A **saga** is one business process made of several steps, each done by a different part, such as take payment, reserve the stock, then make the order. There's no single database transaction around it, so a step that fails can't just be rolled back. Instead, the saga runs a **compensating action** that undoes an earlier step: here, a refund undoes the payment.
+
+## Side by side
+
+| Question | Choreography | Orchestration |
+| --- | --- | --- |
+| **Who's in charge?** | Nobody: each part reacts to the event before it | One saga (an orchestrator) tells each part what to do |
+| **Messages** | Events: `PaymentTaken`, `StockUnavailable` | Commands: `TakePayment`, `ReserveStock`, `RefundPayment` |
+| **Where's the flow?** | Spread across every part's subscriptions | In one place: `CheckoutSaga.run` |
+| **Adding a step** | Add a subscriber; nothing else changes | Change the saga |
+| **Undoing a step** | The part that undoes it subscribes to the failure event | The saga sends the undo command |
+| **Coupling** | Parts only know event names | The saga knows every part; parts know nothing |
+| **Debugging** | Follow the events, ideally with a correlation id | Read the saga, and its log |
+| **Risk** | A flow nobody can see whole: "events everywhere" | A saga that grows into a "god" part that knows too much |
+
+## The café checkout, both ways
+
+| Step | Choreography: event → who reacts | Orchestration: the saga sends |
+| --- | --- | --- |
+| 1 | `CheckoutStarted` → payments takes £5.80 | `TakePayment` → payments |
+| 2 | `PaymentTaken` → stock tries to reserve | `ReserveStock` → stock |
+| 3 | `StockUnavailable` → payments refunds | (croissant sold out) `RefundPayment` → payments |
+| 4 | `PaymentRefunded` → till cancels the order | The saga cancels the order |
+| Happy path | `StockReserved` → kitchen makes it | `MakeOrder` → kitchen |
+
+```python caption="Choreography: the whole checkout is these five subscriptions, from cafe/checkout/choreography.py"
+bus.subscribe(CheckoutStarted, "payments", take_payment)
+bus.subscribe(PaymentTaken, "stock", reserve)
+bus.subscribe(StockReserved, "kitchen", make)
+bus.subscribe(StockUnavailable, "payments", refund)
+bus.subscribe(PaymentRefunded, "till", cancel)
+```
+
+```python caption="Orchestration: the whole checkout, and its undo, in CheckoutSaga.run in cafe/checkout/orchestration.py"
+def run(self, order_id, items, total):
+    print(f"saga: step 1 of 3, take payment for order {order_id}")
+    self.bus.send(TakePayment(order_id, total))
+    print("saga: step 2 of 3, reserve the stock")
+    missing = self.bus.send(ReserveStock(order_id, items))
+    if missing:
+        print(f"saga: {missing} is sold out, so undo step 1")
+        self.bus.send(RefundPayment(order_id))
+        print(f"saga: order {order_id} cancelled and refunded")
+        return "cancelled"
+    print("saga: step 3 of 3, make the order")
+    self.bus.send(MakeOrder(order_id, items))
+    return "made"
+```
+
+```bash caption="Run the same sold-out checkout both ways; both refund the £5.80"
+python -m cafe checkout latte croissant --style choreography --sold-out croissant
+python -m cafe checkout latte croissant --style orchestration --sold-out croissant
+```
+
+## Compensating actions
+
+- Every step that changes something needs an undo: take payment ↔ refund, reserve stock ↔ release it.
+- An undo is a new action, not a rollback: the payment really happened, and the refund is a second record.
+- Undo in reverse order, and only the steps that actually ran.
+- Make undos safe to run twice (idempotent), because a retry may send one again.
+- Some steps can't be undone, such as a drink already handed over. Put those last.
+
+## How to choose
+
+- **Choose choreography** for short flows of two or three steps, where each part belongs to a different team and should stay independent.
+- **Choose orchestration** for longer flows, flows with tricky undo rules, or when people keep asking "where is the checkout written down?"
+- **Mix them**: big flows are often orchestrated inside one team, and announce what they did to the rest of the system with events.
+- Either way, give every message in one flow the same **correlation id**, so you can trace it.

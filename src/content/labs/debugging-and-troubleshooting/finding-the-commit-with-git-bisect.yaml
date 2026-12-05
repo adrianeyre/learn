@@ -1,0 +1,523 @@
+# Terminal Labs for Debugging & Troubleshooting › Finding the Commit with git bisect.
+# Every output was captured from a real run of src/practice/debug-practice/setup.sh in the python:3.15.2-slim-trixie image
+# (Python 3.15.2, pytest 9.2.0, Git 2.47.3), as a user called `you`, with the repository at ~/learn-debug-practice.
+# The prompts show the branch, or the commit and BISECTING during a hunt, as Git's own prompt script does.
+labs:
+  - id: check-both-ends
+    title: Start Lesson 7 and check both ends
+    intro: You've built the practice repository, its virtual environment is active, and you have no uncommitted changes. Start Lesson 7, see the wrong loyalty points, count the commits since the last good release, and prove that release really was good.
+    prompt: '(.venv) you@laptop:~/learn-debug-practice (main)$'
+    points: 30
+    steps:
+      - guide: '`lesson-7-start` is 30 everyday commits after the `v1.0` release. Make a branch from it, as in earlier Lessons.'
+        task: Type `git switch --create lesson-7 lesson-7-start` and press Enter.
+        hint: '`-c` is the short form of `--create`. The branch name comes first, then the tag.'
+        accept:
+          - git switch --create lesson-7 lesson-7-start
+          - git switch -c lesson-7 lesson-7-start
+          - git checkout -b lesson-7 lesson-7-start
+        output: |
+          Switched to a new branch 'lesson-7'
+        prompt: '(.venv) you@laptop:~/learn-debug-practice (lesson-7)$'
+        explain: You're on the `lesson-7` branch, at the newest of the 30 commits. If Git refuses because of uncommitted changes, run `git restore --staged --worktree .` to throw them away, then try again.
+
+      - guide: Order 1007 is 3 lattes and a lemon drizzle, £12.90, on loyalty card LC-0042. The café gives one point for each whole pound, so it should earn 12.
+        task: Type `python -m cafe receipt data/orders/1007.json` and press Enter.
+        hint: '`-m cafe`, then `receipt`, then the path to order 1007.'
+        accept:
+          - python -m cafe receipt data/orders/1007.json
+          - python3 -m cafe receipt data/orders/1007.json
+        output: |
+          Learn Café              Order 1007
+          Fri 01 May 2026 13:40
+          ----------------------------------
+          3 x Latte                    £9.90
+          1 x Lemon Drizzle            £3.00
+          ----------------------------------
+          Subtotal                    £12.90
+          Discounts                    £0.00
+          Total                       £12.90
+          Points for LC-0042              13
+          Thank you for visiting!
+        explain: 13 points for £12.90. That's the bug. The receipt also shows the day of the week and a thank-you line; those are other changes from the last 30 commits, not bugs.
+
+      - guide: '`v1.0..lesson-7-start` means "commits in `lesson-7-start` that aren''t in `v1.0`". Piping the list into `wc -l` counts its lines.'
+        task: Type `git log --oneline v1.0..lesson-7-start | wc -l` and press Enter.
+        hint: Two dots between the tags, then a pipe `|` into `wc -l`.
+        accept:
+          - git log --oneline v1.0..lesson-7-start | wc -l
+          - git rev-list --count v1.0..lesson-7-start
+        output: |
+          30
+        explain: 30 commits since `v1.0`. One of them is the first bad commit. Reading every diff would be slow; halving will take about five tests.
+
+      - guide: "Check the good end for yourself. `git switch --detach v1.0` moves to the release itself, without a branch; you'll come straight back."
+        task: Type `git switch --detach v1.0` and press Enter.
+        hint: '`--detach`, then the tag.'
+        accept:
+          - git switch --detach v1.0
+          - git checkout v1.0
+          - git switch -d v1.0
+        output: |
+          HEAD is now at 531a1d9 The Learn Café's till: orders, bills, receipts, loyalty, stock and the day report
+        prompt: '(.venv) you@laptop:~/learn-debug-practice ((v1.0))$'
+        explain: You're on `v1.0`, commit `531a1d9`. The prompt shows the tag in double brackets because you're not on a branch.
+
+      - guide: Print the same receipt at `v1.0`.
+        task: Type `python -m cafe receipt data/orders/1007.json` and press Enter.
+        hint: The same command as before.
+        accept:
+          - python -m cafe receipt data/orders/1007.json
+          - python3 -m cafe receipt data/orders/1007.json
+        output: |
+          Learn Café              Order 1007
+          2026-05-01 13:40
+          ----------------------------------
+          3 x Latte                    £9.90
+          1 x Lemon Drizzle            £3.00
+          ----------------------------------
+          Subtotal                    £12.90
+          Discounts                    £0.00
+          Total                       £12.90
+          Points for LC-0042              12
+        explain: 12 points. `v1.0` really is good, so the bug arrived in one of the 30 commits after it. The date line and the missing thank-you are different too, which is why the check you'll write only looks at the points.
+
+      - guide: Go back to your branch before you start the hunt.
+        task: Type `git switch lesson-7` and press Enter.
+        hint: '`git switch`, then the branch name.'
+        accept:
+          - git switch lesson-7
+          - git checkout lesson-7
+        output: |
+          Previous HEAD position was 531a1d9 The Learn Café's till: orders, bills, receipts, loyalty, stock and the day report
+          Switched to branch 'lesson-7'
+        prompt: '(.venv) you@laptop:~/learn-debug-practice (lesson-7)$'
+        explain: Back on `lesson-7`. You've checked both ends, so the range is right.
+
+  - id: write-the-check
+    title: Write a check script and read its exit code
+    intro: You're on your `lesson-7` branch with the virtual environment active. The tests pass, but order 1007 gets 13 points. Write a one-line check that exits with 0 if £12.90 earns 12 points and 1 if it doesn't, and make sure Git won't touch it during the hunt.
+    prompt: '(.venv) you@laptop:~/learn-debug-practice (lesson-7)$'
+    points: 30
+    steps:
+      - guide: First, see why you can't just use the tests as the check.
+        task: Type `python -m pytest -q` and press Enter.
+        hint: '`-q` for the short report.'
+        accept:
+          - python -m pytest -q
+          - python -m pytest --quiet
+          - pytest -q
+        output: |
+          ...............................                                          [100%]
+          31 passed in 0.05s
+        explain: All 31 tests pass with the bug in place. Whatever broke the points got past them, so "do the tests pass?" can't tell a good commit from a bad one.
+
+      - guide: "`echo '…' > check_points.py` writes one line into a new file. The line imports `points_for`, works out the points for 1290 pence, and ends Python with exit code 0 if it's 12 and 1 if it isn't."
+        task: "Type `echo 'from cafe.loyalty import points_for; raise SystemExit(0 if points_for(1290) == 12 else 1)' > check_points.py` and press Enter."
+        hint: Single quotes around the Python, then `>` and the file name.
+        accept:
+          - "echo 'from cafe.loyalty import points_for; raise SystemExit(0 if points_for(1290) == 12 else 1)' > check_points.py"
+        output: ''
+        explain: '`>` sends what `echo` prints into `check_points.py`, so nothing appears on screen. A real check is often longer, but it only ever needs to answer one question with an exit code.'
+
+      - guide: 'Run the check, then `echo $?` to print the exit code it left behind. The `;` runs the second command after the first.'
+        task: 'Type `python check_points.py; echo $?` and press Enter.'
+        hint: '`$?` is the exit code of the last command.'
+        accept:
+          - 'python check_points.py; echo $?'
+          - 'python3 check_points.py; echo $?'
+        output: |
+          1
+        explain: The check prints nothing itself, and exits with 1, which bisect reads as bad. That's right for this commit. You saw `v1.0` give 12 points, so there it would exit with 0.
+
+      - guide: "`git status --short` lists changed and new files, two letters each. `??` means untracked: Git doesn't know about the file, so it won't change or remove it when bisect checks out old commits."
+        task: Type `git status --short` and press Enter.
+        hint: '`-s` is the short form of `--short`.'
+        accept:
+          - git status --short
+          - git status -s
+        output: |
+          ?? check_points.py
+        explain: The check is untracked, so it stays put at every commit bisect visits. If you added and committed it, old commits wouldn't have it, and the hunt would fail.
+
+  - id: run-the-hunt
+    title: Let git bisect run find the commit
+    intro: You're on your `lesson-7` branch, with `check_points.py` untracked. Start a hunt between `lesson-7-start` (bad) and `v1.0` (good), let Git run the check at every step, read its answers, and end the hunt.
+    prompt: '(.venv) you@laptop:~/learn-debug-practice (lesson-7)$'
+    points: 30
+    steps:
+      - guide: '`git bisect start` takes the bad commit first, then the good one. Git checks out the commit in the middle straight away.'
+        task: Type `git bisect start lesson-7-start v1.0` and press Enter.
+        hint: Bad first, then good.
+        accept:
+          - git bisect start lesson-7-start v1.0
+          - git bisect start lesson-7 v1.0
+          - git bisect start HEAD v1.0
+        output: |
+          Bisecting: 14 revisions left to test after this (roughly 4 steps)
+          [9a33c8c5d63e71a86c050cffdb744a7ccc6f779b] Count loyalty members on the day report
+        prompt: '(.venv) you@laptop:~/learn-debug-practice ((9a33c8c...)|BISECTING)$'
+        explain: Git has moved to `9a33c8c`, in the middle of the 30 commits. The prompt now shows that commit and `BISECTING`. About 4 more tests after this one will be enough.
+
+      - guide: '`git bisect run` runs the command after it at every commit, reads its exit code, and says good or bad for you, until only one commit is left.'
+        task: Type `git bisect run python check_points.py` and press Enter.
+        hint: '`git bisect run`, then the command exactly as you ran it before.'
+        accept:
+          - git bisect run python check_points.py
+          - git bisect run python3 check_points.py
+        output: |
+          running 'python' 'check_points.py'
+          Bisecting: 7 revisions left to test after this (roughly 3 steps)
+          [adc277cb00acb6b0622d5ffbb504ca398273a319] Add carrot cake
+          running 'python' 'check_points.py'
+          Bisecting: 3 revisions left to test after this (roughly 2 steps)
+          [9702ca9820edcd0fcba4267b7ffd9f7f8ad673eb] Add Earl Grey
+          running 'python' 'check_points.py'
+          Bisecting: 0 revisions left to test after this (roughly 1 step)
+          [849f275c75eafb9ae4991dbc5f459c9ca77ce3d7] Tidy up loyalty.py
+          running 'python' 'check_points.py'
+          Bisecting: 0 revisions left to test after this (roughly 0 steps)
+          [a298b5b93617f52cd116af5d7474a76ac633a7f3] Test the members line
+          running 'python' 'check_points.py'
+          849f275c75eafb9ae4991dbc5f459c9ca77ce3d7 is the first bad commit
+          commit 849f275c75eafb9ae4991dbc5f459c9ca77ce3d7
+          Author: Learn Practice <practice@learn.invalid>
+          Date:   Wed May 6 09:21:00 2026 +0000
+
+              Tidy up loyalty.py
+
+           cafe/loyalty.py | 8 ++++----
+           1 file changed, 4 insertions(+), 4 deletions(-)
+          bisect found first bad commit
+        prompt: '(.venv) you@laptop:~/learn-debug-practice ((a298b5b...)|BISECTING)$'
+        explain: Five runs of the check, and Git names `849f275`, "Tidy up loyalty.py", which changed 8 lines of `cafe/loyalty.py`. You didn't have to guess which file to look in, or type good or bad once.
+
+      - guide: "`git bisect log` prints every answer in the hunt, as commands, with each commit's message in a comment."
+        task: Type `git bisect log` and press Enter.
+        hint: '`git bisect log`, no other words.'
+        accept:
+          - git bisect log
+        output: |
+          # bad: [ea4a21d4c6aa118bd33a079d86b525062a793a05] Say which voucher was used on the receipt
+          # good: [531a1d977f246e9657ea556119214770d5bedeb0] The Learn Café's till: orders, bills, receipts, loyalty, stock and the day report
+          git bisect start 'lesson-7-start' 'v1.0'
+          # good: [9a33c8c5d63e71a86c050cffdb744a7ccc6f779b] Count loyalty members on the day report
+          git bisect good 9a33c8c5d63e71a86c050cffdb744a7ccc6f779b
+          # bad: [adc277cb00acb6b0622d5ffbb504ca398273a319] Add carrot cake
+          git bisect bad adc277cb00acb6b0622d5ffbb504ca398273a319
+          # bad: [9702ca9820edcd0fcba4267b7ffd9f7f8ad673eb] Add Earl Grey
+          git bisect bad 9702ca9820edcd0fcba4267b7ffd9f7f8ad673eb
+          # bad: [849f275c75eafb9ae4991dbc5f459c9ca77ce3d7] Tidy up loyalty.py
+          git bisect bad 849f275c75eafb9ae4991dbc5f459c9ca77ce3d7
+          # good: [a298b5b93617f52cd116af5d7474a76ac633a7f3] Test the members line
+          git bisect good a298b5b93617f52cd116af5d7474a76ac633a7f3
+          # first bad commit: [849f275c75eafb9ae4991dbc5f459c9ca77ce3d7] Tidy up loyalty.py
+        explain: 'The check said good at `9a33c8c` and `a298b5b`, and bad at `adc277c`, `9702ca9` and `849f275`. `a298b5b` comes just before `849f275`, so `849f275` is the first bad commit. Save this log in a bug report so anyone can see how you got there, or replay it with `git bisect replay`.'
+
+      - guide: End the hunt. Until you do, you're on an old commit, not your branch.
+        task: Type `git bisect reset` and press Enter.
+        hint: '`reset` ends a bisect hunt.'
+        accept:
+          - git bisect reset
+        output: |
+          Previous HEAD position was a298b5b Test the members line
+          Switched to branch 'lesson-7'
+        prompt: '(.venv) you@laptop:~/learn-debug-practice (lesson-7)$'
+        explain: Back on `lesson-7`, and `check_points.py` is still there, untracked, for next time.
+
+  - id: checks-that-fool-you
+    title: Watch a bad check blame the wrong commit
+    intro: You're on your `lesson-7` branch. Run the same hunt with the whole test suite as the check, and see it blame the wrong commit. Then write a pytest test outside the repository that checks the bug itself, and hunt with that.
+    prompt: '(.venv) you@laptop:~/learn-debug-practice (lesson-7)$'
+    points: 30
+    steps:
+      - guide: Start the hunt again, between the same two commits.
+        task: Type `git bisect start lesson-7-start v1.0` and press Enter.
+        hint: Bad first, then good.
+        accept:
+          - git bisect start lesson-7-start v1.0
+          - git bisect start lesson-7 v1.0
+          - git bisect start HEAD v1.0
+        output: |
+          Bisecting: 14 revisions left to test after this (roughly 4 steps)
+          [9a33c8c5d63e71a86c050cffdb744a7ccc6f779b] Count loyalty members on the day report
+        prompt: '(.venv) you@laptop:~/learn-debug-practice ((9a33c8c...)|BISECTING)$'
+        explain: The same first commit as before, `9a33c8c`. Bisect always starts in the middle of the range.
+
+      - guide: This time, use the whole test suite as the check. It feels natural, but remember that the tests passed with the bug in place.
+        task: Type `git bisect run python -m pytest -q` and press Enter.
+        hint: '`git bisect run`, then the test command.'
+        accept:
+          - git bisect run python -m pytest -q
+          - git bisect run python3 -m pytest -q
+        output: |
+          running 'python' '-m' 'pytest' '-q'
+          .............................                                            [100%]
+          29 passed in 0.05s
+          Bisecting: 7 revisions left to test after this (roughly 3 steps)
+          [adc277cb00acb6b0622d5ffbb504ca398273a319] Add carrot cake
+          running 'python' '-m' 'pytest' '-q'
+          .............................                                            [100%]
+          29 passed in 0.05s
+          Bisecting: 3 revisions left to test after this (roughly 2 steps)
+          [daab00887b4b9a0f480d80172cc814e4f199d3f4] Explain how to add a menu item
+          running 'python' '-m' 'pytest' '-q'
+          ..............................                                           [100%]
+          30 passed in 0.05s
+          Bisecting: 1 revision left to test after this (roughly 1 step)
+          [416b6e252be3f659cbc4c6f1b9b9909a9c8f296a] Test the menu command
+          running 'python' '-m' 'pytest' '-q'
+          ...............................                                          [100%]
+          31 passed in 0.05s
+          Bisecting: 0 revisions left to test after this (roughly 0 steps)
+          [b6ee30b2d68461151d82f8c8c72164afe09dddb9] Add a flapjack
+          running 'python' '-m' 'pytest' '-q'
+          ...............................                                          [100%]
+          31 passed in 0.06s
+          ea4a21d4c6aa118bd33a079d86b525062a793a05 is the first bad commit
+          commit ea4a21d4c6aa118bd33a079d86b525062a793a05
+          Author: Learn Practice <practice@learn.invalid>
+          Date:   Sun May 10 09:41:00 2026 +0000
+
+              Say which voucher was used on the receipt
+
+           cafe/receipts.py | 2 ++
+           1 file changed, 2 insertions(+)
+          bisect found first bad commit
+        prompt: '(.venv) you@laptop:~/learn-debug-practice ((b6ee30b...)|BISECTING)$'
+        explain: 'Every commit passed, so every commit was marked good, and Git blamed the only commit left: `ea4a21d`, the one you called bad yourself, which just added two lines to the receipt. It sounds just as sure as before, and it''s wrong. A check must test the bug, not "do the tests pass".'
+
+      - guide: End this hunt.
+        task: Type `git bisect reset` and press Enter.
+        hint: '`reset` ends a bisect hunt.'
+        accept:
+          - git bisect reset
+        output: |
+          Previous HEAD position was b6ee30b Add a flapjack
+          Switched to branch 'lesson-7'
+        prompt: '(.venv) you@laptop:~/learn-debug-practice (lesson-7)$'
+        explain: Back on `lesson-7`.
+
+      - guide: "Now a check that does test the bug, as a pytest test. `printf` writes text with `\\n` for each new line. The file goes in `..`, the folder above the repository, so no commit can replace it."
+        task: "Type `printf 'from cafe.loyalty import points_for\\n\\n\\ndef test_points_for_twelve_pounds_ninety():\\n    assert points_for(1290) == 12\\n' > ../test_points.py` and press Enter."
+        hint: Single quotes around the text, `\n` for each new line, four spaces before `assert`, then `>` and `../test_points.py`.
+        accept:
+          - "printf 'from cafe.loyalty import points_for\\n\\n\\ndef test_points_for_twelve_pounds_ninety():\\n    assert points_for(1290) == 12\\n' > ../test_points.py"
+        output: ''
+        explain: "The test is saved next to the repository, not in it. In your own work you'd write it in your editor; the file is what matters: one test, of the one thing that's wrong."
+
+      - guide: Start the hunt once more.
+        task: Type `git bisect start lesson-7-start v1.0` and press Enter.
+        hint: Bad first, then good.
+        accept:
+          - git bisect start lesson-7-start v1.0
+          - git bisect start lesson-7 v1.0
+          - git bisect start HEAD v1.0
+        output: |
+          Bisecting: 14 revisions left to test after this (roughly 4 steps)
+          [9a33c8c5d63e71a86c050cffdb744a7ccc6f779b] Count loyalty members on the day report
+        prompt: '(.venv) you@laptop:~/learn-debug-practice ((9a33c8c...)|BISECTING)$'
+        explain: The hunt starts at `9a33c8c` again.
+
+      - guide: Run only the new test at each commit. pytest exits with 0 when it passes and 1 when it fails, which is just what bisect needs.
+        task: Type `git bisect run python -m pytest -q ../test_points.py` and press Enter.
+        hint: The same as the last hunt, with `../test_points.py` on the end.
+        accept:
+          - git bisect run python -m pytest -q ../test_points.py
+          - git bisect run python3 -m pytest -q ../test_points.py
+        output: |
+          running 'python' '-m' 'pytest' '-q' '../test_points.py'
+          .                                                                        [100%]
+          1 passed in 0.00s
+          Bisecting: 7 revisions left to test after this (roughly 3 steps)
+          [adc277cb00acb6b0622d5ffbb504ca398273a319] Add carrot cake
+          running 'python' '-m' 'pytest' '-q' '../test_points.py'
+          F                                                                        [100%]
+          =================================== FAILURES ===================================
+          _____________________ test_points_for_twelve_pounds_ninety _____________________
+
+              def test_points_for_twelve_pounds_ninety():
+          >       assert points_for(1290) == 12
+          E       assert 13 == 12
+          E        +  where 13 = points_for(1290)
+
+          ../test_points.py:5: AssertionError
+          =========================== short test summary info ============================
+          FAILED ../test_points.py::test_points_for_twelve_pounds_ninety - assert 13 == 12
+          1 failed in 0.01s
+          Bisecting: 3 revisions left to test after this (roughly 2 steps)
+          [9702ca9820edcd0fcba4267b7ffd9f7f8ad673eb] Add Earl Grey
+          running 'python' '-m' 'pytest' '-q' '../test_points.py'
+          F                                                                        [100%]
+          =================================== FAILURES ===================================
+          _____________________ test_points_for_twelve_pounds_ninety _____________________
+
+              def test_points_for_twelve_pounds_ninety():
+          >       assert points_for(1290) == 12
+          E       assert 13 == 12
+          E        +  where 13 = points_for(1290)
+
+          ../test_points.py:5: AssertionError
+          =========================== short test summary info ============================
+          FAILED ../test_points.py::test_points_for_twelve_pounds_ninety - assert 13 == 12
+          1 failed in 0.01s
+          Bisecting: 0 revisions left to test after this (roughly 1 step)
+          [849f275c75eafb9ae4991dbc5f459c9ca77ce3d7] Tidy up loyalty.py
+          running 'python' '-m' 'pytest' '-q' '../test_points.py'
+          F                                                                        [100%]
+          =================================== FAILURES ===================================
+          _____________________ test_points_for_twelve_pounds_ninety _____________________
+
+              def test_points_for_twelve_pounds_ninety():
+          >       assert points_for(1290) == 12
+          E       assert 13 == 12
+          E        +  where 13 = points_for(1290)
+
+          ../test_points.py:5: AssertionError
+          =========================== short test summary info ============================
+          FAILED ../test_points.py::test_points_for_twelve_pounds_ninety - assert 13 == 12
+          1 failed in 0.01s
+          Bisecting: 0 revisions left to test after this (roughly 0 steps)
+          [a298b5b93617f52cd116af5d7474a76ac633a7f3] Test the members line
+          running 'python' '-m' 'pytest' '-q' '../test_points.py'
+          .                                                                        [100%]
+          1 passed in 0.00s
+          849f275c75eafb9ae4991dbc5f459c9ca77ce3d7 is the first bad commit
+          commit 849f275c75eafb9ae4991dbc5f459c9ca77ce3d7
+          Author: Learn Practice <practice@learn.invalid>
+          Date:   Wed May 6 09:21:00 2026 +0000
+
+              Tidy up loyalty.py
+
+           cafe/loyalty.py | 8 ++++----
+           1 file changed, 4 insertions(+), 4 deletions(-)
+          bisect found first bad commit
+        prompt: '(.venv) you@laptop:~/learn-debug-practice ((a298b5b...)|BISECTING)$'
+        explain: 'The same commit as your one-line check found, `849f275`, and the failures show why each bad commit was bad: `assert 13 == 12`. A test makes a good check as long as it tests the bug and stays the same at every commit.'
+
+      - guide: End the hunt.
+        task: Type `git bisect reset` and press Enter.
+        hint: '`reset` ends a bisect hunt.'
+        accept:
+          - git bisect reset
+        output: |
+          Previous HEAD position was a298b5b Test the members line
+          Switched to branch 'lesson-7'
+        prompt: '(.venv) you@laptop:~/learn-debug-practice (lesson-7)$'
+        explain: Back on `lesson-7`, ready to read the commit.
+
+  - id: read-and-fix
+    title: Read the commit, then fix the points
+    intro: You're on your `lesson-7` branch. Bisect named commit `849f275`, "Tidy up loyalty.py". Read its diff, see why bisect beat guessing, test the rounding idea, bring in the fix from `lesson-7-done`, and check it.
+    prompt: '(.venv) you@laptop:~/learn-debug-practice (lesson-7)$'
+    points: 30
+    steps:
+      - guide: "`git show` prints a commit's message, author, date and diff. Lines starting `-` were taken away; lines starting `+` were added."
+        task: Type `git show 849f275` and press Enter.
+        hint: '`git show`, then the commit id. Seven characters are enough.'
+        accept:
+          - git show 849f275
+          - git show 849f275c75eafb9ae4991dbc5f459c9ca77ce3d7
+        output: |
+          commit 849f275c75eafb9ae4991dbc5f459c9ca77ce3d7
+          Author: Learn Practice <practice@learn.invalid>
+          Date:   Wed May 6 09:21:00 2026 +0000
+
+              Tidy up loyalty.py
+
+          diff --git a/cafe/loyalty.py b/cafe/loyalty.py
+          index 630a592..032547a 100644
+          --- a/cafe/loyalty.py
+          +++ b/cafe/loyalty.py
+          @@ -1,13 +1,13 @@
+           """The loyalty club: one point for every whole pound spent, on cards numbered like LC-0042."""
+
+
+          -def points_for(total: int) -> int:
+          -    """Points for a bill of `total` pence: one for every whole pound, so £12.90 earns 12."""
+          -    return total // 100
+          +def points_for(spent: int) -> int:
+          +    """Loyalty points for a bill of `spent` pence: a point a pound."""
+          +    return round(spent / 100)
+
+
+           def normalise(card: str) -> str:
+          -    """' lc-0042' -> 'LC-0042': cards typed in by hand count the same as scanned ones."""
+          +    """' lc-0042' -> 'LC-0042', so a typed-in card matches a scanned one."""
+               return card.strip().upper()
+
+        explain: 'A rename (`total` to `spent`), two reworded comments, and one change in behaviour: `total // 100` became `round(spent / 100)`. The old comment even said "so £12.90 earns 12"; the tidy-up removed it.'
+
+      - guide: Suppose you'd tried to guess instead. `git log` with `-- cafe/loyalty.py` on the end lists only the commits that changed that file.
+        task: Type `git log --oneline v1.0..lesson-7-start -- cafe/loyalty.py` and press Enter.
+        hint: The same range as before, then two dashes and the file.
+        accept:
+          - git log --oneline v1.0..lesson-7-start -- cafe/loyalty.py
+          - git log --oneline v1.0..lesson-7 -- cafe/loyalty.py
+          - git log --oneline v1.0..HEAD -- cafe/loyalty.py
+        output: |
+          9a8d581 Say what the loyalty club keeps
+          849f275 Tidy up loyalty.py
+        explain: Two commits changed the loyalty file, and either sounds harmless. Bisect didn't need to guess which file or which commit; it tested what the code did. That matters most when the bug is somewhere you'd never think to look.
+
+      - guide: 'Test the rounding idea directly. `//` divides and rounds down; `round` rounds to the nearest whole number, and exactly halfway to the even one.'
+        task: 'Type `python -c "print(1290 // 100, round(1290 / 100), round(1250 / 100), round(1350 / 100))"` and press Enter.'
+        hint: Four values inside one `print`, separated by commas.
+        accept:
+          - 'python -c "print(1290 // 100, round(1290 / 100), round(1250 / 100), round(1350 / 100))"'
+          - 'python3 -c "print(1290 // 100, round(1290 / 100), round(1250 / 100), round(1350 / 100))"'
+        output: |
+          12 13 12 14
+        explain: '£12.90 is 12 with `//` but 13 with `round`. £12.50 rounds to 12, the even number, which is exactly what the old test checked, so it still passed. £13.50 rounds up to 14. The tests just never tried a bill like £12.90.'
+
+      - guide: Bring in the fix and its regression test from `lesson-7-done`, as if you'd written them yourself.
+        task: Type `git checkout lesson-7-done -- cafe/loyalty.py tests/test_loyalty.py` and press Enter.
+        hint: The tag, two dashes, then both paths with a space between them.
+        accept:
+          - git checkout lesson-7-done -- cafe/loyalty.py tests/test_loyalty.py
+          - git restore --source lesson-7-done --staged --worktree cafe/loyalty.py tests/test_loyalty.py
+          - git restore --source=lesson-7-done --staged --worktree cafe/loyalty.py tests/test_loyalty.py
+        output: ''
+        explain: '`points_for` goes back to `spent // 100`, keeping the better name and the comment about £12.90. The tests gain `test_points_are_for_whole_pounds_only`, which tries £12.90 and 99p.'
+
+      - guide: Close the loop with the command that showed the bug.
+        task: Type `python -m cafe receipt data/orders/1007.json` and press Enter.
+        hint: The same receipt as at the start of the Lesson.
+        accept:
+          - python -m cafe receipt data/orders/1007.json
+          - python3 -m cafe receipt data/orders/1007.json
+        output: |
+          Learn Café              Order 1007
+          Fri 01 May 2026 13:40
+          ----------------------------------
+          3 x Latte                    £9.90
+          1 x Lemon Drizzle            £3.00
+          ----------------------------------
+          Subtotal                    £12.90
+          Discounts                    £0.00
+          Total                       £12.90
+          Points for LC-0042              12
+          Thank you for visiting!
+        explain: 12 points for £12.90, and every other change from the 30 commits, the day of the week and the thank-you, is still there. Only the bad line was undone.
+
+      - guide: Run every test, including the new one.
+        task: Type `python -m pytest -q` and press Enter.
+        hint: '`-q` for the short report.'
+        accept:
+          - python -m pytest -q
+          - python -m pytest --quiet
+          - pytest -q
+        output: |
+          ................................                                         [100%]
+          32 passed in 0.04s
+        explain: 32 tests pass. The new one would fail if anyone rounded to the nearest pound again, so this bug can't come back unnoticed.
+
+      - guide: Your check should now say good. Run it once more, then tidy up the two check files you made.
+        task: 'Type `python check_points.py; echo $?` and press Enter.'
+        hint: '`$?` is the exit code of the last command.'
+        accept:
+          - 'python check_points.py; echo $?'
+          - 'python3 check_points.py; echo $?'
+        output: |
+          0
+        explain: Exit code 0, good. You can delete the checks with `rm check_points.py ../test_points.py`; the regression test in `tests/test_loyalty.py` does their job from now on.

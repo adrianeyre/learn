@@ -1,0 +1,154 @@
+---
+title: EDA on a Real Broker
+description: Swap the café's in-process event bus for Kafka without changing the till, kitchen, screen, stock or loyalty, run each part in its own container, and watch a stopped part catch up.
+estimatedMinutes: 25
+recommendedLessons:
+  - event-driven-architecture/observing-and-debugging-event-driven-systems
+  - event-driven-architecture/idempotency-ordering-and-delivery
+  - kafka/event-streaming-explained
+  - kafka/consumers-and-consumer-groups
+  - docker/docker-compose
+relatedCheatsheets:
+  - eda-patterns-at-a-glance
+  - reliability-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+    Docker Engine: '29.10'
+    Docker Compose: '5.8'
+    Apache Kafka: '4.4'
+    confluent-kafka: '2.16'
+---
+
+<Overview>
+So far, the whole Learn Café has run inside one Python program, with a small event bus passing events from part to part. That made every idea easy to see, but it isn't how real event-driven systems run. In a real café system, the till, the kitchen and the loyalty scheme are separate programs, often on separate computers, and a **message broker** sits in the middle: a server that stores events safely and delivers them to every program that wants them.
+
+This Lesson moves the café onto **Kafka**, one of the most widely used brokers. The surprise is how little changes. Because every part of the café only ever talked to "the bus", you can swap the bus for one that talks to Kafka, and the till, kitchen, screen, stock room and loyalty scheme don't change at all. Everything from the earlier Lessons carries over: correlation ids, idempotent consumers and at-least-once delivery are exactly what Kafka needs.
+
+It builds on every earlier Lesson in this Course, and on the Docker Course's Docker Compose Lesson, because the café and Kafka run in containers. The Kafka Course goes much deeper into Kafka itself.
+
+In the first Terminal Lab you'll see what the move to Kafka changed in the code, and what it didn't. In the second you'll start Kafka and the café with Docker Compose and place real orders. In the third you'll stop the kitchen, place an order anyway, and watch the kitchen catch up when it comes back.
+</Overview>
+
+<Step id="why-a-real-broker" title="Why a real broker?">
+The in-process bus has served the café well, but it has limits you'd hit straight away in real life:
+
+- **Everything is one program.** If the program stops, every part stops with it. You can't restart the kitchen on its own, or run two kitchens when it's busy.
+- **Events live in memory.** An event waiting to be delivered is lost if the program crashes.
+- **Everything is on one computer.** The till in the shop and the kitchen out the back can't be different machines.
+
+A **message broker** fixes all three. Each part runs as its own program and connects to the broker over the network. When a part publishes an event, the broker stores it safely on disk. Every part that wants it reads it, in its own time. If a part is stopped, its events wait for it.
+
+There are many brokers: Kafka, RabbitMQ, Amazon SQS and SNS, Google Pub/Sub and Azure Service Bus, among others. They differ in the details, but they all give you the same building blocks from this Course: publish/subscribe, queues, at-least-once delivery and dead letters.
+</Step>
+
+<Step id="a-bus-with-the-same-shape" title="A bus with the same shape">
+The café's parts never call each other. Each one only calls `subscribe` and `publish` on whatever bus it's given. So the move to Kafka is a new class, `KafkaBus`, with the same methods as `MessageBus`:
+
+```python caption="KafkaBus.subscribe and publish, in cafe/kafka_bus.py at lesson-11-done"
+    def subscribe(self, event_type, name, handler):
+        # Each program runs one part of the café, so only that part's subscriptions count here.
+        if name == self.service:
+            super().subscribe(event_type, name, handler)
+
+    def publish(self, event):
+        self.store.append(event, self.current)
+        record = to_record(event)
+        if self.producer is None:
+            self.producer = Producer(
+                {
+                    "bootstrap.servers": self.servers,
+                    "acks": "all",  # wait until Kafka has safely stored it
+                    "enable.idempotence": True,  # Kafka drops a copy if a retry sends it twice
+                    "log_level": 3,  # errors only: warnings while Kafka is still starting are retried by themselves
+                }
+            )
+        self.producer.produce(topic_for(type(event)), key=event.correlation_id, value=json.dumps(record))
+        self.producer.flush(10)
+```
+
+`publish` no longer hands the event to handlers itself. It saves it in this part's own event store, then sends it to Kafka, to a **topic** named after the event's type, such as `cafe.OrderPlaced`. Its **key** is the event's correlation id, so within each topic, one order's events all go to the same partition and stay in order. `build_cafe` takes any bus, so the café's parts never know which one they've got:
+
+```python caption="build_cafe at lesson-11-done, in cafe/app.py"
+def build_cafe(store_path=None, deliver="in-order", dead_letters_path=None, bus=None):
+    """Makes every part of the café and connects each one to the bus. Without paths, everything is kept in memory.
+
+    Without a bus, it uses the in-process MessageBus. Any bus with the same subscribe, publish, handle and send
+    will do, such as KafkaBus: the parts of the café never know which one they're using.
+    """
+    bus = bus or MessageBus(EventStore(store_path), deliver, DeadLetters(dead_letters_path))
+```
+
+This is the Dependency Inversion Principle from the SOLID Principles Course: the café's parts depend on the idea of a bus, not on one particular bus. It's also why it pays to keep broker code at the edges of a system.
+
+In this Terminal Lab you'll check what the move to Kafka changed.
+
+<TerminalLab id="swap-the-bus" />
+</Step>
+
+<Step id="one-part-per-container" title="One part per container">
+`compose.yaml` in the practice repository starts Kafka and runs each part of the café in its own container, from one image. Each container runs `python -m cafe serve` with the name of its part:
+
+```yaml caption="The café's parts in compose.yaml at lesson-11-done"
+  kitchen:
+    <<: *part
+    command: ['serve', 'kitchen']
+  screen:
+    <<: *part
+    command: ['serve', 'screen']
+  stock:
+    <<: *part
+    command: ['serve', 'stock']
+  loyalty:
+    <<: *part
+    command: ['serve', 'loyalty']
+```
+
+Each part reads its topics as its own **consumer group**, named after itself. That's how Kafka does publish/subscribe and queues at the same time, from Lesson 3. Every group gets its own copy of every event, so the kitchen, screen, stock room and loyalty scheme all see each order. Inside one group, the work is shared, so if you ran three kitchen containers, each order would go to just one of them.
+
+The till isn't started with the others. It runs once per order, with `docker compose run --rm till order …`, like someone tapping an order into the till and walking away. Each part keeps its own small event store and dead letters in a volume, so the till's order numbers carry on between runs.
+
+In this Terminal Lab you'll start the café on Kafka and follow an order through it.
+
+<TerminalLab id="run-the-cafe-on-kafka" />
+</Step>
+
+<Step id="when-a-part-stops" title="When a part stops">
+Now the real test of a broker: what happens when a part isn't running? With the in-process bus, a stopped kitchen meant a dead letter you had to retry by hand. With Kafka, events simply wait. Each consumer group has a **committed offset**: a bookmark saying how far it has read. The kitchen commits its offset only after it has handled an event, so when it comes back it carries on from its bookmark, and nothing is missed.
+
+That's **at-least-once delivery**: if the kitchen crashes after making an order but before committing, it will get that order again. That's exactly why the café's parts are idempotent consumers, from Lesson 8.
+
+Two more things from earlier Lessons turn up for real here:
+
+- **Ordering.** Kafka keeps events in order only within one partition of one topic. The screen reads two topics, `cafe.OrderPlaced` and `cafe.OrderReady`, so it can sometimes see "ready" before "preparing". The screen from Lesson 8 never moves backwards, so it copes.
+- **Tracing.** Each part publishes with its own ids, such as `till-0001` and `kitchen-0001`, but the correlation id travels with every event, so one order can still be followed across every program.
+
+In this Terminal Lab you'll stop the kitchen, place an order, and watch it catch up.
+
+<TerminalLab id="a-part-stops" />
+
+<PreferenceBlock for="hands-on" title="Watch the events go by">
+
+With the café running, open a second terminal in `learn-eda-practice` and run `docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic cafe.OrderPlaced`. Place a few orders from the first terminal and watch each event appear as JSON, correlation id and all. Press Ctrl+C to stop watching.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="what-you-have-built" title="What you have built">
+Look back at the café. It started as a till that called every other part and waited, so one broken part stopped every order. Now each part runs on its own, talks only through events, and copes with events that arrive twice, late or out of order. Every event is kept, so you can rebuild state, build new read models and trace any order. Old events still work after their shape changes. And the same code runs inside one Python program for testing, or across containers on a real broker.
+
+That's event-driven architecture. It isn't free: there are more moving parts, flows are harder to follow, and the data in different parts is only **eventually consistent**. Use it where parts really need to change, scale or fail on their own, and keep simple direct calls where they don't.
+
+The Kafka Course is the natural next step: it covers topics, partitions, brokers and clusters, delivery guarantees and running Kafka in the cloud, using the same Learn Café.
+</Step>
+
+<KeyPoints>
+- A message broker stores events safely and delivers them between separate programs, so parts can stop, restart and scale on their own.
+- Because the café's parts only talk to "the bus", swapping in KafkaBus changed none of them.
+- Each part reads as its own consumer group: every group gets every event, and work is shared inside a group.
+- Committing offsets only after handling gives at-least-once delivery, which idempotent consumers make safe.
+- Kafka keeps order only within one partition of one topic, so consumers must still cope with late events.
+</KeyPoints>

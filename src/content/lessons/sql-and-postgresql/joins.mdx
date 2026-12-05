@@ -1,0 +1,288 @@
+---
+title: Joins
+description: Join the café's orders, order lines and menu items with inner and left joins, see what right and full joins keep, find what's missing with a left join, and spot and fix the duplicated rows a one-to-many join makes.
+estimatedMinutes: 30
+recommendedLessons:
+  - sql-and-postgresql/querying-with-select
+  - sql-and-postgresql/filtering-sorting-limiting
+  - sql-and-postgresql/grouping-aggregates
+  - sql-and-postgresql/tables-rows-types
+  - sql-and-postgresql/why-databases
+relatedCheatsheets:
+  - sql-essentials
+  - joins-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    PostgreSQL: '19.0'
+    psql: '19.0'
+    Docker: '29.10.1'
+    Docker Compose: '5.8.1'
+---
+
+<Overview>
+The café's database doesn't keep an order in one place. The order itself (who, when, which channel) is a row in `orders`. What was bought is in `order_lines`, one row per item. And the names and prices of the items are in `menu_items`. Each table holds one kind of thing, and they point at each other with ids. That keeps the data tidy, but it means almost every useful question, such as "what did Amir buy last week?", needs rows from two or three tables at once.
+
+A **join** is how you ask that question. It pairs up rows from two tables wherever a condition you choose is true, usually "this id matches that id", and gives you one answer with columns from both. Joins are the part of SQL people use most after `SELECT` and `WHERE`, and the part that most often gives an answer that looks right but isn't.
+
+This Lesson teaches the four kinds of join. An **inner join** keeps only rows that match. A **left join** keeps every row from the first table, matched or not, which is how you find things that are missing, such as a menu item nobody has ordered. **Right** and **full** joins do the same from the other side, or from both sides. Then you'll meet the classic join mistake: rows that come back two or three times because one order has many lines, and counts that quietly double.
+
+In four Terminal Labs you'll join order lines to the menu, keep walk-in orders with a left join and find customers who've never ordered, match the stock room to its suppliers both ways, and track down a duplicated order and fix it. Start the café first: in the `learn-sql-practice` folder, run `docker compose up --detach --wait`.
+</Overview>
+
+<Step id="split-across-tables" title="One order, three tables">
+Look at the café's first order of the year. The order itself is one row in `orders`:
+
+```text caption="Order 1 in the orders table"
+cafe=# SELECT order_id, customer_id, ordered_at, channel, status FROM orders WHERE order_id = 1;
+ order_id | customer_id |       ordered_at       | channel |  status
+----------+-------------+------------------------+---------+-----------
+        1 |             | 2026-01-01 07:01:15+00 | counter | collected
+(1 row)
+```
+
+It doesn't say what was bought. That's in `order_lines`, one row for each item on the order:
+
+```text caption="Order 1's lines only hold menu item ids"
+cafe=# SELECT order_line_id, menu_item_id, quantity, unit_price FROM order_lines WHERE order_id = 1;
+ order_line_id | menu_item_id | quantity | unit_price
+---------------+--------------+----------+------------
+             1 |           26 |        1 |       6.00
+             2 |            3 |        1 |       3.20
+             3 |           12 |        1 |       3.50
+(3 rows)
+```
+
+And the lines don't say "Falafel wrap": they say `26`, the id of a row in `menu_items`. Each table keeps one kind of thing, and the columns that end in `_id` link them together:
+
+| This column              | Points at                    | How many on each side                          |
+| ------------------------ | ---------------------------- | ---------------------------------------------- |
+| `orders.customer_id`     | `customers.customer_id`      | one customer has many orders                   |
+| `order_lines.order_id`   | `orders.order_id`            | one order has many lines                       |
+| `order_lines.menu_item_id` | `menu_items.menu_item_id`  | one menu item appears on many lines            |
+| `stock.supplier_id`      | `suppliers.supplier_id`      | one supplier supplies many stock items         |
+
+A column that points at another table's id is called a **foreign key**. "One has many" is called a **one-to-many** relationship, and you'll see why it matters at the end of this Lesson. Why the café's data is split up like this is a question of design, taught in the Databases & Data Modelling Course. Here you'll learn to put it back together.
+</Step>
+
+<Step id="inner-join" title="Inner join: pair up the rows that match">
+A **join** puts two tables side by side and pairs up their rows. You say which rows belong together with **`ON`** and a condition, almost always "this id equals that id":
+
+```sql caption="The shape of a join"
+SELECT columns
+FROM order_lines AS ol
+JOIN menu_items AS mi ON mi.menu_item_id = ol.menu_item_id
+WHERE ol.order_id = 1;
+```
+
+For each order line, PostgreSQL finds the menu item whose `menu_item_id` matches, and glues the two rows together into one. The answer can use columns from both. A plain `JOIN` is an **inner join** (you can write `INNER JOIN` if you like): it only gives you rows that found a match.
+
+Three habits make joins easier to read and write:
+
+| Habit                                  | Example                          | Why                                                         |
+| -------------------------------------- | -------------------------------- | ----------------------------------------------------------- |
+| Give each table a short **alias**      | `order_lines AS ol`              | Saves typing; the `AS` is optional                          |
+| Put the table in front of every column | `ol.quantity`, `mi.name`         | Says exactly where each column comes from                   |
+| Always add `ORDER BY`                  | `ORDER BY ol.order_line_id`      | Without it, a join can return rows in any order it likes    |
+
+The second habit isn't only about style. `order_lines` and `menu_items` both have a column called `menu_item_id`, so if you write just `menu_item_id`, PostgreSQL stops with "column reference is ambiguous". It won't guess.
+
+The table after `FROM` is called the **left** table, and the one after `JOIN` the **right** table. For an inner join that doesn't matter, but it will in a moment.
+
+In this Terminal Lab you'll reset the café, open psql, look at order 1's lines, and join them to the menu so the ids turn into names. Then you'll make the ambiguous mistake on purpose, and chain a third table on.
+
+<TerminalLab id="join-order-lines-to-menu" />
+</Step>
+
+<Step id="chain-joins" title="Chain joins across three or four tables">
+Joins chain. Each new `JOIN` adds one more table, linked by its own `ON` to a table that's already in the query. To see who bought what, start from `orders`, join the customer, then the lines, then the menu:
+
+```text caption="Four tables: the order, its customer, its lines and their names"
+cafe=# SELECT o.order_id, c.name AS customer, mi.name AS item, ol.quantity
+cafe-#   FROM orders AS o
+cafe-#   JOIN customers AS c ON c.customer_id = o.customer_id
+cafe-#   JOIN order_lines AS ol ON ol.order_id = o.order_id
+cafe-#   JOIN menu_items AS mi ON mi.menu_item_id = ol.menu_item_id
+cafe-#  WHERE o.order_id BETWEEN 2 AND 5
+cafe-#  ORDER BY o.order_id, ol.order_line_id;
+ order_id |   customer    |        item        | quantity
+----------+---------------+--------------------+----------
+        2 | Ben Murphy    | Cappuccino         |        1
+        3 | Lily Begum    | Fresh orange juice |        1
+        5 | Erin Campbell | Flat white         |        1
+        5 | Erin Campbell | Peppermint tea     |        1
+(4 rows)
+```
+
+psql's prompt changes to `cafe-#` while a statement carries on over several lines, until the semicolon ends it. Two columns are called `name`, so `AS customer` and `AS item` give them clearer headings.
+
+Read a chain like a path: orders → customers, orders → order lines → menu items. Every `ON` should follow one of the links in the table in the last Step. If you can't say which link an `ON` follows, it's probably wrong.
+
+Two things in that answer are worth noticing. Order 5 appears twice, once for each line. And order 4 isn't there at all, even though you asked for orders 2 to 5. The next two Steps explain both.
+
+<PreferenceBlock for="visual" title="Draw the path first">
+
+Before you write a join, draw the tables as boxes and the links as arrows: `customers ← orders ← order_lines → menu_items`. Then write one `JOIN … ON` for each arrow you need to walk along. If your query has a `JOIN` that isn't an arrow on your drawing, ask why it's there.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="left-join" title="Left join: keep every row from the left">
+Order 4 went missing because it has no customer. About one order in five is a walk-in at the counter, with no loyalty card, so its `customer_id` is `NULL`. `NULL` never equals anything, so the inner join found no customer for it, and **an inner join drops any row that has no match**, without a word:
+
+```text caption="Joining customers drops 21,120 walk-in orders"
+cafe=# SELECT count(*) FROM orders;
+ count
+-------
+ 99977
+(1 row)
+
+cafe=# SELECT count(*) FROM orders AS o JOIN customers AS c ON c.customer_id = o.customer_id;
+ count
+-------
+ 78857
+(1 row)
+
+cafe=# SELECT count(*) FROM orders AS o LEFT JOIN customers AS c ON c.customer_id = o.customer_id;
+ count
+-------
+ 99977
+(1 row)
+```
+
+`count(*)` counts the rows in the answer; the next Lesson covers it properly. A report of takings by customer built on that inner join would leave out a fifth of the café's sales.
+
+**`LEFT JOIN`** (or `LEFT OUTER JOIN`) fixes it. It keeps **every row from the left table**, the one after `FROM`. Rows that match are paired as usual. Rows with no match are kept anyway, and every column from the right table is `NULL` for them.
+
+| Join         | Keeps rows from the left table… | Right-hand columns when there's no match |
+| ------------ | ------------------------------- | ---------------------------------------- |
+| `JOIN`       | only when they match            | (the row is dropped)                     |
+| `LEFT JOIN`  | always                          | `NULL`                                   |
+
+Those `NULL`s are useful in their own right. Left join every menu item to its order lines, and the items with a `NULL` order line are the ones **nobody has ordered**. Keep only those with `WHERE ol.order_line_id IS NULL`. The same pattern finds customers who have never placed an order, suppliers with no stock, or any "A with no B".
+
+psql shows `NULL` as a blank, which is easy to miss. In this Terminal Lab you'll first make it print `(null)` instead, then compare an inner and a left join on the first five orders, and find a menu item and eleven customers with nothing to match.
+
+<TerminalLab id="keep-rows-with-left-join" />
+</Step>
+
+<Step id="right-and-full-joins" title="Right and full joins: keep the other side, or both">
+A left join keeps everything from the left. Two more joins cover the other cases:
+
+| Join          | Keeps every row from | No match on the other side gives |
+| ------------- | -------------------- | -------------------------------- |
+| `JOIN`        | neither              | the row is dropped               |
+| `LEFT JOIN`   | the left table       | `NULL`s on the right             |
+| `RIGHT JOIN`  | the right table      | `NULL`s on the left              |
+| `FULL JOIN`   | both tables          | `NULL`s on whichever side is missing |
+
+A **`RIGHT JOIN`** is a left join written the other way round: `stock RIGHT JOIN suppliers` keeps every supplier, the same as `suppliers LEFT JOIN stock`. Most people swap the tables and write a left join instead, because it reads more naturally: "start from the suppliers, and bring in their stock if there is any". You'll still meet `RIGHT JOIN` in other people's queries, so it's worth knowing.
+
+A **`FULL JOIN`** (`FULL OUTER JOIN`) keeps **every row from both tables**. It's the tool for comparing two lists that should match but might not. The café's stock room is a good example. Every ingredient should have a supplier, and every supplier should supply something, but:
+
+- `cocoa powder` and `vanilla syrup` have no supplier (`supplier_id` is `NULL`);
+- Sweet Things Syrups is on file but supplies nothing.
+
+An inner join hides all three. A left join from `stock` shows the two ingredients; a right join to `suppliers` shows the supplier. Only a full join shows all three gaps at once.
+
+**Where you put a condition matters** in a left (or right, or full) join. `WHERE` runs after the join has made its rows. If you test a right-hand column in `WHERE`, the rows with `NULL`s there fail the test and vanish, and your left join quietly becomes an inner join. Put tests on the right-hand table in the join's `ON` (with `AND`) instead: there they only decide what matches, and never remove a row from the left.
+
+In this Terminal Lab you'll match the stock room to its suppliers with inner, right and full joins, then watch a `WHERE` undo a left join and fix it by moving the test into `ON`.
+
+<TerminalLab id="match-stock-and-suppliers" />
+
+<PreferenceBlock for="listening" title="Say which side survives">
+
+Say each join out loud as a sentence before you write it. "Every supplier, and their stock if they have any" is `suppliers LEFT JOIN stock`. "Every ingredient and every supplier, matched where they can be" is `stock FULL JOIN suppliers`. "Only ingredients that have a supplier" is a plain `JOIN`. If your sentence starts with "every", it's not an inner join.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="duplicated-rows" title="Duplicated rows: one order, many lines">
+Here's the mistake almost everyone makes with joins. Amir Morgan, customer 42, asks which of his January orders had a coffee in them. You join his orders to their lines and the menu, keep the coffee lines, and select the order's id and time. Back come ten rows, with order 16016 three times.
+
+Nothing is broken. A join makes **one row for each pair that matches**. One order has many lines (it's one-to-many), so an order with three coffee lines matches three times, and appears three times. The question you wrote was really "which coffee **lines** did Amir buy?", not "which **orders**?".
+
+| You join…                         | One row of the answer means… |
+| --------------------------------- | ---------------------------- |
+| `orders` alone                    | one order                    |
+| `orders` to `order_lines`         | one order **line**           |
+| `orders` to `customers`           | one order (each order has at most one customer) |
+| `customers` to `orders`           | one order, so a customer repeats once per order |
+
+Joining "up" a one-to-many link (from lines to their order, or from orders to their customer) never adds rows. Joining "down" it (from an order to its lines) can make many rows from one.
+
+You can fix it in several ways, depending on what you meant:
+
+| Fix                               | When to use it                                                        |
+| --------------------------------- | --------------------------------------------------------------------- |
+| **`SELECT DISTINCT`**             | You only need columns from the "one" side, and want each row once     |
+| **`WHERE EXISTS (…)`**            | You're asking "is there at least one matching line?"; no copies are ever made |
+| Drop the join                     | You joined a table you don't actually use                            |
+| Group and count (next Lesson)     | You want one row per order with a total or count from its lines      |
+
+Duplicates hurt most when you count or total. Amir has 44 orders, but `count(*)` with his order lines joined in says 83. It doesn't error, and 83 looks believable. So before you count or add up anything from a join, ask yourself: **what does one row mean now?**
+
+In this Terminal Lab you'll answer Amir, spot the repeats, see why they happen, and fix them twice.
+
+<TerminalLab id="spot-duplicated-rows" />
+</Step>
+
+<Step id="join-mistakes" title="Check a join before you trust it">
+A join with a mistake in it rarely fails. It gives you an answer, and the answer looks fine. These are the mistakes to check for:
+
+**Joining on the wrong columns.** This joins stock to suppliers on `stock_id` instead of `supplier_id`. Every row matches something, so it looks plausible, but it says oat milk comes from a bakery:
+
+```text caption="The wrong ON: stock_id = supplier_id pairs rows by accident"
+cafe=# SELECT st.ingredient, s.name FROM stock AS st JOIN suppliers AS s ON s.supplier_id = st.stock_id ORDER BY st.stock_id;
+  ingredient  |         name
+--------------+----------------------
+ coffee beans | Bean There Roasters
+ whole milk   | Green Valley Dairy
+ skimmed milk | Oat & About
+ oat milk     | Riverside Bakery
+ soya milk    | Leaf & Kettle
+ almond milk  | Fresh Fields Grocers
+ croissants   | Sweet Things Syrups
+(7 rows)
+```
+
+**Leaving out the condition.** PostgreSQL won't run a `JOIN` without `ON`. But the older way of writing a join, with a comma between the tables and the condition in `WHERE`, runs happily if you forget the condition, and pairs **every** row with **every** row. That's called a **cross join**, and 30 menu items times 7 suppliers is 210 rows of nonsense:
+
+```text caption="No ON at all is an error; a comma with no condition is a cross join"
+cafe=# SELECT st.ingredient, s.name FROM stock AS st JOIN suppliers AS s;
+ERROR:  syntax error at or near ";"
+LINE 1: ... st.ingredient, s.name FROM stock AS st JOIN suppliers AS s;
+                                                                      ^
+cafe=# SELECT count(*) FROM menu_items, suppliers;
+ count
+-------
+   210
+(1 row)
+```
+
+So write joins with `JOIN … ON`, never with commas. Then a forgotten condition is an error, not a silent mess.
+
+Before you trust a join, run through this checklist:
+
+| Check                                               | How                                                        |
+| --------------------------------------------------- | ---------------------------------------------------------- |
+| Does every `ON` follow a real link?                 | A foreign key points at the id it names                    |
+| Did an inner join drop rows you needed?             | Compare `count(*)` with a left join                         |
+| Did a one-to-many join repeat rows?                 | Compare `count(*)` with the "one" table on its own          |
+| Does a `WHERE` undo a left join?                    | Tests on the right-hand table belong in `ON`               |
+| Are the rows in a fixed order?                      | Add `ORDER BY`                                              |
+
+<PreferenceBlock for="hands-on" title="Try it on your own café">
+
+Build the Practice Repository with `bash learn/src/practice/sql-practice/setup.sh --force --lesson 5`, then in psql answer these with joins: which suppliers supply something that is below its reorder level; which loyalty customers ordered a Falafel wrap on 30 June (each customer once); and which menu items have never been ordered through the app. Check each answer with the table above before you believe it.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A join pairs rows from two tables wherever its `ON` condition is true, usually a foreign key matching an id. Give tables aliases and put the alias in front of every column.
+- An inner `JOIN` keeps only rows that match, so walk-in orders with a `NULL` `customer_id` disappear. A `LEFT JOIN` keeps every row from the left table, with `NULL`s where nothing matched; add `WHERE … IS NULL` to find what's missing.
+- A `RIGHT JOIN` keeps every row from the right table (most people swap the tables and use a left join), and a `FULL JOIN` keeps every row from both. In outer joins, put tests on the optional side in `ON`, not `WHERE`.
+- Joining down a one-to-many link makes one row per line, not per order, so rows repeat and counts grow. Fix it with `DISTINCT`, `EXISTS`, or by not joining what you don't need, and always ask what one row means.
+</KeyPoints>

@@ -1,0 +1,344 @@
+---
+title: Automating Café Jobs
+description: Schedule the Learn Café's nightly report and menu backup with cron, find out why a script that works by hand fails under cron and fix it, keep a log, stop two runs overlapping with flock, and see when a systemd timer is the better choice.
+estimatedMinutes: 30
+recommendedLessons:
+  - command-line/environment-variables-path
+  - command-line/pipes-redirection
+  - command-line/processes-jobs
+  - bash-scripting/exit-codes-failing-safely
+  - bash-scripting/linting-testing-scripts
+relatedCheatsheets:
+  - writing-safe-scripts
+lastVerified:
+  date: 2026-12-05
+  tools:
+    bash: '5.2.37'
+    GNU coreutils: '9.7'
+    GNU sed: '4.9'
+    Git: '2.47'
+    cron: '3.0pl1'
+    util-linux: '2.41.5'
+    shellcheck: '0.12.0'
+    bats-core: '1.14.0'
+---
+
+<Overview>
+A script you have to remember to run is only half automated. The last step is to let the computer run it for you, on a **schedule**: every night at half past eleven, every Monday morning, every fifteen minutes. On Linux and macOS, the classic tool for that is **cron**, a program that runs in the background and starts your jobs at the times you give it.
+
+The Learn Café wants its nightly jobs to run by themselves after closing: check the scripts, write the sales report for the latest day and back up the menus. Sam has already written `scripts/nightly.sh` to do all three, and it works perfectly when Sam types it. Under cron, it fails, and nobody sees the error. That's the most common surprise with cron, and once you know why it happens, it's easy to fix.
+
+In this Lesson you'll write a **crontab** entry for a given time, find out why cron gives a script a much smaller world than your terminal does, and fake that world with `env -i` so you can see the failure yourself. Then you'll fix the script, send everything it prints to a log file, and use `flock` so two runs can never overlap. Last, you'll see when a **systemd timer** is a better choice than cron.
+
+There are three Terminal Labs: install the café's crontab, make the nightly script fail the way cron would, and run the fixed script with its log and lock. To follow along on your own computer, build a fresh copy of the café's scripts folder: from the folder above, run `bash learn/src/practice/bash-practice/setup.sh --force --lesson 10`, then `cd learn-bash-practice`. It needs shellcheck and bats from the last Lesson (`bash tools/install.sh`).
+</Overview>
+
+<Step id="nightly-jobs" title="The café's nightly jobs">
+Here's the script Sam wants to run every night at 23:30, after the café closes:
+
+```bash caption="scripts/nightly.sh at the start of this Lesson"
+#!/usr/bin/env bash
+# The café's nightly jobs: check the scripts, write a report on the latest till export, and back up the menus.
+# Usage: scripts/nightly.sh   (from the learn-bash-practice folder)
+set -euo pipefail
+
+scripts/check.sh >/dev/null
+
+mkdir -p reports
+exports=(till/*.csv)
+latest="${exports[-1]}"
+day="$(basename "$latest" .csv)"
+scripts/sales-report.sh "$latest" >"reports/$day.txt"
+echo "Wrote reports/$day.txt"
+
+scripts/backup-menus.sh
+echo "Nightly jobs finished"
+```
+
+It runs the lint and tests from the last Lesson first, so a broken script never writes a report. Then it picks the newest till export (the last one in the list, `${exports[-1]}`; a negative index needs Bash 4.2 or newer) and saves its report, and backs up the menus with the script from [Exit Codes & Failing Safely](/courses/bash-scripting/exit-codes-failing-safely/).
+
+Run by hand, from the café's folder, it works:
+
+```text caption="scripts/nightly.sh, run by hand"
+$ scripts/nightly.sh
+Wrote reports/2026-12-05.txt
+Backed up 3 menu files to backups/menus-2026-12-04.tar.gz
+Nightly jobs finished
+```
+
+The backup's name uses the day the script runs (4 December 2026 when this Lesson was checked), so yours will show today's date. The report is for 5 December, the newest export in `till/`.
+
+Notice the usage line says "from the learn-bash-practice folder". Every path in the script, such as `scripts/check.sh` and `till/*.csv`, is **relative**: it only makes sense from inside that folder. Remember that; it's about to matter.
+</Step>
+
+<Step id="crontab-syntax" title="Crontab: five fields and a command">
+cron reads its jobs from a **crontab** (cron table): a text file with one job per line. Each line has **five time fields**, then the command to run:
+
+| Field | Meaning          | Allowed values                        |
+| ----- | ---------------- | ------------------------------------- |
+| 1     | Minute           | 0–59                                  |
+| 2     | Hour             | 0–23 (24-hour clock)                  |
+| 3     | Day of the month | 1–31                                  |
+| 4     | Month            | 1–12                                  |
+| 5     | Day of the week  | 0–7 (0 and 7 are both Sunday, 1 is Monday) |
+
+A `*` means "every". So `30 23 * * *` reads as "minute 30, hour 23, every day of the month, every month, every day of the week": 23:30 every night. A few more café examples:
+
+| Crontab times  | When it runs                                       |
+| -------------- | -------------------------------------------------- |
+| `30 23 * * *`  | 23:30 every night: the nightly jobs                |
+| `0 6 * * 1`    | 06:00 every Monday: the stock check, before ordering |
+| `*/15 * * * *` | Every 15 minutes (`*/15` means "every 15th")       |
+| `0 9 1 * *`    | 09:00 on the 1st of every month                    |
+| `0 18 * * 1-5` | 18:00 Monday to Friday (`1-5` is a range)          |
+| `* * * * *`    | Every minute: handy for testing, never for real    |
+
+The café keeps its crontab in the folder, as `cron/nightly.cron`, so it's saved in Git with the scripts. Lines starting with `#` are comments, and the little drawing labels the five fields:
+
+```text caption="cron/nightly.cron"
+# The café's crontab. Install it with: crontab cron/nightly.cron
+# ┌───────── minute (0-59)
+# │  ┌────── hour (0-23)
+# │  │  ┌─── day of the month (1-31)
+# │  │  │ ┌─ month (1-12)
+# │  │  │ │ ┌ day of the week (0-7, 0 and 7 are Sunday)
+# │  │  │ │ │
+  30 23 * * * $HOME/learn-bash-practice/scripts/nightly.sh
+```
+
+The command uses the script's **full path**, `$HOME/learn-bash-practice/scripts/nightly.sh`, because cron doesn't start in the café's folder. The shell that cron starts fills in `$HOME` with your home folder.
+
+Three `crontab` commands manage your jobs:
+
+| Command                    | What it does                                                           |
+| -------------------------- | ---------------------------------------------------------------------- |
+| `crontab -l`               | Lists your crontab                                                     |
+| `crontab cron/nightly.cron` | **Replaces** your whole crontab with the file                          |
+| `crontab -e`               | Opens your crontab in an editor; cron uses it as soon as you save      |
+
+Each user has one crontab, so `crontab FILE` throws away whatever was there before. Keeping it in a file in Git, as the café does, means you never lose it. (`crontab -r` removes it completely, with no "are you sure?", so take care: it's right next to `-e` on the keyboard.)
+
+<TerminalLab id="install-the-crontab" />
+</Step>
+
+<Step id="cron-environment" title="Why it works by hand but not under cron">
+Your terminal sets up a lot for you: your **current folder**, a long `PATH` (from [Environment Variables & PATH](/courses/command-line/environment-variables-path/)), and everything in your `.bashrc`. cron does none of that. When it runs a job, it gives it a tiny **environment**:
+
+- It starts in your **home folder**, not the café's folder.
+- `PATH` is just **`/usr/bin:/bin`**, so commands in `/usr/local/bin` or `~/.local/bin` aren't found.
+- It runs the line with **`/bin/sh`**, not Bash, and doesn't read your `.bashrc` or `.profile`. Apart from `HOME` and `PATH`, it sets only a couple of variables, such as `LOGNAME` and `SHELL`.
+- Anything the job prints is **emailed** to you. Most laptops have no mail set up, so it's simply lost.
+
+The café tried it with real cron, with a crontab line set to run every minute. A minute later, there was no report and no error message anywhere:
+
+```text caption="One minute after cron ran the nightly jobs, at the start of this Lesson"
+$ ls reports
+ls: cannot access 'reports': No such file or directory
+```
+
+To see what went wrong, you can **fake cron's environment** in your terminal. `env -i` runs a command with an empty environment, and you add back only what cron gives:
+
+```bash caption="Run the nightly jobs the way cron would, from your home folder"
+cd ~
+env -i HOME="$HOME" PATH=/usr/bin:/bin /bin/sh -c '$HOME/learn-bash-practice/scripts/nightly.sh'
+```
+
+The single quotes stop your shell filling in `$HOME`, so the `/bin/sh` inside does it, as it would under cron. In the Lab you'll find two separate problems this way, one after the other.
+
+<TerminalLab id="fail-like-cron" />
+</Step>
+
+<Step id="fix-for-cron" title="Fix it: the right folder and a fixed PATH">
+Both problems come from the script assuming the world your terminal gives it. The fix is to make the script set up its own world, right at the top, so it works the same however it's started.
+
+**Problem 1: the wrong folder.** cron starts in your home folder, so `scripts/check.sh` doesn't exist there. The fix is to `cd` into the café's folder first. The script knows where it lives: `$0` is the script's own path, `dirname` cuts off the file name, and `/..` goes up one level from `scripts` to the café's folder. You met this line in the last Lesson's stock check:
+
+```bash caption="Go to the folder above this script's, wherever it was started from"
+cd "$(dirname "$0")/.."
+```
+
+**Problem 2: a tiny PATH.** cron's `PATH` is only `/usr/bin:/bin`, but shellcheck and bats are in `/usr/local/bin` on the Lab's machine and in `~/.local/bin` if you used `tools/install.sh`. So the script sets its own `PATH`, listing every place its tools might be:
+
+```bash caption="Say exactly where to find the tools"
+PATH="$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
+```
+
+Setting `PATH` inside the script is better than relying on whoever starts it. It changes `PATH` only for this script and anything it runs, not for you.
+
+**On a Mac**, there's one more catch. The shebang `#!/usr/bin/env bash` looks for `bash` using cron's `PATH`, **before** the script's own `PATH` line runs, so it finds the Mac's old `/bin/bash` 3.2. That breaks `${exports[-1]}` with `bad array subscript`. Put a `PATH` line at the top of your crontab, so `env` finds Homebrew's Bash 5 first:
+
+```text caption="On a Mac: the first line of your crontab"
+PATH=/opt/homebrew/bin:/usr/bin:/bin
+```
+
+Also on a Mac, cron may not be allowed to read files in your Documents or Desktop folders. If a job fails with `Operation not permitted`, give `/usr/sbin/cron` **Full Disk Access** in System Settings › Privacy & Security.
+</Step>
+
+<Step id="log-and-lock" title="Keep a log, and never run twice at once">
+Two more things make a scheduled job safe to leave alone.
+
+**A log.** cron's email usually goes nowhere, so the script should write down what happened itself. One line does it: **`exec >>logs/nightly.log 2>&1`**. `exec` with only redirections (and no command) changes where the rest of the **script's own** output goes: `>>` adds stdout to the end of the log, and `2>&1` sends stderr to the same place (as in [Pipes & Redirection](/courses/command-line/pipes-redirection/)). A line with the date at the start and the end of each run shows when it ran and whether it finished.
+
+**A lock.** What if one night's jobs are still running when the next run starts, or someone runs `scripts/nightly.sh` by hand at 23:30? Two copies writing the same report and backup at once could leave both half-written. A **lock** stops that: the first run takes it, and any other run that can't get it gives up. **`flock`** gives you one:
+
+```bash caption="Take the lock, or stop if another run already holds it"
+exec 9>logs/nightly.lock
+if ! flock -n 9; then
+  echo "Another nightly run is still going, so this one is stopping"
+  exit 1
+fi
+```
+
+`exec 9>logs/nightly.lock` opens the lock file as **file descriptor 9**, a numbered handle, like 1 for stdout and 2 for stderr (9 is just a number nothing else is using). `flock -n 9` locks it. `-n` means "don't wait": if another run holds the lock, fail at once. The lock is let go automatically when the script ends, even if it crashes, so it can never get stuck.
+
+`flock` comes with Linux (in **util-linux**). **On a Mac**, install it first: `brew install flock`.
+
+Here's the finished script, with all four fixes, and a second job for the crontab: the stock check every Monday at 06:00, so the order can go in before the café opens. That line sends the stock check's output to its own log with `>>…/logs/stock.log 2>&1`, because `stock-check.sh` doesn't keep a log itself.
+
+<TryIt>
+
+```bash caption="Replace scripts/nightly.sh with the version that works under cron"
+cat > scripts/nightly.sh <<'EOF'
+#!/usr/bin/env bash
+# The café's nightly jobs: check the scripts, write a report on the latest till export, and back up the menus.
+# Usage: scripts/nightly.sh   (from any folder: cron runs it from your home folder)
+# Everything it prints goes to logs/nightly.log, and a second copy won't start while one is still running.
+set -euo pipefail
+
+# cron gives a script a tiny PATH (/usr/bin:/bin), so say where the tools are: ~/.local/bin is where
+# tools/install.sh puts shellcheck and bats, and /opt/homebrew/bin is Homebrew on a Mac.
+PATH="$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
+
+# cron starts in your home folder, so go to the practice folder first: the one above this script's.
+cd "$(dirname "$0")/.."
+
+# From here on, send everything (output and errors) to the end of the log, with the time on each run.
+mkdir -p logs reports
+exec >>logs/nightly.log 2>&1
+echo "== $(date '+%F %T') nightly run starting"
+
+# Hold a lock while the jobs run: flock -n gives up at once if another run already holds it.
+if ! command -v flock >/dev/null; then
+  echo "flock is needed to stop two runs overlapping (on a Mac: brew install flock)"
+  exit 1
+fi
+exec 9>logs/nightly.lock
+if ! flock -n 9; then
+  echo "Another nightly run is still going, so this one is stopping"
+  exit 1
+fi
+
+scripts/check.sh >/dev/null
+
+exports=(till/*.csv)
+latest="${exports[-1]}"
+day="$(basename "$latest" .csv)"
+scripts/sales-report.sh "$latest" >"reports/$day.txt"
+echo "Wrote reports/$day.txt"
+
+scripts/backup-menus.sh
+echo "== $(date '+%F %T') nightly run finished"
+EOF
+```
+
+```bash caption="Add the Monday stock check to the café's crontab"
+cat >> cron/nightly.cron <<'EOF'
+# Every Monday at 06:00, the stock check, so the order can go in before the café opens.
+  0  6  * * 1 $HOME/learn-bash-practice/scripts/stock-check.sh --low >>$HOME/learn-bash-practice/logs/stock.log 2>&1
+EOF
+```
+
+</TryIt>
+
+`cat >>` adds to the end of the file instead of replacing it. If you made the `cd` change with `sed` in the last Lab, this replaces it; the new version has the same line. In the Lab, you'll run the fixed script the way cron would, read its log, then hold the lock yourself and watch a second run stop.
+
+<TerminalLab id="log-and-lock" />
+
+<PreferenceBlock for="hands-on" title="Watch a lock being waited for">
+
+Try `flock` without `-n`. In one terminal, run `flock logs/nightly.lock sleep 20`. In a second, run `flock logs/nightly.lock echo got it`: it waits until the first lets go, then prints. That's the difference `-n` makes: the nightly script gives up straight away instead of piling up behind a stuck run.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="real-cron-run" title="Watch cron run it for real">
+Faking cron with `env -i` is quick, but it's worth watching the real thing once. Use a crontab line that runs **every minute**, wait just over a minute, read the log, then put the café's real crontab back.
+
+On most Linux computers cron is already running. In a container or WSL, start it first with `sudo service cron start`.
+
+<TryIt>
+
+```bash caption="Run the nightly jobs under real cron, once a minute, then put the real crontab back"
+sudo service cron start
+echo '* * * * * $HOME/learn-bash-practice/scripts/nightly.sh' | crontab -
+crontab -l
+sleep 70
+tail -n 4 logs/nightly.log
+crontab cron/nightly.cron
+```
+
+</TryIt>
+
+`crontab -` reads the new crontab from the pipe instead of a file. Here's what it printed when this Lesson was checked:
+
+```text caption="The output, from the lab image on 4 December 2026"
+Starting periodic command scheduler: cron.
+* * * * * $HOME/learn-bash-practice/scripts/nightly.sh
+== 2026-12-04 14:54:01 nightly run starting
+Wrote reports/2026-12-05.txt
+Backed up 3 menu files to backups/menus-2026-12-04.tar.gz
+== 2026-12-04 14:54:02 nightly run finished
+```
+
+cron started the script at one second past the minute (`14:54:01`), from the home folder, with its tiny `PATH`, and this time everything worked. The log shows exactly when it ran. Don't forget the last line: an every-minute job left running would fill the log fast.
+</Step>
+
+<Step id="systemd-timers" title="When a systemd timer is better">
+Most Linux servers also have **systemd**, the program that starts and looks after services. It has its own scheduler: a **timer**. A timer is two small files: a **service** that says what to run, and a **timer** that says when. Here's the café's nightly job written that way. It's shown only as text: the Lab's machine, like most containers, doesn't run systemd.
+
+```ini caption="~/.config/systemd/user/cafe-nightly.service: what to run"
+[Unit]
+Description=Learn Café nightly jobs
+
+[Service]
+Type=oneshot
+ExecStart=%h/learn-bash-practice/scripts/nightly.sh
+```
+
+```ini caption="~/.config/systemd/user/cafe-nightly.timer: when to run it"
+[Unit]
+Description=Run the Learn Café nightly jobs at 23:30
+
+[Timer]
+OnCalendar=*-*-* 23:30:00
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target
+```
+
+`%h` is your home folder, and `OnCalendar=*-*-* 23:30:00` means "any year, any month, any day, at 23:30". You'd switch it on with `systemctl --user enable --now cafe-nightly.timer`.
+
+A systemd timer is the better choice when you need any of these:
+
+| You need…                     | cron                                                   | systemd timer                                                                |
+| ----------------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------- |
+| **Catch up on missed runs**   | If the laptop was off or asleep at 23:30, the job is simply skipped | `Persistent=true` runs it as soon as the computer is back on          |
+| **Logs without extra work**   | Output is emailed, or lost; you add your own log file  | Everything goes to the system log: `journalctl --user -u cafe-nightly`     |
+| **Wait for something first**  | No way to say "after the network is up"                | `After=` and `Wants=` lines make it wait for other services                 |
+| **Spread out the start time** | Every job starts exactly on the minute                 | `RandomizedDelaySec=` adds a random delay, so many servers don't all start at once |
+| **No overlapping runs**       | You need `flock`                                       | It won't start the service again while it's still running                   |
+
+cron is still the right choice for lots of jobs: it's simpler, it's on nearly every Unix-like system including macOS, and one line in a crontab is easy to read. Choose a timer when missed runs matter, when you want the system log, or when the job depends on other services. (macOS has its own scheduler, **launchd**, instead of systemd.)
+
+Whichever you use, the script needs the same care: its own `PATH`, its own folder, a log, and a lock or something that does the same job.
+</Step>
+
+<KeyPoints>
+- A crontab line is five time fields (minute, hour, day of month, month, day of week) then a command: `30 23 * * *` is 23:30 every night; use `crontab -l` to list, `crontab FILE` to install and `crontab -e` to edit.
+- cron runs a job from your home folder with `PATH=/usr/bin:/bin` and `/bin/sh`, so a script that works by hand can fail; fake it with `env -i HOME="$HOME" PATH=/usr/bin:/bin /bin/sh -c '…'`.
+- Fix it inside the script: `cd "$(dirname "$0")/.."` to its own folder and a `PATH=` line listing where its tools live.
+- `exec >>logs/nightly.log 2>&1` logs everything a scheduled script prints, and `exec 9>FILE` with `flock -n 9` stops a second run while one is still going.
+- A systemd timer is better when missed runs must catch up (`Persistent=true`), when you want logs in journald, or when the job depends on other services.
+</KeyPoints>

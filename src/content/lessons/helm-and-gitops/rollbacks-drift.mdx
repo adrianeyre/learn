@@ -1,0 +1,187 @@
+---
+title: Rollbacks & Drift
+description: Roll a bad release back with git revert, and unstick a sync that Argo CD keeps retrying with argocd app terminate-op. Then change prod by hand, watch Argo CD detect the drift and heal it, and learn when helm rollback is the right tool and when git revert is.
+estimatedMinutes: 30
+recommendedLessons:
+  - helm-and-gitops/promoting-between-environments
+  - git/undoing-things
+  - kubernetes-fundamentals/scaling-and-self-healing
+  - helm-and-gitops/installing-upgrading-releases
+  - helm-and-gitops/what-is-gitops
+relatedCheatsheets:
+  - gitops-at-a-glance
+  - helm-cli-essentials
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Argo CD: '3.6.4'
+    Helm: '4.3.2'
+    kind: '0.33.0'
+    Kubernetes: '1.37.0'
+    kubectl: '1.36.1'
+    Git: '2.54'
+---
+
+<Overview>
+Sooner or later, something goes wrong. This last Lesson covers the two kinds of trouble a GitOps setup meets, and how to get out of each.
+
+The first is a **bad release**: a change in Git that breaks the app. You'll push one on purpose, a tag for a café image that was never built, and watch Argo CD deploy it to `dev` and report it `Degraded`. You'll roll it back the GitOps way, with `git revert`, and meet a real-world snag: Argo CD is still busy retrying the bad change, so your fix waits. One command, `argocd app terminate-op`, clears the way.
+
+The second is **drift**: a change made straight to the cluster, behind Git's back. You'll scale prod by hand, and see how Argo CD notices it, shows you exactly what's different, and puts it back. You'll also see why `dev`, which **self-heals**, never even lets the drift last.
+
+Finally, you'll compare the two rollback tools. `helm rollback` goes back to an earlier Helm revision; `git revert` goes back by adding a commit. Which one you use depends on **who deploys**: Helm on its own, or a GitOps tool such as Argo CD. In three Terminal Labs you'll roll back a bad release, detect and heal drift, and check which history each tool can see.
+</Overview>
+
+<Step id="two-kinds-of-trouble" title="Two kinds of trouble">
+In GitOps, Git holds the **desired state** and the cluster holds the **live state**. Argo CD's job is to keep them the same. Things go wrong in one of two ways:
+
+| Trouble          | Where the change was made | Git and cluster agree? | The fix                                 |
+| ---------------- | ------------------------- | ---------------------- | --------------------------------------- |
+| **Bad release**  | In Git                    | Yes, both are wrong    | Change Git back: `git revert`           |
+| **Drift**        | In the cluster, by hand   | No: `OutOfSync`        | Put the cluster back: sync, or self-heal |
+
+A bad release is **Synced**, because the cluster does exactly what Git says. It's just that Git says the wrong thing. Drift is the opposite: Git is right, and the cluster has wandered away from it.
+
+Both fixes follow one rule: **Git is the truth**. You never fix a bad release by editing the cluster, because Argo CD would only put the bad version back. You fix Git, and let Argo CD do the rest.
+
+To get ready for real, run `bash learn/sample-app/helm/start.sh 10`. It sets up dev and prod with image `1.1` promoted to both, as at the end of the last Lesson. Keep Argo CD's port open in a second terminal with `kubectl port-forward service/argocd-server -n argocd 8443:443`, and log in as you did before.
+</Step>
+
+<Step id="bad-release" title="A bad release reaches dev">
+Somebody pushes a change straight to `main`, without a pull request: `image.tag: '1.2'` in `values-dev.yaml`. But CI never built `learn-cafe:1.2`. Nothing checks for that, so Argo CD deploys it.
+
+Here's what happens, in order:
+
+1. Argo CD syncs the new commit. The Deployment now asks for `learn-cafe:1.2`.
+2. The new Pod can't **pull** the image, because it doesn't exist. Its status shows `ErrImagePull`, then `ImagePullBackOff` as Kubernetes waits longer between tries.
+3. The café's rolling update keeps the old Pod running until the new one is ready, so dev **still serves customers** on `1.1`. That's `maxUnavailable: 0` doing its job.
+4. The Deployment stops making progress. After 2 minutes (`progressDeadlineSeconds: 120` in the chart), Kubernetes marks the rollout as failed, and Argo CD's health turns **`Degraded`**.
+5. The sync isn't finished either: Argo CD is still waiting for the Deployment to become healthy before it runs the smoke-test hook.
+
+<TerminalLab id="bad-release" />
+</Step>
+
+<Step id="roll-back-with-git" title="Roll back with git revert">
+In GitOps, a rollback is just another change to Git. `git revert` makes a **new** commit that undoes an earlier one. The bad commit stays in the history, followed by the commit that reverses it, so anyone can see what went wrong and when.
+
+```bash caption="Undo the most recent commit, then push the fix"
+git revert HEAD --no-edit
+git push origin main
+```
+
+`HEAD` means the latest commit; you can also give a commit's ID from `git log`. `--no-edit` keeps Git's suggested message, `Revert "dev: learn-cafe 1.2"`.
+
+Why not `git reset`, which deletes the commit? Because `main` is shared. Deleting a commit that others have already pulled rewrites history under them, and needs a force-push that most teams block on `main`. A revert only ever **adds**, so it's always safe to push. On a real team, the revert would go through a pull request too, but in an emergency many teams allow a quick revert straight to `main`.
+
+After the push, `main` says `1.1` again. Argo CD should sync it straight away. But check `argocd app get cafe-dev`, and you'll find it hasn't: the Deployment still asks for `1.2`.
+</Step>
+
+<Step id="stuck-sync" title="Unstick a sync with argocd app terminate-op">
+Argo CD runs one **operation** (a sync) at a time for each Application. The sync of the bad commit is still running: it's waiting for the Deployment to become healthy so it can run the smoke-test hook, and that will never happen. When it gives up, Argo CD's automated sync **retries** the same bad commit, up to five times. Until that operation ends, Argo CD won't start a new sync, so your revert waits in the queue.
+
+`argocd app terminate-op` stops the running operation:
+
+```bash caption="Stop the stuck sync, so Argo CD can sync the revert"
+argocd app terminate-op cafe-dev
+```
+
+As soon as it stops, automated sync sees that `main` has a commit it hasn't deployed (your revert) and syncs it. The Deployment goes back to `1.1`, the Pod that couldn't start is removed, the smoke test passes, and the Application is `Synced` and `Healthy` again.
+
+| You see                                                     | It means                                              | Do this                                |
+| --------------------------------------------------------- | ----------------------------------------------------- | -------------------------------------- |
+| `OutOfSync from main` with your fix, but nothing changes  | A sync of an older commit is still running            | `argocd app terminate-op APP`          |
+| `Degraded`, and `Synced to` the bad commit                | Git says the wrong thing; the cluster is doing it     | `git revert` the commit, and push      |
+| `Retrying attempt #2` in `argocd app get APP -o json`     | Automated sync is retrying a failed sync              | Fix Git, then terminate the operation  |
+
+<TerminalLab id="revert-bad-release" />
+
+<PreferenceBlock for="reading-writing" title="Why not just wait?">
+
+The retries would end on their own, but each one waits for the Deployment's 2-minute deadline and then backs off, so it could take a quarter of an hour. `terminate-op` is safe: it only stops Argo CD's own operation. It never deletes anything in the cluster.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="what-is-drift" title="Drift: when the cluster stops matching Git">
+**Drift** is any difference between the live state and Git that nobody put in Git. It usually comes from good intentions: someone scales up prod by hand during a busy lunchtime, or edits a ConfigMap to test a fix, and forgets to put it in Git.
+
+Drift is dangerous because it's invisible. The next person reads Git and believes prod has 3 Pods, when it has 5. And the hand-made change disappears without warning the next time anything syncs.
+
+Argo CD compares the live state with Git all the time, so it notices drift straight away and marks the Application **`OutOfSync`**. What it does next depends on **self-heal**:
+
+| Setting           | The café's | When someone changes the cluster by hand                         |
+| ----------------- | ---------- | ---------------------------------------------------------------- |
+| `selfHeal: true`  | `cafe-dev` | Argo CD syncs again within seconds, undoing the change           |
+| `selfHeal: false` | `cafe-prod` | It stays `OutOfSync` until somebody looks at it and syncs        |
+
+Why would prod **not** self-heal? Some teams like a person to see drift in prod before anything is undone, in case the hand-made change was saving the day. Both choices are fine; the café uses both so you can see each one.
+
+```yaml caption="apps/cafe-prod.yaml: automated sync for new commits, but no self-heal"
+syncPolicy:
+  automated:
+    prune: true
+    selfHeal: false
+```
+
+`automated` still syncs every new **commit** to prod. `selfHeal` is only about changes made **to the cluster**.
+</Step>
+
+<Step id="detect-and-heal-drift" title="Detect and heal drift">
+Three commands cover drift:
+
+| Command                     | What it does                                                    |
+| --------------------------- | --------------------------------------------------------------- |
+| `argocd app get APP`        | Shows `OutOfSync`, and which objects have drifted               |
+| `argocd app diff APP`       | Shows exactly what's different: live state against Git          |
+| `argocd app sync APP`       | Puts the live state back to what Git says                       |
+
+In this Terminal Lab you'll drift both environments by scaling the café's Deployment by hand. Dev puts itself back before you can blink. Prod waits for you, so you'll find the drift, read the difference, and heal it with a sync.
+
+If the hand-made change was a good idea, such as more Pods for a busy day, don't just sync it away: make the same change in Git, in a pull request. Then Git and the cluster agree again, and everybody can see why it changed.
+
+<TerminalLab id="detect-and-heal-drift" />
+</Step>
+
+<Step id="helm-rollback-or-git-revert" title="helm rollback or git revert?">
+You met `helm rollback` earlier in the Course. It takes a release back to an earlier **revision**, using the history Helm keeps in Secrets in the release's namespace. So why not use it here?
+
+Because **Argo CD doesn't make a Helm release**. It fills in the chart's templates itself and applies the YAML, so there are no Helm Secrets, `helm list` shows nothing, and `helm rollback` has nothing to roll back to. And even if it did, Argo CD would put Git's version straight back, because Git is still the truth.
+
+Argo CD has its own `argocd app rollback`, which redeploys an earlier sync from `argocd app history`. It refuses to run while automated sync is on, because the next sync would undo it. It's for emergencies on Applications you sync by hand, and Git must be fixed straight after, or the next sync puts the bad version back.
+
+| Who deploys                          | Its history lives in            | Roll back with              |
+| ------------------------------------ | ------------------------------- | --------------------------- |
+| You, with `helm install` and `upgrade` | Helm's Secrets in the namespace | `helm rollback cafe 1`      |
+| Argo CD, from Git                    | Git (and `argocd app history`)  | `git revert`, then push     |
+| Argo CD, synced by hand, in an emergency | `argocd app history`        | `argocd app rollback`, then fix Git |
+
+The simple rule: **roll back with the same tool that deployed**. If a pipeline runs `helm upgrade`, use `helm rollback`. If Argo CD deploys from Git, use `git revert`.
+
+<TerminalLab id="which-history" />
+</Step>
+
+<Step id="how-it-fits" title="How rollbacks and drift fit together">
+Here's everything from this Lesson as one picture:
+
+1. **A bad release** is a wrong commit in Git. The cluster is `Synced` but `Degraded`.
+2. **Roll back with `git revert`**, and push. The history keeps both the mistake and the fix.
+3. **If the sync is stuck** retrying the bad commit, `argocd app terminate-op` stops it, and Argo CD syncs the revert.
+4. **Drift** is a hand-made change to the cluster. Argo CD marks it `OutOfSync`.
+5. **Self-heal** undoes drift by itself; without it, `argocd app diff` shows the change and `argocd app sync` puts Git's version back.
+6. **Choose the rollback tool by who deploys**: `helm rollback` for releases Helm installed; `git revert` when Argo CD deploys from Git.
+
+That's the end of the Helm & GitOps Course. You've packaged the café as a chart, deployed it from Git with Argo CD, promoted a change from dev to prod, rolled back a bad release, and healed drift: the everyday work of running apps on Kubernetes.
+
+<PreferenceBlock for="listening" title="Say the rule aloud">
+
+"Bad release: fix Git. Drift: fix the cluster, from Git. Stuck sync: terminate the operation." Three sentences cover every situation in this Lesson.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- With GitOps, roll back by changing Git: `git revert` adds a commit that undoes the bad one, and Argo CD deploys it.
+- If Argo CD is still retrying a bad sync, your revert waits; `argocd app terminate-op` stops the stuck operation so the revert can sync.
+- Drift is a change made to the cluster by hand: Argo CD marks it `OutOfSync`, `argocd app diff` shows it, and a sync or self-heal puts Git's version back.
+- Use `helm rollback` for releases Helm installed, and `git revert` when Argo CD deploys from Git: roll back with the tool that deployed.
+</KeyPoints>

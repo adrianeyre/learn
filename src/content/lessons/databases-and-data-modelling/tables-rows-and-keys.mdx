@@ -1,0 +1,247 @@
+---
+title: Tables, Rows & Keys
+description: Learn how a relational database holds the Learn Café's data in tables of rows and columns with data types, how primary and foreign keys name rows and link tables, and how NOT NULL, UNIQUE and CHECK keep bad data out. Then watch a foreign key reject an order for a customer who doesn't exist, and switch it on in the café's code.
+estimatedMinutes: 30
+recommendedLessons:
+  - databases-and-data-modelling/why-databases
+  - ddd/entities-and-value-objects
+  - secure-coding/never-trust-input
+  - tdd/red-green-refactor
+  - databases-and-data-modelling/modelling-the-cafe
+relatedCheatsheets:
+  - sql-at-a-glance
+  - data-modelling-and-normal-forms
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    SQLite: '3.54.1'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+In Why Databases? you asked the café's database your first questions. This Lesson opens it up to see how it's built. A relational database keeps everything in **tables**: a table of customers, a table of menu items, a table of orders. Each table has **columns**, each with a **data type**, and holds **rows**, one for each customer, item or order.
+
+Tables on their own aren't enough. The café needs to know exactly which customer placed an order, even if two customers share a name, so every row gets a **primary key**: a value no other row has. An order then points at its customer by that key, with a **foreign key**. And because data is only useful if it's right, the database checks every row that goes in against **constraints**: this column can't be empty (`NOT NULL`), no two rows can share this value (`UNIQUE`), and this rule must hold (`CHECK`).
+
+These ideas are the same in every relational database, from SQLite to PostgreSQL, and you'll design with them for the rest of the Course. Getting them right means bugs that would have quietly saved bad data become loud errors, the moment they happen.
+
+In four Terminal Labs you'll look inside the café's tables and their types, try to sneak bad rows past each constraint and see them refused, discover that SQLite lets an order point at a customer who doesn't exist until you switch foreign keys on, and then fix the café's code so it always does, with a test to prove it.
+</Overview>
+
+<Step id="tables-rows-and-columns" title="Tables, rows and columns">
+A **table** holds one kind of thing. The café's database has a table for each of the things it keeps track of: `customers`, `menu_items`, `orders`, `order_lines` (one row for each item on an order) and `stock`. Here is the `customers` table:
+
+| id  | name        | email             |
+| --- | ----------- | ----------------- |
+| 1   | Priya Shah  | priya@example.com |
+| 2   | Sam Lee     | sam@example.com   |
+| 3   | Alex Morgan | alex@example.com  |
+| …   | …           | …                 |
+| 8   | Zara Khan   | zara@example.com  |
+
+- A **row** is one thing: one customer. (You'll also hear it called a **record**.)
+- A **column** is one fact about each thing: its name, or its email. (Also called a **field** or **attribute**.)
+- Every row in a table has the **same columns**. A customer can't have an extra column that the others don't.
+
+It looks like a spreadsheet, and that's a good start. But a table is stricter. Each column is **declared** when the table is made, with a name and a type of data, and rules about what it may hold. The list of all the tables, their columns and their rules is called the **schema**: the shape of the database, separate from the data inside it.
+
+One more difference from a spreadsheet: rows have **no fixed order**. There's no "row 5" in a table. If you want customers in a particular order, you ask for it in your query (Lesson 4 shows `ORDER BY`). To find one particular row, you need something that names it, which is where keys come in.
+
+<PreferenceBlock for="visual" title="Picture a table as a filing drawer">
+
+Picture each table as a drawer in a filing cabinet, with a printed form for every card in it. The form is the same for every card in the drawer (the columns), and each card is one customer, filled in (a row). The cards aren't kept in any order: to find one, you look for its number in the top corner.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="data-types" title="Data types: what each column holds">
+Every column has a **data type**: the kind of value it holds. SQLite has five:
+
+| Type      | Holds                         | In the café                                   |
+| --------- | ----------------------------- | --------------------------------------------- |
+| `INTEGER` | Whole numbers                 | ids, quantities, prices in pence, stock counts |
+| `REAL`    | Numbers with a decimal point  | (not used: see below)                         |
+| `TEXT`    | Words and other text          | names, emails, categories, times              |
+| `BLOB`    | Raw bytes, stored as they are | (not used; photos would be one)               |
+| `NULL`    | "No value at all"             | (not allowed in any café column)              |
+
+Bigger databases have more types, such as `DATE`, `BOOLEAN` and `NUMERIC` for exact decimals, but the idea is the same: choose the type that fits the fact.
+
+The café makes two choices worth copying. **Money is a whole number of pence**, so a Latte is `280`, not `2.80`. `REAL` numbers are stored in binary, which can't hold most decimals exactly, and sums drift:
+
+```text caption="Why the café doesn't keep money as REAL"
+(.venv) you@laptop:~/learn-db-practice (lesson-2)$ python -m sqlite3 cafe.db "SELECT 0.1 + 0.2"
+(0.30000000000000004,)
+```
+
+And **times are text** written as `'YYYY-MM-DD HH:MM'`, such as `'2026-04-20 12:15'`. Written biggest part first, sorting the text sorts by time, and SQLite's date functions understand it.
+
+Here's how the café's `customers` table is declared, in the first file in its `migrations` folder. (Lesson 9 explains migrations; for now, it's the SQL that makes the tables.)
+
+```sql caption="The customers table, from migrations/001_create_tables.sql"
+CREATE TABLE customers (
+  id    INTEGER PRIMARY KEY,
+  name  TEXT    NOT NULL,
+  email TEXT    NOT NULL UNIQUE
+) STRICT;
+```
+
+Each line inside the brackets is a column: its name, its type, then its rules. That last word, **`STRICT`**, matters in SQLite. Without it, SQLite is unusually relaxed about types: it will store the text `'two'` in an `INTEGER` column and carry on. `STRICT` makes it check every value's type, as PostgreSQL and most other databases always do. Every café table is `STRICT`.
+
+In this Terminal Lab you'll start Lesson 2, read the café's table definitions, and ask the database to describe two of its tables.
+
+<TerminalLab id="look-at-the-tables" />
+</Step>
+
+<Step id="primary-keys" title="Primary keys: every row's own name">
+The café could, one day, have two customers called Sam Lee. Their names can't tell them apart, so each row needs something that's **never** the same as any other row's. That's a **primary key**.
+
+A primary key has three rules:
+
+1. **Unique**: no two rows in the table share it.
+2. **Never empty**: every row has one.
+3. **Stable**: it shouldn't change, because other tables point at it.
+
+The café gives each customer, menu item and order a number in an `id` column, declared `INTEGER PRIMARY KEY`. You don't have to choose the number: insert a row without an `id` and SQLite gives it the next one. Customers 1 to 8 exist, so the next new customer becomes 9.
+
+Why not use the email as the key? It is unique, but it isn't **stable**: people change their email. A key that comes from the real world, like an email or a passport number, is a **natural key**. A number the database makes up, like `id`, is a **surrogate key**. Surrogate keys never need to change, so they make the safest primary keys. The email is still kept unique, with a `UNIQUE` constraint, as you'll see.
+
+A primary key can also be made of **two columns together**, a **composite key**. In `order_lines`, one row says "this order had this many of this menu item":
+
+```text caption="Order 14's lines: order 14 had 2 of item 3 and 2 of item 11"
+(.venv) you@laptop:~/learn-db-practice (lesson-2)$ python -m sqlite3 cafe.db "SELECT * FROM order_lines WHERE order_id = 14"
+(14, 3, 2, 280)
+(14, 11, 2, 450)
+```
+
+Its primary key is `(order_id, menu_item_id)`. Order 14 appears twice and item 3 appears on many orders, but the **pair** `(14, 3)` appears only once. That's exactly the rule the café wants: one line per item per order, with a quantity for "two Lattes".
+</Step>
+
+<Step id="foreign-keys" title="Foreign keys: pointing at another table">
+An order belongs to a customer. The `orders` table doesn't copy the customer's name and email (that was the spreadsheet's mistake). It stores just the customer's primary key, in a column called `customer_id`:
+
+```text caption="Order 14, and the customer it points at"
+(.venv) you@laptop:~/learn-db-practice (lesson-2)$ python -m sqlite3 cafe.db "SELECT * FROM orders WHERE id = 14"
+(14, 5, '2026-04-20 12:15')
+(.venv) you@laptop:~/learn-db-practice (lesson-2)$ python -m sqlite3 cafe.db "SELECT * FROM customers WHERE id = 5"
+(5, 'Chris Patel', 'chris@example.com')
+```
+
+`customer_id` is a **foreign key**: a column whose values are primary keys from another table. It's declared with `REFERENCES`:
+
+```sql caption="orders.customer_id refers to customers.id"
+CREATE TABLE orders (
+  id          INTEGER PRIMARY KEY,
+  customer_id INTEGER NOT NULL REFERENCES customers (id),
+  placed_at   TEXT    NOT NULL -- 'YYYY-MM-DD HH:MM', so sorting the text sorts by time
+) STRICT;
+```
+
+Chris's name and email are stored once, in `customers`. Every order points at that one row, so if Chris changes his email, one row changes and every order sees it.
+
+A foreign key also makes a promise, called **referential integrity**: every `customer_id` must match a real customer. The database enforces it both ways. It refuses an order for customer 99, who doesn't exist, and it refuses to delete customer 5 while orders still point at him. (You can tell it to do something else on delete, such as `ON DELETE CASCADE`, which deletes the orders too, but refusing is the safe default.)
+
+Here are all the café's keys. Each arrow is a foreign key:
+
+| Table         | Primary key                    | Foreign keys                                                   |
+| ------------- | ------------------------------ | -------------------------------------------------------------- |
+| `customers`   | `id`                           | none                                                           |
+| `menu_items`  | `id`                           | none                                                           |
+| `orders`      | `id`                           | `customer_id` → `customers.id`                                 |
+| `order_lines` | `(order_id, menu_item_id)`     | `order_id` → `orders.id`, `menu_item_id` → `menu_items.id`     |
+| `stock`       | `menu_item_id`                 | `menu_item_id` → `menu_items.id`                               |
+
+`stock` is unusual: its primary key is also a foreign key, so each menu item can have at most one stock count. Lesson 3, Modelling the Café, draws these links as a diagram and names the kinds of relationship they make.
+</Step>
+
+<Step id="constraints" title="Constraints: NOT NULL, UNIQUE and CHECK">
+Keys are one kind of **constraint**: a rule the database checks on every row that's added or changed. If a row breaks a rule, the database refuses the whole statement and nothing is saved. The café uses three more:
+
+| Constraint | The rule                                   | In the café                                                    |
+| ---------- | ------------------------------------------ | -------------------------------------------------------------- |
+| `NOT NULL` | The column must have a value               | every column: a customer must have a name                      |
+| `UNIQUE`   | No two rows can share the value            | `customers.email`, `menu_items.name`                           |
+| `CHECK`    | A condition must be true for every row     | `price_pence > 0`, `quantity > 0`, `on_hand >= 0`, `category IN ('drink', 'food')` |
+
+**`NULL`** is SQL's word for "no value": unknown or missing. It isn't zero or empty text; it's nothing at all. Columns allow it unless you say `NOT NULL`, so it's a good habit to add `NOT NULL` to every column that must always be filled in.
+
+```sql caption="The menu_items table: a UNIQUE name and two CHECKs"
+CREATE TABLE menu_items (
+  id          INTEGER PRIMARY KEY,
+  name        TEXT    NOT NULL UNIQUE,
+  category    TEXT    NOT NULL CHECK (category IN ('drink', 'food')),
+  price_pence INTEGER NOT NULL CHECK (price_pence > 0)
+) STRICT;
+```
+
+Why put rules in the database when the café's code could check them? Because the database is the **last line of defence**. The tills, the website, a quick script someone writes at midnight and a person typing in the SQLite shell all reach the same data. The code in each one should check its input too (the Secure Coding Lesson Never Trust Input explains why), but only the database sees every change, from everywhere.
+
+In this Terminal Lab you'll try to sneak bad rows past each constraint, and then add a good one.
+
+<TerminalLab id="constraints-say-no" />
+
+<PreferenceBlock for="reading-writing" title="Write the rules for a new table">
+
+The café wants a `tables` table for its seating: each table has a number, how many seats it has, and whether it's indoors or outside. Write its `CREATE TABLE` with a type and the right constraints for each column. Then check: can two tables share a number? Can a table have 0 seats? Can it be "on the roof"? (One answer: `number INTEGER PRIMARY KEY, seats INTEGER NOT NULL CHECK (seats > 0), area TEXT NOT NULL CHECK (area IN ('indoors', 'outside'))`.)
+
+</PreferenceBlock>
+</Step>
+
+<Step id="sqlite-foreign-key-switch" title="SQLite's foreign key switch">
+There's a catch, and it's one of SQLite's best-known surprises. For backwards compatibility with very old databases, **SQLite doesn't check foreign keys unless you ask it to**, and you have to ask on **every connection**:
+
+```sql caption="Turn foreign key checks on for this connection"
+PRAGMA foreign_keys = ON;
+```
+
+A **`PRAGMA`** is a SQLite command that changes a setting or asks about one. `PRAGMA foreign_keys;` on its own tells you the setting: `0` for off, `1` for on. The setting belongs to the connection, not to the database file, so closing the shell and opening it again turns the checks off again.
+
+Without it, the `REFERENCES` in the table is just a note. The database will save an order for customer 99, and every report that joins orders to customers will quietly miss it. PostgreSQL and most other databases always check foreign keys; with SQLite, it's your job to switch them on.
+
+In this Terminal Lab you'll save an order for a customer who doesn't exist, find it, remove it, then switch foreign keys on and watch the same order be refused.
+
+<TerminalLab id="foreign-key-switch" />
+</Step>
+
+<Step id="switch-it-on-in-the-code" title="Switch foreign keys on in the café's code">
+Typing `PRAGMA foreign_keys = ON;` in the shell only protects that one shell. The tills and every other part of the café open the database through one Python function, `connect()` in `cafe/db.py`, so that's the place to switch it on for every connection.
+
+First, a test. `lesson-2-done` has the tests this Lesson's work should pass, in `tests/test_keys.py`, such as:
+
+```python caption="A test that an order for a missing customer is refused, from tests/test_keys.py"
+def test_an_order_for_a_customer_who_does_not_exist_is_rejected(db):
+    with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY constraint failed"):
+        db.execute("INSERT INTO orders (customer_id, placed_at) VALUES (99, '2026-04-27 08:00')")
+```
+
+`pytest.raises` passes only if the code inside it raises that error. At `lesson-2-start` the order is quietly saved, so the test fails, which proves the test can catch the problem. Then the fix: one line in `connect()`, shown here as a **diff** (`-` lines removed, `+` lines added):
+
+```diff caption="The fix in cafe/db.py: turn foreign keys on for every connection"
+-    return sqlite3.connect(path, autocommit=True, timeout=timeout)
++    conn = sqlite3.connect(path, autocommit=True, timeout=timeout)
++    # SQLite only checks foreign keys when each connection asks it to. Without this, an order can point at a
++    # customer who doesn't exist.
++    conn.execute("PRAGMA foreign_keys = ON")
++    return conn
+```
+
+<TryIt>
+
+Make the change yourself in `cafe/db.py` with your editor, or bring in the finished file with `git checkout lesson-2-done -- cafe/db.py`. Then run `python -m pytest -q`.
+
+</TryIt>
+
+In this Terminal Lab you'll bring in the tests, watch two of them fail, bring in the fix, and watch every test pass.
+
+<TerminalLab id="test-and-fix" />
+</Step>
+
+<KeyPoints>
+- A table holds one kind of thing: each row is one thing and each column one fact, with a data type. The café keeps money as whole pence and times as `'YYYY-MM-DD HH:MM'` text, and `STRICT` makes SQLite check every type.
+- A primary key names each row: unique, never empty and stable. The café uses made-up `id` numbers (surrogate keys), and `order_lines` uses two columns together (a composite key).
+- A foreign key, declared with `REFERENCES`, stores another table's primary key. It links an order to its customer without copying their details, and the database refuses links to rows that don't exist.
+- `NOT NULL`, `UNIQUE` and `CHECK` constraints are checked on every row from every program, so the database refuses bad data instead of storing it.
+- SQLite only checks foreign keys after `PRAGMA foreign_keys = ON`, on each connection, so the café's `connect()` turns it on, and a test proves an order for a missing customer is refused.
+</KeyPoints>

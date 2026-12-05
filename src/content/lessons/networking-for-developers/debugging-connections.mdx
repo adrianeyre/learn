@@ -1,0 +1,269 @@
+---
+title: Debugging Connections
+description: Answer "why can't I connect?" with a repeatable order of checks (DNS, route, port, TLS, then the application) and use it to find and fix the Learn Café's broken orders route.
+estimatedMinutes: 30
+recommendedLessons:
+  - docker/docker-compose
+  - docker/container-networking
+  - command-line/searching
+  - networking-for-developers/dns
+  - networking-for-developers/tls-https
+  - networking-for-developers/proxies-reverse-proxies
+  - networking-for-developers/tcp-udp-ports
+  - networking-for-developers/how-networks-fit-together
+relatedCheatsheets:
+  - network-debugging-commands
+  - ports-and-protocols
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Docker Engine: '29.10.1'
+    Docker Compose: '5.8.0'
+    nginx: '1.30.8'
+    curl: '8.23.0'
+    DiG: '9.20.30'
+    iputils: '20250605'
+    OpenBSD netcat: '1.234.1'
+    OpenSSL: '3.5.9'
+    Git: '2.54.1'
+---
+
+<Overview>
+Sooner or later, every developer hits it: something that worked yesterday says **"can't connect"** today. The page shows **502 Bad Gateway**, or the app's log says `connection refused`, or a request just hangs. It's tempting to start guessing: restart everything, change a setting, try again. Sometimes that works, but you never find out why, and next time you're guessing again.
+
+This Lesson gives you a better way: a short list of checks that you do **in the same order every time**. First **DNS**: does the name turn into the right address? Then the **route**: can a packet get to that address? Then the **port**: is anything listening there? Then **TLS**: if the connection is encrypted, does the handshake work? And only then the **application**: is the program answering, and is it saying what you expect? Each check uses a tool you've already learned in this Course, and each one either clears a layer or points straight at the problem.
+
+The Learn Café has a real problem for you to solve. Someone tidied up the proxy's settings, and now `/orders/` gives a **502 Bad Gateway** while `/menu/` still works. You'll read the symptom, work through the five checks from inside the café with `dig`, `ping`, `nc` and `openssl`, find the mistake, fix it, and prove the fix with `curl` over HTTP and HTTPS. Then you'll place an order, which travels through almost everything this Course has taught.
+
+This is the Course's last Lesson, so it ends by putting the whole journey together: one request from your laptop to the stock room, and which Lesson explains each step of the way. There are three Terminal Labs: see the symptom, run the four network checks, and fix the route. Start the café at this Lesson's starting point: from the folder above `learn-networking-practice`, run `bash learn/src/practice/networking-practice/setup.sh --force --lesson 10`.
+</Overview>
+
+<Step id="the-symptom" title="Start with the symptom, and read it carefully">
+Before you check anything, look closely at what went wrong. The error message is your first clue, and people often skip it.
+
+```text caption="curl -i http://localhost:8080/orders/ at the start of this Lesson"
+HTTP/1.1 502 Bad Gateway
+Server: nginx/1.30.8
+Date: Thu, 03 Dec 2026 17:42:27 GMT
+Content-Type: text/html
+Content-Length: 157
+Connection: keep-alive
+
+<html>
+<head><title>502 Bad Gateway</title></head>
+<body>
+<center><h1>502 Bad Gateway</h1></center>
+<hr><center>nginx/1.30.8</center>
+</body>
+</html>
+```
+
+There's a lot in those lines:
+
+- **You got an HTTP answer.** So your laptop found `localhost`, reached port 8080, and talked HTTP to something. The first part of the trip is fine.
+- **`Server: nginx`** says who answered: the café's proxy, not the orders service.
+- **502 Bad Gateway** is the proxy's way of saying "I'm working, but the service behind me didn't give me a proper answer". A **gateway** here is anything that passes your request on, like a proxy.
+
+And `/menu/` still works through the same proxy, on the same port. So the problem isn't your laptop, Docker's port forward or the proxy itself. It's on the **second hop**: from the proxy to the orders service.
+
+That's the first habit of debugging connections: **split the path into hops** and find the one that's broken. A request often passes through several computers: your laptop, a load balancer, a proxy, a service, a database. Each hop is its own connection, and each can fail on its own.
+
+The second habit is to **ask the computer that's failing**. The proxy is the one that can't connect, so its log says exactly what it tried. `docker compose logs proxy` prints the proxy's log; in the Lab you'll pick out the lines about orders.
+
+<TerminalLab id="see-the-502" />
+</Step>
+
+<Step id="a-repeatable-order" title="Five checks, in the same order every time">
+The proxy's log said: `connect() failed (111: Connection refused) while connecting to upstream`, and `upstream: "http://172.30.80.20:8001/"`. Now you know the hop (proxy to orders), the address (`172.30.80.20`) and the port (`8001`). You could guess the answer already. But in real life the clue isn't always this clear, so it's worth learning the method that always works.
+
+A connection is built in layers, from the bottom up, and each layer needs the ones below it:
+
+| #   | Check           | The question                                       | Tool                          | Taught in               |
+| --- | --------------- | -------------------------------------------------- | ----------------------------- | ----------------------- |
+| 1   | **DNS**         | Does the name turn into the right address?         | `dig`                         | DNS                     |
+| 2   | **Route**       | Can a packet get to that address?                  | `ping`, `traceroute`          | IP Addresses & Subnets  |
+| 3   | **Port**        | Is anything listening on that port?                | `nc -zv`, `ss -ltn`           | TCP, UDP & Ports        |
+| 4   | **TLS**         | If it's encrypted, does the handshake work?        | `openssl s_client`, `curl -v` | TLS & HTTPS             |
+| 5   | **Application** | Does the program answer properly?                  | `curl -i`, logs, config       | HTTP Over the Wire      |
+
+Go **in this order**, for three reasons. Each layer depends on the ones before it: there's no point checking a port if the name points at the wrong computer. The first checks are the quickest, taking a second each. And it stops you guessing: every check either **clears** a layer, so you can stop worrying about it, or **finds** the problem.
+
+Each layer also fails in its own way, so the error message often tells you where to start. Here's how each one looked in the café:
+
+| What you see                                                     | Layer       | What it means                                        |
+| ---------------------------------------------------------------- | ----------- | ---------------------------------------------------- |
+| `Could not resolve host: ordres`                                 | DNS         | The name has no address (here, a typing mistake)     |
+| `Connection timed out` or `Host is unreachable`                  | Route       | Nothing answered: wrong address, or a firewall dropped it |
+| `Connection refused`                                             | Port        | The computer is there, but nothing listens on that port |
+| `SSL certificate problem` or `no alternative certificate subject name matches` | TLS | The certificate isn't trusted, or is for another name |
+| `502 Bad Gateway`, `403 Forbidden`, `404 Not Found`, `500`       | Application | Connected fine; the program said no, or went wrong  |
+
+Run the checks **from where the failing connection starts**, or as close as you can get. Here that's the proxy, on the café network. The toolbox is on the same network, so it sees what the proxy sees. (If you need to be exact, `docker compose run --rm proxy-tools` runs the toolbox's tools inside the proxy's own network.)
+
+<PreferenceBlock for="listening" title="Say the five words">
+
+Say the order out loud until it sticks: **"DNS, route, port, TLS, app."** Each word is a question: "What's the address? Can I get there? Is anyone listening? Do we trust each other? What did it say?" When something can't connect, say the words and ask each question in turn.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="check-dns" title="1. DNS: does the name give the right address?">
+The proxy's settings say `orders`, a name. Before anything else can happen, that name has to become an IP address. In the DNS Lesson, you used `dig` to ask a DNS server. `dig +short` prints just the answer.
+
+```text caption="dig +short orders, in the toolbox"
+172.30.80.20
+```
+
+That's the orders service's address on the café network, and it's the same address the proxy's log showed. **DNS is fine**, so cross it off.
+
+Inside Docker, container names like `orders` are answered by Docker's own DNS server, at `127.0.0.11` in every container. That's why the proxy, which has no special DNS settings, can find `orders` too. In the toolbox, names Docker doesn't know, like `learn-cafe.test`, are passed on to the café's CoreDNS server.
+
+Here's what a DNS failure looks like, with the name typed wrong:
+
+```text caption="curl http://ordres:8002/, in the toolbox"
+curl: (6) Could not resolve host: ordres (Domain name not found)
+```
+
+If DNS gives **no** address, check the spelling, the DNS server and whether the record exists. If it gives the **wrong** address, an old cached answer or an `/etc/hosts` entry is often to blame (the TTL from the DNS Lesson says how long an answer may be cached). Either way, nothing further down will work until DNS is right.
+</Step>
+
+<Step id="check-route" title="2. Route: can a packet get there?">
+Next, check that packets can travel to `172.30.80.20` and back. `ping` sends a small packet and waits for an echo:
+
+```text caption="ping -c 2 orders, in the toolbox"
+PING orders (172.30.80.20) 56(84) bytes of data.
+64 bytes from learn-cafe-orders-1.learn-cafe_cafe (172.30.80.20): icmp_seq=1 ttl=64 time=0.055 ms
+64 bytes from learn-cafe-orders-1.learn-cafe_cafe (172.30.80.20): icmp_seq=2 ttl=64 time=0.048 ms
+
+--- orders ping statistics ---
+2 packets transmitted, 2 received, 0% packet loss, time 1022ms
+rtt min/avg/max/mdev = 0.048/0.051/0.055/0.003 ms
+```
+
+Two sent, two received, no loss. **The route is fine.** `traceroute orders` would show a single hop, because the toolbox and orders are on the same network, `172.30.80.0/24`.
+
+A route problem looks different. Asking for an address on the café network where no computer lives, nothing answers at all:
+
+```text caption="curl --connect-timeout 3 http://172.30.80.99:8002/, in the toolbox"
+curl: (28) Connection timed out after 3002 milliseconds
+```
+
+A **timeout** means nothing came back: the address is wrong, the computer is off, there's no route, or a firewall **dropped** the packets (remember drop versus reject from the Firewalls & NAT Lesson). `traceroute` shows how far the packets get before they vanish.
+
+One warning: some firewalls block `ping` but allow everything else. If `ping` fails, try the port check too before you decide the route is broken.
+</Step>
+
+<Step id="check-port" title="3. Port: is anything listening?">
+The computer is there. Is anything listening on the port the proxy uses? In the TCP, UDP & Ports Lesson you used `nc -zv`: `-z` just tries to connect, without sending anything, and `-v` says what happened.
+
+```text caption="nc -zv orders 8001, then nc -zv orders 8002, in the toolbox"
+nc: connect to orders (172.30.80.20) port 8001 (tcp) failed: Connection refused
+Connection to orders (172.30.80.20) port 8002 [tcp/*] succeeded!
+```
+
+**Found it.** Port 8001 is **refused**: the orders computer is there and answered at once, but nothing listens on 8001. Port 8002 **succeeds**. The orders service listens on 8002, as its own code and the café's README say, but the proxy is knocking on 8001.
+
+Notice the difference between **refused** and **timed out**. Refused is fast and means "I'm here, but not on that port". Timed out is slow and means "nobody answered at all". That one difference tells you whether to look at the port or the route.
+
+On a computer you can log in to, `ss -ltn` lists the ports it's listening on, which is the same check from the other side.
+
+Finding the problem doesn't mean you can skip the rest of the method. Run the last checks anyway: sometimes there's more than one problem, and you want to know the other layers are fine before you change anything.
+</Step>
+
+<Step id="check-tls" title="4. TLS: does the handshake work?">
+TLS only matters on a hop that uses it. In the café, your laptop talks HTTPS to the proxy on port 8443, but the proxy talks plain HTTP to the services behind it. So the TLS check is for the first hop: is the problem there too?
+
+`openssl s_client` does a TLS handshake and reports on it. `-CAfile` says which certificate authority to trust (the café's own, from the TLS & HTTPS Lesson), and `-brief` keeps the report short:
+
+```text caption="openssl s_client -connect learn-cafe.test:443 -CAfile /certs/learn-cafe-ca.crt -brief </dev/null, in the toolbox"
+Connecting to 172.30.80.10
+CONNECTION ESTABLISHED
+Protocol version: TLSv1.3
+Ciphersuite: TLS_AES_256_GCM_SHA384
+Peer certificate: O=Learn Cafe, CN=learn-cafe.test
+Hash used: SHA256
+Signature type: rsa_pss_rsae_sha256
+Verification: OK
+Negotiated TLS1.3 group: X25519MLKEM768
+DONE
+```
+
+`Verification: OK`, for the name `learn-cafe.test`. **TLS is fine.** (`</dev/null` gives it nothing to send, so it closes the connection as soon as the handshake is done.) And `curl --cacert certs/learn-cafe-ca.crt https://localhost:8443/orders/` gives the same 502 as plain HTTP, so encryption isn't the problem.
+
+A TLS problem looks like this, when the certificate is for a different name from the one you asked for:
+
+```text caption="curl --cacert /certs/learn-cafe-ca.crt https://172.30.80.10/, in the toolbox"
+curl: (60) SSL: no alternative certificate subject name matches target IPv4 address '172.30.80.10'
+More details here: https://curl.se/docs/sslcerts.html
+
+curl failed to verify the legitimacy of the server and therefore could not
+establish a secure connection to it. To learn more about this situation and
+how to fix it, please visit the webpage mentioned above.
+```
+
+Now run the four network checks yourself, from inside the café.
+
+<TerminalLab id="four-checks" />
+</Step>
+
+<Step id="check-the-application" title="5. The application: read the config, fix it, prove it">
+DNS, route and TLS are fine, and the port check showed the proxy knocks on the wrong door. The last layer is the **application**: here, the proxy's own settings. Look for the line that sends `/orders/` on:
+
+```text caption="grep -n proxy_pass proxy/conf.d/cafe.conf"
+39:    location /menu/   { proxy_pass http://menu/; }
+40:    location /orders/ { proxy_pass http://orders:8001/; }
+46:        proxy_pass http://stock:8003/;
+```
+
+Line 40 says `orders:8001`. Someone tidied the file into one line per service and typed the menu's port by mistake. One wrong digit, and every order is lost.
+
+To fix it, change `8001` to `8002` on that line. In your editor, it's one character. In the Lab, a `sed` substitution does it, as in the Command Line Course's Text Tools Lesson. The `|` characters separate the parts instead of `/`, because the text itself has slashes in it:
+
+```bash caption="Send /orders/ to port 8002"
+sed -i 's|http://orders:8001/|http://orders:8002/|' proxy/conf.d/cafe.conf
+```
+
+On a Mac, `sed -i` needs an empty pair of quotes after it: `sed -i '' 's|http://orders:8001/|http://orders:8002/|' proxy/conf.d/cafe.conf`. Or just make the change in your editor.
+
+Then follow the safe way to change a running proxy that you met in the Proxies & Reverse Proxies Lesson: **check** the file with `nginx -t`, then **reload** with `nginx -s reload`, so nginx picks up the change without dropping anyone's connection. If you reload and test in the same second, you might still catch an old worker; wait a moment and try again.
+
+Last, **prove it**. Don't stop at "it doesn't error any more". Ask for the page over HTTP and HTTPS, place a real order, and check your file now matches the café's fixed version, `lesson-10-done`.
+
+<TerminalLab id="fix-the-route" />
+
+<PreferenceBlock for="hands-on" title="Break it another way">
+
+Practise the method on a problem you make yourself. Change `orders:8002` to `ordres:8002` in `cafe.conf`, then run `docker compose exec proxy nginx -t`: nginx can't find the host, so the check fails before you can reload. Or stop the orders service with `docker compose stop orders` and ask for `/orders/` again. Work through DNS, route, port, TLS and app each time, and see which check catches it. Put things back with `git checkout lesson-10-done -- proxy/conf.d/cafe.conf` and `docker compose start orders`.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="the-whole-journey" title="The whole Course in one order">
+When you placed that order with `curl -d item=latte http://localhost:8080/orders/`, it went through nearly everything this Course has taught. Here's the journey, with the Lesson that explains each part:
+
+1. **How Networks Fit Together:** curl, on your laptop, is a client asking a server. The request goes down through the layers (application, transport, IP, link) and back up at the other end.
+2. **DNS:** the name is turned into an address. For `localhost` that's your own computer; inside the café, `orders` and `learn-cafe.test` come from DNS servers.
+3. **IP Addresses & Subnets:** every container has an address on a subnet, like `172.30.80.20` on `172.30.80.0/24`, and packets are routed to it.
+4. **Firewalls & NAT:** Docker's port forward sends your computer's port 8080 into the café network, to the proxy's port 80. Its firewall rules let that port in and keep the others out.
+5. **TCP, UDP & Ports:** a TCP connection is opened to a port where something is listening: the proxy on 80, then orders on 8002.
+6. **HTTP Over the Wire:** the request is `POST /orders/` with a body of `item=latte`, and the answer is `201 Created`.
+7. **TLS & HTTPS:** over port 8443, the same request is encrypted, and the café's certificate proves the server is really `learn-cafe.test`.
+8. **Proxies & Reverse Proxies:** nginx reads the path and passes `/orders/` to the orders service, adding `X-Forwarded-For` so the service knows who asked.
+9. **Load Balancers:** for `/menu/`, the proxy also chooses between `menu-1` and `menu-2`.
+10. **Firewalls & NAT** again: orders checks the stock room on the `internal` kitchen network, which no one outside can reach.
+
+When something breaks, it breaks at one of those steps, and the five checks find which one. You don't need to remember every flag. Remember the order, **DNS, route, port, TLS, app**, and which tool answers each question.
+
+<PreferenceBlock for="reading-writing" title="Write your own checklist">
+
+Write the five checks on a card or in a note you'll find again, with one command for each that fits your own work: for example `dig +short api.example.com`, `ping -c 2 10.0.4.12`, `nc -zv 10.0.4.12 5432`, `openssl s_client -connect api.example.com:443 -brief </dev/null` and `curl -i https://api.example.com/health`. Next time something can't connect, start at the top of the card.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Start with the symptom: read the error, notice who answered (a 502 comes from the proxy), and split the path into hops to find which one is broken.
+- Debug "why can't I connect?" in the same order every time: DNS (`dig`), route (`ping`, `traceroute`), port (`nc -zv`, `ss`), TLS (`openssl s_client`, `curl -v`), then the application (`curl -i`, logs, config).
+- Each layer fails in its own way: "could not resolve host" is DNS, a timeout is the route or a firewall dropping packets, "connection refused" is the port, a certificate error is TLS, and an HTTP error is the application.
+- The café's `/orders/` gave 502 because the proxy sent it to `orders:8001` while orders listens on 8002; the fix was one line, checked with `nginx -t`, applied with `nginx -s reload` and proved with `curl` over HTTP and HTTPS.
+</KeyPoints>

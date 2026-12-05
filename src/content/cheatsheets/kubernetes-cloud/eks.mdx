@@ -1,0 +1,135 @@
+---
+title: EKS
+description: The eksctl, aws and kubectl commands for running the café on Amazon EKS. Set up your account, push to ECR, create and change a cluster and its node groups, expose the café, use EKS Pod Identity or IRSA and clean up.
+lastVerified:
+  date: 2026-12-05
+  tools:
+    eksctl: '0.225'
+    AWS CLI: '2.39'
+    Docker Engine: '29.10'
+    kubectl: '1.36'
+    Kubernetes: '1.37'
+---
+
+## How EKS fits together
+
+AWS runs the control plane. A **managed node group** gives you EC2 Nodes that AWS creates and updates, of the type and number you choose. **eksctl** builds the cluster, network and Nodes with CloudFormation, and the AWS CLI, `aws`, does the rest. Everything costs money until you delete it. Examples use the cluster `learn` and the ECR repository `learn-cafe` in London, `eu-west-2`.
+
+
+## Set up
+
+| Command                                     | What it does                                       |
+| ------------------------------------------- | -------------------------------------------------- |
+| `aws configure` or `aws login`              | Sign in                                            |
+| `aws configure set region eu-west-2`        | Default region for `aws` and `eksctl`              |
+| `aws sts get-caller-identity`               | Show your account id and who you are               |
+| `export ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)` | Save the 12-digit account id |
+| `eksctl version`                            | Check eksctl is installed                          |
+
+The tables below leave out `--region eu-west-2`, so set the default region first.
+
+## Push to ECR
+
+```bash caption="Make the learn-cafe repository, sign Docker in for 12 hours, then build for x86-64 Nodes and push"
+aws ecr create-repository --repository-name learn-cafe --region eu-west-2
+aws ecr get-login-password --region eu-west-2 | docker login --username AWS --password-stdin $ACCOUNT_ID.dkr.ecr.eu-west-2.amazonaws.com
+docker build --platform linux/amd64 --tag $ACCOUNT_ID.dkr.ecr.eu-west-2.amazonaws.com/learn-cafe:1.0 .
+docker push $ACCOUNT_ID.dkr.ecr.eu-west-2.amazonaws.com/learn-cafe:1.0
+```
+
+`aws ecr describe-images --repository-name learn-cafe` lists tags and digests. Nodes that eksctl makes may pull from ECR in your account.
+
+## Describe the cluster in a file
+
+```yaml caption="eks-cluster.yaml: two Nodes, no NAT gateway, and the EBS CSI driver with a default StorageClass"
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+metadata:
+  name: learn
+  region: eu-west-2
+vpc:
+  nat:
+    gateway: Disable
+managedNodeGroups:
+  - name: cafe-nodes
+    instanceType: t3.medium
+    desiredCapacity: 2
+addonsConfig:
+  autoApplyPodIdentityAssociations: true
+addons:
+  - name: eks-pod-identity-agent
+  - name: aws-ebs-csi-driver
+    configurationValues: '{"defaultStorageClass":{"enabled":true}}'
+```
+
+New clusters have no working default StorageClass. This one gets `ebs-csi-default-sc`.
+
+## Create and connect
+
+| Command                                                  | What it does                                     |
+| -------------------------------------------------------- | ------------------------------------------------ |
+| `eksctl create cluster -f eks-cluster.yaml`              | Make it (15–20 minutes) and switch kubectl to it |
+| `eksctl create cluster --name learn --enable-auto-mode`  | Or **Auto Mode**: AWS manages the Nodes          |
+| `aws eks update-kubeconfig --name learn`                 | Add it to kubeconfig on another computer         |
+| `eksctl get cluster`                                     | List clusters                                    |
+| `eksctl get addon --cluster learn`                       | List add-ons and any updates                     |
+
+## Versions and upgrades
+
+| Command                                                  | What it does                                     |
+| -------------------------------------------------------- | ------------------------------------------------ |
+| `aws eks describe-cluster-versions`                      | Versions, and which are in extended support      |
+| `eksctl upgrade cluster --name learn --approve`          | Upgrade the control plane one minor version      |
+| `eksctl upgrade nodegroup --cluster learn --name cafe-nodes --kubernetes-version 1.37` | Then upgrade the Nodes to match |
+
+You start upgrades yourself.
+
+## Node groups
+
+| Command                                                  | What it does                                     |
+| -------------------------------------------------------- | ------------------------------------------------ |
+| `eksctl get nodegroup --cluster learn`                   | List node groups, types and sizes                |
+| `eksctl scale nodegroup --cluster learn --name cafe-nodes --nodes 3 --nodes-max 3` | Change how many Nodes run |
+| `eksctl create nodegroup --cluster learn --name extra-nodes --node-type t3.medium --nodes 1` | Add a managed node group |
+| `eksctl delete nodegroup --cluster learn --name extra-nodes` | Drain and delete a node group |
+
+## Deploy and expose the café
+
+```bash caption="From sample-app: one Pod that recreates (its disk fits one Node), the image from ECR, then a load balancer"
+kubectl apply -f k8s/configmap.yaml -f k8s/secret.yaml -f k8s/pvc.yaml -f k8s/deployment.yaml -f k8s/service.yaml
+kubectl scale deployment/cafe --replicas=1
+kubectl patch deployment cafe --patch '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}'
+kubectl set image deployment/cafe cafe=$ACCOUNT_ID.dkr.ecr.eu-west-2.amazonaws.com/learn-cafe:1.0
+kubectl patch service cafe --patch '{"spec":{"type":"LoadBalancer"}}'
+export CAFE_HOST=$(kubectl get service cafe --output jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+```
+
+The address is a **hostname** ending `eu-west-2.elb.amazonaws.com`.
+
+## Load balancers, Ingress and Gateway
+
+A `LoadBalancer` Service gets its own **Classic Load Balancer**. For Network and Application Load Balancers, install the **AWS Load Balancer Controller**. It handles Ingress (`ingressClassName: alb`, made public by the annotation `alb.ingress.kubernetes.io/scheme: internet-facing`) and the Gateway API.
+
+## EKS Pod Identity
+
+A **pod identity association** joins a ServiceAccount to an IAM role, so its Pods get short-lived AWS credentials with no key.
+
+```bash caption="Add the Pod Identity Agent, then link the ServiceAccount specials-reader to a new IAM role"
+eksctl create addon --cluster learn --region eu-west-2 --name eks-pod-identity-agent
+eksctl create podidentityassociation --cluster learn --region eu-west-2 --namespace default --service-account-name specials-reader --role-name learn-specials-reader --permission-policy-arns arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess
+```
+
+`eksctl get podidentityassociation --cluster learn` lists them, and `eksctl delete podidentityassociation` with the same `--namespace` and `--service-account-name` removes one. The older way, **IRSA**, needs `eksctl utils associate-iam-oidc-provider`, then `eksctl create iamserviceaccount`, which annotates the ServiceAccount with `eks.amazonaws.com/role-arn`.
+
+## Clean up
+
+Delete the Service and storage claim **before** the cluster, or the load balancer or EBS volume is left behind, still costing money. If a delete fails, delete the CloudFormation stacks named `eksctl-learn-…`.
+
+```bash caption="Delete the Service and claim, check the load balancer has gone, then delete the cluster and repository"
+kubectl delete service cafe
+kubectl delete -f k8s/deployment.yaml -f k8s/pvc.yaml
+aws elb describe-load-balancers --region eu-west-2 --query "LoadBalancerDescriptions[].DNSName"
+eksctl delete cluster -f eks-cluster.yaml --wait --disable-nodegroup-eviction
+aws ecr delete-repository --repository-name learn-cafe --region eu-west-2 --force
+eksctl get cluster --region eu-west-2
+```

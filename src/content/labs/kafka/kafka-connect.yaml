@@ -1,0 +1,169 @@
+labs:
+  - id: orders-to-file
+    title: Copy the café's orders into a file
+    intro: The café is running with a Kafka Connect worker, and `COMPOSE_FILE` is set to `compose.connect.yaml`. You'll check the worker, create a sink connector with one request, and watch the orders land in a file.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: The worker's REST API listens on port 8083. A plain `GET` to `/` (the root address) asks the worker who it is. `--silent` hides curl's progress bar.
+        task: Type `curl --silent http://localhost:8083/` and press Enter.
+        hint: 'Check the port: 8083 is Kafka Connect.'
+        accept:
+          - curl --silent http://localhost:8083/
+          - curl -s http://localhost:8083/
+          - curl --silent http://localhost:8083
+          - curl -s http://localhost:8083
+        output: |
+          {"version":"4.4.0","commit":"1156b2752aaa28ea","kafka_cluster_id":"5L6g3nShT-eMCtK--X86sw"}
+        explain: The worker runs Kafka Connect 4.4.0, and belongs to the Kafka cluster with that id. If this fails, the worker isn't up yet, or the port is wrong.
+
+      - guide: "`/connector-plugins` lists every plugin the worker found through its `plugin.path` setting. Each entry has the plugin's Java class, whether it's a `source` or a `sink`, and its version."
+        task: Type `curl --silent http://localhost:8083/connector-plugins`.
+        hint: The address is plural, with a hyphen.
+        accept:
+          - curl --silent http://localhost:8083/connector-plugins
+          - curl -s http://localhost:8083/connector-plugins
+        output: |
+          [{"class":"org.apache.kafka.connect.file.FileStreamSinkConnector","type":"sink","version":"4.4.0"},{"class":"org.apache.kafka.connect.file.FileStreamSourceConnector","type":"source","version":"4.4.0"},{"class":"org.apache.kafka.connect.mirror.MirrorCheckpointConnector","type":"source","version":"4.4.0"},{"class":"org.apache.kafka.connect.mirror.MirrorHeartbeatConnector","type":"source","version":"4.4.0"},{"class":"org.apache.kafka.connect.mirror.MirrorSourceConnector","type":"source","version":"4.4.0"}]
+        explain: The two FileStream plugins are there, loaded from the jar named in `plugin.path`, plus MirrorMaker 2's three. A connector can name its plugin by the short name, such as `FileStreamSink`.
+
+      - guide: '`--request POST` sends data to `/connectors` to create a connector. `--data @connect/orders-to-file.json` sends that file''s contents (the `@` means "read this file"), and `--header "Content-Type: application/json"` says it''s JSON.'
+        task: 'Type `curl --silent --request POST --header "Content-Type: application/json" --data @connect/orders-to-file.json http://localhost:8083/connectors`.'
+        hint: Don't forget the `@` before the file name, or curl sends the file name itself as the data.
+        accept:
+          - 'curl --silent --request POST --header "Content-Type: application/json" --data @connect/orders-to-file.json http://localhost:8083/connectors'
+          - 'curl -s -X POST -H "Content-Type: application/json" --data @connect/orders-to-file.json http://localhost:8083/connectors'
+          - 'curl -s -X POST -H "Content-Type: application/json" -d @connect/orders-to-file.json http://localhost:8083/connectors'
+        output: |
+          {"name":"orders-to-file","config":{"connector.class":"FileStreamSink","tasks.max":"1","topics":"orders-placed","file":"/tmp/orders.txt","name":"orders-to-file"},"tasks":[],"type":"sink"}
+        explain: The worker echoes the new connector back, with its name copied into the config. `"tasks":[]` is empty only because the task hadn't started yet when it answered.
+
+      - guide: A `GET` to `/connectors` lists the names of every connector on the Connect cluster.
+        task: Type `curl --silent http://localhost:8083/connectors`.
+        hint: The same address you just posted to, without any data.
+        accept:
+          - curl --silent http://localhost:8083/connectors
+          - curl -s http://localhost:8083/connectors
+        output: |
+          ["orders-to-file"]
+        explain: One connector so far. The worker saved its settings in the `connect-configs` topic, so it would survive a restart.
+
+      - guide: The sink writes into `/tmp/orders.txt` inside the `connect` container. `docker compose exec connect` runs a command there, and `tail -n 3` prints a file's last three lines.
+        task: Wait a few seconds, then type `docker compose exec connect tail -n 3 /tmp/orders.txt`.
+        hint: '`-n 3` means "the last 3 lines".'
+        accept:
+          - docker compose exec connect tail -n 3 /tmp/orders.txt
+          - docker compose exec connect tail -3 /tmp/orders.txt
+          - docker compose exec connect tail --lines 3 /tmp/orders.txt
+          - docker compose exec connect tail --lines=3 /tmp/orders.txt
+        output: |
+          {"order_id":"8e07dda2-29c9-4acd-9018-c3a685f6d871","customer":"Bea","item":"tea","quantity":2,"placed_at":"2026-12-02T17:38:49+00:00"}
+          {"order_id":"c9c13df2-766a-406a-9b6b-83c0049c924a","customer":"Ali","item":"coffee","quantity":3,"placed_at":"2026-12-02T17:38:51+00:00"}
+          {"order_id":"e9c6519c-05e3-4597-82a6-f23202e5ab87","customer":"Cam","item":"toast","quantity":2,"placed_at":"2026-12-02T17:38:53+00:00"}
+        explain: The café's orders, one per line, 2 seconds apart. Run it again later and you'll see newer ones; the sink keeps copying while it runs.
+
+      - guide: '`/connectors/orders-to-file/status` shows the state of the connector and of each of its tasks, and which worker each one runs on.'
+        task: Type `curl --silent http://localhost:8083/connectors/orders-to-file/status`.
+        hint: The connector's name goes between `/connectors/` and `/status`.
+        accept:
+          - curl --silent http://localhost:8083/connectors/orders-to-file/status
+          - curl -s http://localhost:8083/connectors/orders-to-file/status
+        output: |
+          {"name":"orders-to-file","connector":{"state":"RUNNING","worker_id":"connect:8083","version":"4.4.0"},"tasks":[{"id":0,"state":"RUNNING","worker_id":"connect:8083","version":"4.4.0"}],"type":"sink"}
+        explain: The connector is `RUNNING`, and so is its one task, task `0`, on the worker `connect:8083`. A broken task would say `FAILED`, with a `trace` explaining why.
+
+      - guide: A sink task is a normal Kafka consumer, in a consumer group named `connect-` plus the connector's name. Describe it with `kafka-consumer-groups.sh`, inside the `kafka` container, just as you did for the kitchen.
+        task: Type `docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group connect-orders-to-file`.
+        hint: The group name is `connect-orders-to-file`.
+        accept:
+          - docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group connect-orders-to-file
+          - docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --group connect-orders-to-file --describe
+        output: |
+
+          GROUP                  TOPIC           PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG             CONSUMER-ID                                                              HOST            CLIENT-ID
+          connect-orders-to-file orders-placed   0          3               3               0               connector-consumer-orders-to-file-0-3a36bd66-5788-4173-9ed2-e585dd6a1a77 /172.20.0.4     connector-consumer-orders-to-file-0
+          connect-orders-to-file orders-placed   1          0               0               0               connector-consumer-orders-to-file-0-3a36bd66-5788-4173-9ed2-e585dd6a1a77 /172.20.0.4     connector-consumer-orders-to-file-0
+          connect-orders-to-file orders-placed   2          3               5               2               connector-consumer-orders-to-file-0-3a36bd66-5788-4173-9ed2-e585dd6a1a77 /172.20.0.4     connector-consumer-orders-to-file-0
+        explain: One consumer, task `orders-to-file-0`, reads all three partitions. LAG is small because the sink copies each order within moments. These committed offsets are the sink's way of remembering how far it got.
+
+  - id: menu-from-file
+    title: Turn the menu file into a topic
+    intro: The `orders-to-file` sink is still running. Now go the other way, with a source connector that reads a menu file into a `menu` topic, and watch it remember how far it has read.
+    prompt: 'you@laptop:~/learn/sample-app$'
+    points: 40
+    steps:
+      - guide: '`printf` prints text, and `\n` starts a new line, so this writes five menu items, one per line. `sh -c ''...''` runs it inside the `connect` container, and `>` saves it to `/tmp/menu.txt` there.'
+        task: Type `docker compose exec connect sh -c 'printf "coffee\ntea\nhot chocolate\ncake\ntoast\n" > /tmp/menu.txt'`.
+        hint: The single quotes wrap everything after `sh -c`, so the `>` happens inside the container.
+        accept:
+          - docker compose exec connect sh -c 'printf "coffee\ntea\nhot chocolate\ncake\ntoast\n" > /tmp/menu.txt'
+        output: ''
+        explain: No output means it worked. The file is inside the `connect` container, where the source connector can read it.
+
+      - guide: Create the source connector the same way as the sink, by posting its JSON file, `connect/menu-from-file.json`, to `/connectors`.
+        task: 'Type `curl --silent --request POST --header "Content-Type: application/json" --data @connect/menu-from-file.json http://localhost:8083/connectors`.'
+        hint: Only the file name changes from the sink's command.
+        accept:
+          - 'curl --silent --request POST --header "Content-Type: application/json" --data @connect/menu-from-file.json http://localhost:8083/connectors'
+          - 'curl -s -X POST -H "Content-Type: application/json" --data @connect/menu-from-file.json http://localhost:8083/connectors'
+          - 'curl -s -X POST -H "Content-Type: application/json" -d @connect/menu-from-file.json http://localhost:8083/connectors'
+        output: |
+          {"name":"menu-from-file","config":{"connector.class":"FileStreamSource","tasks.max":"1","file":"/tmp/menu.txt","topic":"menu","name":"menu-from-file"},"tasks":[],"type":"source"}
+        explain: A `source` this time, writing to the one topic `menu`. Its task starts reading the file straight away.
+
+      - guide: Read the `menu` topic from the start with the console consumer. `--max-messages 5` stops after five, one for each line.
+        task: Wait a few seconds, then type `docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic menu --from-beginning --max-messages 5`.
+        hint: The topic is called `menu`.
+        accept:
+          - docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic menu --from-beginning --max-messages 5
+        output: |
+          The consumer rebalance protocol (KIP-848) is production-ready! Set group.protocol=consumer to try it out. See https://kafka.apache.org/documentation/#consumer_rebalance_protocol
+          coffee
+          tea
+          hot chocolate
+          cake
+          toast
+          Processed a total of 5 messages
+        explain: Each line of the file became one event. Kafka created the `menu` topic the first time the connector wrote to it.
+
+      - guide: "`/connectors/menu-from-file/offsets` shows how far a connector has got. For a file source, that's a byte position in the file."
+        task: Type `curl --silent http://localhost:8083/connectors/menu-from-file/offsets`.
+        hint: The connector's name, then `/offsets`.
+        accept:
+          - curl --silent http://localhost:8083/connectors/menu-from-file/offsets
+          - curl -s http://localhost:8083/connectors/menu-from-file/offsets
+        output: |
+          {"offsets":[{"partition":{"filename":"/tmp/menu.txt"},"offset":{"position":36}}]}
+        explain: 'The connector has read 36 bytes of `/tmp/menu.txt`: the five items plus a newline after each. Here "partition" means "which file", not a Kafka partition.'
+
+      - guide: '`echo` prints one line, and `>>` adds it to the end of a file instead of replacing it. Add a new menu item.'
+        task: Type `docker compose exec connect sh -c 'echo "flat white" >> /tmp/menu.txt'`.
+        hint: Two `>` signs, so you add to the file rather than overwrite it.
+        accept:
+          - docker compose exec connect sh -c 'echo "flat white" >> /tmp/menu.txt'
+        output: ''
+        explain: The file now has six lines. The source connector checks the file for new lines and sends only those.
+
+      - guide: Check the connector's offsets again, the same way as before.
+        task: Wait a few seconds, then type `curl --silent http://localhost:8083/connectors/menu-from-file/offsets`.
+        hint: The up arrow finds the earlier offsets command.
+        accept:
+          - curl --silent http://localhost:8083/connectors/menu-from-file/offsets
+          - curl -s http://localhost:8083/connectors/menu-from-file/offsets
+        output: |
+          {"offsets":[{"partition":{"filename":"/tmp/menu.txt"},"offset":{"position":47}}]}
+        explain: 47, up by 11, the length of `flat white` plus its newline. Only the new line went to Kafka. After a restart, the connector would carry on from byte 47.
+
+      - guide: '`kafka-topics.sh --list` prints every topic in the cluster, including the ones Kafka and Connect made for themselves.'
+        task: Type `docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list`.
+        hint: '`--list` needs no topic name.'
+        accept:
+          - docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list
+        output: |
+          __consumer_offsets
+          connect-configs
+          connect-offsets
+          connect-status
+          menu
+          orders-placed
+        explain: The three `connect-` topics are where the worker keeps connector settings, source offsets and statuses. Because they're in Kafka, any worker in the Connect cluster could take over.

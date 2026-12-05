@@ -1,0 +1,434 @@
+---
+title: Arguments & Options
+description: Give the Learn Café's scripts a proper command line, with $1, "$@", $# and shift, short options parsed by getopts, usage text and exit code 2 for mistakes, and a FILE argument or standard input.
+estimatedMinutes: 30
+recommendedLessons:
+  - bash-scripting/functions
+  - bash-scripting/conditions-case
+  - bash-scripting/exit-codes-failing-safely
+  - command-line/pipes-redirection
+  - command-line/your-first-shell-script
+relatedCheatsheets:
+  - writing-safe-scripts
+  - bash-syntax-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    bash: '5.2.37'
+    GNU coreutils: '9.7'
+    GNU grep: '3.11'
+    Git: '2.47'
+    mawk: '1.3.4'
+---
+
+<Overview>
+Every command you use takes words after its name: `ls -l menus`, `head -n 4 file`, `grep -c Latte`. Those words are its **arguments**, and the ones starting with a hyphen, such as `-l` and `-n 4`, are **options**. They're how one command does many slightly different jobs. A script can work the same way, and a script with a proper command line is one that other people can use without reading its code.
+
+The café's sales report takes one argument, a DAY, and nothing else. Rosa wants it to do more. She wants just the takings for the end-of-day sheet, a longer list of best sellers on busy days, and a report on any file, even one made by another command. Each of those is an option or an argument. The café also has four scripts now, so you'll give them one front door, `cafe.sh`, that passes your arguments on to the right one.
+
+In this Lesson you'll learn the special variables that hold a script's arguments, `$1`, `$#` and `"$@"`, and `shift`, which moves them along. You'll parse short options such as `-d 2026-12-04` and `-q` with **`getopts`**, write **usage text** that explains how to run the script, and stop with **exit code 2** when someone gets it wrong. Finally the report will read a FILE argument or, when the FILE is `-`, its **standard input**, so it can sit at the end of a pipe like any other command.
+
+There are four Terminal Labs: see how `"$@"` keeps arguments in one piece, try `cafe.sh`, try every option of the new report, and feed it standard input. To follow along on your own computer, get a fresh copy of the café's scripts at the start of this Lesson: from the folder above, run `bash learn/src/practice/bash-practice/setup.sh --force --lesson 6`.
+</Overview>
+
+<Step id="positional-arguments" title='Positional arguments and "$@"'>
+When you run a script, Bash puts the words you typed after its name into numbered variables called **positional arguments**. You met them in [Your First Shell Script](/courses/command-line/your-first-shell-script/), and functions get their own, as you saw in the last Lesson.
+
+| Variable | What it holds                                                    |
+| -------- | ---------------------------------------------------------------- |
+| `$0`     | The script's name, as you typed it                               |
+| `$1`     | The first argument (`$2` the second, and so on; `${10}` past 9)  |
+| `$#`     | How many arguments there are                                     |
+| `"$@"`   | All the arguments, each one kept as a separate word              |
+
+The double quotes around `"$@"` matter more than they look. Bash splits any **unquoted** variable at spaces, so a value with a space in it falls apart into separate words. `"$@"` is special: it gives back every argument exactly as it was typed, however many spaces they contain.
+
+To see the difference, here's a small function, `show`, that prints how many arguments it got and each one in square brackets. Then two functions pass their arguments on to `show`, one with `"$@"` and one with bare `$@`:
+
+```text caption="Passing arguments on, with and without the quotes"
+$ show() { echo "$# arguments:"; printf '  [%s]\n' "$@"; }
+$ show latte "flat white" scone
+3 arguments:
+  [latte]
+  [flat white]
+  [scone]
+$ pass_quoted() { show "$@"; }
+$ pass_quoted price "flat white"
+2 arguments:
+  [price]
+  [flat white]
+$ pass_bare() { show $@; }
+$ pass_bare price "flat white"
+3 arguments:
+  [price]
+  [flat]
+  [white]
+```
+
+With bare `$@`, "flat white" was split into two words on the way through. For a price lookup that means looking up `flat` instead of `flat white`. So whenever a script hands its arguments to something else, write `"$@"`, always with the double quotes. (There's also `"$*"`, which glues all the arguments into one string with spaces between. You'll rarely want it.)
+
+<TerminalLab id="count-the-arguments" />
+</Step>
+
+<Step id="shift-and-cafe" title="shift, and one front door for every script">
+**`shift`** throws away `$1` and moves every other argument down one place: `$2` becomes `$1`, `$3` becomes `$2`, and `$#` goes down by one.
+
+```text caption="shift moves the arguments along by one"
+$ first() { echo "first: $1"; shift; echo "now first: $1, with $# left"; }
+$ first report -d 2026-12-04
+first: report
+now first: -d, with 2 left
+```
+
+That's exactly what a script needs when its first argument is a **command word** that picks what to do, and the rest belong to someone else. Git works like this: in `git log --oneline`, `log` is the command word and `--oneline` is passed on to the log part of Git.
+
+The café now has four scripts: the sales report, the price lookup, the stock check and the week summary. `cafe.sh` gives them one front door. It takes the command word, shifts it away, then passes everything else on with `"$@"`:
+
+<TryIt>
+
+```bash caption="Write scripts/cafe.sh and make it executable"
+cat > scripts/cafe.sh <<'EOF'
+#!/usr/bin/env bash
+# One command for all the café's scripts.
+# Usage: scripts/cafe.sh COMMAND [ARGUMENTS...]   e.g. scripts/cafe.sh report -d 2026-12-04
+
+usage() {
+  echo "Usage: scripts/cafe.sh COMMAND [ARGUMENTS...]"
+  echo "Commands:"
+  echo "  report   the sales report (scripts/sales-report.sh)"
+  echo "  stock    the stock check (scripts/stock-check.sh)"
+  echo "  price    a price from the menu (scripts/price.sh)"
+  echo "  week     orders for each day (scripts/week.sh)"
+}
+
+if [[ $# -eq 0 ]]; then
+  usage >&2
+  exit 2
+fi
+
+command="$1"
+shift
+here="$(dirname "$0")"
+
+case "$command" in
+  report) "$here/sales-report.sh" "$@" ;;
+  stock) "$here/stock-check.sh" "$@" ;;
+  price) "$here/price.sh" "$@" ;;
+  week) "$here/week.sh" "$@" ;;
+  -h | --help | help) usage ;;
+  *)
+    echo "cafe: unknown command '$command'" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
+EOF
+chmod +x scripts/cafe.sh
+```
+
+</TryIt>
+
+Read it from the top. With no arguments at all, it prints its **usage text** (how to run it) and stops with exit code 2: more on both in a later Step. Otherwise it saves `$1` as `command` and shifts it away, so `"$@"` is now just the arguments for the other script. `dirname "$0"` is the folder the script is in, so `cafe.sh` finds its neighbours wherever you run it from. Then a `case`, from Conditions & `case`, picks the script to run.
+
+Look at the `-h | --help | help)` line. It accepts the short option `-h`, the long option `--help` and the plain word `help`, all meaning the same thing. You'll see in the next Step why long options like `--help` need a line like this, written by hand.
+
+<TerminalLab id="cafe-front-door" />
+</Step>
+
+<Step id="getopts" title="Short options with getopts">
+An **option** is an argument starting with a hyphen that changes how a script works. Some are **flags**, on or off, such as `-q` for quiet. Others take a **value**, such as `-d 2026-12-04`. By custom, options come first and any other arguments after them, and short flags can be bundled, so `-qd 2026-12-04` means `-q -d 2026-12-04`.
+
+Taking all that apart by hand is fiddly, so Bash has a built-in command for it: **`getopts`**. You call it in a `while` loop, and each time round it hands you the next option:
+
+```bash caption="The getopts loop at the start of the new report's main function"
+while getopts ":d:n:qh" opt; do
+  case "$opt" in
+    d) day="$OPTARG" ;;
+    n) top="$OPTARG" ;;
+    q) quiet=1 ;;
+    h)
+      usage
+      exit 0
+      ;;
+    :)
+      echo "sales-report: -$OPTARG needs a value" >&2
+      usage >&2
+      exit 2
+      ;;
+    *)
+      echo "sales-report: unknown option -$OPTARG" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+shift $((OPTIND - 1))
+```
+
+The string `":d:n:qh"` lists the options the script accepts:
+
+- Each letter is an option: `-d`, `-n`, `-q` and `-h`.
+- A colon **after** a letter means it takes a value, which `getopts` puts in **`OPTARG`**. So `-d` and `-n` take values; `-q` and `-h` don't.
+- A colon at the very **start** means "let me print my own error messages". Then an unknown option comes back as `?` (matched here by `*`) and a missing value as `:`, with the letter in `OPTARG`.
+
+`getopts` keeps its place in **`OPTIND`**: the number of the next argument it will look at. When the loop ends, the options have all been read but are still in `$1`, `$2` and so on. `shift $((OPTIND - 1))` shifts them all away, so whatever is left, the FILE, is now `$1`.
+
+```text caption="A small getopts loop that prints each option, OPTARG and OPTIND"
+$ opts() { local opt OPTIND; while getopts ":d:q" opt; do echo "$opt (OPTARG=${OPTARG:-}, OPTIND=$OPTIND)"; done; shift $((OPTIND - 1)); echo "left over: $*"; }
+$ opts -q -d 2026-12-04 till.csv
+q (OPTARG=, OPTIND=2)
+d (OPTARG=2026-12-04, OPTIND=4)
+left over: till.csv
+$ opts -d
+: (OPTARG=d, OPTIND=2)
+left over:
+$ opts -z
+? (OPTARG=z, OPTIND=2)
+left over:
+```
+
+After `-q`, `OPTIND` is 2. After `-d 2026-12-04`, which used two words, it's 4. Shifting away 3 leaves `till.csv` as `$1`. (`local OPTIND` makes each call start afresh, which matters when `getopts` runs inside a function you call more than once.)
+
+**`getopts` only understands short options**, a single hyphen and a single letter. It doesn't know `--help` or `--day`: it reads `--help` as an option called `-`, which the report will call unknown. If you want long options, write the loop yourself, with `case` and `shift`:
+
+```bash caption="Long options by hand: a while loop over the arguments"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h | --help) echo "Usage: ..."; exit 0 ;;
+    -q | --quiet) quiet=1 ;;
+    -d | --day) day="$2"; shift ;;
+    --) shift; break ;;
+    -*) echo "unknown option $1" >&2; exit 2 ;;
+    *) break ;;
+  esac
+  shift
+done
+```
+
+That's more to write and get right, which is why the café keeps to short options, and why `cafe.sh` checks for `--help` by hand. You may also come across `getopt`, without the s: a separate program that does handle long options, but works differently on Linux and macOS.
+
+Now give the report its options. The new version below has `-d DAY`, `-n TOP`, `-q` and `-h`, and a FILE argument that the next two Steps explain. Each function now reads the till export from standard input rather than from a file name. The DAY moves to `-d`, so `scripts/sales-report.sh 2026-12-04` no longer means Friday: a word on its own is now a FILE.
+
+<TryIt>
+
+```bash caption="Replace scripts/sales-report.sh with the version that takes options"
+cat > scripts/sales-report.sh <<'EOF'
+#!/usr/bin/env bash
+# The café's end-of-day sales report for one till export.
+# Usage: scripts/sales-report.sh [-d DAY] [-n TOP] [-q] [FILE]   (scripts/sales-report.sh -h for help)
+
+usage() {
+  echo "Usage: scripts/sales-report.sh [-d DAY] [-n TOP] [-q] [FILE]"
+  echo "Reports on till/DAY.csv, or on FILE, or on standard input if FILE is -."
+  echo "  -d DAY   the day to report on (default 2026-12-05)"
+  echo "  -n TOP   how many best sellers to list (default 3)"
+  echo "  -q       quiet: print only the takings"
+  echo "  -h       show this help"
+}
+
+# money PENCE: prints an amount in pence as pounds, e.g. money 13500 prints 135.00
+money() {
+  local pence="$1"
+  printf '%d.%02d\n' $((pence / 100)) $((pence % 100))
+}
+
+# The functions below read a till export on standard input.
+
+# count_orders: prints how many orders there are (every line but the header)
+count_orders() {
+  tail -n +2 | wc -l | tr -d ' '
+}
+
+# takings: prints the takings in pence
+takings() {
+  awk -F, 'NR > 1 { total += $3 * $4 * 100 } END { printf "%.0f\n", total }'
+}
+
+# busyness ORDERS: prints busy, steady or quiet
+busyness() {
+  local orders="$1"
+  if [[ $orders -ge 30 ]]; then
+    echo "busy"
+  elif [[ $orders -ge 20 ]]; then
+    echo "steady"
+  else
+    echo "quiet"
+  fi
+}
+
+# best_sellers TOP: prints the TOP items ordered most often
+best_sellers() {
+  local top="$1" count name
+  tail -n +2 | cut -d, -f2 | sort | uniq -c | sort -rn | head -n "$top" |
+    while read -r count name; do
+      echo "  $name ($count)"
+    done
+}
+
+# payments: prints how many orders were paid by card and by cash
+payments() {
+  local data method
+  data=$(cat)
+  for method in card cash; do
+    echo "  $method: $(printf '%s\n' "$data" | grep -c ",$method\$")"
+  done
+}
+
+main() {
+  local day="2026-12-05" top=3 quiet=0 opt
+  while getopts ":d:n:qh" opt; do
+    case "$opt" in
+      d) day="$OPTARG" ;;
+      n) top="$OPTARG" ;;
+      q) quiet=1 ;;
+      h)
+        usage
+        exit 0
+        ;;
+      :)
+        echo "sales-report: -$OPTARG needs a value" >&2
+        usage >&2
+        exit 2
+        ;;
+      *)
+        echo "sales-report: unknown option -$OPTARG" >&2
+        usage >&2
+        exit 2
+        ;;
+    esac
+  done
+  shift $((OPTIND - 1))
+
+  if [[ $# -gt 1 ]]; then
+    echo "sales-report: give one FILE at most (you gave $#)" >&2
+    usage >&2
+    exit 2
+  fi
+  case "$top" in
+    "" | *[!0-9]*)
+      echo "sales-report: -n needs a number, not '$top'" >&2
+      exit 2
+      ;;
+  esac
+
+  local file="${1:-till/$day.csv}" label="${1:-$day}"
+  if [[ $file == - ]]; then
+    label="standard input"
+  elif [[ ! -f $file ]]; then
+    echo "sales-report: no till export at $file" >&2
+    exit 1
+  fi
+
+  # Read the whole export once, so standard input works too: it can only be read once.
+  local data orders pence
+  data=$(cat -- "$file")
+  orders=$(printf '%s\n' "$data" | count_orders)
+  pence=$(printf '%s\n' "$data" | takings)
+
+  if [[ $quiet -eq 1 ]]; then
+    money "$pence"
+    exit 0
+  fi
+  if [[ $orders -eq 0 ]]; then
+    echo "sales-report: no orders in $label" >&2
+    exit 1
+  fi
+
+  echo "Sales report for $label ($(busyness "$orders"))"
+  echo "Orders:  $orders"
+  echo "Takings: $(money "$pence")"
+  echo "Average: $(money $((pence / orders)))"
+  echo "Best sellers:"
+  printf '%s\n' "$data" | best_sellers "$top"
+  echo "Paid by:"
+  printf '%s\n' "$data" | payments
+}
+
+main "$@"
+EOF
+```
+
+</TryIt>
+
+Everything you learned about functions still holds: `main "$@"` passes the script's arguments to `main`, and `getopts` reads them from there. `getopts`, `shift` and `"$@"` all work the same in the old Bash 3.2 that comes with macOS. The last Step points out one small difference in a Mac's `wc`.
+</Step>
+
+<Step id="usage-and-exit-codes" title="Usage text, and exit code 2 for mistakes">
+**Usage text** is a short message that says how to run a script: its options, its arguments and what they mean. Square brackets, as in `[-q]` and `[FILE]`, mean "optional". The report keeps its usage text in a function, `usage`, so it can print it from more than one place.
+
+There are two times to print it, and they're different:
+
+- **When someone asks**, with `-h`, print it to standard output and `exit 0`. Asking for help isn't a mistake.
+- **When someone gets it wrong**, print a one-line message saying what was wrong, then the usage, both to **standard error** with `>&2`, and stop with a non-zero exit code.
+
+Error messages go to standard error so they still reach the screen when the normal output is sent into a file or a pipe. If streams are new to you, the [Pipes & Redirection](/courses/command-line/pipes-redirection/) Lesson explains them.
+
+Which non-zero code? A common habit, used by `ls`, `grep` and Bash itself, is **exit code 2 for "you ran me wrongly"**, and 1 for "I tried, but it didn't work":
+
+```text caption="ls and grep both exit with 2 when they can't do what you asked"
+$ ls --nope
+ls: unrecognized option '--nope'
+Try 'ls --help' for more information.
+$ echo $?
+2
+$ grep -c Latte till/nowhere.csv
+grep: till/nowhere.csv: No such file or directory
+$ echo $?
+2
+```
+
+The report follows the same rule. An unknown option, an option missing its value, `-n` without a number, or more than one FILE are all mistakes in how it was run, so they exit with 2. Asking for a day with no export is a fair request that couldn't be met, so that exits with 1. A script that calls the report, such as a nightly job, can tell the two apart. You'll see much more of exit codes in [Exit Codes & Failing Safely](/courses/bash-scripting/exit-codes-failing-safely/).
+
+The check on `-n` uses a `case` pattern: `"" | *[!0-9]*` matches an empty value or one containing anything that isn't a digit. Checking values as soon as you read them gives a clear message straight away, instead of a confusing error from `head` later on.
+
+<TerminalLab id="report-options" />
+</Step>
+
+<Step id="file-or-stdin" title="Read a FILE, or standard input">
+Most commands that read data take a FILE argument, and many also read **standard input** (stdin), the stream that a pipe or `<` feeds into a command. The usual way to say "read standard input" is to give `-` as the FILE. You've already met this: `diff /tmp/before.txt -` in the last Lesson. The report now works the same way:
+
+- no FILE: it reads `till/DAY.csv`, where DAY comes from `-d` or is 2026-12-05;
+- a FILE: it reads that file, such as `till/2026-12-01.csv`;
+- `-` as the FILE: it reads standard input, so `head -n 4 till/2026-12-01.csv | scripts/sales-report.sh -` works.
+
+```bash caption="Choosing the FILE, from main in the new report"
+local file="${1:-till/$day.csv}" label="${1:-$day}"
+if [[ $file == - ]]; then
+  label="standard input"
+elif [[ ! -f $file ]]; then
+  echo "sales-report: no till export at $file" >&2
+  exit 1
+fi
+
+data=$(cat -- "$file")
+```
+
+`cat` already understands `-` as "read standard input", so `cat -- "$file"` works for a real file and for `-`. The `--` tells `cat` that no options follow, so even a file name that starts with a hyphen is read as a name.
+
+The report doesn't read its input once, though: it needs it four times, to count the orders, add the takings, find the best sellers and count the payments. A file can be read as often as you like, but **standard input can only be read once**. It's a stream: like water through a pipe, once a command has read it, it's gone.
+
+```text caption="The first wc reads the whole stream; the second finds nothing left"
+$ head -n 4 till/2026-12-01.csv | { wc -l; wc -l; }
+4
+0
+```
+
+So `main` reads the whole input once, with `data=$(cat -- "$file")`, and then feeds a copy to each function with `printf '%s\n' "$data" | count_orders`. That's why the functions now read standard input instead of taking a file name: each one gets its own fresh copy of the export.
+
+One Mac difference: macOS's `wc -l` pads its number with spaces, as in `       4`, so `count_orders` ends with `tr -d ' '`, which deletes them. On Linux it changes nothing.
+
+<TerminalLab id="report-from-stdin" />
+
+<PreferenceBlock for="hands-on" title="Add an option of your own">
+
+Add a `-c` flag that prints only the number of orders. Add `c` to the `getopts` string (no colon, because it takes no value), set `count_only=1` in a new `c)` line of the `case`, and after the takings check, print `$orders` and `exit 0` when it's set. Remember to add it to the usage text too. Then try `scripts/sales-report.sh -c -d 2026-12-04` and `head -n 6 till/2026-12-02.csv | scripts/sales-report.sh -c -`.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- `$1`, `$2` and so on hold a script's arguments and `$#` counts them; `shift` drops `$1`, and `"$@"`, always in double quotes, passes them all on exactly as typed.
+- `getopts ":d:n:qh"` parses short options in a `while` loop, with a colon after each letter that takes a value (`OPTARG`); afterwards, `shift $((OPTIND - 1))` leaves only the other arguments. Long options like `--help` need a loop written by hand.
+- Print usage text to stdout with `exit 0` when asked with `-h`, and to stderr with `exit 2` when the script is run wrongly.
+- Read a FILE argument, or standard input when the FILE is `-`; standard input can only be read once, so read it into a variable and use that.
+</KeyPoints>

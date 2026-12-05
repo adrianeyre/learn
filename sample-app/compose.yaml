@@ -1,0 +1,95 @@
+# The Learn Café with Kafka (Kafka Course; Docker › Docker Compose).
+#   docker compose up --detach --wait        start Kafka, the café, the till and the kitchen
+#   docker compose logs --follow kitchen     watch orders arrive
+#   docker compose down --volumes            stop everything and delete the data
+#
+# Kafka runs as one node in KRaft mode: it manages its own metadata, so there's no ZooKeeper.
+name: learn-cafe
+
+services:
+  kafka:
+    image: apache/kafka:4.4.0
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      # INTERNAL is for other containers (kafka:9092); EXTERNAL is for your computer (localhost:9094).
+      KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:9094
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      # One broker, so every internal topic can only have one copy.
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 3
+      # Keep the partitions in the kafka-data volume, below, so they survive a restart.
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    ports:
+      - '9094:9094'
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ['CMD-SHELL', '/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null']
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 10s
+
+  # Creates the topic once Kafka is ready, then exits.
+  create-topic:
+    image: apache/kafka:4.4.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    command:
+      - /opt/kafka/bin/kafka-topics.sh
+      - --bootstrap-server=kafka:9092
+      - --create
+      - --if-not-exists
+      - --topic=orders-placed
+      - --partitions=3
+      - --replication-factor=1
+    restart: 'no'
+
+  cafe:
+    build: .
+    image: learn-cafe:1.0
+    ports:
+      - '8000:8000'
+    volumes:
+      - cafe-data:/data
+
+  # Places a new random order every 2 seconds.
+  till:
+    build:
+      context: .
+      dockerfile: events/Dockerfile
+    image: learn-cafe-events:1.0
+    command: ['python', '-m', 'events.producer', '--count', '0', '--interval', '2']
+    depends_on:
+      create-topic:
+        condition: service_completed_successfully
+    restart: on-failure
+
+  # Reads every order as it's placed.
+  kitchen:
+    build:
+      context: .
+      dockerfile: events/Dockerfile
+    image: learn-cafe-events:1.0
+    command: ['python', '-m', 'events.consumer']
+    environment:
+      KAFKA_GROUP_ID: kitchen
+    depends_on:
+      create-topic:
+        condition: service_completed_successfully
+      till:
+        condition: service_started
+    restart: on-failure
+
+volumes:
+  kafka-data:
+  cafe-data:

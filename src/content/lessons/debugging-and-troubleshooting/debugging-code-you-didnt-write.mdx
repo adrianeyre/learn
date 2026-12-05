@@ -1,0 +1,278 @@
+---
+title: Debugging Code You Didn't Write
+description: Find your way round code you've never seen, starting from its entry point. Search for what you can see, read the tests, ask Python and Git about the code, explain it to a rubber duck, and write a request for help with what you expected, what happened, what you tried and a minimal repro.
+estimatedMinutes: 30
+recommendedLessons:
+  - debugging-and-troubleshooting/reading-error-messages-and-stack-traces
+  - command-line/searching
+  - git/history-and-investigation
+  - tdd/when-tdd-is-hard-and-what-to-do
+  - clean-code/why-readability-matters
+  - debugging-and-troubleshooting/reproducing-the-bug
+  - debugging-and-troubleshooting/finding-the-commit-with-git-bisect
+  - clean-code/code-thats-easy-to-review
+relatedCheatsheets:
+  - debugging-checklist
+  - pdb-commands-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.47'
+---
+
+<Overview>
+Most of the code you'll ever debug was written by someone else: a colleague, a team that left years ago, the author of a library, or you, six months ago, which feels much the same. You can't hold all of it in your head, and you don't need to. Experienced developers don't read a new codebase from the first line of the first file. They start from what the program **does**, find where it **starts**, and follow only the path that leads to the bug.
+
+This Lesson teaches that way in. You'll start from the program's **entry point** and draw its **call graph** by hand, then **search** for the text you can see on screen instead of scrolling through files. You'll read the **tests**, which show how the code is meant to be used, and notice when one is missing. You'll ask Python about the code with `help()` and `inspect`, and read a library's own source to see how it works. You'll ask Git how the code got that way, with `git log -p` and `git blame`. You'll learn **rubber-duck debugging**: explaining the code out loud, line by line, until you hear the mistake. And for when you're still stuck, you'll learn to write a **request for help** that someone can answer in five minutes: what you expected, what happened, what you tried, and a **minimal repro**.
+
+The bug in this Lesson's practice repository lives in a file you've never opened. The café's end-of-day report lists its top sellers, and on Friday 1 May they were Lemon Drizzle, Americano and Cinnamon Bun: the items the café sold **least**. Nothing crashes, so there's no traceback to follow. You'll have to find your own way in.
+
+In the Terminal Labs you'll get your bearings from the outside, follow the calls from the command line to the line that prints the top sellers, read the tests and the library's source, dig into the repository's history, and finish with a minimal repro, the fix and a regression test.
+</Overview>
+
+<Step id="start-from-what-it-does" title="Start from what it does, not from line one">
+When you open a codebase you didn't write, the urge is to start reading at the top of the first file. Don't. A small project has thousands of lines, a big one millions, and nearly all of them have nothing to do with your bug. Reading without a question is like reading a phone book to find a friend's number.
+
+Start from the **outside** instead, with the questions a new user would ask:
+
+| Question | Where the answer is | For the café |
+| --- | --- | --- |
+| What does it do? | The README, and running it | It reads orders, prints receipts, and writes stock and day reports |
+| How do I run it? | The README, and `--help` | `python -m cafe day FILE` prints the end-of-day report |
+| What's wrong, exactly? | Running the command that shows the bug | The top sellers are the three **least** sold items |
+| What are the parts called? | The list of files | `orders`, `menu`, `till`, `receipts`, `loyalty`, `stock`, `report` |
+
+Most command-line programs explain themselves with `--help`. The café's says it has four commands, `receipt`, `day`, `stock` and `points`, and that `day` is "the end-of-day report for a day of orders". That's the command to follow.
+
+To see the shape of a project quickly, list its files with `git ls-files`. It shows only the files that are **tracked** by Git: the real project, without the virtual environment, caches and other clutter that `ls` would include. File names are clues. A file called `report.py` in a project with a "day report" is worth a look.
+
+Keep one question in front of you the whole time: **where do the top sellers come from?** Everything you read should help answer it. If it doesn't, skip it.
+
+In this Terminal Lab you'll start Lesson 9, see the wrong top sellers for yourself, ask the café for its help, and list the project's files.
+
+<TerminalLab id="get-your-bearings" />
+</Step>
+
+<Step id="entry-point" title="Find the entry point and draw the calls">
+Every program starts somewhere. That place is its **entry point**: the first piece of code that runs when you start it. From there, one function calls another, which calls another, until something prints the output you're looking at. Find the entry point and you can follow that chain all the way to the bug.
+
+Where the entry point is depends on how the program is run:
+
+| You run it with | The entry point is |
+| --- | --- |
+| `python -m cafe` | `cafe/__main__.py`, the file Python runs for `-m` with a package |
+| `python app.py` | The bottom of `app.py`, often inside `if __name__ == "__main__":` |
+| A command such as `pytest` or `flask` | The `[project.scripts]` section of `pyproject.toml` names the function |
+| A web app | The routes: the function that handles the URL you visited |
+| A container | The `CMD` or `ENTRYPOINT` in its `Dockerfile` |
+
+The café's `__main__.py` has a `main` function that reads the command line, and one small function for each command. `day` calls `load_orders` to read the file and `daily_report` to build the report. You don't need to read anything else in `__main__.py`.
+
+Now draw a **call graph**: who calls whom, starting from the entry point. Draw it by hand, on paper or in a notes file. A quick sketch with only the branch you care about is worth more than a perfect diagram of everything:
+
+```text caption="The day command's call graph, drawn by hand from cafe/__main__.py and cafe/report.py"
+python -m cafe day data/days/2026-05-01.jsonl
+└── main()                       cafe/__main__.py
+    └── day(file)                cafe/__main__.py
+        ├── load_orders(file)    cafe/orders.py
+        └── daily_report(orders) cafe/report.py
+            ├── checkout(order)      cafe/till.py, once for each order
+            ├── points_for(total)    cafe/loyalty.py
+            ├── top_sellers(orders)  makes the "Top sellers" line
+            └── busiest_hour(orders)
+```
+
+The takings, discounts and points on the report look right, so `checkout` and `points_for` aren't suspects. That rules out most of the café's code in one go. The branch worth following is `top_sellers`.
+
+A call graph is the same chain of calls you saw in a traceback in Lesson 2, drawn **before** anything goes wrong. When a bug crashes, the traceback hands it to you. When it doesn't, you draw it yourself.
+
+<PreferenceBlock for="visual" title="Draw the map as you go">
+
+Draw a box for each function you open and an arrow to each function it calls, with the file name in small letters underneath. Shade the boxes you've ruled out. After ten minutes you'll have a map with one unshaded path through it, which is where the bug must be. The clip at the top of this Lesson draws the same map from `__main__.py`.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="search" title="Search instead of scrolling">
+You don't have to walk the call graph one file at a time. If you can **see** something, such as a word on the screen, an error message, or the name of a function, you can **search** for it and land straight on the code.
+
+The best thing to search for is text the program printed. "Top sellers:" appears on the report, so somewhere in the code there's a string with those words in it, and the code that builds that line is right next to it.
+
+| Search for | Why it works | The café |
+| --- | --- | --- |
+| Text the program prints | The code that prints it is right beside it | `git grep -n "Top sellers"` |
+| An error message, without your data | Lands on the `raise` that made it | `git grep -n "can't read the time"` |
+| A function's name | Finds where it's defined **and** everyone who calls it | `git grep -n "top_sellers"` |
+| A setting or constant | Shows everywhere it's used | `git grep -n "REORDER_AT"` |
+
+`git grep` searches only the files Git tracks, so it skips the virtual environment (thousands of files that aren't yours) and Python's `__pycache__` folders, which plain `grep -r` would search too. Add `-n` for line numbers. If you're not in a Git repository, `grep -rn "Top sellers" --include="*.py" .` does the same job.
+
+Your editor can search too. **Go to Definition** jumps from a function's name to where it's written, and **Find All References** lists every place that calls it. They're the same idea with a mouse: follow names, don't scroll.
+
+A search for a function's name tells you something else useful: how many places use it. `top_sellers` is defined once and called once, by `daily_report`. A change to it can't break anything else, which is good to know before you change it.
+
+In this Terminal Lab you'll find the `day` command in the entry point, search for the line you can see, follow the name to its function, and read it.
+
+<TerminalLab id="follow-the-calls" />
+</Step>
+
+<Step id="read-the-tests" title="Read the tests: examples of how it's meant to work">
+A project's tests are the best documentation it has, because they're the only kind that's checked every time the tests run. A comment can be out of date. A passing test can't be wrong about what the code does today.
+
+Tests tell you three things about code you didn't write:
+
+- **How to call it.** A test builds the inputs, calls the function and checks the result. Copy that and you've got a working example to experiment with.
+- **What it's meant to do.** A test called `test_busiest_hour_is_in_cafe_time` says, in plain words, a rule someone cared about enough to check.
+- **What nobody checked.** If there's no test for the thing that's broken, that's often why the bug got through.
+
+Find a function's tests by searching the `tests` folder for its name. For the café, the search finds **nothing**: `tests/test_report.py` checks the busiest hour and the report's takings, orders and points, but not one test looks at the top sellers. That's a strong clue. The other lines on the report are tested and right; the one untested line is wrong.
+
+Running the tests with `-v` (verbose) prints the name of every test. Good test names read like a list of rules, so it's a quick way to learn what a module promises:
+
+```text caption="The report's tests, with -v: two rules, and nothing about the top sellers"
+tests/test_report.py::test_busiest_hour_is_in_cafe_time PASSED           [ 50%]
+tests/test_report.py::test_daily_report PASSED                           [100%]
+```
+
+The tests passing doesn't mean the code is right. It means the code does what the tests check. When you find a gap like this one, you've also found the regression test you'll add with the fix.
+</Step>
+
+<Step id="ask-python" title="Ask Python: help(), inspect and the library's source">
+Python can tell you about its own code. You don't need to open the file to find out what a function is for, how to call it or where it's written:
+
+| Ask | What you get | Example |
+| --- | --- | --- |
+| `help(thing)` | The signature and docstring of a function, or a whole module's summary | `help(cafe.report)` |
+| `inspect.signature(f)` | Just the arguments and their types | `(orders: list[cafe.orders.Order]) -> str` |
+| `inspect.getsource(f)` | The source code of a function or class | `inspect.getsource(Counter.most_common)` |
+| `inspect.getsourcefile(x)` | The file it's written in | `/usr/local/lib/python3.15/collections/__init__.py` |
+| `module.__file__` | Where an imported module or package lives | `pytest.__file__` |
+
+`help()` is the quickest. On a module it lists every function with its docstring, and on `top_sellers` it gives the promise the function makes: "The best-selling items, **most sold first**; items that sold the same number come in A to Z order." The report breaks that promise. Now you know exactly what "right" looks like. In a real terminal `help()` opens in a **pager**: use the arrow keys to scroll and press `q` to get back.
+
+Libraries are code too, and you're allowed to read them. Python's standard library is in a folder such as `/usr/local/lib/python3.15/` (it depends on how Python was installed), and the packages you install with pip are in your virtual environment, under `.venv/lib/python3.15/site-packages/`. When a library does something you didn't expect, reading its source often answers the question faster than searching the web, and it's always about the exact version you have.
+
+The café counts its items with `Counter`, from the standard library, and `Counter` already has a method for "most common first". Reading its source shows how it does it: `sorted(self.items(), key=_itemgetter(1), reverse=True)`. Sorting by count with `reverse=True` puts the **biggest** first. And `help(sorted)` says that without `reverse`, `sorted` returns items "in **ascending** order": smallest first. Put that next to the café's `top_sellers`, which sorts by `(count, name)` with no `reverse`, and you might already see the bug.
+
+In this Terminal Lab you'll search the tests, list them, ask `help()` about the report module, find and read `Counter.most_common`, and read `sorted`'s help.
+
+<TerminalLab id="ask-the-tests-and-python" />
+</Step>
+
+<Step id="rubber-duck" title="Explain it to a rubber duck">
+**Rubber-duck debugging** means explaining your code, out loud and line by line, to something that can't answer back. Its name comes from a story in a classic programming book, about a developer who kept a rubber duck on the desk and explained every bug to it. It sounds silly, and it works astonishingly often.
+
+It works because **explaining is slower than reading**. When you read code, your brain fills in what it expects to see, so you skim past the mistake. When you have to say what each line does, in full sentences, to a listener who knows nothing, you can't skip a step. Somewhere in the middle you hear yourself say something that doesn't match what the code does, and there's the bug.
+
+Here's the café's `top_sellers`, explained to the duck:
+
+| The line | What you say to the duck |
+| --- | --- |
+| `sold: Counter[str] = Counter()` | "I make an empty counter, one count for each item." |
+| `for order in orders: for line in order.lines:` | "I go through every line of every order…" |
+| `sold[line.item] += line.qty` | "…and add its quantity to that item's count. 10 lattes, 9 cappuccinos, and so on." |
+| `sorted(sold.items(), key=lambda pair: (pair[1], pair[0]))` | "Then I sort the pairs by count, then by name, so the **biggest** count comes… no, wait. `sorted` puts the **smallest** first. Nothing here reverses it." |
+| `[:how_many]` | "And I keep the first three, which are the three smallest." |
+
+The duck didn't say anything. You found it yourself, at the moment the words "biggest count first" came out and didn't match the code.
+
+You don't need a real duck. A colleague who just listens works, and so does writing the explanation down, which is how a good request for help (two Steps on) gets written. The rules are the same: explain **every** line, say what each value **is**, not what it's meant to be, and don't skip the "obvious" bits, because that's where bugs hide.
+
+Before you change anything, test what the duck heard, with the smallest experiment you can: `sorted` on three pairs, with and without the minus sign. That's the first thing you'll do in the last Terminal Lab.
+
+<PreferenceBlock for="listening" title="Say it out loud, for real">
+
+Open `cafe/report.py` and explain `top_sellers` out loud, line by line, as if to someone who has never seen Python. Don't read the table above first. Notice the exact sentence where what you're saying stops matching what the code does. Then try it on the next bug you're stuck on, before you ask anyone else.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="ask-the-history" title="Ask the history: git log -p and git blame">
+Code you didn't write has a history, and Git keeps all of it. When a line looks wrong, it's worth asking: **when did it change, and why?** The commit message and the other changes made at the same time often explain what the author was trying to do.
+
+| Command | What it shows | Use it to |
+| --- | --- | --- |
+| `git log --oneline -- FILE` | Every commit that changed the file, newest first | See how busy a file has been, and when |
+| `git log -p -- FILE` | The same commits, each with its diff (`-p` is for **patch**) | Read what actually changed, commit by commit |
+| `git blame -L 36,43 FILE` | For each line, the last commit that changed it, with its date | Find the commit behind one suspicious line |
+| `git log -L '/def top_sellers/,+6:FILE'` | The history of just those lines | Follow one function through every change |
+| `git diff GOOD -- FILE` | What's different from a version you know worked | Compare with a release that was fine |
+
+In the practice repository each Lesson's bug is planted in a history of **one commit**, on purpose, so the history can't give the answer away. `git log` on your `lesson-9` branch shows just that commit. But the café's tags have real history too: `lesson-7-start` has 30 everyday commits after `v1.0`, and `report.py` changed in two of them. You'll use those to practise reading history.
+
+`git blame` is badly named. It doesn't tell you who to **blame**; it tells you which commit to **read**. The person who wrote a line was working with what they knew at the time, and the commit message is the best record of that. (Lesson 10, After the Fix, is about writing those messages and write-ups without blame.)
+
+When you know a version that worked, such as a release tag, `git diff` against it is the most direct question of all: what's different now? The café's `v1.0` had correct top sellers, and the difference is one character. When there are many commits between the good version and the bad one, Lesson 7, Finding the Commit with git bisect, finds the one that broke it for you.
+
+In this Terminal Lab you'll look at your branch's history, read the history of `report.py` across 30 commits, blame the report's lines, and compare `top_sellers` with `v1.0`.
+
+<TerminalLab id="ask-the-history" />
+</Step>
+
+<Step id="ask-for-help" title="Ask for help, the right way">
+Sometimes you're still stuck after an hour, and the fastest thing to do is ask someone. That isn't failing; it's good use of everyone's time. Asking **well** makes the difference between an answer in five minutes and a long back-and-forth of "what do you mean?" and "can you send me that file?".
+
+A good request for help has four parts, and they're the same ones you've practised all Course:
+
+| Part | What to write | For the café |
+| --- | --- | --- |
+| **What you expected** | The right answer, and why you think it's right | Top sellers most sold first; the docstring says so |
+| **What happened** | The exact output or error, copied, not described | `Lemon Drizzle (1), Americano (2), Cinnamon Bun (2)` |
+| **What you tried** | What you've ruled out, and how | Totals and points are right; `top_sellers` has no test; `sorted` sorts smallest first |
+| **A minimal repro** | The smallest code that still shows the bug | Five lines: three orders and `top_sellers` |
+
+Add the **versions** (`python --version`, the package versions) and the **command** you ran. Then the person helping can run it themselves, which is worth more than any description.
+
+A **minimal repro** (short for minimal reproduction) is the smallest program that still shows the problem, with everything that doesn't matter taken out. Lesson 3, Reproducing the Bug, is all about shrinking a bug down to one. Here, there's no need for a day of 24 orders, the command line or the rest of the report: three one-item orders are enough.
+
+```python caption="repro.py: a minimal repro of the café's top sellers, using only the café's own code"
+from cafe.orders import parse_order
+from cafe.report import top_sellers
+
+
+def order(item):
+    return parse_order({"number": 1, "placed_at": "2026-05-01T10:00:00+00:00", "lines": [{"item": item, "qty": 1}]})
+
+
+print(top_sellers([order("Latte"), order("Latte"), order("Espresso")]))
+# prints [('Espresso', 1), ('Latte', 2)]; expected [('Latte', 2), ('Espresso', 1)]
+```
+
+Put it together and the request reads like this:
+
+```text caption="A request for help about the café's top sellers, with all four parts"
+Top sellers on the day report come out least sold first
+
+Expected: the most sold items first. top_sellers' docstring says "most sold first".
+What happened: `python -m cafe day data/days/2026-05-01.jsonl` prints
+  Top sellers:   Lemon Drizzle (1), Americano (2), Cinnamon Bun (2)
+Tried: takings, discounts and points are right, so checkout isn't it. There's no test
+for top_sellers. It sorts with key=(count, name) and no reverse; help(sorted) says
+ascending, so I think it needs -count. Is A to Z for ties still right if I do that?
+Minimal repro (repro.py, attached): three orders, Latte twice and Espresso once,
+give [('Espresso', 1), ('Latte', 2)].
+Python 3.15.2, pytest 9.2.0, on branch lesson-9.
+```
+
+Very often, writing the request is enough: by the time you've written "what I tried", the duck has done its job and you've found the answer. Send it anyway if you're not sure. Someone else will spot what you've missed, and a clear question is quick to answer.
+
+In this Terminal Lab you'll test what the duck heard with the smallest repro of all, note the versions for your request, then bring in the fix and its regression test from `lesson-9-done` and check the report.
+
+<TerminalLab id="repro-and-fix" />
+
+<PreferenceBlock for="reading-writing" title="Write your own request for help">
+
+Think of the last time you were stuck on a bug. In **Take notes**, write the request for help you wish you'd sent, with the four headings: expected, what happened, what I tried, minimal repro. If you can't fill in "what I tried", you weren't ready to ask yet; if you can't make the repro small, that's your next step.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- In code you didn't write, start from what the program does, find its entry point, and follow only the calls that lead to the bug, drawing the call graph by hand as you go.
+- Search for what you can see, such as printed text, an error message or a name, with `git grep -n`, instead of scrolling through files.
+- Read the tests to learn how code is meant to be used, and treat a missing test as a clue; ask Python with `help()` and `inspect`, and read a library's own source when it surprises you.
+- `git log -p`, `git blame` and `git diff` against a good version show when and why a line changed; blame points to a commit to read, not a person.
+- Rubber-duck debugging means explaining the code line by line out loud; when you still need help, say what you expected, what happened, what you tried, and give a minimal repro.
+</KeyPoints>

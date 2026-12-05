@@ -1,0 +1,269 @@
+---
+title: Narrowing It Down
+description: Find a bug hiding in a lot of input or a lot of code by halving the search again and again. Halve a day of 64 orders to the one that breaks the report in six tries, shrink the input further with the idea behind delta debugging, rule out parts of the code by stubbing or commenting them out, and check the assumptions you didn't know you were making.
+estimatedMinutes: 30
+recommendedLessons:
+  - data-structures-and-algorithms/searching-and-sorting
+  - data-structures-and-algorithms/big-o-in-plain-english
+  - debugging-and-troubleshooting/stepping-through-with-pdb
+  - tdd/test-doubles-stubs-mocks-and-fakes
+  - git/history-and-investigation
+  - command-line/text-tools
+  - debugging-and-troubleshooting/reproducing-the-bug
+  - debugging-and-troubleshooting/print-debugging-and-logging
+  - debugging-and-troubleshooting/finding-the-commit-with-git-bisect
+relatedCheatsheets:
+  - debugging-checklist
+  - pdb-commands-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15.2'
+    pytest: '9.2.0'
+    Git: '2.47.3'
+---
+
+<Overview>
+Some bugs hide in a crowd. A report that reads a thousand rows crashes on one of them; a program that runs fifty steps goes wrong in one of them; a page that loads twenty scripts breaks because of one. The traceback tells you where Python noticed the problem, but not which row, which step or which script started it. Reading them all, one by one, could take all day.
+
+This Lesson teaches a faster way: **halve the search**. Split the input in two, test each half, keep the half that still breaks and throw the other away. Then do it again. Each test cuts the problem in half, so 64 suspects take only 6 tests, and a million take about 20. It's the same idea as **binary search**, and you can use it on almost anything: the input data, the steps in your code, your settings, even your Git history (which is the next Lesson, `git bisect`).
+
+You'll also learn three related habits. **Delta debugging** keeps shrinking the input after you've found the bad part, until only what matters is left. **Commenting out and stubbing** halve the code instead of the data, ruling out whole parts of a pipeline at once. And **checking your assumptions** catches the thing you were sure was true, but wasn't.
+
+The bug for this Lesson is a classic. Saturday's end-of-day report crashes with a `TypeError`, and the traceback can't say which of the day's 64 orders is to blame. In the Terminal Labs you'll halve the day's orders until one is left, then halve the report's code with a stub to see what the broken parts have in common, check an assumption the code was making about quantities, and bring in the fix.
+</Overview>
+
+<Step id="one-in-a-crowd" title="One bad input in a crowd">
+Here's the symptom. The café's day report for Saturday 2 May crashes:
+
+```text caption="Saturday's day report crashes with a TypeError"
+(.venv) you@laptop:~/learn-debug-practice (lesson-6)$ python -m cafe day data/days/2026-05-02.jsonl
+Traceback (most recent call last):
+  File "<frozen runpy>", line 201, in _run_module_as_main
+  File "<frozen runpy>", line 87, in _run_code
+  File "/home/you/learn-debug-practice/cafe/__main__.py", line 67, in <module>
+    sys.exit(main())
+             ~~~~^^
+  File "/home/you/learn-debug-practice/cafe/__main__.py", line 58, in main
+    day(args.file)
+    ~~~^^^^^^^^^^^
+  File "/home/you/learn-debug-practice/cafe/__main__.py", line 22, in day
+    print(daily_report(load_orders(file)))
+          ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^
+  File "/home/you/learn-debug-practice/cafe/report.py", line 27, in daily_report
+    bills = [checkout(order) for order in orders]
+             ~~~~~~~~^^^^^^^
+  File "/home/you/learn-debug-practice/cafe/till.py", line 68, in checkout
+    before = subtotal(order.lines)
+  File "/home/you/learn-debug-practice/cafe/till.py", line 37, in subtotal
+    return sum(line_total(line) for line in lines)
+TypeError: unsupported operand type(s) for +: 'int' and 'str'
+```
+
+Read it from the bottom up, as in Lesson 2. `sum` tried to add some text (`'str'`) to a number (`'int'`), while working out an order's subtotal. But **which** order? The frames show `checkout(order)` inside a list of all the day's orders, and the traceback doesn't print the order. Friday's report works fine, so it isn't every order: something about one or more of Saturday's is different.
+
+The file has one order a line, 64 lines. You could open it and read every order, looking for something odd. You might spot it, or you might not: when you don't know what you're looking for, it's easy to read straight past it. The debugger from Lesson 5 could stop on each order in turn, but that's 64 stops.
+
+There's a quicker way that doesn't need you to know what you're looking for. You only need a test that says **good** or **bad**, and here you have one: run the report, and see whether it crashes.
+</Step>
+
+<Step id="halve-the-input" title="Halve the input: keep the half that breaks">
+**Halving** (also called **bisecting**) works like this:
+
+1. Split the suspects into two halves.
+2. Test one half. If it breaks, the problem is in it. If it works, the problem is in the other half (test that too, to be sure).
+3. Throw away the half that works, and go back to step 1 with the half that breaks.
+4. Stop when there's only one suspect left.
+
+Each test throws away half of what's left. That's why it's so fast:
+
+| Suspects | Tests to get to one |
+| --- | --- |
+| 8 | 3 |
+| 64 | 6 |
+| 1,000 | 10 |
+| 1,000,000 | 20 |
+
+Going through them one by one could take as many tests as there are suspects. Halving takes about **log₂** of that: the number of times you can halve it before you reach one. It's the same idea as binary search, finding a word in a dictionary by opening it in the middle, which the Data Structures & Algorithms Course explains.
+
+To halve a file of orders, you need a way to cut out some of its lines. `sed -n '1,32p' file` prints lines 1 to 32 and nothing else (`-n` means "don't print every line", and `p` means "print these"). Send that to a new file with `>`, then run the report on it. Adding `2>&1 | tail -1` shows just the last line of the output, errors included, so each test fits on one line: the report's last line, `Busiest hour: …`, means it worked, and `TypeError: …` means it broke.
+
+```bash caption="Test the first half of Saturday's orders, showing only the last line"
+sed -n '1,32p' data/days/2026-05-02.jsonl > /tmp/half.jsonl && python -m cafe day /tmp/half.jsonl 2>&1 | tail -1
+```
+
+In this Terminal Lab you'll start Lesson 6, see the crash, count the orders and test each half of the day.
+
+<TerminalLab id="halve-the-day" />
+</Step>
+
+<Step id="keep-halving" title="Keep halving until one is left">
+Once you know which half breaks, do the same again with that half. Write down each test as you go, so you never lose track of where you are:
+
+| Test | Lines | Result | What's left |
+| --- | --- | --- | --- |
+| 1 | 1–32 | works | 33–64 |
+| 2 | 33–64 | breaks | 33–64 (32 orders) |
+| 3 | 33–48 | breaks | 33–48 (16) |
+| 4 | 33–40 | works | 41–48 (8) |
+| 5 | 41–44 | breaks | 41–44 (4) |
+| 6 | 41–42 | works | 43–44 (2) |
+| 7 | 43 | breaks | **43** |
+
+Test 2 wasn't strictly needed: if the first half works, the second half must hold the problem. But it's a good habit to check, because halving rests on an assumption: **one input causes the bug on its own**. Sometimes it's two inputs **together**, such as an order and a refund for it, and then both halves work and only the whole breaks. If that happens, halving hasn't failed: it has told you something important. Try keeping one half and halving the other, or move on to the shrinking idea in the next Step.
+
+When the halves don't split evenly, that's fine: 5 lines split as 2 and 3. And it doesn't matter which half you test first.
+
+In this Terminal Lab you'll keep halving, from 32 orders down to one, and look at the order you find.
+
+<TerminalLab id="keep-halving" />
+
+<PreferenceBlock for="hands-on" title="Guess first, then count">
+
+Before you start the Lab, guess how many tests it will take to get from 32 orders to one, and write the number down. Afterwards, compare. Then try it on a file of your own: `seq 1 100 > /tmp/n.txt` makes a file of 100 lines, and you can pretend line 73 is the bad one and halve your way to it.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="delta-debugging" title="Shrink what's left: the idea behind delta debugging">
+Halving found one bad order out of 64. But order 1243 still has two items, a time and a number. Which part of it matters? Keep shrinking: take things **out of** the bad input, one at a time, and keep each change that still breaks.
+
+This is the idea behind **delta debugging**, a method Andreas Zeller described in 1999 and the reason tools exist that shrink a crashing input automatically. A **delta** is a difference: here, one part of the input you can take away. Delta debugging removes deltas, big ones first, then smaller ones, as long as the bug stays. What's left is a **minimal** input: take away anything else and the bug goes. It's the same "shrink it to the smallest example" from Lesson 3, done with a method instead of luck.
+
+Here's order 1243 with the cinnamon buns taken out, leaving just the flat white with its quantity written as `"1"`:
+
+```text caption="Order 1243 shrunk to one item, with its quantity as text: it still breaks"
+(.venv) you@laptop:~/learn-debug-practice (lesson-6)$ echo '{"number": 1243, "placed_at": "2026-05-02T14:04:00+00:00", "lines": [{"item": "Flat White", "qty": "1"}]}' > /tmp/smaller.jsonl
+(.venv) you@laptop:~/learn-debug-practice (lesson-6)$ python -m cafe day /tmp/smaller.jsonl 2>&1 | tail -1
+TypeError: unsupported operand type(s) for +: 'int' and 'str'
+```
+
+And here it is with one more tiny change, the quotes taken off the `1`:
+
+```text caption="The same order with the quantity as a number: it works"
+(.venv) you@laptop:~/learn-debug-practice (lesson-6)$ echo '{"number": 1243, "placed_at": "2026-05-02T14:04:00+00:00", "lines": [{"item": "Flat White", "qty": 1}]}' > /tmp/smaller.jsonl
+(.venv) you@laptop:~/learn-debug-practice (lesson-6)$ python -m cafe day /tmp/smaller.jsonl 2>&1 | tail -1
+Busiest hour:  15:00
+```
+
+Two inputs that differ by one tiny thing, one that breaks and one that works, are the best clue there is. The item doesn't matter, and neither does the number 2. The bug is about a **quantity written as text**.
+</Step>
+
+<Step id="halve-the-code" title="Halve the code: comment out and stub">
+You can halve **code** as well as data. The day report is a **pipeline**: a series of steps, each using what came before. If you switch off half of the steps and it still breaks, the problem is in the other half.
+
+There are two ways to switch a step off:
+
+| Way | What you do | When to use it |
+| --- | --- | --- |
+| **Comment it out** | Put `#` in front of the line, so Python skips it | The step's result isn't needed by anything after it |
+| **Stub it** | Replace the step with a stand-in that returns a fixed, harmless answer | Later steps need its result, so you can't just remove it |
+
+A **stub** is a stand-in that does the simplest possible thing, such as a bill that's always £0, so you can run everything around it. It's one of the test doubles from the Test-Driven Development Course. Here's the day report with the bills stubbed and the top sellers commented out:
+
+```text caption="git diff: Bill imported, the bills stubbed with a £0 Bill, and the top sellers commented out"
+diff --git a/cafe/report.py b/cafe/report.py
+index 529d0c7..010db90 100644
+--- a/cafe/report.py
++++ b/cafe/report.py
+@@ -5,7 +5,7 @@ from collections import Counter
+ from cafe.loyalty import points_for
+ from cafe.menu import format_price
+ from cafe.orders import Order
+-from cafe.till import CAFE_TIME, checkout
++from cafe.till import CAFE_TIME, Bill, checkout
+ 
+ 
+ def top_sellers(orders: list[Order], how_many: int = 3) -> list[tuple[str, int]]:
+@@ -24,12 +24,14 @@ def busiest_hour(orders: list[Order]) -> int:
+ 
+ 
+ def daily_report(orders: list[Order]) -> str:
+-    bills = [checkout(order) for order in orders]
++    # bills = [checkout(order) for order in orders]
++    bills = [Bill(0, 0, 0, 0) for order in orders]  # a stub: every bill is £0
+     takings = sum(bill.total for bill in bills)
+     discounts = sum(bill.discounts for bill in bills)
+     points = sum(points_for(bill.total) for order, bill in zip(orders, bills) if order.card)
+     day = orders[0].placed_at.astimezone(CAFE_TIME).date()
+-    sellers = ", ".join(f"{item} ({count})" for item, count in top_sellers(orders))
++    # sellers = ", ".join(f"{item} ({count})" for item, count in top_sellers(orders))
++    sellers = "(skipped)"
+     return "\n".join(
+         [
+             f"Day report for {day}",
+```
+
+```text caption="With both switched off, the whole of Saturday runs"
+Day report for 2026-05-02
+Orders:        64
+Takings:       £0.00
+Discounts:     £0.00
+Points given:  0
+Top sellers:   (skipped)
+Busiest hour:  17:00
+```
+
+The numbers are nonsense, but that's not the point: everything else in the report **runs** on all 64 orders, so the problem is in the two steps that were switched off. With only the bills stubbed, it crashes in `top_sellers` instead. Two different steps break on the same order, and the thing they share is the order's lines: the subtotal multiplies each `line.qty` by a price, and the top sellers add up each `line.qty`.
+
+You don't have to edit the file to stub something. In a `python -c` line you can replace a function in a module before calling the code that uses it, and the file stays as it was. Whichever way you do it, **undo it afterwards**: `git diff` shows anything you've left switched off.
+
+In this Terminal Lab you'll put the bad order in a file of its own, stub the bills in a `python -c` line to see where the crash moves, and rule out the busiest hour.
+
+<TerminalLab id="halve-the-code" />
+</Step>
+
+<Step id="check-your-assumptions" title="Check your assumptions">
+Every piece of code rests on **assumptions**: things the writer was sure were true. "A quantity is a number." "Every order has at least one line." "The file is in the café's time zone." When one of them is wrong, the code goes wrong somewhere else, far from the real cause. That's exactly what happened here.
+
+The café's `Line` says `qty: int`. That's a **type hint**: a note for people and tools, not a check. Python doesn't stop you putting text in it. And multiplying text by a number doesn't fail in Python; it **repeats** the text. So `310 * "2"`, the price of a cinnamon bun times a quantity of `"2"`, doesn't crash: it makes a string of 310 twos. The crash comes later, when `sum` tries to add that string to a number. The traceback points at `sum` in `till.py`, but the mistake is in `orders.py`, where the quantity was read from the file and never turned into a number.
+
+When something "can't be wrong", check it anyway. It's quick:
+
+| Assumption | How to check it |
+| --- | --- |
+| This value is a number | `p type(line.qty)` in pdb, or `print(repr(line.qty))`: `'2'` with quotes is text |
+| This list isn't empty | `p len(orders)` |
+| This is the file I think it is | `print(path.resolve())` |
+| This code is even running | Put a `print` or `breakpoint()` there, and see whether it's reached |
+| I'm running the code I just changed | `git diff` and `git status`; is the virtual environment the right one? |
+
+`repr` is worth remembering: it prints a value as Python would write it in code, so `'2'` shows its quotes and you can see at once that it's text, where `print` would just show `2`.
+
+In this Terminal Lab you'll look at how the bad order is read, see why the multiplication doesn't fail, find where the quantity is read, and bring in the fix from `lesson-6-done`.
+
+<TerminalLab id="check-the-assumption" />
+</Step>
+
+<Step id="what-to-halve" title="What else can you halve?">
+Halving works on anything you can split in two and test, as long as you have a quick, reliable test that says **good** or **bad**:
+
+| What to halve | How | Example |
+| --- | --- | --- |
+| Input data | Cut the file, the list or the request in half | The 64 orders in this Lesson |
+| Code | Comment out or stub half the steps | The day report's pipeline |
+| Settings | Turn half the options or plugins off | A config file with 30 options |
+| Dependencies | Go back to half the versions you upgraded | 10 packages upgraded at once |
+| Time (history) | Test the commit halfway between good and bad | `git bisect`, in the next Lesson |
+
+A few habits make it work:
+
+- **Make the test quick and automatic.** A one-line command that prints good or bad, like the `sed … | tail -1` in this Lesson, means each halving takes seconds. The next Lesson turns a test like that into a script that `git bisect run` runs for you.
+- **Write each step down.** Which lines, which result. It's easy to lose your place, and easy to test the wrong half.
+- **Change one thing at a time.** If you change two things and it starts working, you don't know which one mattered.
+- **Fix the cause, not the input.** Finding order 1243 isn't the fix. Deleting it would make Saturday's report work and leave the bug for the next kiosk order. The fix goes where the bad value came in.
+
+<PreferenceBlock for="visual" title="Picture the shrinking list">
+
+Picture the 64 orders as a long row of cups on the counter. Each test covers half of the row and asks "is the bad one under here?". Every answer clears away half the cups, so the row gets shorter and shorter, 32, 16, 8, 4, 2, until one cup is left: order 1243. The clip at the top of this Lesson shows the row shrinking.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- When a bug is hiding in a lot of input or code, halve the search: test one half, keep the half that breaks, and repeat; 64 suspects take 6 tests and a million take about 20.
+- Halving needs a quick test that says good or bad, and assumes one input causes the bug on its own; if both halves work, the bug needs inputs together.
+- Delta debugging keeps shrinking the bad input, removing parts while the bug stays, until two nearly identical inputs differ only in what matters.
+- Comment out or stub steps of the code to rule them out; a stub stands in for a step whose result later steps still need. Undo both when you're done.
+- Check your assumptions: a type hint isn't a check, so look at the real value with `repr` or `p type(...)`, and fix the bad value where it comes in.
+</KeyPoints>

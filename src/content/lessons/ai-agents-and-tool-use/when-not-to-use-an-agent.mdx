@@ -1,0 +1,209 @@
+---
+title: When Not to Use an Agent
+description: Weigh an agent's cost, speed and unpredictability, choose a fixed workflow or plain code when the steps are known, and decide for real café jobs whether an agent earns its place.
+estimatedMinutes: 20
+recommendedLessons:
+  - ai-agents-and-tool-use/what-makes-an-agent
+  - ai-agents-and-tool-use/the-agent-loop
+  - ai-agents-and-tool-use/guardrails-and-human-approval
+  - ai-agents-and-tool-use/tracing-and-debugging-agents
+  - clean-code/keep-it-simple
+  - software-architecture-styles/quality-attributes-and-trade-offs
+relatedCheatsheets:
+  - agent-design-checklist
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    MCP Python SDK: '2.3.0'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+You've spent nine Lessons making "Ask the Café" a good agent: a loop that stops, clear tools, MCP, plans, memory, guardrails, least privilege and traces. This last Lesson asks the question that should come first: **does this job need an agent at all?**
+
+An agent is the right tool when the steps can't be known in advance: a customer's question could be about allergies, a table, an order or all three, and the model has to work out what to do. But many jobs aren't like that. Every evening, the café reorders anything that's running low. The steps never change: look at the stock, and top up each item with fewer than 5 left. An agent can do that job, and the café's agent does. It just does it slower, at a cost, and not quite the same way every time.
+
+Choosing an agent for a job like that is a common and expensive mistake. Each model call costs money and takes time, and a model's choices can vary from run to run. Plain code with the same steps costs nothing, finishes at once and does exactly the same thing every time. Knowing when **not** to use an agent is part of building them well.
+
+In the Terminal Labs you'll start Lesson 10 and watch the agent reorder stock, then read its trace to count the cost. You'll run the same job at a higher temperature and see it miss an item, and order one it shouldn't. Then you'll bring in `python -m cafe reorder`, which does the job with plain code and no model at all, and finish by deciding, for a set of café jobs, which ones an agent earns its place in.
+
+</Overview>
+
+<Step id="what-the-agent-costs" title="Count what an agent costs">
+The café's evening reorder is a simple rule: anything with fewer than 5 left gets topped up to 20. Staff can ask the agent to do it. It needs the `staff` role, because since Lesson 8 only staff have the `reorder_stock` tool.
+
+At `lesson-10-start`, the agent gets it right. Its trace tells you what that took:
+
+```text caption="python -m cafe trace after the agent's reorder at lesson-10-start"
+Trace: Reorder anything we have fewer than 5 of, up to 20 each
+  step 1      0 ms + 370 ms  model    1442 in   4 out  0.439p  → call list_stock
+  step 1    370 ms +  15 ms  tool    list_stock {}
+  step 2    385 ms + 566 ms  model    1526 in  20 out  0.488p  → call reorder_stock
+  step 2    951 ms +  50 ms  tool    reorder_stock {"item": "tomato soup", "quantity": 16}
+  step 3   1001 ms + 569 ms  model    1585 in  20 out  0.505p  → call reorder_stock
+  step 3   1570 ms +  50 ms  tool    reorder_stock {"item": "lemon cake", "quantity": 17}
+  step 4   1620 ms + 560 ms  model    1644 in  19 out  0.522p  → call reorder_stock
+  step 4   2180 ms +  50 ms  tool    reorder_stock {"item": "scone", "quantity": 18}
+  step 5   2230 ms + 635 ms  model    1701 in  25 out  0.548p  → answer
+Stopped: answered · 5 model calls · 4 tool calls · 7,986 tokens · 2.501p · 2,865 ms
+```
+
+Weigh it up on three things:
+
+- **Cost**: 5 model calls and 7,986 tokens, about 2.5p. Almost all of it is input: the instructions, the tool definitions and the conversation are sent again on every call, and the conversation grows each step (1,442 input tokens, then 1,526, 1,585, 1,644 and 1,701). Doubling the number of items to reorder would roughly double the calls and more than double the tokens. 2.5p sounds small, but jobs like this run every day, in every branch, and real models can cost far more per token than the Practice Model's pretend prices.
+- **Speed**: 2,865 ms, and the model calls account for 2,700 of them. The tools themselves took 165 ms in total. An agent is only as quick as its slowest part, and that's always the model.
+- **Unpredictability**: this run was right. That's a fact about this run, not a promise about the next one. The next Step tests that.
+
+These numbers are the Practice Model's, from its simulated clock and token counter. A real model's will differ, often by a lot, but the shape is the same: several model calls, growing input, and most of the time spent waiting for the model.
+
+In this Terminal Lab you'll start Lesson 10, ask the agent to reorder and read its trace.
+
+<TerminalLab id="the-agent-reorders" />
+
+<TryIt>
+
+```bash caption="Make a fresh copy of the practice repository at Lesson 10's starting point"
+bash learn/src/practice/agents-practice/setup.sh --force --lesson 10
+```
+
+</TryIt>
+</Step>
+
+<Step id="not-the-same-every-time" title="Not the same every time">
+A model doesn't always give the same answer to the same question. Most model APIs have a **temperature** setting: at 0 the model nearly always picks its most likely choice, and higher temperatures let it pick less likely ones more often. A **seed** fixes the random choices, so the same seed gives the same run. Teams often run agents above 0, because a little variety makes the language sound more natural. And even at temperature 0, a real model's answers can change when the provider updates it.
+
+The café's agent takes `--temperature` and `--seed`, so you can see what that does to the reorder. Here are two runs at temperature 0.8:
+
+```text caption="Seed 5: the agent stops after two items, and the scones are never reordered"
+Ask the Café: Reordered tomato soup × 16, lemon cake × 17, arriving tomorrow at 07:00.
+  changed: reordered 16 × tomato soup
+  changed: reordered 17 × lemon cake
+```
+
+```text caption="Seed 2: the agent also reorders hot chocolate, which has 12 left"
+Ask the Café: Reordered tomato soup × 16, lemon cake × 17, scone × 18, hot chocolate × 8, arriving tomorrow at 07:00.
+  changed: reordered 16 × tomato soup
+  changed: reordered 17 × lemon cake
+  changed: reordered 18 × scone
+  changed: reordered 8 × hot chocolate
+```
+
+Both answers read confidently. One leaves the café with no scones tomorrow; the other spends money on hot chocolate it didn't need, and took six model calls to do it. Nothing crashed and no error was raised. You'd only find out from a careful look at the trace, or from an empty shelf.
+
+That's the cost of **unpredictability**. For an open question, such as "what would you suggest for my vegan friend?", a different wording each time is fine, even good. For a job with a right answer, every run that could be different is a run someone has to check. You could add evals, guardrails and approvals, as earlier Lessons did, but that's a lot of machinery to make a model reliably follow a rule you could simply write down.
+
+In this Terminal Lab you'll run the reorder once more at temperature 0, then at temperature 0.8 with two seeds.
+
+<TerminalLab id="not-the-same-twice" />
+</Step>
+
+<Step id="known-steps-plain-code" title="When the steps are known, write them down">
+Look at the reorder again. Every step is known before it starts: read the stock, and for each item with fewer than 5 left, reorder enough to reach 20. There's no question to understand, nothing to choose between and no words to write. When the steps are known, the simplest thing that works is **plain code**:
+
+```python caption="cafe/workflow.py at lesson-10-done: the reorder as plain code, with no model at all"
+LOW = 5  # reorder anything with fewer than this left
+TOP_UP_TO = 20
+
+
+def reorder(shop: Shop | None = None) -> list[tuple[str, int]]:
+    shop = shop or Shop()
+    for item, left in shop.stock.items():
+        if left < LOW:
+            tools.reorder_stock(shop, item, TOP_UP_TO - left)
+    return shop.reorders
+```
+
+It calls the very same `reorder_stock` tool the agent used. What's gone is the model deciding when to call it. The result:
+
+```text caption="python -m cafe reorder at lesson-10-done"
+reorder_stock tomato soup × 16
+reorder_stock lemon cake × 17
+reorder_stock scone × 18
+Reordered 3 items · 0 model calls · 0 tokens · 0.000p
+```
+
+The same three items as the agent's best run, for no tokens and no money, in about the time the tool takes. And it's **the same every time**, which means it can be tested like any other code. `lesson-10-done` adds a test that would have been hard to write for the agent:
+
+```python caption="tests/test_workflow.py at lesson-10-done: plain code gives the same answer every time"
+def test_plain_code_reorders_low_stock_the_same_every_time():
+    assert workflow.reorder() == [("tomato soup", 16), ("lemon cake", 17), ("scone", 18)]
+    assert workflow.reorder() == workflow.reorder()
+```
+
+When the rule changes, say to "fewer than 6", you change one number and the test tells you if anything broke. With an agent, you'd change the prompt and hope.
+
+In this Terminal Lab you'll bring in the finished code, run the tests and run the plain-code reorder.
+
+<TerminalLab id="plain-code-reorders" />
+</Step>
+
+<Step id="the-fixed-workflow" title="In between: a fixed workflow">
+Some jobs have known steps but still need a model for one part, usually writing or understanding words. For those there's a middle way, which you met in Lesson 1: a **fixed workflow**. Code decides the steps, always in the same order, and the model is called only for the part that needs language.
+
+The café's counter board is one. Every morning, code checks the stock of an item, then asks the model for one cheerful line about it:
+
+```python caption="cafe/workflow.py: a fixed workflow, where code decides the steps and the model only writes the words"
+def stock_note(item: str, shop: Shop | None = None) -> str:
+    stock = tools.check_stock(shop or Shop(), item)  # step 1, always: code checks the stock
+    if "error" in stock:
+        return stock["error"]
+    prompt = NOTE.format(item=item, left=stock["left"])  # step 2, always: the model writes the line
+    return model.chat([{"role": "user", "content": prompt}])["choices"][0]["message"]["content"]
+```
+
+```text caption="python -m cafe note 'lemon cake' in Lesson 1"
+Only 3 left of the lemon cake today: grab yours while you can!
+```
+
+One model call, every time, with no tools on offer. The model can't forget to check the stock, because code always does that first, and it can't reorder anything, because it isn't given the chance. The wording may vary from day to day, and that's fine: varied wording is exactly what you'd want a model for.
+
+So there are three choices, from simplest to most flexible:
+
+| Approach           | Who decides the steps      | Model calls             | Same every time?               |
+| ------------------ | -------------------------- | ----------------------- | ------------------------------ |
+| **Plain code**     | The code                   | None                    | Yes                            |
+| **Fixed workflow** | The code                   | A fixed few, for words  | The steps are; the words vary  |
+| **Agent**          | The model, at each step    | As many as it decides   | No                             |
+
+Start at the top of the table, and only move down when the job needs it.
+
+<PreferenceBlock for="visual" title="Draw the three as flowcharts">
+
+Draw the reorder three ways. Plain code is a single straight line of boxes. The fixed workflow is the same straight line with one box labelled "model writes the words". The agent is a loop: a "model decides" diamond with arrows out to every tool and back again. The more arrows the model controls, the more there is to trace, test and pay for.
+
+</PreferenceBlock>
+</Step>
+
+<Step id="does-an-agent-earn-its-place" title="Does an agent earn its place?">
+An agent earns its place when the flexibility is worth its cost, its speed and its unpredictability. Ask these questions about any job, in this order:
+
+1. **Are the steps known in advance?** If you could write them as a list, write them as code. Reordering stock, a nightly sales total and sending a reminder the day before a booking are all plain code.
+2. **Does one part need language?** If the steps are known but you need words written or read, such as a counter-board line or sorting reviews into "happy" and "unhappy", use a fixed workflow: code for the steps, one model call for the words.
+3. **Does the job really change from one request to the next?** If the model must work out which steps to take, such as a customer asking "is the soup vegan, and can I book a table for 4 at 19:30?", that's what an agent is for.
+4. **What happens when it's wrong?** If a mistake costs money or can't be undone, such as a refund, an agent can gather the facts and suggest the action, but a person says yes, as in Lesson 7.
+
+Here's how that plays out for "Ask the Café":
+
+| Café job                                                         | Best fit       | Why                                                            |
+| ---------------------------------------------------------------- | -------------- | -------------------------------------------------------------- |
+| Reorder anything with fewer than 5 left                          | Plain code     | Known steps, a clear rule, no words needed                     |
+| Add up today's sales for the evening report                      | Plain code     | Arithmetic must be exactly right every time                    |
+| Write the counter-board line for an item that's running low      | Fixed workflow | Known steps; the model only writes the words                   |
+| Sort new reviews into happy and unhappy for the manager          | Fixed workflow | The same steps for each review; the model only reads the words |
+| Answer a customer's mix of questions about allergens and tables  | Agent          | The steps depend on what they ask                              |
+| Help a customer with a cold flat white                           | Agent, with a person's approval | It needs to understand them, but a refund needs a yes |
+
+Notice that the whole café isn't "agent or no agent". "Ask the Café" stays an agent for customers' questions, while the reorder, the report and the counter board move to simpler code. Real systems mix all three, and that's usually the sign of a good design.
+
+This is the last Lesson of the Course. You've seen what makes an agent, kept its loop under control, given it good tools, shared them over MCP, had it plan, remember and stay within guardrails, defended it from prompt injection, and traced its runs. The last skill is knowing when to leave all of that out. The Agent Design Checklist puts the design questions from this Course on one page, ready for the next time someone says "let's use an agent for that".
+</Step>
+
+<KeyPoints>
+- Every agent run costs model calls, tokens and time, and the input grows with each step; the trace shows exactly how much.
+- A model's choices can vary from run to run, so a job with a right answer done by an agent needs checking every time.
+- When the steps are known in advance, write them as plain code: it's free, quick, testable and the same every time.
+- When the steps are known but one part needs language, use a fixed workflow: code decides the steps, and the model only writes or reads the words.
+- An agent earns its place only when the steps really depend on the request; even then, keep a person in the loop for actions that cost money or can't be undone.
+</KeyPoints>

@@ -1,0 +1,220 @@
+---
+title: Modules
+description: Write the café's own cafe-site module, call it twice to serve the menu and a specials page, pass values in with inputs and back out with outputs, and use a module from the Terraform Registry.
+estimatedMinutes: 20
+recommendedLessons:
+  - terraform/variables-outputs-locals
+  - terraform/data-sources-dependencies
+  - docker/running-containers
+  - terraform/workspaces-environments
+relatedCheatsheets:
+  - hcl-reference
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Terraform: '1.17.3'
+    Docker provider: '4.7.0'
+    hashicorp/dir/template module: '1.0.2'
+    Docker Engine: '29.10'
+    Git: '2.54'
+---
+
+<Overview>
+The café wants a second web page: today's specials, beside the menu. It needs exactly what the menu page needs, an nginx image and a container serving one page on one port, with only the name, the port and the page changed. You could copy the menu's code and change three lines. But then every fix has to be made twice, and the copies slowly drift apart. Make a third page and it's three times.
+
+A **module** solves this. It's a folder of Terraform code with inputs and outputs, which you **call** as many times as you like, each time with different inputs. It's Terraform's version of a function: write it once, use it everywhere. In this Lesson you'll write the café's own module, `cafe-site`, and call it twice, once for the menu and once for the specials. You'll pass values in with input variables, get values back out with outputs, and use a module someone else wrote, from the **Terraform Registry**. Modules build on everything in Variables, Outputs & Locals, and in Workspaces & Environments they'll keep the café's `dev` and `prod` copies small.
+
+In the Terminal Labs you'll read the module's inputs and outputs, then see how the café calls it. You'll download the registry module with `terraform init`, make both pages, and find each module's resources by their addresses.
+</Overview>
+
+<Step id="why-modules" title="Why modules?">
+Every Terraform folder you've used so far is already a module. The folder where you run `terraform`, with its `.tf` files, is called the **root module**. A **child module** is another folder of `.tf` files that the root module **calls** with a `module` block. Calling a module is like calling a function: you give it inputs, it does its work, and it hands back outputs.
+
+```text caption="The café's main files at lesson-6-done (some left out)"
+learn-terraform-practice/
+├── main.tf               the root module: calls the modules
+├── orders.tf
+├── outputs.tf
+├── variables.tf
+├── site/
+│   ├── menu.html.tmpl
+│   └── specials.html.tmpl
+└── modules/
+    └── cafe-site/        a child module: one web page
+        ├── main.tf
+        ├── outputs.tf
+        └── variables.tf
+```
+
+Modules help in three ways:
+
+- **No copying.** The code for "a café web page" lives in one place. Fix it once, and every page gets the fix.
+- **A simple surface.** Whoever calls the module only needs to know its inputs and outputs, not how it works inside. That's called **encapsulation**.
+- **Sharing.** A module can be used by other teams and other projects, or published for anyone, like the registry module you'll meet later.
+
+A good module is small and does one job, like "a web page" or "a network with its firewall rules". If you can't describe it in one short sentence, it's probably doing too much.
+</Step>
+
+<Step id="write-a-module" title="Write the cafe-site module">
+The `cafe-site` module is the menu's code from Data Sources & Dependencies, with every choice turned into an input variable:
+
+```hcl caption="One café web page, in modules/cafe-site/main.tf at lesson-6-done"
+# A café web page: one nginx container serving one page on one port.
+# Call it once for each page the café needs.
+
+terraform {
+  required_providers {
+    docker = {
+      source = "kreuzwerker/docker"
+    }
+  }
+}
+
+resource "docker_image" "nginx" {
+  name         = "nginx:1.30.8-alpine"
+  keep_locally = true
+}
+
+resource "docker_container" "site" {
+  name  = var.name
+  image = docker_image.nginx.image_id
+
+  ports {
+    internal = 80
+    external = var.port
+  }
+
+  upload {
+    file    = "/usr/share/nginx/html/index.html"
+    content = var.page
+  }
+
+  networks_advanced {
+    name = var.network
+  }
+}
+```
+
+A few things to notice:
+
+- The resource is called `site`, not `menu`, because the module doesn't know which page it's serving.
+- **`required_providers`** says which provider the module uses, but not its version. A child module says "I need the Docker provider"; the **root module** pins the exact version, so the whole café uses one version.
+- The module can't see the root module's variables or locals, such as `local.prefix`. Everything it needs comes in through its own inputs, so it works the same wherever it's called. (To keep it short, it names the image by its tag, as the café did before Data Sources & Dependencies.)
+
+The module's **inputs** are ordinary `variable` blocks in its `variables.tf`, and its **outputs** are ordinary `output` blocks in its `outputs.tf`. You'll read both in the Terminal Lab. None of the inputs has a default, so every caller must give all four: `name`, `port`, `page` and `network`.
+
+<TerminalLab id="read-the-module" />
+</Step>
+
+<Step id="call-a-module" title="Call the module, twice">
+The root module calls `cafe-site` with a `module` block. Its label, such as `"menu"`, is the name of this **call**, and its arguments are the module's inputs:
+
+```hcl caption="The café's own module, called twice, in main.tf at lesson-6-done"
+# Our own module, called twice with different inputs.
+module "menu" {
+  source = "./modules/cafe-site"
+
+  name    = "${local.prefix}-menu"
+  port    = var.menu_port
+  page    = module.pages.files["menu.html"].content
+  network = docker_network.cafe.name
+
+  # The menu finds the orders store by its name on the network, which Terraform can't see from here:
+  # depends_on is an explicit dependency, telling it to start the orders store first.
+  depends_on = [docker_container.orders]
+}
+
+module "specials" {
+  source = "./modules/cafe-site"
+
+  name    = "${local.prefix}-specials"
+  port    = var.menu_port + 1
+  page    = module.pages.files["specials.html"].content
+  network = docker_network.cafe.name
+}
+```
+
+- **`source`** says where the module's code is. A path starting `./` is a folder in this project, called a **local module**.
+- **`name`, `port`, `page` and `network`** are the module's four inputs. Give one it doesn't declare, or leave a required one out, and Terraform stops with an error before planning.
+- **`depends_on`** works on a whole module: everything in `module.menu` waits for the orders store.
+
+The two calls make two separate copies of everything in the module. Inside the state, each copy's resources get an address that starts with the call's name: `module.menu.docker_container.site` and `module.specials.docker_container.site`. Same code, two pages, no clash.
+
+The pages themselves come from `module.pages`, which you'll meet next.
+</Step>
+
+<Step id="registry-modules" title="Use a module from the Terraform Registry">
+You don't have to write every module yourself. The **Terraform Registry** (registry.terraform.io) is a public library of modules and providers, written by HashiCorp, by cloud companies and by the community. The café uses a small one written by HashiCorp, `hashicorp/dir/template`, which fills in every template in a folder at once:
+
+```hcl caption="A module from the Terraform Registry, in main.tf at lesson-6-done"
+# A module from the Terraform Registry, written by HashiCorp: it fills in every .tmpl file in site/.
+module "pages" {
+  source  = "hashicorp/dir/template"
+  version = "1.0.2"
+
+  base_dir = "${path.module}/site"
+  template_vars = {
+    cafe_name = var.cafe_name
+    menu      = var.menu
+  }
+}
+```
+
+- A registry **`source`** has three parts: who published it (`hashicorp`), its name (`dir`) and the provider it's mainly for (`template`).
+- **`version`** pins the exact version. Always pin a registry module, just as you pin providers, so a new release can't change your plans without you choosing it.
+- Its output, `files`, is a map with an entry for each template, such as `module.pages.files["menu.html"].content`: the filled-in page. That's how a module's output becomes another module's input.
+
+`terraform init` downloads registry modules into `.terraform/modules/`, so run it again whenever you add a module or change a `source` or `version`. Local modules are read straight from their folder.
+
+Treat a registry module like any code you didn't write. Check who publishes it, read its code and inputs, and prefer one that is widely used and kept up to date, from a publisher you trust, such as the company behind the provider. A module can make anything its providers can, so a careless one can make expensive or insecure things in your name.
+
+<TerminalLab id="call-the-modules" />
+</Step>
+
+<Step id="module-outputs" title="Pass values out with outputs">
+Things inside a module are private: the root module can't read `module.menu.docker_container.site.name` directly. It only sees what the module chooses to hand back, as **outputs**. The `cafe-site` module has two:
+
+```hcl caption="What the module hands back, in modules/cafe-site/outputs.tf at lesson-6-done"
+output "url" {
+  description = "Where to see the page."
+  value       = "http://localhost:${var.port}"
+}
+
+output "container_name" {
+  description = "The name of the container serving the page."
+  value       = docker_container.site.name
+}
+```
+
+The caller reads them as `module.` then the call's name, then the output's name: `module.menu.url`, `module.specials.container_name`. A child module's outputs aren't printed after `apply` on their own. To show one, the root module passes it on with its own output:
+
+```hcl caption="The root module passing the modules' outputs on, in outputs.tf at lesson-6-done"
+output "menu_url" {
+  description = "Open this in a web browser to see the café's menu."
+  value       = module.menu.url
+}
+
+output "specials_url" {
+  description = "Open this in a web browser to see today's specials."
+  value       = module.specials.url
+}
+```
+
+So values flow **in** through input variables, and **out** through outputs. Using a module output is a reference, too, so it makes an implicit dependency: anything that uses `module.pages.files` waits for the `pages` module.
+
+<TerminalLab id="module-addresses" />
+
+<PreferenceBlock for="hands-on" title="Call the module a third time">
+
+Back on your `lesson-6` branch (`git switch lesson-6`, then `git merge lesson-6-done`), add a third `module` block, `module "opening_hours"`, with `source = "./modules/cafe-site"`, the name `"${local.prefix}-hours"`, port `var.menu_port + 2`, `network = docker_network.cafe.name` and `page = "<h1>Open 8 till 6</h1>"`. Run `terraform init` (a new module call needs it), then `terraform plan`: it adds just two things, `module.opening_hours.docker_image.nginx` and `module.opening_hours.docker_container.site`. Apply it, open http://localhost:8082, then run `terraform destroy`.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- A module is a folder of Terraform code with input variables and outputs; the folder you run Terraform in is the root module, and it calls child modules with `module` blocks.
+- You can call one module many times with different inputs, such as the café's `cafe-site` module for the menu and the specials, and each call's resources get their own address, such as `module.menu.docker_container.site`.
+- Values go into a module through its input variables and come out through its outputs, read as `module.menu.url`; the root module passes an output on to print it.
+- A registry module, such as `hashicorp/dir/template`, is used with a `source` and a pinned `version`, and `terraform init` downloads it.
+- Keep each module small with one job, and review a registry module's code before you trust it.
+</KeyPoints>

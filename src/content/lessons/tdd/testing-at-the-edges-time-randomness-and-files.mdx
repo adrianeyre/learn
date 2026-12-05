@@ -1,0 +1,230 @@
+---
+title: 'Testing at the Edges: Time, Randomness & Files'
+description: Test code that depends on today's date, a random roll or a file on disk, by pushing the clock, the dice and the files to the edges and passing them in.
+estimatedMinutes: 22
+recommendedLessons:
+  - tdd/test-doubles-stubs-mocks-and-fakes
+  - tdd/test-driving-a-bug-fix
+relatedCheatsheets:
+  - test-doubles-compared
+  - the-tdd-cycle-at-a-glance
+lastVerified:
+  date: 2026-12-05
+  tools:
+    Python: '3.15'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+The Learn Café has three new rules for its loyalty card. Stamps now run out 90 days after a customer's last visit (free drinks never do). One drink in ten earns a lucky bonus stamp. And cards are kept in a JSON file, so they survive the till being switched off. Each rule touches something outside your code: the **clock**, a **random number** and a **file** on disk.
+
+Those three are hard to test. A test for "stamps expire after 90 days" can't wait 91 real days. A test for "a lucky drink earns two stamps" can't choose what Python's `random` module rolls. And a test that writes to the café's real `cards.json` could wipe out real customers' stamps. When code reaches straight for the clock or the dice, its tests either can't be written or pass on one run and fail on the next. You meet this in real work all the time: anything with a deadline, a timeout, a shuffle, a lottery, a log file or a database.
+
+The fix builds on the last Lesson, Test Doubles: **push the clock, the dice and the files to the edges** of your code, and pass them in. Production code gets the real clock and the real file; tests get a fake clock they can wind forward, a roll they choose, and a throwaway folder from pytest. The next Lesson, Test-Driving a Bug Fix, uses the code you end up with here.
+
+In the first Terminal Lab you'll run tests for code that calls `date.today()` and `random.random()` directly, and watch them fail differently every time. In the second you'll switch to the version where the edges are passed in and see 21 tests pass on every run.
+</Overview>
+
+<Step id="hardwired-edges" title="Code that reads the clock and rolls the dice">
+Here is the first try at the new rules, on the `hardwired-edges` branch. Look at where the date and the luck come from:
+
+```python caption="LoyaltyCard.buy_drink on the hardwired-edges branch, in loyalty/card.py"
+    def buy_drink(self):
+        # Stamps run out 90 days after the last visit.
+        if self.last_visit is not None and date.today() - self.last_visit > STAMPS_EXPIRE_AFTER:
+            self.stamps = 0
+        self.stamps += 1
+        # One drink in ten earns a lucky bonus stamp.
+        if random.random() < LUCKY_STAMP_CHANCE:
+            self.stamps += 1
+        self.last_visit = date.today()
+        if self.stamps >= STAMPS_PER_FREE_DRINK:
+            self.stamps -= STAMPS_PER_FREE_DRINK
+            self.rewards += 1
+```
+
+The method asks the computer for today's date with `date.today()` and rolls a dice with `random.random()`, which gives a number from 0 up to 1. Below 0.1 is lucky. The rules are right, but they're **hardwired**: a test has no way to change what today is, or what the dice says.
+
+So the person who wrote it gave up on two tests and **skipped** them, with a reason:
+
+```python caption="Two tests that can't be written, in tests/test_card_edges.py on the hardwired-edges branch"
+@pytest.mark.skip(reason="can't test: we would have to wait 91 days")
+def test_stamps_expire_91_days_after_the_last_visit():
+    pass
+
+
+@pytest.mark.skip(reason="can't test: we can't choose what random.random() returns")
+def test_a_lucky_roll_gives_a_bonus_stamp():
+    pass
+```
+
+It's worse than two missing tests. The older tests, such as "eight drinks earn a free drink", now pass or fail by chance, because any drink might roll a lucky stamp. A test that passes on one run and fails on the next, with no change to the code, is called **flaky**. Flaky tests are poison: people learn to ignore red, and then they ignore the red that matters.
+
+In this Terminal Lab you'll see the skip reasons, then run the whole suite a few times and watch it change its mind.
+
+<TerminalLab id="tests-that-change-their-mind" />
+</Step>
+
+<Step id="push-to-the-edges" title="Push the clock and the dice to the edges">
+The clock and the dice are **edges**: places where your code touches the world outside it. Other edges are files, the network, a database and the till's card reader from the last Lesson. The trick for all of them is the same:
+
+1. Keep the rules (the part you want to test) in the middle, as plain code.
+2. Push anything that reaches outside to the edge, and **pass it in** instead of calling it directly.
+3. In production, pass in the real thing. In tests, pass in something you control.
+
+At `lesson-7-done` the card is **given** a clock and some luck when it's made:
+
+```python caption="LoyaltyCard at lesson-7-done, in loyalty/card.py"
+def never_lucky():
+    """The card's luck unless the till turns lucky stamps on: a roll that never wins."""
+    return 1.0
+
+
+class LoyaltyCard:
+    def __init__(self, stamps=0, rewards=0, last_visit=None, clock=date.today, luck=never_lucky):
+        self._stamps = stamps
+        self.rewards = rewards
+        self.last_visit = last_visit
+        self.clock = clock  # called to find today's date
+        self.luck = luck  # called to roll for a lucky stamp: a number from 0 up to 1
+
+    @property
+    def stamps(self):
+        """Stamps run out 90 days after the last visit. Free drinks never do."""
+        if self.last_visit is not None and self.clock() - self.last_visit > STAMPS_EXPIRE_AFTER:
+            return 0
+        return self._stamps
+
+    def buy_drink(self):
+        self._stamps = self.stamps + 1
+        # One drink in ten earns a lucky bonus stamp.
+        if self.luck() < LUCKY_STAMP_CHANCE:
+            self._stamps += 1
+        self.last_visit = self.clock()
+        if self._stamps >= STAMPS_PER_FREE_DRINK:
+            self._stamps -= STAMPS_PER_FREE_DRINK
+            self.rewards += 1
+```
+
+`clock` and `luck` are **callables**: things you can call with `()`. Notice `clock=date.today`, without brackets. That passes the function itself, not today's date, so the card asks for the date each time it needs it.
+
+The **defaults** keep production code simple. `LoyaltyCard()` still works, with the real `date.today` as its clock and `never_lucky` as its luck, so nothing that already made cards had to change. The till could turn lucky stamps on with `LoyaltyCard(luck=random.random)`. Only the tests pass in anything else.
+
+`stamps` is now a **property**: it looks like a plain value, but Python runs the method each time you read `card.stamps`. That's how stamps can quietly run out on day 91 without anyone calling a method.
+</Step>
+
+<Step id="a-fake-clock" title="Wind time forward with a fake clock">
+A test can't wait 91 days, but it can pretend to. `tests/fakes.py` gains a **fake clock**: a tiny class that remembers a date, gives it back when it's called, and can be moved on.
+
+```python caption="FakeClock, added to tests/fakes.py at lesson-7-done"
+class FakeClock:
+    """A fake clock: a test sets the date and moves it on, instead of waiting for real days to pass."""
+
+    def __init__(self, today):
+        self.today = today
+
+    def __call__(self):
+        return self.today
+
+    def advance(self, days):
+        self.today += timedelta(days=days)
+```
+
+`__call__` is what lets you call the object like a function, `clock()`, just as the card calls `date.today()`. Now the skipped test can be written, and it runs in a few milliseconds:
+
+```python caption="Two tests either side of the 90-day line, in tests/test_card_edges.py at lesson-7-done"
+def test_stamps_last_for_90_days():
+    clock = FakeClock(date(2026, 3, 2))
+    card = LoyaltyCard(clock=clock)
+    card.buy_drink()
+
+    clock.advance(days=90)
+
+    assert card.stamps == 1
+
+
+def test_stamps_expire_91_days_after_the_last_visit():
+    clock = FakeClock(date(2026, 3, 2))
+    card = LoyaltyCard(clock=clock)
+    card.buy_drink()
+
+    clock.advance(days=91)
+
+    assert card.stamps == 0
+```
+
+There are two tests, not one, on purpose. Rules with a limit go wrong right at the limit: is day 90 the last good day or the first bad one? Writing `>=` instead of `>` would break the first test but not the second. Testing just inside and just outside a limit is called testing the **boundaries**. A third test checks the other half of the rule: after 365 days a free drink is still there, because free drinks never expire.
+</Step>
+
+<Step id="choose-the-luck" title="Choose the roll of the dice">
+Luck works the same way. A test passes in a roll it chooses. A one-line `lambda` (a tiny function without a name) is enough:
+
+```python caption="Lucky and unlucky rolls, in tests/test_card_edges.py at lesson-7-done"
+def test_a_lucky_roll_gives_a_bonus_stamp():
+    card = LoyaltyCard(luck=lambda: 0.05)
+
+    card.buy_drink()
+
+    assert card.stamps == 2
+
+
+def test_an_unlucky_roll_gives_one_stamp():
+    card = LoyaltyCard(luck=lambda: 0.5)
+
+    card.buy_drink()
+
+    assert card.stamps == 1
+```
+
+`lambda: 0.05` always rolls 0.05, which is under 0.1, so it's always lucky. In the words of the last Lesson, it's a **stub**: it only returns what you tell it to. A third test checks that a lucky stamp can tip a card from 7 stamps to a free drink.
+
+Every other test makes its card with the default luck, `never_lucky`, so they can never be surprised by a bonus stamp. That's what makes them stop being flaky.
+
+Sometimes you want lots of different rolls, not one fixed one, for example to check that about one drink in ten is lucky. Then use a **seeded** random number generator: `random.Random(7)` makes its own generator whose rolls look random but come out in the same order every time, because it starts from the same **seed** (7). `LoyaltyCard(luck=random.Random(7).random)` rolls 0.32, 0.15, 0.65, 0.07, … on every run, on every computer.
+</Step>
+
+<Step id="files-in-a-temporary-folder" title="Files in a throwaway folder">
+The last new rule keeps cards in a JSON file. `JsonCardStore` takes the **path** of its file as an argument, instead of always using the café's real `cards.json`. It also takes a clock and luck, which it hands to every card it loads.
+
+```python caption="The start of JsonCardStore, in loyalty/store.py at lesson-7-done"
+class JsonCardStore:
+    def __init__(self, path, clock=date.today, luck=never_lucky):
+        self.path = Path(path)
+        self.clock = clock
+        self.luck = luck
+```
+
+Tests should never write to real files: they could wipe out real data, and tests that leave files behind can affect each other. pytest has a **fixture** for this called `tmp_path`. A fixture is something pytest makes for a test when the test asks for it by name in its arguments. `tmp_path` is a brand-new, empty folder for each test, which pytest tidies away later.
+
+```python caption="A test that saves and loads a card in a throwaway folder, in tests/test_store.py at lesson-7-done"
+def test_a_saved_card_loads_with_its_stamps_free_drinks_and_last_visit(tmp_path):
+    clock = FakeClock(date(2026, 3, 2))
+    card = LoyaltyCard(stamps=3, rewards=1, last_visit=date(2026, 3, 1), clock=clock)
+
+    JsonCardStore(tmp_path / "cards.json", clock=clock).save("card-42", card)
+    loaded = JsonCardStore(tmp_path / "cards.json", clock=clock).load("card-42")
+
+    assert (loaded.stamps, loaded.rewards, loaded.last_visit) == (3, 1, date(2026, 3, 1))
+```
+
+This test uses a real file, written by real code, so it checks the JSON really works. It just puts the file somewhere safe. Fakes like the `InMemoryCardStore` from the last Lesson are still the right choice for testing the loyalty service; these tests are the few that check the real store itself.
+
+In this Terminal Lab you'll look at what changed, then run the tests again and again and see them give the same answer every time.
+
+<TerminalLab id="pass-the-edges-in" />
+
+<PreferenceBlock for="hands-on" title="Find the edges in your own code">
+
+Search a project of your own for `date.today()`, `datetime.now()`, `time.time()`, `random.` and `open(`. For one of them, add a parameter with the real thing as its default (for example `clock=date.today`), and write a test that passes in something it controls.
+
+</PreferenceBlock>
+</Step>
+
+<KeyPoints>
+- Code that calls the clock, `random` or real files directly can't be tested reliably: you'd have to wait, or the results change from run to run.
+- A test that passes on one run and fails on the next, with no code change, is flaky. Flaky tests teach people to ignore red.
+- Push the edges out and pass them in: `clock=date.today` and `luck=never_lucky` as defaults for production, a `FakeClock` or `lambda: 0.05` in tests.
+- Test both sides of a limit, such as 90 and 91 days. Mistakes hide at the boundary.
+- Give tests pytest's `tmp_path` folder for files, never the real data file.
+</KeyPoints>
