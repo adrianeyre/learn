@@ -86,7 +86,7 @@ Every image is pinned to an exact version ([ADR 0013](../../../docs/architectura
 
 | Image                       | Gives                                                                                                                                                                 |
 | --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `nginx:1.30.8-alpine`       | nginx 1.30.8 (the stable line), Alpine 3.24.4                                                                                                                         |
+| `nginx:1.31.0-alpine`       | nginx 1.31.0 (the stable line), Alpine 3.24.4                                                                                                                         |
 | `python:3.15.2-slim-trixie` | Python 3.15.2, Debian 13.8 (standard library only)                                                                                                                    |
 | `coredns/coredns:1.15.0`    | CoreDNS 1.15.0                                                                                                                                                        |
 | `nicolaka/netshoot:v0.17`   | Alpine 3.24.4, curl 8.23.0, OpenSSL 3.5.9, DiG 9.20.30, OpenBSD netcat 1.234.1, iproute2 7.0.0 (`ss`, `ip`), iputils 20250605 (`ping`), BusyBox 1.37.0 (`traceroute`) |

@@ -89,7 +89,7 @@ for ref in $(git tag --list 'lesson-*'); do
   # that the retry leaves out the tests that check wall-clock times (Linux still runs them).
   if ! pytest_q >/dev/null 2>&1; then
     retry=()
-    [ "$(uname -s)" = Darwin ] && retry=(-k "not (time_of_one or on_the_clock or slow_one_is_given_up)")
+    [ "$(uname -s)" = Darwin ] && retry=(-k "not (time_of_one or on_the_clock or slow_one_is_given_up or without_a_deadlock)")
     out="$(pytest_q ${retry[@]+"${retry[@]}"} 2>&1)" || fail "tests fail at $ref
 $out"
   fi
