@@ -278,6 +278,8 @@ test('icons and the web app manifest are published for every platform', async ({
 });
 
 test('theme is System by default, is chosen only in Settings with icons and names, and persists', async ({ page }) => {
+  // Several page loads and reloads: give it room on a busy machine.
+  test.slow();
   await page.goto('/');
   const html = page.locator('html');
   // The header has no theme button; Settings is the one place to choose.

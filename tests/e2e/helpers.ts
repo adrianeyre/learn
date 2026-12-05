@@ -27,6 +27,21 @@ export function builtRoutes(): string[] {
 }
 
 export async function expectNoAxeViolations(page: Page): Promise<void> {
+  // Let anything sliding or fading in finish first: half-way through, text is part transparent, and axe would judge
+  // its contrast against what shows through. Only animations that are playing are waited for: endless ones never
+  // finish, and nor does a paused one (a Scene holds its animations paused while it isn't playing). A few seconds
+  // at most, in case something keeps going anyway.
+  await page.evaluate(() =>
+    Promise.race([
+      Promise.all(
+        document
+          .getAnimations()
+          .filter((a) => a.playState === 'running' && a.effect?.getComputedTiming().endTime !== Infinity)
+          .map((a) => a.finished.catch(() => undefined)),
+      ),
+      new Promise((resolve) => setTimeout(resolve, 5_000)),
+    ]),
+  );
   const results = await new AxeBuilder({ page })
     .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa', 'best-practice'])
     .analyze();

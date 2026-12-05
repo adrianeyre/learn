@@ -1,8 +1,9 @@
 // Works out what a CI run needs to test, for ci.yml's `plan` job, and writes it to $GITHUB_OUTPUT (or prints it).
 //
 // The Sample App's jobs, the Practice Repositories and the veraPDF check run only when the change touches their files
-// (or CI itself): on a pull request, the files it changes; on `main`, the files the push changed (a merge brings in
-// what its pull request changed, which that pull request has already tested). With no list of files, everything runs.
+// (or, on a pull request, CI itself): on a pull request, the files it changes; on `main`, the files the push changed (a
+// merge brings in what its pull request changed, which that pull request has already tested). With no list of files,
+// everything runs. Lighthouse runs on pull requests only.
 //
 // The E2E tests are Playwright projects (playwright.config.ts), each split into shards that take about the same time.
 // A pull request runs every project. A push to `main`, or a run by hand, runs only `site`: its pull request has
@@ -99,7 +100,9 @@ export function e2eShards(event) {
 
 /** What to run, given the event and the files it changes (null: not known, so everything). */
 export function plan(event, files) {
-  const all = files === null || files.some((f) => CI_FILES.test(f));
+  const pr = event === 'pull_request';
+  // A change to CI runs everything on its pull request; after the merge, main needn't run it all again.
+  const all = files === null || (pr && files.some((f) => CI_FILES.test(f)));
   const changed = (prefix) => all || files.some((f) => f.startsWith(prefix));
   const suites = Object.keys(SUITES).filter((name) =>
     [`src/practice/${name}-practice/`, ...(SUITES[name].also ?? [])].some(changed),
@@ -118,6 +121,7 @@ export function plan(event, files) {
     practice_macos: pack(where('macos', true), GROUPS.macos),
     git_windows: where('windows', true).length > 0,
     e2e: e2eShards(event),
+    lighthouse: pr,
   };
 }
 

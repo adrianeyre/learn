@@ -79,6 +79,8 @@ test.describe('Notes (#58)', () => {
   test('the Notes window can be resized and made full screen, and is remembered where it was left', async ({
     page,
   }) => {
+    // Three page loads, several drags and an axe scan: give it room on a busy machine.
+    test.slow();
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto(LESSON);
     const { dialog, box } = await openNotes(page, 'Take notes');

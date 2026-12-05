@@ -21,6 +21,8 @@ test.describe('Welcome screen (#54)', () => {
   test.use({ welcome: true });
 
   test('is shown on the first visit only, as a checkbox group, and saves several choices', async ({ page }) => {
+    // Two page loads, an axe scan and a keyboard walk: give it room on a busy machine.
+    test.slow();
     await page.goto('/');
     const dialog = page.getByRole('dialog', { name: 'How do you like to learn?' });
     await expect(dialog).toBeVisible();

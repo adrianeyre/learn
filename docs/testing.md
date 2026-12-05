@@ -33,12 +33,16 @@ pnpm build
 pnpm test:e2e
 ```
 
-Playwright starts `pnpm preview` on port 4321 for you (or reuses one already running). There are two projects, so you
-can run part of the suite:
+Playwright starts `pnpm preview` on port 4321 for you (or reuses one already running). The tests are in projects by
+kind, so you can run part of the suite:
 
 ```sh
-pnpm test:e2e --project=site              # everything except the Course content
+pnpm test:e2e --project=site              # the journeys, reflow and page checks: what main runs after a merge
 pnpm test:e2e --project=courses           # every Course's Lessons, running each Terminal Lab to the end (slowest)
+pnpm test:e2e --project=axe               # axe on every page, in light and dark themes
+pnpm test:e2e --project=keyboard          # the whole Tab order of every page
+pnpm test:e2e --project=forced            # every page in forced colours
+pnpm test:e2e --project=leadership        # the Leadership Courses' accessibility checklist
 pnpm test:e2e tests/e2e/quiz.spec.ts      # one file
 pnpm test:e2e --ui                        # Playwright's interactive UI
 ```

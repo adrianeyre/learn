@@ -1,6 +1,14 @@
 import { expect, test } from './fixtures';
 import type { Locator, Page } from '@playwright/test';
-import { builtRoutes, expectNoAxeViolations, fakeSpeech, highlighted, hydrated, speechLog } from './helpers';
+import {
+  builtRoutes,
+  expectNoAxeViolations,
+  fakeSpeech,
+  finishSentence,
+  highlighted,
+  hydrated,
+  speechLog,
+} from './helpers';
 import { expectVisibleFocus, tabTo } from './keyboard';
 
 /**
@@ -48,12 +56,12 @@ async function continueByKeyboard(page: Page, scenario: Locator): Promise<void> 
 
 test.describe('Scenario Challenge', () => {
   test.skip(() => !built(), 'Becoming a Manager is not in this build');
+  // No smooth scrolling (as in keyboard.spec.ts): on a busy machine it can still be gliding when focus is checked.
+  test.use({ reducedMotion: 'reduce' });
 
   test('is played by keyboard alone to a good ending, with focus and announcements after each choice', async ({
     page,
   }) => {
-    // No smooth scrolling (as in keyboard.spec.ts): on a busy machine it can still be gliding when focus is checked.
-    await page.emulateMedia({ reducedMotion: 'reduce' });
     const scenario = await openScenario(page);
     await expect(scenario.locator('.scenario__transcript li')).toHaveCount(1);
     await expect(scenario.getByRole('group', { name: 'Kwame (app developer)' })).toContainText('basket total');
@@ -130,15 +138,21 @@ test.describe('Scenario Challenge', () => {
   });
 
   test('Read Aloud reads the conversation and feedback, highlighting each sentence', async ({ page }) => {
-    await fakeSpeech(page, true);
+    // Sentences end only when the test says so, so the highlight can be seen before the reading moves on.
+    await fakeSpeech(page);
     const scenario = await openScenario(page);
     await scenario.getByRole('radio').first().check();
     await scenario.getByRole('button', { name: 'Confirm' }).click();
     await scenario.getByRole('button', { name: /Read aloud: Your first week/ }).click();
-    await expect.poll(async () => (await speechLog(page)).spoken.length).toBeGreaterThan(0);
-    expect(await highlighted(page)).not.toBe('');
+    await expect.poll(async () => (await speechLog(page)).spoken.length).toBe(1);
+    await expect.poll(() => highlighted(page)).not.toBe('');
     // Each line is read with its speaker, then the Learner's choice and its feedback.
-    await expect.poll(async () => (await speechLog(page)).spoken.join(' ')).toMatch(/(Best|Okay|Poor) choice\./);
+    const choice = /(Best|Okay|Poor) choice\./;
+    for (let spoken = 1; spoken <= 40 && !choice.test((await speechLog(page)).spoken.join(' ')); spoken++) {
+      await finishSentence(page);
+      await expect.poll(async () => (await speechLog(page)).spoken.length).toBe(spoken + 1);
+    }
+    expect((await speechLog(page)).spoken.join(' ')).toMatch(choice);
     const spoken = (await speechLog(page)).spoken.join(' ');
     expect(spoken).toContain('Kwame (app developer)');
     expect(spoken).toContain('The basket total on the app is wrong again');

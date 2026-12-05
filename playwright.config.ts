@@ -14,7 +14,10 @@ export default defineConfig({
   testDir: 'tests/e2e',
   fullyParallel: true,
   forbidOnly: !!process.env['CI'],
-  retries: process.env['CI'] ? 1 : 0,
+  // A CI runner is busy (four browsers, Scenes drawn in software), so a test can be slow to see a change or, now and
+  // then, time out: allow longer for expectations and two retries.
+  retries: process.env['CI'] ? 2 : 0,
+  expect: { timeout: process.env['CI'] ? 10_000 : 5_000 },
   // A CI runner has only a few CPUs; use them all (Playwright's default is half).
   ...(process.env['CI'] ? { workers: '100%' } : {}),
   reporter: process.env['CI'] ? [['github'], ['html', { open: 'never' }]] : 'list',
