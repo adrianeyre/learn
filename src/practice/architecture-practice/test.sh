@@ -41,14 +41,17 @@ pytest_q() { "$PYTHON" -m pytest -q -p no:cacheprovider --tb=line "$@"; }
 cafe() { "$PYTHON" -m cafe "$@"; }
 lint() { "$LINT_IMPORTS" --no-logo --no-cache; }
 # up [ARGS…] — start the café in the background with `python -m cafe up`, and wait until it answers on port 8000.
+# A busy macOS CI runner can take many seconds to start each of the café's services, so allow 2 minutes, and show
+# the café's output if it doesn't start.
 up() {
   "$PYTHON" -m cafe up "$@" >"$WORK/up.log" 2>&1 &
   UP=$!
-  for _ in $(seq 100); do
+  for _ in $(seq 1200); do
     grep -q "Press Ctrl+C to stop" "$WORK/up.log" 2>/dev/null && return 0
     sleep 0.1
   done
-  fail "the café didn't start ($*)"
+  fail "the café didn't start ($*) within 2 minutes. It printed:
+$(cat "$WORK/up.log" 2>/dev/null)"
 }
 get() { curl -s "http://127.0.0.1:8000$1"; }
 send() { curl -s -X "$1" "http://127.0.0.1:8000$2" -H 'Content-Type: application/json' -d "$3"; }

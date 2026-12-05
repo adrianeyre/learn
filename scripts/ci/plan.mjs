@@ -1,15 +1,20 @@
 // Works out what a CI run needs to test, for ci.yml's `plan` job, and writes it to $GITHUB_OUTPUT (or prints it).
 //
-// On `main` (a push, or run by hand) everything runs. On a pull request the site's jobs always run, but the Sample
-// App's jobs, the Practice Repositories and the veraPDF check run only when the pull request changes their files (or
-// CI itself), so most pull requests skip the slow, Docker- and macOS-heavy jobs they can't affect.
+// The Sample App's jobs, the Practice Repositories and the veraPDF check run only when the change touches their files
+// (or CI itself): on a pull request, the files it changes; on `main`, the files the push changed (a merge brings in
+// what its pull request changed, which that pull request has already tested). With no list of files, everything runs.
+//
+// The E2E tests are Playwright projects (playwright.config.ts), each split into shards that take about the same time.
+// A pull request runs every project. A push to `main`, or a run by hand, runs only `site`: its pull request has
+// already run the sweeps of every page, so `main` checks the site's journeys and moves on to deploy and release.
 //
 // Practice Repository suites are packed into a few groups per runner type, longest first, by how long each takes, so
 // a group finishes in about the same time as the others; scripts/ci/practice-suites.sh runs a group's suites on one
 // runner (one at a time on Linux's two CPUs, two at a time on macOS's three). macOS runners are the scarce ones (only
 // five run at a time), so macOS gets four groups; Linux gets six.
 //
-// Usage: node scripts/ci/plan.mjs [changed-file …]   with GITHUB_EVENT_NAME=pull_request to plan for those files.
+// Usage: node scripts/ci/plan.mjs [changed-file …]   with GITHUB_EVENT_NAME (pull_request, push or workflow_dispatch);
+//        PLAN_ALL=1 plans for every file (when the changed files aren't known).
 import { appendFileSync } from 'node:fs';
 
 /**
@@ -58,6 +63,13 @@ const SUITES = {
 };
 
 const GROUPS = { linux: 6, macos: 4 };
+
+/**
+ * E2E shards per Playwright project, from each project's test-seconds on a CI runner (four workers, about 3.8 at a
+ * time): about 1,500 test-seconds a shard, or six or seven minutes, except `site`, which `main` waits for, at about
+ * 450 (two minutes). courses ~11,400, axe ~12,400, keyboard ~9,100, forced ~9,300, leadership ~3,300, site ~2,800.
+ */
+export const E2E_SHARDS = { courses: 8, axe: 8, keyboard: 6, forced: 6, leadership: 3, site: 6 };
 // concurrency-practice and llmapp-practice check wall-clock timings, so ci.yml runs them on their own after the rest
 // of their group (SOLO).
 
@@ -77,9 +89,17 @@ export function pack(names, count) {
   return groups.map((g, i) => ({ group: `${i + 1}`, suites: g.suites.join(' ') }));
 }
 
-/** What to run, given the event and (for a pull request) the files it changes. */
+/** The E2E matrix: one entry per shard of each project the event runs. */
+export function e2eShards(event) {
+  const projects = event === 'pull_request' ? Object.keys(E2E_SHARDS) : ['site'];
+  return projects.flatMap((project) =>
+    Array.from({ length: E2E_SHARDS[project] }, (_, i) => ({ project, shard: i + 1, shards: E2E_SHARDS[project] })),
+  );
+}
+
+/** What to run, given the event and the files it changes (null: not known, so everything). */
 export function plan(event, files) {
-  const all = event !== 'pull_request' || files.some((f) => CI_FILES.test(f));
+  const all = files === null || files.some((f) => CI_FILES.test(f));
   const changed = (prefix) => all || files.some((f) => f.startsWith(prefix));
   const suites = Object.keys(SUITES).filter((name) =>
     [`src/practice/${name}-practice/`, ...(SUITES[name].also ?? [])].some(changed),
@@ -97,11 +117,12 @@ export function plan(event, files) {
     })),
     practice_macos: pack(where('macos', true), GROUPS.macos),
     git_windows: where('windows', true).length > 0,
+    e2e: e2eShards(event),
   };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  const result = plan(process.env.GITHUB_EVENT_NAME ?? 'push', process.argv.slice(2));
+  const result = plan(process.env.GITHUB_EVENT_NAME ?? 'push', process.env.PLAN_ALL ? null : process.argv.slice(2));
   const lines = Object.entries(result).map(([k, v]) => `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`);
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `${lines.join('\n')}\n`);
   console.log(lines.join('\n'));

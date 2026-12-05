@@ -292,7 +292,7 @@ test.describe('Learning Preference effects (#56–#61)', () => {
     await seedPreferences(page, { learning: ['reading-writing', 'visual', 'hands-on'] });
     await page.goto(COMPOSE);
     await hydrated(page, STEP_NAV);
-    await expect(page.locator('[data-pref-only="reading-writing"]')).toBeVisible(); // Reading & Writing
+    await expect(page.getByRole('button', { name: 'Take notes' })).not.toHaveClass(/button--secondary/); // Reading & Writing
     await expect(page.locator('details[data-try-it]').first()).toHaveAttribute('open', ''); // Hands-on
     await expect(page.locator('details[data-preference="reading-writing"]')).toHaveAttribute('open', '');
     await expect(page.locator('details[data-preference="hands-on"]')).toHaveAttribute('open', '');

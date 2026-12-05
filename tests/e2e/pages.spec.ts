@@ -153,6 +153,8 @@ test('home page shows Subjects with released Courses and Topic Tags', async ({ p
 });
 
 test('footer documents open in a modal dialog and return focus when closed', async ({ page }) => {
+  // Six dialogs and an axe scan of the home page, which lists every Course: more than 30s on a busy CI runner.
+  test.slow();
   await page.goto('/');
   const footer = page.getByRole('navigation', { name: 'Footer' });
   const github = footer.getByRole('link', { name: 'Source code on GitHub (opens in a new tab)' });
@@ -453,7 +455,9 @@ test('Leadership & Management has a Suggested Path from Becoming a Manager to Me
   await expectNoAxeViolations(page);
 
   // On the home page the Course card says what's good to learn first, as there's no Suggested Path there (ADR 0018).
+  // Its card is in the Leadership & Management tab.
   await page.goto('/');
+  await page.getByRole('tab', { name: /^Leadership & Management/ }).click();
   const card = page
     .getByRole('listitem')
     .filter({ has: page.getByRole('link', { name: 'Mentoring & Growing People', exact: true }) })
@@ -552,8 +556,9 @@ test('Leadership & Management lists all sixteen Courses, with a Suggested Path t
   ]);
   await expectNoAxeViolations(page);
 
-  // On the home page each card says what's good to learn first (ADR 0018).
+  // On the home page each card, in the Leadership & Management tab, says what's good to learn first (ADR 0018).
   await page.goto('/');
+  await page.getByRole('tab', { name: /^Leadership & Management/ }).click();
   for (const course of moreLeadership) {
     const card = page
       .getByRole('listitem')
@@ -890,6 +895,7 @@ test('Object-Oriented Programming is under Development Fundamentals, links to it
   // It recommends Clean Code, and SOLID Principles recommends it (#747), so its card says so and the Subject's
   // paths run Clean Code → Object-Oriented Programming → SOLID Principles → Design Patterns or Domain-Driven Design.
   await page.goto('/');
+  await page.getByRole('tab', { name: /^Development Fundamentals/ }).click();
   const card = page
     .getByRole('listitem')
     .filter({ has: page.getByRole('link', { name: 'Object-Oriented Programming', exact: true }) })
@@ -999,6 +1005,7 @@ test('the Design Patterns Course follows SOLID Principles and links to its Pract
   test.skip(!builtCourse('design-patterns'), 'the Design Patterns Course is not released');
   // Its card says what's good to learn first, and the Subject page draws SOLID Principles → Design Patterns (PRD §10).
   await page.goto('/');
+  await page.getByRole('tab', { name: /^Development Fundamentals/ }).click();
   const card = page
     .getByRole('listitem')
     .filter({ has: page.getByRole('link', { name: 'Design Patterns', exact: true }) })
@@ -1117,7 +1124,16 @@ for (const course of [
     title: 'How LLMs Work',
     subject: 'Development Fundamentals',
     practice: 'src/practice/llm-practice',
-    paths: [],
+    paths: builtCourse('building-with-llms')
+      ? [
+          ...(builtCourse('retrieval-augmented-generation')
+            ? [['How LLMs Work', 'Building with LLMs', 'Retrieval-Augmented Generation (RAG)']]
+            : []),
+          ...(builtCourse('ai-agents-and-tool-use')
+            ? [['How LLMs Work', 'Building with LLMs', 'AI Agents & Tool Use']]
+            : []),
+        ]
+      : [],
   },
 ] as const) {
   test(`${course.title} is under ${course.subject}, links to its ${'practice' in course ? 'Practice Repository' : 'Sample App instructions'} and joins its Suggested Paths`, async ({
@@ -1142,6 +1158,7 @@ for (const course of [
     await expect(breadcrumb.getByRole('link')).toHaveText(['Home', course.subject]);
 
     await page.goto('/');
+    await page.getByRole('tab', { name: new RegExp(`^${course.subject}`) }).click();
     const card = page
       .getByRole('listitem')
       .filter({ has: page.getByRole('link', { name: course.title, exact: true }) })

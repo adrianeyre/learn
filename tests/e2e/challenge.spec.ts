@@ -93,7 +93,9 @@ test.describe('Put-in-order Challenge', () => {
     const before = await currentOrder(challenge);
     const first = challenge.locator('.order-item').first();
     const last = challenge.locator('.order-item').last();
-    await first.scrollIntoViewIfNeeded();
+    // Bring the whole list into view, so the last item is under the pointer when it's let go (fonts, and so the list's
+    // height, differ between computers).
+    await first.evaluate((el) => el.parentElement!.scrollIntoView({ block: 'center', behavior: 'instant' }));
     const a = (await first.boundingBox())!;
     const b = (await last.boundingBox())!;
     await page.mouse.move(a.x + 20, a.y + a.height / 2);

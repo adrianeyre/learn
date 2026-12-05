@@ -72,6 +72,10 @@ test.describe('Notes (#58)', () => {
     await expect(cleared.box).toHaveValue('');
   });
 
+  // The window's place and size are saved in whole pixels, so compare them that way.
+  const whole = (box: { x: number; y: number; width: number; height: number } | null) =>
+    box && { x: Math.round(box.x), y: Math.round(box.y), width: Math.round(box.width), height: Math.round(box.height) };
+
   test('the Notes window can be resized and made full screen, and is remembered where it was left', async ({
     page,
   }) => {
@@ -88,16 +92,20 @@ test.describe('Notes (#58)', () => {
     await page.mouse.down();
     await page.mouse.move(g.x + g.width / 2 + 120, g.y + g.height / 2 - 150, { steps: 5 });
     await page.mouse.up();
-    // Dragged up as well as right, so it's grown wider and shrunk, but not below its minimum.
+    // Dragged up as well as right, so it's grown wider and shrunk, but not below its minimum height (240px). How tall
+    // it starts depends on the computer's fonts, so the minimum may stop it before the full 150px.
     let after = (await dialog.boundingBox())!;
     expect(Math.round(after.width - before.width)).toBe(120);
-    expect(Math.round(after.height - before.height)).toBe(-150);
-    await page.mouse.move(g.x + g.width / 2 + 120, g.y + g.height / 2 - 150);
+    expect(Math.round(after.height)).toBe(Math.max(Math.round(before.height) - 150, 240));
+    // Drag it back down from where the grip is now: it grows by as much as it's dragged.
+    const shrunk = after;
+    const h = (await grip.boundingBox())!;
+    await page.mouse.move(h.x + h.width / 2, h.y + h.height / 2);
     await page.mouse.down();
-    await page.mouse.move(g.x + g.width / 2 + 120, g.y + g.height / 2 + 50, { steps: 5 });
+    await page.mouse.move(h.x + h.width / 2, h.y + h.height / 2 + 200, { steps: 5 });
     await page.mouse.up();
     after = (await dialog.boundingBox())!;
-    expect(Math.round(after.height - before.height)).toBe(50);
+    expect(Math.round(after.height - shrunk.height)).toBe(200);
     expect((await box.boundingBox())!.height).toBeGreaterThan(boxBefore.height);
     // The arrow keys on the grip resize it too, without changing the Lesson's page.
     await grip.focus();
@@ -124,19 +132,19 @@ test.describe('Notes (#58)', () => {
     await expect(grip).toBeHidden();
     await exit.click();
     await expect(dialog.getByRole('button', { name: 'Full screen', exact: true })).toBeVisible();
-    expect(await dialog.boundingBox()).toEqual(sized);
+    expect(whole(await dialog.boundingBox())).toEqual(whole(sized));
 
     // Remembered in this browser: it opens where and how big it was left, and full screen if it was.
     const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('learn:notes-window')!));
     expect(saved).toMatchObject({ width: Math.round(sized.width), height: Math.round(sized.height), full: false });
     await page.reload();
     const reopened = await openNotes(page, 'Take notes');
-    expect(await reopened.dialog.boundingBox()).toEqual(sized);
+    expect(whole(await reopened.dialog.boundingBox())).toEqual(whole(sized));
     await reopened.dialog.getByRole('button', { name: 'Full screen', exact: true }).click();
     await page.reload();
     const again = await openNotes(page, 'Take notes');
     await again.dialog.getByRole('button', { name: 'Exit full screen' }).click();
-    expect(await again.dialog.boundingBox()).toEqual(sized);
+    expect(whole(await again.dialog.boundingBox())).toEqual(whole(sized));
     await expectNoAxeViolations(page);
   });
 });

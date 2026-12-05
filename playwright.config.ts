@@ -1,6 +1,8 @@
 import { defineConfig, devices } from '@playwright/test';
 
 const PORT = 4321;
+/** pages.spec.ts's axe scan of every built page, in each theme ("light theme /about/ has no axe violations"). */
+const AXE_SWEEP = / theme .* has no axe violations$/;
 
 const chromium = {
   ...devices['Desktop Chrome'],
@@ -20,11 +22,24 @@ export default defineConfig({
     baseURL: `http://localhost:${PORT}`,
     trace: 'retain-on-failure',
   },
-  // Two projects so CI can shard each evenly: `courses` (every Course's content, whose Lesson tests run each Terminal
-  // Lab to the end, so are the slowest) and `site` (everything else, mostly one quick test per page).
+  // CI shards each project on its own (scripts/ci/plan.mjs), and a shard is a run of tests in order, so each project
+  // holds tests that take about the same time. The sweeps check every page one way each: `axe` (every page in both
+  // themes), `keyboard` and `forced` (a Tab walk of every page), `leadership` (the Leadership Courses' manual
+  // checklist) and `courses` (every Course's content, whose Lesson tests run each Terminal Lab to the end). `site` is
+  // everything else: the journeys, reflow and the page-by-page checks with their own axe scans. After a merge, `main`
+  // runs only `site`, as the pull request ran them all.
   projects: [
     { name: 'courses', testMatch: 'courses.spec.ts', use: chromium },
-    { name: 'site', testIgnore: 'courses.spec.ts', use: chromium },
+    { name: 'axe', testMatch: 'pages.spec.ts', grep: AXE_SWEEP, use: chromium },
+    { name: 'keyboard', testMatch: 'keyboard.spec.ts', use: chromium },
+    { name: 'forced', testMatch: 'forced-colors.spec.ts', use: chromium },
+    { name: 'leadership', testMatch: 'leadership-a11y.spec.ts', use: chromium },
+    {
+      name: 'site',
+      testIgnore: ['courses.spec.ts', 'keyboard.spec.ts', 'forced-colors.spec.ts', 'leadership-a11y.spec.ts'],
+      grepInvert: AXE_SWEEP,
+      use: chromium,
+    },
   ],
   // E2E runs against the production build.
   webServer: {

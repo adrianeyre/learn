@@ -5,6 +5,7 @@
 [![Release](https://github.com/adrianeyre/learn/actions/workflows/release.yml/badge.svg?branch=main)](https://github.com/adrianeyre/learn/actions/workflows/release.yml)
 [![Deploy](https://github.com/adrianeyre/learn/actions/workflows/deploy.yml/badge.svg?branch=main)](https://github.com/adrianeyre/learn/actions/workflows/deploy.yml)
 [![Latest release](https://img.shields.io/github/v/release/adrianeyre/learn?sort=semver)](https://github.com/adrianeyre/learn/releases/latest)
+[![Version](https://img.shields.io/github/package-json/v/adrianeyre/learn/main?label=version)](CHANGELOG.md)
 [![Node](https://img.shields.io/badge/node-%3E%3D26-339933?logo=node.js&logoColor=white)](package.json)
 [![pnpm](https://img.shields.io/badge/pnpm-%3E%3D12-F69220?logo=pnpm&logoColor=white)](package.json)
 [![Conventional Commits](https://img.shields.io/badge/Conventional%20Commits-1.0.0-FE5196?logo=conventionalcommits&logoColor=white)](https://www.conventionalcommits.org)

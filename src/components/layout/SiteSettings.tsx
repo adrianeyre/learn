@@ -41,6 +41,13 @@ export default function SiteSettings({ preferences }: { preferences: PreferenceI
         aria-expanded={open}
         aria-controls="site-settings-panel"
         onClick={() => setOpen((o) => !o)}
+        // Focus stays on this button after opening the panel, so Escape closes it from here too.
+        onKeyDown={(e) => {
+          if (e.key === 'Escape' && open) {
+            e.stopPropagation();
+            close();
+          }
+        }}
       >
         <span aria-hidden="true" className="theme-toggle__icon">
           ⚙️

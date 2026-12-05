@@ -112,11 +112,12 @@ export async function focusReport(page: Page): Promise<FocusReport> {
 /**
  * `focusReport`, after giving the page a moment to scroll the focused element into view and settle.
  * Pages scroll smoothly unless the Learner asks for reduced motion, so just after Tab the browser may
- * still be gliding. Polls for up to a second and returns the first report that passes, or the last one.
+ * still be gliding, and on a busy CI runner a smooth scroll can take well over a second. Polls for up to three
+ * seconds and returns the first report that passes, or the last one.
  */
 async function settledFocusReport(page: Page): Promise<FocusReport> {
   let report = await focusReport(page);
-  for (let i = 0; i < 20 && (!report.inViewport || report.obscured); i++) {
+  for (let i = 0; i < 60 && (!report.inViewport || report.obscured); i++) {
     await page.waitForTimeout(50);
     report = await focusReport(page);
   }
@@ -127,7 +128,7 @@ async function settledFocusReport(page: Page): Promise<FocusReport> {
 export async function expectVisibleFocus(page: Page): Promise<void> {
   const report = await settledFocusReport(page);
   expect(report.indicator, `${report.focused} has no visible focus indicator`).not.toBeNull();
-  expect(report.inViewport, `${report.focused} is focused but outside the viewport`).toBe(true);
+  expect(report.inViewport, `${report.focused} is focused but outside the viewport (${report.where})`).toBe(true);
   expect(report.obscured, `${report.focused} is hidden behind another element`).toBe(false);
 }
 
@@ -139,6 +140,9 @@ export async function expectVisibleFocus(page: Page): Promise<void> {
 export async function walkTabOrder(page: Page, { max = 150 }: { max?: number } = {}): Promise<string[]> {
   const stops: string[] = [];
   const seen = new Set<string>();
+  // With every CPU busy, Chromium can leave a page without window focus: Tab still moves document.activeElement, but
+  // :focus styles don't apply, so the skip link stays off-screen. Make sure this page has focus first.
+  await page.bringToFront();
   for (let i = 0; i < max; i++) {
     await page.keyboard.press('Tab');
     const id = await page.evaluate(() => {

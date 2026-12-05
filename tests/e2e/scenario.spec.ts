@@ -52,6 +52,8 @@ test.describe('Scenario Challenge', () => {
   test('is played by keyboard alone to a good ending, with focus and announcements after each choice', async ({
     page,
   }) => {
+    // No smooth scrolling (as in keyboard.spec.ts): on a busy machine it can still be gliding when focus is checked.
+    await page.emulateMedia({ reducedMotion: 'reduce' });
     const scenario = await openScenario(page);
     await expect(scenario.locator('.scenario__transcript li')).toHaveCount(1);
     await expect(scenario.getByRole('group', { name: 'Kwame (app developer)' })).toContainText('basket total');

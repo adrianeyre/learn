@@ -13,16 +13,20 @@ import {
 } from './helpers';
 import { expectVisibleFocus, tabTo } from './keyboard';
 
-async function startLessonQuiz(page: Page) {
+async function startLessonQuiz(page: Page, { byKeyboard = true } = {}) {
   await page.goto(LESSON_PRACTISE);
   const quiz = page.getByRole('region', { name: 'Lesson Quiz' });
   await hydrated(page, '.quiz');
   const start = quiz.getByRole('button', { name: 'Start the Lesson Quiz' });
-  // Keyboard only (#64): Tab to the Start button rather than focusing it from code. The Quiz is near the
-  // end of the Lesson, so Shift+Tab from the top of the page (which wraps to the end) gets there soonest.
-  await tabTo(page, start, { max: 200, reverse: true });
-  await expectVisibleFocus(page);
-  await page.keyboard.press('Enter');
+  if (byKeyboard) {
+    // Keyboard only (#64): Tab to the Start button rather than focusing it from code. The Quiz is near the
+    // end of the Lesson, so Shift+Tab from the top of the page (which wraps to the end) gets there soonest.
+    await tabTo(page, start, { max: 200, reverse: true });
+    await expectVisibleFocus(page);
+    await page.keyboard.press('Enter');
+  } else {
+    await start.click();
+  }
   await expect(quiz.getByRole('heading', { name: 'Question 1 of 5' })).toBeFocused();
   return quiz;
 }
@@ -89,6 +93,8 @@ test.describe('Lesson Quiz', () => {
   });
 
   test('a fail does not complete the Lesson, and retries are unlimited with the best score kept', async ({ page }) => {
+    // Three whole Quizzes, answered by keyboard: give it room on a busy machine.
+    test.slow();
     const quiz = await startLessonQuiz(page);
     await completeQuiz(page, quiz, [true, true, true, false, false]);
     await expect(quiz.getByRole('heading', { name: 'Not passed yet' })).toBeFocused();
@@ -109,10 +115,14 @@ test.describe('Lesson Quiz', () => {
   });
 
   test('every Attempt reshuffles the Questions and the Options', async ({ page }) => {
+    // Six page loads: give it room on a busy machine. Reaching Start by keyboard is checked by the other tests.
+    test.slow();
     const seen = new Set<string>();
     const optionOrders = new Set<string>();
     for (let attempt = 0; attempt < 6; attempt++) {
-      const quiz = await startLessonQuiz(page);
+      // Going to the same address with the same #step is a same-page navigation, so leave the page to load it afresh.
+      if (attempt > 0) await page.goto('about:blank');
+      const quiz = await startLessonQuiz(page, { byKeyboard: false });
       const prompt = await quiz.locator('.quiz-question__prompt').textContent();
       const options = await quiz.locator('.quiz-option__text').allTextContents();
       seen.add(prompt ?? '');

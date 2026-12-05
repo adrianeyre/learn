@@ -175,8 +175,26 @@ pass "Lesson 6: the menu_price tool"
 at lesson-7-done
 passed 45
 breakfast="What can I have for breakfast?"
-same "[whole answer after 2.0s]" "$(slow ask --timing "$breakfast" | tail -n 1)" "Lesson 7's wait without streaming"
-same "[first words after 0.3s, whole answer after 2.0s]" "$(slow ask --stream --timing "$breakfast" | tail -n 1)" "Lesson 7's wait when streaming"
+# A macOS CI runner can be many times slower than a computer, so there the times may be late (never early); Linux
+# checks them exactly.
+timed() {
+  if [ "$(uname -s)" = Darwin ]; then
+    TIMED_WANT="$1" TIMED_GOT="$2" awk 'BEGIN {
+      n = split(ENVIRON["TIMED_WANT"], w, / +/); if (split(ENVIRON["TIMED_GOT"], g, / +/) != n) exit 1
+      for (i = 1; i <= n; i++) {
+        if (w[i] ~ /^[0-9]+\.[0-9]s[],]?$/ && g[i] ~ /^[0-9]+\.[0-9]s[],]?$/) { if (g[i] + 0 < w[i] - 0.2) exit 1 }
+        else if (w[i] != g[i]) exit 1
+      }
+    }' || fail "$3: expected (or later, on macOS)
+$1
+got
+$2"
+  else
+    same "$@"
+  fi
+}
+timed "[whole answer after 2.0s]" "$(slow ask --timing "$breakfast" | tail -n 1)" "Lesson 7's wait without streaming"
+timed "[first words after 0.3s, whole answer after 2.0s]" "$(slow ask --stream --timing "$breakfast" | tail -n 1)" "Lesson 7's wait when streaming"
 same "For breakfast we have warm scones [Stopped.]" "$(cafe ask --stream --stop-after 8 "$breakfast")" "Lesson 7's Stop"
 same "For breakfast we have [The answer was cut off. Please ask again.]" \
   "$(PRACTICE_MODEL_FAULTS=cut cafe ask --stream "$breakfast")" "Lesson 7's cut-off stream"

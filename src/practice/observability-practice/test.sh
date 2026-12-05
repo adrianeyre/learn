@@ -71,10 +71,13 @@ if grep -vE '^(#|$)' requirements.txt | grep -vE '^[A-Za-z0-9_.-]+==[0-9][0-9A-Z
 fi
 pass "standard library plus pinned OpenTelemetry and pytest only"
 
-# Every Lesson's starting and finishing point has passing tests.
+# Every Lesson's starting and finishing point has passing tests. A macOS CI runner can be many times slower than a
+# computer, so there the tests that say a step must be quicker than a limit are left out (Linux still runs them).
+untimed=()
+[ "$(uname -s)" = Darwin ] && untimed=(-k "not (every_order_is_timed_in_a_histogram or the_slow_step_is_calling_the_kitchen)")
 for ref in $(git tag --list 'lesson-*-start' 'lesson-*-done'); do
   at "$ref"
-  out="$(pytest_q 2>&1)" || fail "tests fail at $ref ($out)"
+  out="$(pytest_q ${untimed[@]+"${untimed[@]}"} 2>&1)" || fail "tests fail at $ref ($out)"
 done
 pass "tests pass at every lesson-N-start and lesson-N-done"
 
