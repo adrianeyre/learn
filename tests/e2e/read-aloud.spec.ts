@@ -3,6 +3,7 @@ import {
   CHEATSHEET,
   COURSE,
   LESSON,
+  LESSON_PRACTISE,
   LESSON_STEP_1,
   STEP_NAV,
   expectNoAxeViolations,
@@ -282,6 +283,8 @@ test.describe('Read Aloud: everything else (#52)', () => {
     await page.getByRole('button', { name: 'Read aloud: Key Points' }).click();
     await expect.poll(async () => (await speechLog(page)).spoken[0]).toBe('Key Points.');
 
+    // The Lesson Quiz is on the practise page.
+    await page.goto(LESSON_PRACTISE);
     const quiz = page.locator('.lesson-section', { has: page.getByRole('heading', { name: 'Lesson Quiz' }) });
     await hydrated(page, '.quiz');
     await quiz.getByRole('button', { name: 'Start the Lesson Quiz' }).click();

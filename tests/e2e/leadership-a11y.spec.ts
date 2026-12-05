@@ -45,6 +45,8 @@ const cheatsheets = courses.flatMap((course) => {
 for (const { path } of lessons) {
   test(`${path}: the Scenario is played to an ending by keyboard alone`, async ({ page }) => {
     test.skip(!routes.includes(path), 'not in this build');
+    // No smooth scrolling (as in keyboard.spec.ts): on a busy machine it can still be gliding when focus is checked.
+    await page.emulateMedia({ reducedMotion: 'reduce' });
     await page.goto(`${path}#step-practise`);
     await hydrated(page, '[data-challenge-type="scenario"]');
     const scenario = page.locator('[data-challenge-type="scenario"]');

@@ -71,7 +71,8 @@ for n in $(seq 1 10); do
   done
   # shellcheck disable=SC2046 # one argument per script
   shellcheck $(git ls-files '*.sh') || fail "shellcheck found problems at lesson-$n-done"
-  if [ -d test ]; then bats test >/dev/null || fail "the bats tests fail at lesson-$n-done"; fi
+  if [ -d test ]; then out="$(bats test 2>&1)" || fail "the bats tests fail at lesson-$n-done:
+$out"; fi
 done
 pass "every script starts #!/usr/bin/env bash and passes shellcheck at every Lesson's end tag; bats passes from Lesson 9"
 

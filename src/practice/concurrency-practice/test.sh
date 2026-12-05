@@ -89,14 +89,15 @@ first="$(git rev-list --max-parents=0 main)"
   || fail "first commit has the wrong author or date"
 pass "tags created in order, with fixed authors and dates"
 
+# On macOS, the pytest arguments that leave out the tests that check wall-clock times.
+untimed=()
+[ "$(uname -s)" = Darwin ] && untimed=(-k "not (time_of_one or on_the_clock or slow_one_is_given_up or without_a_deadlock)")
 for ref in $(git tag --list 'lesson-*'); do
   at "$ref"
   # Some tests time real waits, and a busy CI runner can be late. Try once more; macOS runners are slow enough
   # that the retry leaves out the tests that check wall-clock times (Linux still runs them).
   if ! pytest_q >/dev/null 2>&1; then
-    retry=()
-    [ "$(uname -s)" = Darwin ] && retry=(-k "not (time_of_one or on_the_clock or slow_one_is_given_up or without_a_deadlock)")
-    out="$(pytest_q ${retry[@]+"${retry[@]}"} 2>&1)" || fail "tests fail at $ref
+    out="$(pytest_q ${untimed[@]+"${untimed[@]}"} 2>&1)" || fail "tests fail at $ref
 $out"
   fi
 done
@@ -131,7 +132,9 @@ for _ in 1 2 3; do
 done
 same "rush --pour 0 at lesson-3-start" "$(lines "4 baristas poured 5 lattes each: 20 portions of milk used" "Milk left: 20 of 40 (it should be 20)" "Lost updates: 0")" "$(run rush --pour 0)"
 at lesson-3-done
-pytest_q | tail -1 | grep -q "1 xfailed" || fail "lesson-3-done should have one test expected to fail"
+out="$(pytest_q ${untimed[@]+"${untimed[@]}"} 2>&1)"
+echo "$out" | tail -1 | grep -q "1 xfailed" || fail "lesson-3-done should have one test expected to fail
+$out"
 pass "lesson 3: the rush loses 15 updates on every run, and the race test is marked xfail"
 
 # Lesson 4: the mocha station deadlocks (and says so), until the tools are picked up in one order or with timeouts.

@@ -1,6 +1,6 @@
 import { expect, test } from './fixtures';
 import type { Page } from '@playwright/test';
-import { LESSON, answerByKeyboard, chooseChallenge, hydrated } from './helpers';
+import { LESSON_PRACTISE, answerByKeyboard, chooseChallenge, hydrated } from './helpers';
 
 // 320px wide is the same CSS width as 1280px at 400% zoom (WCAG 1.4.10).
 test.use({ viewport: { width: 320, height: 640 } });
@@ -9,7 +9,7 @@ const noHorizontalScroll = async (page: Page) =>
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
 
 test('a Quiz Question, its feedback and the results reflow at 320px', async ({ page }) => {
-  await page.goto(LESSON);
+  await page.goto(LESSON_PRACTISE);
   const quiz = page.getByRole('region', { name: 'Lesson Quiz' });
   await hydrated(page, '.quiz');
   await quiz.getByRole('button', { name: 'Start the Lesson Quiz' }).click();
@@ -25,7 +25,7 @@ test('a Quiz Question, its feedback and the results reflow at 320px', async ({ p
 });
 
 test('Challenges reflow at 320px mid-interaction', async ({ page }) => {
-  await page.goto(LESSON);
+  await page.goto(LESSON_PRACTISE);
   await hydrated(page, '.challenge');
   const place = await chooseChallenge(page, 'What goes in the container?');
   await place.getByRole('button', { name: 'The container runtime (Docker Engine)', exact: true }).click();
