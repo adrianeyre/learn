@@ -22,7 +22,7 @@ locals {
 }
 
 resource "docker_image" "nginx" {
-  name         = "nginx:1.30.8-alpine"
+  name         = "nginx:1.31.0-alpine"
   keep_locally = true
 }
 

@@ -14,7 +14,7 @@ export default defineSceneMeta({
     'Nginx protecting the Learn Café: a rate limit lets six orders requests through and turns the rest away with 429, security headers ride on every answer, the version is hidden, and a too-big upload is refused with 413',
   fallback: {
     image: '/scenes/nginx-and-https-rate-limits-security-headers.svg',
-    alt: "On the left, your laptop sends ten requests for /api/orders in a burst. In the middle, Nginx on port 8443 counts them in the orders zone, one request a second plus a burst of 5: six go through to the café's app on the right, and four are turned back with 429 Too Many Requests. Every answer going back carries three security headers: Content-Security-Policy, X-Content-Type-Options: nosniff and Referrer-Policy. The Server header says nginx, not nginx/1.30.8, because of server_tokens off. Below, an 11 KB photo posted to /api/feedback is stopped at Nginx with 413 Request Entity Too Large, because client_max_body_size is 8k there, while the 310-byte logo goes through to the app.",
+    alt: "On the left, your laptop sends ten requests for /api/orders in a burst. In the middle, Nginx on port 8443 counts them in the orders zone, one request a second plus a burst of 5: six go through to the café's app on the right, and four are turned back with 429 Too Many Requests. Every answer going back carries three security headers: Content-Security-Policy, X-Content-Type-Options: nosniff and Referrer-Policy. The Server header says nginx, not nginx/1.31.0, because of server_tokens off. Below, an 11 KB photo posted to /api/feedback is stopped at Nginx with 413 Request Entity Too Large, because client_max_body_size is 8k there, while the 310-byte logo goes through to the app.",
   },
   initial: {
     camera: { position: [0, 7, 10], target: [0, 0.4, 0] },
@@ -55,7 +55,7 @@ export default defineSceneMeta({
       highlight: ['nameplate'],
       keyTerm: 'server_tokens off',
       description:
-        "Nginx's nameplate gets shorter: the Server header says nginx, not nginx/1.30.8, so the version is no longer handed out.",
+        "Nginx's nameplate gets shorter: the Server header says nginx, not nginx/1.31.0, so the version is no longer handed out.",
     },
     'body-size': {
       camera: { position: [-1.5, 5, 7], target: [-1, 0.4, 1] },

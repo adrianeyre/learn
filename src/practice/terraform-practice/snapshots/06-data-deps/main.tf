@@ -24,7 +24,7 @@ locals {
 # A data source reads something that already exists, without making or changing it.
 # This one asks Docker Hub for the image's digest: a fingerprint that changes if the image is rebuilt.
 data "docker_registry_image" "nginx" {
-  name = "nginx:1.30.8-alpine"
+  name = "nginx:1.31.0-alpine"
 }
 
 resource "docker_image" "nginx" {

@@ -224,7 +224,7 @@ Other settings: `COFFEE_MACHINE_FAILURES` (2), `PARTNER_RATE_LIMIT` (5) and `PAR
 The Nginx & HTTPS Course puts **Nginx** in front of the café and writes its config Lesson by Lesson: static files,
 reverse proxying, routing, HTTPS with your own certificate authority, load balancing, caching, rate limits, security
 headers and logs. It runs from [`compose.nginx.yaml`](compose.nginx.yaml) (its own Compose project,
-`learn-cafe-nginx`): Nginx 1.30.8 on ports **8080** (HTTP) and **8443** (HTTPS), and two copies of the café, `cafe-1`
+`learn-cafe-nginx`): Nginx 1.31.0 on ports **8080** (HTTP) and **8443** (HTTPS), and two copies of the café, `cafe-1`
 and `cafe-2`, that you only reach through Nginx. You need Docker and `curl`; nothing else, because `openssl` runs in a
 container. It works the same on macOS, Linux and Windows (in WSL), and runs beside `compose.yaml` and
 `compose.http.yaml`.
