@@ -5,6 +5,8 @@
 # also what Windows Learners use in WSL). It uses its own Compose project name, but the café's host ports
 # (8080, 8443, 8053) and subnets must be free, so stop your own café first: docker compose down.
 set -euo pipefail
+# grep -q stops reading at the first match, so whatever feeds it can die of a broken pipe and fail the pipeline under pipefail.
+quiet_grep() { grep "$@" >/dev/null; }
 
 SCRIPT="$(cd "$(dirname "$0")" && pwd)/setup.sh"
 WORK="$(mktemp -d)"
@@ -46,7 +48,7 @@ while_busy() {
 docker compose version >/dev/null 2>&1 || fail "Docker with Compose is needed"
 
 # ---- the repository ------------------------------------------------------------------------------
-bash "$SCRIPT" --help | grep -q -- "--lesson 7" || fail "--help should explain --lesson"
+bash "$SCRIPT" --help | quiet_grep -- "--lesson 7" || fail "--help should explain --lesson"
 if bash "$SCRIPT" --lesson 11 x >/dev/null 2>&1; then fail "--lesson 11 should be refused"; fi
 bash "$SCRIPT" >/dev/null
 cd learn-networking-practice
@@ -81,19 +83,19 @@ done
 pass "setup.sh --lesson 1 builds the repository and starts every service"
 
 # Lessons 1 and 2: hosts and addresses.
-tool ip -4 -o addr show | grep -q "inet 172.30.80.100/24" || fail "the toolbox should be 172.30.80.100/24"
-tool ip -4 -o addr show | grep -q "inet 172.30.81.100/24" || fail "the toolbox should be on the kitchen network"
-tool ping -c 1 -W 2 menu-1 | grep -q "1 received" || fail "ping menu-1 should work"
-tool getent hosts orders | grep -q "^172.30.80.20 " || fail "orders should be 172.30.80.20"
+tool ip -4 -o addr show | quiet_grep "inet 172.30.80.100/24" || fail "the toolbox should be 172.30.80.100/24"
+tool ip -4 -o addr show | quiet_grep "inet 172.30.81.100/24" || fail "the toolbox should be on the kitchen network"
+tool ping -c 1 -W 2 menu-1 | quiet_grep "1 received" || fail "ping menu-1 should work"
+tool getent hosts orders | quiet_grep "^172.30.80.20 " || fail "orders should be 172.30.80.20"
 pass "the toolbox, ping and the café's addresses"
 
 # Lesson 3: listening ports with ss, and testing ports with nc.
 listening="$(compose run --rm --no-deps proxy-tools ss -ltn 2>/dev/null)"
-echo "$listening" | grep -q "0.0.0.0:80 " || fail "the proxy should listen on port 80 ($listening)"
-echo "$listening" | grep -q "0.0.0.0:443 " || fail "the proxy should listen on port 443"
-nc_z orders 8002 | grep -q "succeeded" || fail "nc should reach orders on 8002"
-nc_z orders 8001 | grep -q "Connection refused" || fail "nothing should listen on orders:8001"
-nc_z -u dns 53 | grep -q "succeeded" || fail "nc -u should reach the DNS server on UDP 53"
+echo "$listening" | quiet_grep "0.0.0.0:80 " || fail "the proxy should listen on port 80 ($listening)"
+echo "$listening" | quiet_grep "0.0.0.0:443 " || fail "the proxy should listen on port 443"
+nc_z orders 8002 | quiet_grep "succeeded" || fail "nc should reach orders on 8002"
+nc_z orders 8001 | quiet_grep "Connection refused" || fail "nothing should listen on orders:8001"
+nc_z -u dns 53 | quiet_grep "succeeded" || fail "nc -u should reach the DNS server on UDP 53"
 pass "ss lists the proxy's listening ports; nc tests TCP and UDP ports"
 
 # Lesson 4: DNS records, TTLs and /etc/hosts.
@@ -101,24 +103,24 @@ pass "ss lists the proxy's listening ports; nc tests TCP and UDP ports"
 [ "$(tool dig +short AAAA ipv6.learn-cafe.test)" = "fd00:cafe::10" ] || fail "AAAA ipv6.learn-cafe.test"
 [ "$(tool dig +short www.learn-cafe.test)" = "$(printf 'learn-cafe.test.\n172.30.80.10')" ] || fail "CNAME www"
 [ "$(tool dig +short MX learn-cafe.test)" = "10 mail.learn-cafe.test." ] || fail "MX learn-cafe.test"
-tool dig +short TXT learn-cafe.test | grep -q '"v=spf1 mx -all"' || fail "TXT learn-cafe.test"
+tool dig +short TXT learn-cafe.test | quiet_grep '"v=spf1 mx -all"' || fail "TXT learn-cafe.test"
 tool dig +noall +answer @dns learn-cafe.test | grep -Eq "^learn-cafe\.test\.[[:space:]]+60[[:space:]]+IN[[:space:]]+A" || fail "the TTL should be 60"
-tool dig @dns learn-cafe.test | grep -q "flags: qr aa" || fail "the café's DNS server should answer with authority"
-tool dig @dns nothing.learn-cafe.test | grep -q "status: NXDOMAIN" || fail "an unknown name should be NXDOMAIN"
+tool dig @dns learn-cafe.test | quiet_grep "flags: qr aa" || fail "the café's DNS server should answer with authority"
+tool dig @dns nothing.learn-cafe.test | quiet_grep "status: NXDOMAIN" || fail "an unknown name should be NXDOMAIN"
 if command -v dig >/dev/null; then
   [ "$(dig +short @127.0.0.1 -p 8053 learn-cafe.test)" = "172.30.80.10" ] || fail "dig on your computer should reach port 8053"
 fi
 tool sh -c 'echo "172.30.80.11 learn-cafe.test" >>/etc/hosts'
-tool curl -s http://learn-cafe.test:8001/ | grep -q "^Learn Café menu (from menu-1)$" || fail "/etc/hosts should override DNS"
+tool curl -s http://learn-cafe.test:8001/ | quiet_grep "^Learn Café menu (from menu-1)$" || fail "/etc/hosts should override DNS"
 tool sh -c 'grep -v learn-cafe.test /etc/hosts >/tmp/hosts; cat /tmp/hosts >/etc/hosts'
 pass "dig shows A, AAAA, CNAME, MX and TXT records with a 60-second TTL; /etc/hosts overrides them"
 
 # Lesson 5: HTTP over the wire, and HTTP/2 over TLS.
 out="$(curl -sv http://localhost:8080/menu/ 2>&1)"
-echo "$out" | grep -q "^> GET /menu/ HTTP/1.1" || fail "curl -v should show the request line ($out)"
-echo "$out" | grep -q "^< HTTP/1.1 200 OK" || fail "curl -v should show the status line"
-echo "$out" | grep -q "^< X-Served-By: menu-" || fail "curl -v should show the response headers"
-tool curl -sv --cacert /certs/learn-cafe-ca.crt https://learn-cafe.test/menu/ 2>&1 | grep -q "^< HTTP/2 200" || fail "HTTPS should use HTTP/2"
+echo "$out" | quiet_grep "^> GET /menu/ HTTP/1.1" || fail "curl -v should show the request line ($out)"
+echo "$out" | quiet_grep "^< HTTP/1.1 200 OK" || fail "curl -v should show the status line"
+echo "$out" | quiet_grep "^< X-Served-By: menu-" || fail "curl -v should show the response headers"
+tool curl -sv --cacert /certs/learn-cafe-ca.crt https://learn-cafe.test/menu/ 2>&1 | quiet_grep "^< HTTP/2 200" || fail "HTTPS should use HTTP/2"
 [ "$(tool curl -s -o /dev/null -o /dev/null -w '%{num_connects}' http://learn-cafe.test/menu/ http://learn-cafe.test/)" = 10 ] \
   || fail "curl should reuse the connection (keep-alive) for a second request"
 pass "curl -v shows the raw request and response; keep-alive reuses the connection; HTTPS uses HTTP/2"
@@ -127,17 +129,17 @@ pass "curl -v shows the raw request and response; keep-alive reuses the connecti
 code=0
 curl -s https://localhost:8443/ >/dev/null 2>&1 || code=$?
 [ "$code" = 60 ] || fail "curl should refuse the self-signed certificate (exit $code, not 60)"
-{ tool curl -sv https://learn-cafe.test/ 2>&1 || true; } | grep -q "self-signed certificate in certificate chain" || fail "curl -v should say why"
+{ tool curl -sv https://learn-cafe.test/ 2>&1 || true; } | quiet_grep "self-signed certificate in certificate chain" || fail "curl -v should say why"
 chain="$(tool openssl s_client -connect learn-cafe.test:443 -servername learn-cafe.test </dev/null 2>&1)"
-echo "$chain" | grep -q "verify error:num=19:self-signed certificate in certificate chain" || fail "s_client should warn ($chain)"
-echo "$chain" | grep -q "^ 0 s:O=Learn Cafe, CN=learn-cafe.test$" || fail "s_client should show the café's certificate"
-echo "$chain" | grep -q "^ 1 s:O=Learn Cafe, CN=Learn Cafe Practice CA$" || fail "s_client should show the CA"
+echo "$chain" | quiet_grep "verify error:num=19:self-signed certificate in certificate chain" || fail "s_client should warn ($chain)"
+echo "$chain" | quiet_grep "^ 0 s:O=Learn Cafe, CN=learn-cafe.test$" || fail "s_client should show the café's certificate"
+echo "$chain" | quiet_grep "^ 1 s:O=Learn Cafe, CN=Learn Cafe Practice CA$" || fail "s_client should show the CA"
 tool openssl s_client -connect learn-cafe.test:443 -CAfile /certs/learn-cafe-ca.crt </dev/null 2>&1 \
-  | grep -q "Verify return code: 0 (ok)" || fail "trusting the café's CA should verify the chain"
+  | quiet_grep "Verify return code: 0 (ok)" || fail "trusting the café's CA should verify the chain"
 [ "$(curl -s --cacert certs/learn-cafe-ca.crt https://localhost:8443/)" = "Welcome to the Learn Café. Try /menu/" ] \
   || fail "curl --cacert should trust the café's certificate from your computer"
 openssl_out="$(tool openssl x509 -in /certs/learn-cafe.test.crt -noout -ext subjectAltName)"
-echo "$openssl_out" | grep -q "DNS:learn-cafe.test, DNS:www.learn-cafe.test, DNS:localhost, IP Address:127.0.0.1" \
+echo "$openssl_out" | quiet_grep "DNS:learn-cafe.test, DNS:www.learn-cafe.test, DNS:localhost, IP Address:127.0.0.1" \
   || fail "the certificate should name learn-cafe.test, www, localhost and 127.0.0.1 ($openssl_out)"
 pass "the self-signed chain warns, s_client shows it, and trusting the café's CA fixes it"
 
@@ -145,24 +147,24 @@ pass "the self-signed chain warns, s_client shows it, and trusting the café's C
 at lesson-7-start
 [ "$(tool curl -s -o /dev/null -w '%{http_code}' http://learn-cafe.test/orders/)" = 404 ] || fail "lesson-7-start should not route /orders/"
 seen="$(tool curl -s -H 'X-Forwarded-For: 203.0.113.7' http://learn-cafe.test/menu/request)"
-echo "$seen" | grep -q "received this request from 172.30.80.10:$" || fail "the menu should see the proxy's address ($seen)"
-echo "$seen" | grep -q "^GET /request HTTP/1.1$" || fail "the proxy should strip /menu from the path"
-echo "$seen" | grep -q "^Host: learn-cafe.test$" || fail "the proxy should pass the Host header on"
-echo "$seen" | grep -q "^X-Real-IP: 172.30.80.100$" || fail "X-Real-IP should be the toolbox"
-echo "$seen" | grep -q "^X-Forwarded-For: 203.0.113.7, 172.30.80.100$" || fail "X-Forwarded-For should add the toolbox"
+echo "$seen" | quiet_grep "received this request from 172.30.80.10:$" || fail "the menu should see the proxy's address ($seen)"
+echo "$seen" | quiet_grep "^GET /request HTTP/1.1$" || fail "the proxy should strip /menu from the path"
+echo "$seen" | quiet_grep "^Host: learn-cafe.test$" || fail "the proxy should pass the Host header on"
+echo "$seen" | quiet_grep "^X-Real-IP: 172.30.80.100$" || fail "X-Real-IP should be the toolbox"
+echo "$seen" | quiet_grep "^X-Forwarded-For: 203.0.113.7, 172.30.80.100$" || fail "X-Forwarded-For should add the toolbox"
 direct="$(tool curl -s http://menu-1:8001/request)"
-echo "$direct" | grep -q "received this request from 172.30.80.100:$" || fail "asked directly, menu-1 should see the toolbox"
-echo "$direct" | grep -q "^X-Forwarded-For" && fail "asked directly, there should be no X-Forwarded-For"
+echo "$direct" | quiet_grep "received this request from 172.30.80.100:$" || fail "asked directly, menu-1 should see the toolbox"
+echo "$direct" | quiet_grep "^X-Forwarded-For" && fail "asked directly, there should be no X-Forwarded-For"
 grep -q "location /orders/" proxy/conf.d/cafe.conf && fail "lesson-7-start should not have the orders route yet"
 git restore --source lesson-7-done -- proxy/conf.d/cafe.conf
 compose exec -T proxy nginx -t >/dev/null 2>&1 || fail "nginx -t should accept the orders route"
 compose exec -T proxy nginx -s reload >/dev/null 2>&1
 sleep 1
-tool curl -s http://learn-cafe.test/orders/ | grep -q "^Orders (orders):$" || fail "the orders route should work after a reload"
+tool curl -s http://learn-cafe.test/orders/ | quiet_grep "^Orders (orders):$" || fail "the orders route should work after a reload"
 [ "$(tool curl -s -d item=latte http://learn-cafe.test/orders/)" = "Order 3: latte" ] || fail "POST should place order 3"
 [ "$(tool curl -s -o /dev/null -w '%{http_code}' -d item=scone http://learn-cafe.test/orders/)" = 409 ] || fail "scones are out of stock"
 at lesson-7-done
-curl -s http://localhost:8080/orders/ | grep -q "^  2 croissant$" || fail "lesson-7-done should route /orders/ from your computer"
+curl -s http://localhost:8080/orders/ | quiet_grep "^  2 croissant$" || fail "lesson-7-done should route /orders/ from your computer"
 pass "the proxy routes /menu/ and (after Lesson 7) /orders/, with Host, X-Real-IP and X-Forwarded-For"
 
 # Lesson 8: round robin, least connections, and a passive health check.
@@ -190,8 +192,8 @@ at lesson-9-start
 for port in 8001 8002 8003; do
   if curl -s -m 2 "http://localhost:$port/" >/dev/null 2>&1; then fail "port $port should not be published"; fi
 done
-compose port proxy 80 | grep -q ":8080$" || fail "the proxy's port 80 should be published as 8080"
-tool curl -s http://stock:8003/latte | grep -q "^40$" || fail "the toolbox, on the kitchen network, should reach stock"
+compose port proxy 80 | quiet_grep ":8080$" || fail "the proxy's port 80 should be published as 8080"
+tool curl -s http://stock:8003/latte | quiet_grep "^40$" || fail "the toolbox, on the kitchen network, should reach stock"
 if compose exec -T stock python -c "import urllib.request as u; u.urlopen('http://example.com', timeout=3)" >/dev/null 2>&1; then
   fail "the stock room, on the internal network, should not reach the internet"
 fi
@@ -207,10 +209,10 @@ pass "only published ports are reachable; the kitchen network is internal; /stoc
 at lesson-10-start
 [ "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/orders/)" = 502 ] || fail "lesson-10-start /orders/ should be 502"
 [ "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/menu/)" = 200 ] || fail "lesson-10-start /menu/ should still work"
-tool dig +short orders | grep -q "^172.30.80.20$" || fail "DNS for orders should be fine"
-tool ping -c 1 -W 2 orders | grep -q "1 received" || fail "the route to orders should be fine"
-nc_z orders 8001 | grep -q "Connection refused" || fail "nothing listens on orders:8001"
-nc_z orders 8002 | grep -q "succeeded" || fail "orders listens on 8002"
+tool dig +short orders | quiet_grep "^172.30.80.20$" || fail "DNS for orders should be fine"
+tool ping -c 1 -W 2 orders | quiet_grep "1 received" || fail "the route to orders should be fine"
+nc_z orders 8001 | quiet_grep "Connection refused" || fail "nothing listens on orders:8001"
+nc_z orders 8002 | quiet_grep "succeeded" || fail "orders listens on 8002"
 proxy_logged 'connect() failed (111: Connection refused) while connecting to upstream.*upstream: "http://172.30.80.20:8001/' \
   || fail "the proxy's log should say why"
 sed 's|http://orders:8001/|http://orders:8002/|' proxy/conf.d/cafe.conf >cafe.conf.new && mv cafe.conf.new proxy/conf.d/cafe.conf
