@@ -33,18 +33,25 @@ describe('prepareChangelog', () => {
     '',
   ].join('\n');
 
-  it("drops the file's own title and nests every heading under the dialog's h2", () => {
+  it("drops the file's own title and puts releases just under the dialog's h2, their sections under them", () => {
     const out = prepareChangelog(changelog, 2);
     expect(out).not.toMatch(/^#+ Changelog/m);
-    expect(out).toMatch(/^#### \[1\.1\.0\]/m);
-    expect(out).toMatch(/^##### Features$/m);
+    expect(out).toMatch(/^### \[1\.1\.0\]/m);
+    expect(out).toMatch(/^#### Features$/m);
     expect(out).toMatch(/^### \[1\.0\.0\]/m);
     expect(out).toContain('\n# not a heading\n');
   });
 
-  it("nests headings under a page's h1, and never goes past h6", () => {
-    expect(prepareChangelog(changelog, 1)).toMatch(/^### \[1\.1\.0\]/m);
-    expect(prepareChangelog('###### Deep\n', 2)).toBe('###### Deep');
+  it("puts releases just under a page's h1, whatever level semantic-release wrote them at", () => {
+    const out = prepareChangelog(changelog, 1);
+    expect(out).toMatch(/^## \[1\.1\.0\]/m);
+    expect(out).toMatch(/^### Features$/m);
+    expect(out).toMatch(/^## \[1\.0\.0\]/m);
+    // The first release, unlinked, as semantic-release writes it.
+    expect(prepareChangelog('# Changelog\n\n## 1.0.0 (2026-12-05)\n\n### Bug Fixes\n', 2)).toBe(
+      '### 1.0.0 (2026-12-05)\n\n#### Bug Fixes',
+    );
+    expect(prepareChangelog('### [1.0.1](https://github.com/o/r/compare/v1.0.0...v1.0.1)\n', 5)).toMatch(/^###### /);
   });
 
   it('is empty when there are no releases yet, whatever the line endings', () => {

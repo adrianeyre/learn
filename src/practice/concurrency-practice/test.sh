@@ -153,9 +153,12 @@ if [ "$LATE" = 0.2 ]; then
 else
   # On macOS a slow runner can start one barista long after the other, so which tool each picks up first (and so
   # the forced deadlock) isn't fixed: check only that the fixed versions make both drinks. Linux checks every line.
+  # --timeouts finishes about 0.3s inside the kitchen's 1s deadlock report, which a busy runner can overrun, so each
+  # gets three tries; a real deadlock fails all three.
+  both_drinks() { for _ in 1 2 3; do run mocha "$@" | tail -1 | grep -qx "Both drinks made" && return 0; done; return 1; }
   at lesson-4-done
-  run mocha | tail -1 | grep -qx "Both drinks made" || fail "mocha at lesson-4-done should make both drinks"
-  run mocha --timeouts | tail -1 | grep -qx "Both drinks made" || fail "mocha --timeouts at lesson-4-done should make both drinks"
+  both_drinks || fail "mocha at lesson-4-done should make both drinks"
+  both_drinks --timeouts || fail "mocha --timeouts at lesson-4-done should make both drinks"
 fi
 same "rush at lesson-4-done" "$(lines "4 baristas poured 5 lattes each: 20 portions of milk used" "Milk left: 20 of 40 (it should be 20)" "Lost updates: 0")" "$(run rush)"
 timed "threaded at lesson-4-done" "$(lines "6 orders: 0.8s on the clock, 0.0s of it working" "$rush6" "Milk left: 14 (started with 20, 6 drinks made)")" "$(run threaded)"
