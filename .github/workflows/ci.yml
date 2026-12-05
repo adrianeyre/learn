@@ -2,10 +2,9 @@
 # (PRD §10.1, §14, ADR 0012, ADR 0013). Runs on every pull request and every push to `main`; a successful run on
 # `main` triggers deploy.yml, and after a merge, release.yml (semantic-release).
 #
-# Every check is its own job and the long ones are sharded, so they run side by side and the whole run takes about
-# five minutes rather than one job after another:
+# Every check is its own job and the long ones are sharded, so they run side by side rather than one after another:
 #
-#   lint, unit (→ Codecov), build ─┬─ e2e: courses (6 shards) and site (18 shards)
+#   lint, unit (→ Codecov), build ─┬─ e2e: one job per shard of each Playwright project (scripts/ci/plan.mjs)
 #                                  ├─ lighthouse (5 shards, 2 pages each)
 #                                  └─ verapdf (Cheatsheet PDFs, PDF/UA; a warning only, never blocks)
 #   plan ─┬─ sample-app, kubernetes, helm, kafka, monitoring, nginx
@@ -15,9 +14,10 @@
 #         └─ git-practice-windows (Git Bash)
 #   ci: one required check that passes only if every job above passed or was rightly skipped
 #
-# On `main` every job runs. On a pull request, `plan` (scripts/ci/plan.mjs) skips the Sample App, Practice Repository
-# and veraPDF jobs whose files the pull request doesn't change. A shard's number reaches its command through the
-# environment, never through `${{ … }}` in `run:`.
+# A pull request runs every E2E project (about ten minutes); after a merge, `main` runs only the `site` project, as
+# its pull request has already swept every page, so it reaches Deploy and Release in about five. On both, `plan`
+# (scripts/ci/plan.mjs) skips the Sample App, Practice Repository and veraPDF jobs whose files the change doesn't
+# touch. A shard's number reaches its command through the environment, never through `${{ … }}` in `run:`.
 name: CI
 
 on:
@@ -46,19 +46,33 @@ jobs:
       practice_docker: ${{ steps.plan.outputs.practice_docker }}
       practice_macos: ${{ steps.plan.outputs.practice_macos }}
       git_windows: ${{ steps.plan.outputs.git_windows }}
+      e2e: ${{ steps.plan.outputs.e2e }}
     steps:
       # A pull request checks out its merge commit, whose first parent is the base branch: two commits are enough.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
           persist-credentials: false
+      # The files this run changes: a pull request's against its base; a push's since the commit main was at before
+      # (a merge, or several commits pushed at once); a run by hand's in its last commit. If they can't be worked
+      # out (a new branch, or history that was rewritten), everything runs.
       - id: plan
+        env:
+          BEFORE: ${{ github.event.before }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            mapfile -t files < <(git diff --name-only HEAD^1 HEAD)
-            node scripts/ci/plan.mjs "${files[@]}"
+          base=HEAD^1
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            base=""
+            if [ -n "$BEFORE" ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ] &&
+              git fetch --quiet --depth=1 origin "$BEFORE" 2>/dev/null; then
+              base="$BEFORE"
+            fi
+          fi
+          if [ -n "$base" ] && files="$(git diff --name-only "$base" HEAD)"; then
+            mapfile -t changed <<<"$files"
+            node scripts/ci/plan.mjs "${changed[@]}"
           else
-            node scripts/ci/plan.mjs
+            PLAN_ALL=1 node scripts/ci/plan.mjs
           fi
 
   lint:
@@ -130,7 +144,7 @@ jobs:
   # Course's content and its Terminal Labs, and `site`, everything else.
   e2e:
     name: E2E + axe (${{ matrix.project }} ${{ matrix.shard }}/${{ matrix.shards }})
-    needs: build
+    needs: [plan, build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # Chromium and its system libraries are preinstalled; the tag must match @playwright/test.
@@ -142,32 +156,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Sized from the tests' run times: about 2,000 test-seconds in `courses` and 6,500 in `site`, two workers each.
-        include:
-          - { project: courses, shard: 1, shards: 6 }
-          - { project: courses, shard: 2, shards: 6 }
-          - { project: courses, shard: 3, shards: 6 }
-          - { project: courses, shard: 4, shards: 6 }
-          - { project: courses, shard: 5, shards: 6 }
-          - { project: courses, shard: 6, shards: 6 }
-          - { project: site, shard: 1, shards: 18 }
-          - { project: site, shard: 2, shards: 18 }
-          - { project: site, shard: 3, shards: 18 }
-          - { project: site, shard: 4, shards: 18 }
-          - { project: site, shard: 5, shards: 18 }
-          - { project: site, shard: 6, shards: 18 }
-          - { project: site, shard: 7, shards: 18 }
-          - { project: site, shard: 8, shards: 18 }
-          - { project: site, shard: 9, shards: 18 }
-          - { project: site, shard: 10, shards: 18 }
-          - { project: site, shard: 11, shards: 18 }
-          - { project: site, shard: 12, shards: 18 }
-          - { project: site, shard: 13, shards: 18 }
-          - { project: site, shard: 14, shards: 18 }
-          - { project: site, shard: 15, shards: 18 }
-          - { project: site, shard: 16, shards: 18 }
-          - { project: site, shard: 17, shards: 18 }
-          - { project: site, shard: 18, shards: 18 }
+        # One entry per shard of each Playwright project this run needs (E2E_SHARDS in scripts/ci/plan.mjs): every
+        # project on a pull request, `site` alone on main.
+        include: ${{ fromJSON(needs.plan.outputs.e2e) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
