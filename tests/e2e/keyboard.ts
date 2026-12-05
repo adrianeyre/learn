@@ -139,6 +139,9 @@ export async function expectVisibleFocus(page: Page): Promise<void> {
 export async function walkTabOrder(page: Page, { max = 150 }: { max?: number } = {}): Promise<string[]> {
   const stops: string[] = [];
   const seen = new Set<string>();
+  // With every CPU busy, Chromium can leave a page without window focus: Tab still moves document.activeElement, but
+  // :focus styles don't apply, so the skip link stays off-screen. Make sure this page has focus first.
+  await page.bringToFront();
   for (let i = 0; i < max; i++) {
     await page.keyboard.press('Tab');
     const id = await page.evaluate(() => {

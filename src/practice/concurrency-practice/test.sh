@@ -39,15 +39,18 @@ but got
 $3"
 }
 lines() { printf '%s\n' "$@"; }
-# near NAME EXPECTED ACTUAL — like same, but each time such as "1.8s" may be up to 0.2s out, as a busy computer
-# runs a little slower; everything else must match exactly.
+# A macOS CI runner's sleeps can overshoot by a second or more (6 orders that take 1.8s on Linux took 2.9s), so on
+# macOS a time may be any amount late; it still can't be early, and everything else must match exactly.
+[ "$(uname -s)" = Darwin ] && LATE=99 || LATE=0.2
+# near NAME EXPECTED ACTUAL — like same, but each time such as "1.8s" may be up to 0.2s early or late (LATE), as a
+# busy computer runs a little slower; everything else must match exactly.
 near() {
-  NEAR_WANT="$2" NEAR_GOT="$3" awk 'BEGIN {
+  NEAR_WANT="$2" NEAR_GOT="$3" NEAR_LATE="$LATE" awk 'BEGIN {
     n = split(ENVIRON["NEAR_WANT"], w, "\n"); if (split(ENVIRON["NEAR_GOT"], g, "\n") != n) exit 1
     for (i = 1; i <= n; i++) {
       a = split(w[i], x, / +/); if (split(g[i], y, / +/) != a) exit 1
       for (j = 1; j <= a; j++) {
-        if (x[j] ~ /^[0-9]+\.[0-9]s$/ && y[j] ~ /^[0-9]+\.[0-9]s$/) { d = x[j] - y[j]; if (d > 0.2 || d < -0.2) exit 1 }
+        if (x[j] ~ /^[0-9]+\.[0-9]s$/ && y[j] ~ /^[0-9]+\.[0-9]s$/) { d = x[j] - y[j]; if (d > 0.2 || -d > ENVIRON["NEAR_LATE"] + 0) exit 1 }
         else if (x[j] != y[j]) exit 1
       }
     }
@@ -55,6 +58,10 @@ near() {
 $2
 but got
 $3"
+}
+# timed NAME EXPECTED ACTUAL — same on Linux, where the times are exact; near on macOS, where they can be late.
+timed() {
+  if [ "$LATE" = 0.2 ]; then same "$@"; else near "$@"; fi
 }
 # seconds LINE — the first time in a line such as "6 orders: 1.8s on the clock, 0.0s of it working".
 seconds() { echo "$1" | sed 's/^[^:]*: \([0-9][0-9]*\.[0-9]\)s on the clock.*/\1/'; }
@@ -84,7 +91,6 @@ pass "tags created in order, with fixed authors and dates"
 
 for ref in $(git tag --list 'lesson-*'); do
   at "$ref"
-  # Some tests time real waits; a busy CI runner can be a tenth of a second late, so try once more before failing.
   # Some tests time real waits, and a busy CI runner can be late. Try once more; macOS runners are slow enough
   # that the retry leaves out the tests that check wall-clock times (Linux still runs them).
   if ! pytest_q >/dev/null 2>&1; then
@@ -101,12 +107,12 @@ tills="$(lines "Till 1: £10,482,034.40" "Till 2: £10,483,093.44" "Till 3: £10
 
 # Lesson 1: one barista takes 1.8s, nearly all of it waiting; adding up the tills is all working.
 at lesson-1-start
-same "sequential at lesson-1-start" "$(lines "$rush6" "6 orders in 1.8s" "Milk left: 14 (started with 20, 6 drinks made)")" "$(run sequential)"
+timed "sequential at lesson-1-start" "$(lines "$rush6" "6 orders in 1.8s" "Milk left: 14 (started with 20, 6 drinks made)")" "$(run sequential)"
 out="$(run sales)"
 same "sales totals at lesson-1-start" "$tills" "$(echo "$out" | tail -5)"
 echo "$out" | head -1 | grep -q "^4 tills in [0-9.]*s$" || fail "sales should be timed at lesson-1-start ($out)"
 at lesson-1-done
-same "sequential at lesson-1-done" "$(lines "$rush6" "6 orders: 1.8s on the clock, 0.0s of it working" "Milk left: 14 (started with 20, 6 drinks made)")" "$(run sequential)"
+timed "sequential at lesson-1-done" "$(lines "$rush6" "6 orders: 1.8s on the clock, 0.0s of it working" "Milk left: 14 (started with 20, 6 drinks made)")" "$(run sequential)"
 out="$(run sales | head -1)"
 echo "$out" | grep -q "^4 tills: [0-9.]*s on the clock, [0-9.]*s of it working$" || fail "sales line at lesson-1-done ($out)"
 [ "$(seconds "$out")" != "0.0" ] && [ "$(echo "$out" | sed 's/.*, \([0-9.]*\)s of it working/\1/')" != "0.0" ] \
@@ -115,7 +121,7 @@ pass "lesson 1: 1.8s on the clock and 0.0s working for the orders; the tills are
 
 # Lesson 2: a thread per order makes the rush in 0.3s, and the shared milk count goes wrong.
 at lesson-2-done
-same "threaded at lesson-2-done" "$(lines "6 orders: 0.3s on the clock, 0.0s of it working" "$rush6" "Milk left: 19 (started with 20, 6 drinks made)")" "$(run threaded)"
+timed "threaded at lesson-2-done" "$(lines "6 orders: 0.3s on the clock, 0.0s of it working" "$rush6" "Milk left: 19 (started with 20, 6 drinks made)")" "$(run threaded)"
 pass "lesson 2: threads take 0.3s, and lose 5 portions of milk"
 
 # Lesson 3: the rush loses 15 updates every time; with an instant pour, the race hides.
@@ -141,7 +147,7 @@ same "mocha --timeouts at lesson-4-done" "$(lines "Ana picks up the milk jug" "B
   "Ben reaches for the milk jug" "Ana gives up on the chocolate tin and puts the milk jug down" "Ben picks up the milk jug and makes a hot chocolate" \
   "Ana picks up the milk jug" "Ana reaches for the chocolate tin" "Ana picks up the chocolate tin and makes a mocha" "Both drinks made")" "$(run mocha --timeouts)"
 same "rush at lesson-4-done" "$(lines "4 baristas poured 5 lattes each: 20 portions of milk used" "Milk left: 20 of 40 (it should be 20)" "Lost updates: 0")" "$(run rush)"
-same "threaded at lesson-4-done" "$(lines "6 orders: 0.8s on the clock, 0.0s of it working" "$rush6" "Milk left: 14 (started with 20, 6 drinks made)")" "$(run threaded)"
+timed "threaded at lesson-4-done" "$(lines "6 orders: 0.8s on the clock, 0.0s of it working" "$rush6" "Milk left: 14 (started with 20, 6 drinks made)")" "$(run threaded)"
 pytest_q tests/test_race.py | tail -1 | grep -q "^52 passed" || fail "lesson-4-done should run the rush test 50 times"
 pass "lesson 4: a deadlock reported at the start; lock ordering, timeouts and a locked count at the end"
 
@@ -168,7 +174,7 @@ pass "lesson 6: 4 tills on threads take ${threads}s, in processes ${processes}s"
 
 # Lesson 7: a pool runs the orders, turns the milkshake into an apology, and swaps to processes in one line.
 at lesson-7-threads
-same "pool orders at lesson-7-threads" "$(lines "$rush6" "Sorry, order 7: we don't make milkshake" "7 orders: 0.8s on the clock, 0.0s of it working" \
+timed "pool orders at lesson-7-threads" "$(lines "$rush6" "Sorry, order 7: we don't make milkshake" "7 orders: 0.8s on the clock, 0.0s of it working" \
   "Milk left: 14 (started with 20)")" "$(run pool orders)"
 same "pool sales at lesson-7-threads" "$tills" "$(run pool sales | tail -5)"
 at lesson-7-done
@@ -179,10 +185,10 @@ pass "lesson 7: the pool apologises for the milkshake, and the process pool is a
 
 # Lesson 8: time.sleep in a coroutine freezes the event loop for the whole 1.8s; asyncio.sleep fixes it.
 at lesson-8-start
-same "async_kitchen at lesson-8-start" "$(lines "6 orders: 1.8s on the clock, 0.0s of it working" "$rush6" \
+timed "async_kitchen at lesson-8-start" "$(lines "6 orders: 1.8s on the clock, 0.0s of it working" "$rush6" \
   "Milk left: 14 (started with 20, 6 drinks made)" "Longest the clock stopped ticking: 1.8s")" "$(run async_kitchen)"
 at lesson-8-done
-same "async_kitchen at lesson-8-done" "$(lines "6 orders: 0.3s on the clock, 0.0s of it working" "$rush6" \
+timed "async_kitchen at lesson-8-done" "$(lines "6 orders: 0.3s on the clock, 0.0s of it working" "$rush6" \
   "Milk left: 14 (started with 20, 6 drinks made)" "Longest the clock stopped ticking: 0.0s")" "$(run async_kitchen)"
 pass "lesson 8: a blocking call freezes the loop for 1.8s; awaiting takes 0.3s"
 
@@ -207,13 +213,13 @@ out="$(run client --port "$PORT" || true)"
 same "client with no server" "Can't reach the kitchen server on 127.0.0.1:$PORT. Start it first with python -m kitchen.server" "$out"
 start_server
 same "server log" "Kitchen server listening on 127.0.0.1:$PORT (Ctrl+C to stop)" "$(cat "$WORK/server.log")"
-same "client at lesson-9-start" "$(lines "$answers" "6 drinks: 1.8s on the clock, 0.0s of it working")" "$(run client --port "$PORT")"
+timed "client at lesson-9-start" "$(lines "$answers" "6 drinks: 1.8s on the clock, 0.0s of it working")" "$(run client --port "$PORT")"
 stop_server
 at lesson-9-done
 start_server
-same "client at lesson-9-done" "$(lines "6 drinks: 0.3s on the clock, 0.0s of it working" "$answers")" "$(run client --port "$PORT")"
+timed "client at lesson-9-done" "$(lines "6 drinks: 0.3s on the clock, 0.0s of it working" "$answers")" "$(run client --port "$PORT")"
 for option in "" --gather; do
-  same "client $option with cold brew" "$(lines "3 drinks: 1.0s on the clock, 0.0s of it working" "READY latte" "GAVE UP on cold brew after 1s" \
+  timed "client $option with cold brew" "$(lines "3 drinks: 1.0s on the clock, 0.0s of it working" "READY latte" "GAVE UP on cold brew after 1s" \
     "SORRY we don't make milkshake")" "$(run client --port "$PORT" $option latte "cold brew" milkshake)"
 done
 stop_server
