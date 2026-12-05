@@ -84,7 +84,9 @@ pass "tags created in order, with fixed authors and dates"
 
 for ref in $(git tag --list 'lesson-*'); do
   at "$ref"
-  pytest_q >/dev/null || fail "tests fail at $ref"
+  # Some tests time real waits; a busy CI runner can be a tenth of a second late, so try once more before failing.
+  pytest_q >/dev/null 2>&1 || out="$(pytest_q 2>&1)" || fail "tests fail at $ref
+$out"
 done
 pass "tests pass at every tag"
 

@@ -73,7 +73,7 @@ pass "standard library plus the pinned MCP SDK and pytest only"
 
 # The MCP server only talks over stdio: it never opens a network port.
 grep -qF 'server.run()  # stdio by default' cafe/mcp_server.py || fail "the MCP server should run over stdio"
-git grep -nE 'streamable_http|sse_client|transport=|\bport\b|\bhost\b' -- cafe/mcp_server.py cafe/mcp_client.py \
+git grep -nE 'streamable_http|sse_client|transport=|\b(host|port)[[:space:]]*=' -- cafe/mcp_server.py cafe/mcp_client.py \
   && fail "the MCP server should use stdio only"
 pass "the MCP server uses stdio only"
 

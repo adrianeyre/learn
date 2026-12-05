@@ -104,7 +104,7 @@ serve
 [ "$(status PUT /customers/C99 '{"name":"Mo Patel","email":"mo@example.com"}')" = "HTTP/1.1 201 Created" ] || fail "PUT a new customer should be 201"
 [ "$(status PUT /customers/C99 '{"name":"Mo Patel","email":"mo@example.com"}')" = "HTTP/1.1 200 OK" ] || fail "PUT again should be 200"
 curl -s -i -X POST "$BASE/orders" -H 'Content-Type: application/json' -d '{"customer":"C7","items":["tea"]}' \
-  | tr -d '\r' | grep -q '^location: /orders/5$' || fail "POST /orders should give a Location"
+  | tr -d '\r' | grep '^location: /orders/5$' >/dev/null || fail "POST /orders should give a Location"
 pass "methods and status codes say what happened"
 
 # Lesson 4: shapes; 422 for a request that doesn't fit, money in pence, no internal fields.

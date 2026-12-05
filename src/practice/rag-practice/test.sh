@@ -95,7 +95,9 @@ for ref in $(git tag --list); do
   at "$ref"
   if [ "$ref" = lesson-2-start ]; then
     out="$(pytest_q 2>&1)" && fail "lesson-2-start's brownie test should fail"
-    contains "lesson-2-start tests" "$out" "FAILED tests/test_assistant.py::test_the_assistant_answers_from_the_documents"
+    printf '%s\n' "$out" | grep -Eq '^FAILED tests/test_assistant\.py::test_the_assistant_answers_from_the_documents( - .*)?$' \
+      || fail "lesson-2-start tests: expected a FAILED line for test_the_assistant_answers_from_the_documents in
+$out"
     contains "lesson-2-start tests" "$out" "1 failed, 10 passed in $(printf '%s\n' "$out" | sed -n 's/.* passed in \(.*\)$/\1/p')"
   else
     out="$(pytest_q 2>&1)" || fail "tests fail at $ref ($out)"

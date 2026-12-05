@@ -190,7 +190,7 @@ git bisect start --quiet lesson-7-start v1.0 2>/dev/null || git bisect start les
 out="$(git bisect run "$PYTHON" check_points.py 2>&1)"
 git bisect reset --quiet 2>/dev/null || git bisect reset >/dev/null 2>&1
 rm check_points.py
-printf '%s\n' "$out" | grep -q '^849f275c75eafb9ae4991dbc5f459c9ca77ce3d7 is the first bad commit$' \
+printf '%s\n' "$out" | grep -Eq "^849f275c75eafb9ae4991dbc5f459c9ca77ce3d7 is the first '?bad'? commit\$" \
   || fail "git bisect run should find 849f275, Tidy up loyalty.py ($out)"
 [ "$(git log -1 --format=%s 849f275)" = "Tidy up loyalty.py" ] || fail "849f275 should be Tidy up loyalty.py"
 git show 849f275 -- cafe/loyalty.py | grep -qxF '+    return round(spent / 100)' || fail "849f275 should round to the nearest pound"

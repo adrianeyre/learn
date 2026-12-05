@@ -76,7 +76,7 @@ git switch --quiet --detach v1.0
 ./check-menu.sh >/dev/null || fail "check-menu.sh should pass at v1.0"
 git switch --quiet main
 git bisect start --quiet main v1.0 2>/dev/null || git bisect start main v1.0 >/dev/null
-found="$(git bisect run ./check-menu.sh 2>&1 | grep 'is the first bad commit' | cut -d' ' -f1)"
+found="$(git bisect run ./check-menu.sh 2>&1 | grep -E "is the first '?bad'? commit" | cut -d' ' -f1)"
 git bisect reset --quiet 2>/dev/null || git bisect reset >/dev/null
 [ "$(git log -1 --format=%s "$found")" = "Tidy the menu layout" ] || fail "bisect found the wrong commit ($found)"
 pass "git bisect run finds the bad commit"
