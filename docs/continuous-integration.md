@@ -26,12 +26,13 @@ merge into `main`, which goes on to Deploy and Release, about five:
 A pull request runs every E2E project: `courses`, the sweeps of every page (`axe`, `keyboard`, `forced`), the
 Leadership checklist (`leadership`) and the rest of the site (`site`). Each is split into shards that take about the
 same time (`E2E_SHARDS` in [`scripts/ci/plan.mjs`](../scripts/ci/plan.mjs)); update the counts when a project gets much
-longer. After a merge, `main` runs only `site`, as the pull request has already swept every page, so it reaches
-Deploy and Release in about five minutes.
+longer. After a merge, `main` doesn't repeat what its pull request checked: it runs lint, the unit tests (for the
+coverage badge), the build (which Deploy publishes) and the `site` E2E project, but not the page sweeps or Lighthouse,
+so it reaches Deploy and Release in about five minutes.
 
 On both, the Sample App, Practice Repository and veraPDF jobs run only when the change touches their files (or CI
-itself): on a pull request, the files it changes; on `main`, the files the push changed. So most runs skip the slow,
-Docker- and macOS-heavy jobs they can't affect.
+itself, on a pull request): on a pull request, the files it changes; on `main`, the files the push changed. So most runs
+skip the slow, Docker- and macOS-heavy jobs they can't affect.
 
 Practice Repository suites are packed into groups of about the same length by
 [`scripts/ci/plan.mjs`](../scripts/ci/plan.mjs), which lists how long each one takes; update it when a suite gets much

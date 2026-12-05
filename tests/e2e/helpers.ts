@@ -27,6 +27,16 @@ export function builtRoutes(): string[] {
 }
 
 export async function expectNoAxeViolations(page: Page): Promise<void> {
+  // Let anything sliding or fading in finish first: half-way through, text is part transparent, and axe would judge
+  // its contrast against what shows through. (Endless animations are left alone.)
+  await page.evaluate(() =>
+    Promise.all(
+      document
+        .getAnimations()
+        .filter((a) => a.effect?.getTiming().iterations !== Infinity)
+        .map((a) => a.finished.catch(() => undefined)),
+    ),
+  );
   const results = await new AxeBuilder({ page })
     .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa', 'best-practice'])
     .analyze();

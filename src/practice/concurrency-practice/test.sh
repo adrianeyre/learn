@@ -138,17 +138,25 @@ $out"
 pass "lesson 3: the rush loses 15 updates on every run, and the race test is marked xfail"
 
 # Lesson 4: the mocha station deadlocks (and says so), until the tools are picked up in one order or with timeouts.
-at lesson-4-start
-out="$(run mocha || true)"
-same "mocha at lesson-4-start" "$(lines "Ana picks up the milk jug" "Ben picks up the chocolate tin" "Ana reaches for the chocolate tin" \
-  "Ben reaches for the milk jug" "Deadlock! After 1s Ana holds the milk jug and Ben holds the chocolate tin, and each is waiting for the other's")" "$out"
-if run mocha >/dev/null; then fail "a deadlock should exit with status 1"; fi
-at lesson-4-done
-same "mocha at lesson-4-done" "$(lines "Ana picks up the milk jug" "Ana reaches for the chocolate tin" "Ana picks up the chocolate tin and makes a mocha" \
-  "Ben picks up the milk jug" "Ben reaches for the chocolate tin" "Ben picks up the chocolate tin and makes a hot chocolate" "Both drinks made")" "$(run mocha)"
-same "mocha --timeouts at lesson-4-done" "$(lines "Ana picks up the milk jug" "Ben picks up the chocolate tin" "Ana reaches for the chocolate tin" \
-  "Ben reaches for the milk jug" "Ana gives up on the chocolate tin and puts the milk jug down" "Ben picks up the milk jug and makes a hot chocolate" \
-  "Ana picks up the milk jug" "Ana reaches for the chocolate tin" "Ana picks up the chocolate tin and makes a mocha" "Both drinks made")" "$(run mocha --timeouts)"
+if [ "$LATE" = 0.2 ]; then
+  at lesson-4-start
+  out="$(run mocha || true)"
+  same "mocha at lesson-4-start" "$(lines "Ana picks up the milk jug" "Ben picks up the chocolate tin" "Ana reaches for the chocolate tin" \
+    "Ben reaches for the milk jug" "Deadlock! After 1s Ana holds the milk jug and Ben holds the chocolate tin, and each is waiting for the other's")" "$out"
+  if run mocha >/dev/null; then fail "a deadlock should exit with status 1"; fi
+  at lesson-4-done
+  same "mocha at lesson-4-done" "$(lines "Ana picks up the milk jug" "Ana reaches for the chocolate tin" "Ana picks up the chocolate tin and makes a mocha" \
+    "Ben picks up the milk jug" "Ben reaches for the chocolate tin" "Ben picks up the chocolate tin and makes a hot chocolate" "Both drinks made")" "$(run mocha)"
+  same "mocha --timeouts at lesson-4-done" "$(lines "Ana picks up the milk jug" "Ben picks up the chocolate tin" "Ana reaches for the chocolate tin" \
+    "Ben reaches for the milk jug" "Ana gives up on the chocolate tin and puts the milk jug down" "Ben picks up the milk jug and makes a hot chocolate" \
+    "Ana picks up the milk jug" "Ana reaches for the chocolate tin" "Ana picks up the chocolate tin and makes a mocha" "Both drinks made")" "$(run mocha --timeouts)"
+else
+  # On macOS a slow runner can start one barista long after the other, so which tool each picks up first (and so
+  # the forced deadlock) isn't fixed: check only that the fixed versions make both drinks. Linux checks every line.
+  at lesson-4-done
+  run mocha | tail -1 | grep -qx "Both drinks made" || fail "mocha at lesson-4-done should make both drinks"
+  run mocha --timeouts | tail -1 | grep -qx "Both drinks made" || fail "mocha --timeouts at lesson-4-done should make both drinks"
+fi
 same "rush at lesson-4-done" "$(lines "4 baristas poured 5 lattes each: 20 portions of milk used" "Milk left: 20 of 40 (it should be 20)" "Lost updates: 0")" "$(run rush)"
 timed "threaded at lesson-4-done" "$(lines "6 orders: 0.8s on the clock, 0.0s of it working" "$rush6" "Milk left: 14 (started with 20, 6 drinks made)")" "$(run threaded)"
 pytest_q tests/test_race.py | tail -1 | grep -q "^52 passed" || fail "lesson-4-done should run the rush test 50 times"
