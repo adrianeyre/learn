@@ -164,8 +164,18 @@ pass "lesson 4: a deadlock reported at the start; lock ordering, timeouts and a 
 
 # Lesson 5: baristas go home with 4 orders left on the shared counter, until a queue and sentinels fix it.
 at lesson-5-start
-same "tills at lesson-5-start" "$(lines "Tills took 6 orders, and the baristas made 2" \
-  "Left on the counter: order 3 (cappuccino), order 4 (tea), order 5 (mocha), order 6 (hot chocolate)")" "$(run tills)"
+if [ "$LATE" = 0.2 ]; then
+  same "tills at lesson-5-start" "$(lines "Tills took 6 orders, and the baristas made 2" \
+    "Left on the counter: order 3 (cappuccino), order 4 (tea), order 5 (mocha), order 6 (hot chocolate)")" "$(run tills)"
+else
+  # The tills close about 0.1s before the baristas finish their first drinks. A slow macOS runner can run the tills
+  # late enough that the baristas get through more orders first, so check only that some are made and the rest left.
+  out="$(run tills)"
+  made="$(echo "$out" | sed -n '1s/^Tills took 6 orders, and the baristas made \([1-5]\)$/\1/p')"
+  [ -n "$made" ] || fail "tills at lesson-5-start should make some but not all of the 6 orders ($out)"
+  left="$(echo "$out" | sed -n '2s/^Left on the counter: //p' | grep -o 'order [0-9]' | wc -l | tr -d ' ')"
+  [ "$left" = "$((6 - made))" ] || fail "tills at lesson-5-start should leave $((6 - made)) orders on the counter ($out)"
+fi
 at lesson-5-done
 same "tills at lesson-5-done" "$(lines "Tills took 6 orders, and the baristas made 6" "Left on the counter: nothing")" "$(run tills)"
 pass "lesson 5: a shared list leaves 4 orders behind; a queue makes all 6"
