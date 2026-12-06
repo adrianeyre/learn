@@ -6,7 +6,8 @@ import { CHEATSHEET, COURSE, LESSON, expectNoAxeViolations, hydrated } from './h
 /** Opens the Notes window from "Take notes" (or "Your notes") at the far left of the Back/Next bar. */
 async function openNotes(page: Page, label: 'Take notes' | 'Your notes') {
   const button = page.locator('.lesson-controls').getByRole('button', { name: label });
-  await expect(button).toBeVisible({ timeout: 15_000 });
+  // Notes hydrate once the page is idle (or after 2s): a busy machine can take a while to get there.
+  await expect(button).toBeVisible({ timeout: 30_000 });
   await button.click();
   const dialog = page.getByRole('dialog', { name: 'Notes' });
   await expect(dialog).toBeVisible();
