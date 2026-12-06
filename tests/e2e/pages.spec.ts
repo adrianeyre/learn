@@ -203,6 +203,8 @@ test('footer documents open in a modal dialog and return focus when closed', asy
 });
 
 test('the footer shows the version from package.json, which opens the changelog', async ({ page }) => {
+  // An axe scan of the home page, which lists every Course: more than 30s on a busy CI runner.
+  test.slow();
   const { version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as {
     version: string;
   };
@@ -1180,6 +1182,8 @@ test.describe('Courses on the home page, one Subject per tab', () => {
   test("tabs work with the keyboard, show all of a Subject's Courses, and keep their place in the address", async ({
     page,
   }) => {
+    // Axe scans of the home page, which lists every Course: more than 30s on a busy CI runner.
+    test.slow();
     await page.goto('/');
     const tabs = page.getByRole('tablist', { name: 'Subjects' }).getByRole('tab');
     await expect(tabs).toHaveText([/^Technology\d+ Courses$/, /^Development Fundamentals/, /^Leadership & Management/]);

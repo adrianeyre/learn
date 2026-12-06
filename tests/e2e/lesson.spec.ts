@@ -93,6 +93,8 @@ test.describe('Lesson pages', () => {
   test('the Lesson menu numbers every page, opens them, marks the current one, and can be minimised', async ({
     page,
   }) => {
+    // Two page loads and an axe scan: give it room on a busy machine.
+    test.slow();
     await page.goto(LESSON);
     await hydrated(page, STEP_NAV);
     const menu = page.getByRole('complementary', { name: 'Lesson menu' });

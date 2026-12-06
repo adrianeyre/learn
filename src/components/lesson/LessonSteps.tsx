@@ -62,6 +62,8 @@ export default function LessonSteps({ steps: lessonSteps, intro, practise, conta
   const backRef = useRef<HTMLButtonElement>(null);
   const nextRef = useRef<HTMLButtonElement>(null);
   const stableIds = useRef(ids);
+  /** The page the address opens on, until it's showing: the store never hears of the first page on its way there. */
+  const opening = useRef<number | null>(null);
   const count = pages.length;
 
   /** Every page is numbered, as in the Lesson menu: "Page 2 of 6". */
@@ -103,6 +105,7 @@ export default function LessonSteps({ steps: lessonSteps, intro, practise, conta
     const open = (initial: boolean) => {
       const { index: i, target } = pageForHash(location.hash, stableIds.current);
       if (i < 0) return;
+      if (initial) opening.current = i;
       show(i, {
         announce: !initial,
         focusHeading: !initial && target === null,
@@ -141,6 +144,8 @@ export default function LessonSteps({ steps: lessonSteps, intro, practise, conta
       if (link.dataset['pageLink'] === currentId) link.setAttribute('aria-current', 'step');
       else link.removeAttribute('aria-current');
     });
+    if (opening.current !== null && opening.current !== index) return;
+    opening.current = null;
     stepStore.set({ ids: stableIds.current, index });
   }, [index, lastStep, container, idsKey]);
 
