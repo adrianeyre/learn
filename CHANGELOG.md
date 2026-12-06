@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.0.1](https://github.com/adrianeyre/learn/compare/v1.0.0...v1.0.1) (2026-12-06)
+
+### Bug Fixes
+
+* hydrate idle islands within 2s, so a busy Lesson still gets its Notes ([3c64382](https://github.com/adrianeyre/learn/commit/3c643826bb96a0e2c16c88a42f2df1a800d3babb))
+* keep changelog headings in order, and steady the last CI failures ([379d353](https://github.com/adrianeyre/learn/commit/379d353ef2cf69e616a52048e6027b21429886e4))
+* **read-aloud:** never auto-read the Step a Lesson opens on ([b85da26](https://github.com/adrianeyre/learn/commit/b85da26dcde59df742a43d82eab5e3512c1c2e7d)), references [#57](https://github.com/adrianeyre/learn/issues/57)
+
 ## 1.0.0 (2026-12-05)
 
 ### Bug Fixes
