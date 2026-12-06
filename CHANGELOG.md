@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.0.2](https://github.com/adrianeyre/learn/compare/v1.0.1...v1.0.2) (2026-12-06)
+
+### Bug Fixes
+
+* **deploy:** give each attempt its own Pages artifact, so a failed deploy can be re-run ([6bc6de2](https://github.com/adrianeyre/learn/commit/6bc6de261fad26ff7e524e74f7c66791c905d3f5))
+
 ## [1.0.1](https://github.com/adrianeyre/learn/compare/v1.0.0...v1.0.1) (2026-12-06)
 
 ### Bug Fixes
