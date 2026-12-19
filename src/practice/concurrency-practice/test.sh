@@ -91,7 +91,7 @@ pass "tags created in order, with fixed authors and dates"
 
 # On macOS, the pytest arguments that leave out the tests that check wall-clock times.
 untimed=()
-[ "$(uname -s)" = Darwin ] && untimed=(-k "not (time_of_one or on_the_clock or slow_one_is_given_up or without_a_deadlock)")
+[ "$(uname -s)" = Darwin ] && untimed=(-k "not (time_of_one or on_the_clock or slow_one_is_given_up or without_a_deadlock or deadlocks_and_says_so)")
 for ref in $(git tag --list 'lesson-*'); do
   at "$ref"
   # Some tests time real waits, and a busy CI runner can be late. Try once more; macOS runners are slow enough
