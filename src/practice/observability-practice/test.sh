@@ -74,7 +74,7 @@ pass "standard library plus pinned OpenTelemetry and pytest only"
 # Every Lesson's starting and finishing point has passing tests. A macOS CI runner can be many times slower than a
 # computer, so there the tests that say a step must be quicker than a limit are left out (Linux still runs them).
 untimed=()
-[ "$(uname -s)" = Darwin ] && untimed=(-k "not (every_order_is_timed_in_a_histogram or the_slow_step_is_calling_the_kitchen)")
+[ "$(uname -s)" = Darwin ] && untimed=(-k "not (every_order_is_timed_in_a_histogram or the_slow_step_is_calling_the_kitchen or toasties_at_the_same_time_wait_for_the_one_oven)")
 for ref in $(git tag --list 'lesson-*-start' 'lesson-*-done'); do
   at "$ref"
   out="$(pytest_q ${untimed[@]+"${untimed[@]}"} 2>&1)" || fail "tests fail at $ref ($out)"
