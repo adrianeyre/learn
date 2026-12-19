@@ -33,12 +33,12 @@ for (const name of ['PRACTICE_MODEL_URL', 'PRACTICE_MODEL_NAME', 'PRACTICE_MODEL
 
 /**
  * Output as the Lab shows it: the repository at /home/you/learn-rag-practice on Linux (the only lines that differ on
- * macOS), no trailing spaces or blank lines, and pytest's timing left out.
+ * macOS), no trailing spaces or blank lines, and pytest's timing and the Python patch version left out.
  */
 const normal = (text, repo = '') =>
   text
     .replaceAll(repo || '\0', '/home/you/learn-rag-practice')
-    .replace(/^platform \w+ --/m, 'platform linux --')
+    .replace(/^platform \w+ -- Python \d+\.\d+\.\d+/m, 'platform linux -- Python 3.x.x')
     .replace(/ in \d+\.\d+s/g, ' in 0.00s')
     .split('\n')
     .map((line) => line.trimEnd())
