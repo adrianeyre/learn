@@ -20,6 +20,8 @@ import { appendFileSync } from 'node:fs';
 
 /**
  * Every Practice Repository suite: about how many seconds its test.sh takes on a CI runner, and where it runs.
+ * `macosSeconds` is for the suites that take far longer on a hosted macOS runner (timings, threads and many Python
+ * processes run several times slower there), so macOS groups are packed by what they really take there.
  * `linux: 'docker'` suites need Docker (macOS runners have none), so each gets a runner of its own; `args` are passed
  * to its test.sh on Linux. Windows Learners use WSL (Linux), except for the Git Course, which also runs in Git Bash.
  * `also` lists other paths whose changes the suite checks, such as the Terminal Labs its test.sh replays.
@@ -48,19 +50,19 @@ const SUITES = {
       'src/content/courses/retrieval-augmented-generation.yaml',
     ],
   },
-  observability: { seconds: 165, linux: true, macos: true },
-  architecture: { seconds: 125, linux: true, macos: true },
+  observability: { seconds: 165, linux: true, macos: true, macosSeconds: 1500 },
+  architecture: { seconds: 125, linux: true, macos: true, macosSeconds: 2000 },
   fp: { seconds: 80, linux: true, macos: true },
-  concurrency: { seconds: 120, linux: true, macos: true },
+  concurrency: { seconds: 120, linux: true, macos: true, macosSeconds: 700 },
   oop: { seconds: 40, linux: true, macos: true },
-  agents: { seconds: 95, linux: true, macos: true },
+  agents: { seconds: 95, linux: true, macos: true, macosSeconds: 810 },
   networking: { seconds: 120, linux: 'docker' },
   terraform: { seconds: 240, linux: 'docker', terraform: true },
   sql: { seconds: 120, linux: 'docker' },
   redis: { seconds: 120, linux: 'docker' },
-  cdk: { seconds: 400, linux: true, macos: true },
+  cdk: { seconds: 400, linux: true, macos: true, macosSeconds: 420 },
   llm: { seconds: 30, linux: true, macos: true, also: ['src/content/labs/how-llms-work/'] },
-  llmapp: { seconds: 40, linux: true, macos: true },
+  llmapp: { seconds: 40, linux: true, macos: true, macosSeconds: 1170 },
 };
 
 const GROUPS = { linux: 6, macos: 4 };
@@ -79,13 +81,17 @@ const CI_FILES = /^(\.github\/workflows\/ci\.yml|\.github\/actions\/|scripts\/ci
 const CHEATSHEET_FILES =
   /^(src\/content\/cheatsheets\/|src\/components\/cheatsheet\/|src\/lib\/cheatsheet\/|src\/integrations\/cheatsheet-pdf\.ts|src\/pages\/courses\/\[course\]\/cheatsheets\/|src\/styles\/global\.css|scripts\/verapdf-summary\.mjs)/;
 
-/** Splits suites into at most `count` groups of about the same total time (longest first, into the shortest group). */
-export function pack(names, count) {
+/**
+ * Splits suites into at most `count` groups of about the same total time (longest first, into the shortest group),
+ * timed for `os` ('linux' or 'macos').
+ */
+export function pack(names, count, os = 'linux') {
+  const seconds = (name) => (os === 'macos' && SUITES[name].macosSeconds) || SUITES[name].seconds;
   const groups = Array.from({ length: Math.min(count, names.length) }, () => ({ seconds: 0, suites: [] }));
-  for (const name of [...names].sort((a, b) => SUITES[b].seconds - SUITES[a].seconds || a.localeCompare(b))) {
+  for (const name of [...names].sort((a, b) => seconds(b) - seconds(a) || a.localeCompare(b))) {
     const group = groups.reduce((min, g) => (g.seconds < min.seconds ? g : min));
     group.suites.push(name);
-    group.seconds += SUITES[name].seconds;
+    group.seconds += seconds(name);
   }
   return groups.map((g, i) => ({ group: `${i + 1}`, suites: g.suites.join(' ') }));
 }
@@ -112,13 +118,13 @@ export function plan(event, files) {
   return {
     sample_app: changed('sample-app/'),
     cheatsheets: all || files.some((f) => CHEATSHEET_FILES.test(f)),
-    practice_linux: pack(where('linux', true), GROUPS.linux),
+    practice_linux: pack(where('linux', true), GROUPS.linux, 'linux'),
     practice_docker: where('linux', 'docker').map((name) => ({
       suite: name,
       run: SUITES[name].args ? `${name}:${SUITES[name].args}` : name,
       terraform: Boolean(SUITES[name].terraform),
     })),
-    practice_macos: pack(where('macos', true), GROUPS.macos),
+    practice_macos: pack(where('macos', true), GROUPS.macos, 'macos'),
     git_windows: where('windows', true).length > 0,
     e2e: e2eShards(event),
     lighthouse: pr,

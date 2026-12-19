@@ -35,7 +35,8 @@ itself, on a pull request): on a pull request, the files it changes; on `main`, 
 skip the slow, Docker- and macOS-heavy jobs they can't affect.
 
 Practice Repository suites are packed into groups of about the same length by
-[`scripts/ci/plan.mjs`](../scripts/ci/plan.mjs), which lists how long each one takes; update it when a suite gets much
+[`scripts/ci/plan.mjs`](../scripts/ci/plan.mjs), which lists how long each one takes (with `macosSeconds` where a hosted
+macOS runner is much slower); update it when a suite gets much
 longer. [`scripts/ci/practice-suites.sh`](../scripts/ci/practice-suites.sh) runs a group, each suite in its own
 virtualenv, and runs locally too (macOS, Linux or WSL):
 
