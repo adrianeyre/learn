@@ -32,4 +32,6 @@ def test_toasties_at_the_same_time_wait_for_the_one_oven(cafe):
     assert wait.count == 3
     assert wait.max >= 100  # the last one waited for at least one other toastie
     [busy] = cafe.metric("kitchen.oven.busy_time").values()
-    assert 3 * 115 <= busy <= 3 * 200
+    assert busy >= 3 * 115
+    # Busy time leaves out the wait: counting it too would add all of wait.sum on top of the toasting.
+    assert busy < wait.sum + 3 * 115
