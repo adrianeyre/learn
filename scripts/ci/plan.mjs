@@ -23,6 +23,8 @@ import { appendFileSync } from 'node:fs';
  * `linux: 'docker'` suites need Docker (macOS runners have none), so each gets a runner of its own; `args` are passed
  * to its test.sh on Linux. Windows Learners use WSL (Linux), except for the Git Course, which also runs in Git Bash.
  * `also` lists other paths whose changes the suite checks, such as the Terminal Labs its test.sh replays.
+ * `macosSeconds` is how long it takes on a hosted macOS runner, where it is far slower than `seconds` says (timed on
+ * PR #19's CI runs); a suite without one takes about `seconds` there too.
  */
 const SUITES = {
   git: { seconds: 30, linux: true, macos: true, windows: true },
@@ -48,19 +50,19 @@ const SUITES = {
       'src/content/courses/retrieval-augmented-generation.yaml',
     ],
   },
-  observability: { seconds: 165, linux: true, macos: true },
-  architecture: { seconds: 125, linux: true, macos: true },
+  observability: { seconds: 165, linux: true, macos: true, macosSeconds: 900 },
+  architecture: { seconds: 125, linux: true, macos: true, macosSeconds: 1970 },
   fp: { seconds: 80, linux: true, macos: true },
-  concurrency: { seconds: 120, linux: true, macos: true },
+  concurrency: { seconds: 120, linux: true, macos: true, macosSeconds: 680 },
   oop: { seconds: 40, linux: true, macos: true },
-  agents: { seconds: 95, linux: true, macos: true },
+  agents: { seconds: 95, linux: true, macos: true, macosSeconds: 790 },
   networking: { seconds: 120, linux: 'docker' },
   terraform: { seconds: 240, linux: 'docker', terraform: true },
   sql: { seconds: 120, linux: 'docker' },
   redis: { seconds: 120, linux: 'docker' },
-  cdk: { seconds: 400, linux: true, macos: true },
+  cdk: { seconds: 400, linux: true, macos: true, macosSeconds: 630 },
   llm: { seconds: 30, linux: true, macos: true, also: ['src/content/labs/how-llms-work/'] },
-  llmapp: { seconds: 40, linux: true, macos: true },
+  llmapp: { seconds: 40, linux: true, macos: true, macosSeconds: 1150 },
 };
 
 const GROUPS = { linux: 6, macos: 4 };
@@ -79,13 +81,16 @@ const CI_FILES = /^(\.github\/workflows\/ci\.yml|\.github\/actions\/|scripts\/ci
 const CHEATSHEET_FILES =
   /^(src\/content\/cheatsheets\/|src\/components\/cheatsheet\/|src\/lib\/cheatsheet\/|src\/integrations\/cheatsheet-pdf\.ts|src\/pages\/courses\/\[course\]\/cheatsheets\/|src\/styles\/global\.css|scripts\/verapdf-summary\.mjs)/;
 
-/** Splits suites into at most `count` groups of about the same total time (longest first, into the shortest group). */
-export function pack(names, count) {
+/**
+ * Splits suites into at most `count` groups of about the same total time (longest first, into the shortest group),
+ * timed by `seconds(name)`: each suite's `seconds` unless told otherwise.
+ */
+export function pack(names, count, seconds = (name) => SUITES[name].seconds) {
   const groups = Array.from({ length: Math.min(count, names.length) }, () => ({ seconds: 0, suites: [] }));
-  for (const name of [...names].sort((a, b) => SUITES[b].seconds - SUITES[a].seconds || a.localeCompare(b))) {
+  for (const name of [...names].sort((a, b) => seconds(b) - seconds(a) || a.localeCompare(b))) {
     const group = groups.reduce((min, g) => (g.seconds < min.seconds ? g : min));
     group.suites.push(name);
-    group.seconds += SUITES[name].seconds;
+    group.seconds += seconds(name);
   }
   return groups.map((g, i) => ({ group: `${i + 1}`, suites: g.suites.join(' ') }));
 }
@@ -118,7 +123,11 @@ export function plan(event, files) {
       run: SUITES[name].args ? `${name}:${SUITES[name].args}` : name,
       terraform: Boolean(SUITES[name].terraform),
     })),
-    practice_macos: pack(where('macos', true), GROUPS.macos),
+    practice_macos: pack(
+      where('macos', true),
+      GROUPS.macos,
+      (name) => SUITES[name].macosSeconds ?? SUITES[name].seconds,
+    ),
     git_windows: where('windows', true).length > 0,
     e2e: e2eShards(event),
     lighthouse: pr,
