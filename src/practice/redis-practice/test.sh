@@ -158,6 +158,9 @@ same 0 "noeviction evicts nothing" evicted
 same OK "CONFIG SET maxmemory-policy" cli CONFIG SET maxmemory-policy allkeys-lru
 fill | has "requests per second" || fail "allkeys-lru should make room for every write"
 [ "$(evicted)" -gt 0 ] || fail "allkeys-lru should evict keys"
+# Redis's LRU is approximate: each eviction picks the oldest of a few sampled keys, so one fill can miss
+# menu:special by chance. Fill again (a few times at most) until it's sampled.
+for _ in 1 2 3 4; do [ "$(cli EXISTS menu:special)" = 0 ] && break; fill >/dev/null; done
 same 0 "allkeys-lru evicts menu:special, which hasn't been used for a while" cli EXISTS menu:special
 same OK "allkeys-lfu" cli CONFIG SET maxmemory-policy allkeys-lfu
 fill | has "requests per second" || fail "allkeys-lfu should make room for every write"
