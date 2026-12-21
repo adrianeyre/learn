@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.0.3](https://github.com/adrianeyre/learn/compare/v1.0.2...v1.0.3) (2026-12-21)
+
+### Bug Fixes
+
+* **ci:** bump Playwright container image to v1.66.0 to match @playwright/test ([7f8f3f8](https://github.com/adrianeyre/learn/commit/7f8f3f82a842ec289a1eb3f094bae4a75d01cbaa))
+* **ci:** pack macOS practice groups by their macOS timings ([141907d](https://github.com/adrianeyre/learn/commit/141907dc95c0dbc6f0f0c57ce3c98c2ae0a0ad64))
+* **observability-practice:** check the latency objective is met, not that every order was fast ([0df463e](https://github.com/adrianeyre/learn/commit/0df463e84725e94d2a365654a8a9dc61e4d7f13e))
+* **observability-practice:** make the oven busy-time test independent of runner speed ([c520adc](https://github.com/adrianeyre/learn/commit/c520adce083e324c518ba983c267181eca32b088))
+* **practice:** leave the forced mocha deadlock test out of the macOS retry ([0f3fd84](https://github.com/adrianeyre/learn/commit/0f3fd840b8d7389ec260781e1b0573813b362492))
+* **practice:** make the oven busy-time and LRU eviction checks deterministic ([a360ba0](https://github.com/adrianeyre/learn/commit/a360ba0fd4ed9212ba0b48abdf0e26d27b88fcc3))
+* **practice:** match output with here-strings, not echo | grep -q, under pipefail ([f1fa22b](https://github.com/adrianeyre/learn/commit/f1fa22bef651b2df29a5902eb8f4406739e78f39))
+* **practice:** stop two timing checks failing on slow macOS runners ([0f5e856](https://github.com/adrianeyre/learn/commit/0f5e85613643c68e0f4c21c0a65c53a92e1e4800))
+* **rag-practice:** ignore the Python patch version when replaying Labs ([fff40c9](https://github.com/adrianeyre/learn/commit/fff40c93cdd708903277c7ead2f812cb81d13e3a))
+
 ## [1.0.2](https://github.com/adrianeyre/learn/compare/v1.0.1...v1.0.2) (2026-12-06)
 
 ### Bug Fixes
