@@ -135,7 +135,7 @@ cafe up >/dev/null
 headers="$(curl -s -i -X POST "$ORDERS/orders" -H 'X-Correlation-ID: lab-order-1' \
   -d '{"customer": "C-1004", "item": "blueberry muffin", "card": "4242 4242 4242 4242"}')"
 cafe down >/dev/null
-echo "$headers" | grep -q '^X-Correlation-ID: lab-order-1' || fail "the answer should carry the correlation ID"
+grep -q '^X-Correlation-ID: lab-order-1' <<<"$headers" || fail "the answer should carry the correlation ID"
 [ "$(grep -h 'lab-order-1' telemetry/*.log | wc -l | tr -d ' ')" = 2 ] || fail "both services should log lab-order-1"
 grep -q '"correlation_id": "lab-order-1"' telemetry/kitchen.log || fail "the Kitchen should log the same correlation ID"
 pass "Lesson 3: one correlation ID across both services"

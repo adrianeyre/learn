@@ -65,7 +65,7 @@ first="$(git rev-list --max-parents=0 main)"
 [ "$(git log -1 --date=format:%Y-%m-%dT%H:%M --format='%an <%ae> %ad' "$first")" = "Learn Practice <practice@learn.invalid> 2026-12-03T09:01" ] \
   || fail "first commit has the wrong author or date"
 while read -r image; do
-  echo "$image" | grep -Eq ':(v?[0-9]+\.[0-9]+(\.[0-9]+)?)(-[a-z]+)*$' || fail "image $image is not pinned to an exact version"
+  grep -Eq ':(v?[0-9]+\.[0-9]+(\.[0-9]+)?)(-[a-z]+)*$' <<<"$image" || fail "image $image is not pinned to an exact version"
 done < <(sed -n 's/^ *image: //p' compose.yaml)
 pass "tags, fixed authors and dates, and pinned images"
 

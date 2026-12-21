@@ -55,7 +55,7 @@ done
   || fail "the commit has the wrong author or date"
 [ -x reset.sh ] || fail "reset.sh should be executable"
 while read -r image; do
-  echo "$image" | grep -Eq ':[0-9]+\.[0-9]+(\.[0-9]+)?(-[a-z]+)*$' || fail "image $image is not pinned to an exact version"
+  grep -Eq ':[0-9]+\.[0-9]+(\.[0-9]+)?(-[a-z]+)*$' <<<"$image" || fail "image $image is not pinned to an exact version"
 done < <(sed -n 's/^ *image: //p' compose.yaml)
 grep -q "ports:" compose.yaml && fail "compose.yaml should publish no ports"
 if ./reset.sh --lesson 0 >/dev/null 2>&1; then fail "reset.sh --lesson 0 should be refused"; fi
@@ -102,7 +102,7 @@ psql_out <<<'\conninfo' | grep -q 'Database *| cafe' || fail "\\conninfo should 
 psql_out <<<'\conninfo' | grep -q 'Client User *| postgres' || fail "\\conninfo should show the postgres user"
 dt="$(psql_out <<<'\dt')"
 for table in customers menu_items order_lines orders stock suppliers; do
-  echo "$dt" | grep -q " $table " || fail "\\dt should list $table"
+  grep -q " $table " <<<"$dt" || fail "\\dt should list $table"
 done
 psql_out <<<'\l' | grep -q "^ cafe " || fail "\\l should list cafe"
 pass "the CSV matches the database; psql connects to cafe and lists its six tables"
@@ -120,9 +120,9 @@ CREATE TABLE bookings (
 );
 SQL
 d="$(psql_out <<<'\d bookings')"
-echo "$d" | grep -Eq "booking_id +\| integer +\| +\| not null \| generated always as identity" || fail "\\d should show the identity column ($d)"
-echo "$d" | grep -Eq "deposit +\| numeric\(6,2\) +\| +\| +\|" || fail "\\d should show deposit as nullable numeric(6,2)"
-echo "$d" | grep -q '"bookings_pkey" PRIMARY KEY, btree (booking_id)' || fail "\\d should show the primary key"
+grep -Eq "booking_id +\| integer +\| +\| not null \| generated always as identity" <<<"$d" || fail "\\d should show the identity column ($d)"
+grep -Eq "deposit +\| numeric\(6,2\) +\| +\| +\|" <<<"$d" || fail "\\d should show deposit as nullable numeric(6,2)"
+grep -q '"bookings_pkey" PRIMARY KEY, btree (booking_id)' <<<"$d" || fail "\\d should show the primary key"
 sql "INSERT INTO bookings (customer_name, party_size, booked_for) VALUES ('Sam', 4, '2026-07-04 12:30+01')" >/dev/null
 same "SELECT deposit IS NULL, notes IS NULL, high_chair, booked_for FROM bookings" "t|t|f|2026-07-04 11:30:00+00" "a new booking's NULLs and default"
 psql_out <<<"INSERT INTO bookings (party_size, booked_for) VALUES (2, now());" | grep -q 'null value in column "customer_name"' \

@@ -54,7 +54,7 @@ pass "tests pass at every lesson-N-start, lesson-N-done and side branch"
 # The till's short shift prints the same at the start and after every refactoring Lesson.
 at lesson-1-start
 before="$(cafe)"
-echo "$before" | grep -q "^Total with happy hour: £5.12$" || fail "the shift should total £5.12 ($before)"
+grep -q "^Total with happy hour: £5.12$" <<<"$before" || fail "the shift should total £5.12 ($before)"
 for ref in lesson-2-done lesson-3-done lesson-4-done lesson-5-done lesson-6-done; do
   at "$ref"
   [ "$(cafe)" = "$before" ] || fail "the shift should print the same at $ref"
@@ -88,7 +88,7 @@ pass "Decorator: add-ons stack in any order"
 # Lesson 5: Adapter. Acme's terminal doesn't fit the till until it's adapted.
 at lesson-5-start
 out="$("$PYTHON" -B -c 'from cafe.till import Till; from vendor.acme_pay import AcmeTerminal; t = Till(AcmeTerminal()); t.new_order(); t.add_drink("tea"); t.pay()' 2>&1 || true)"
-echo "$out" | grep -q "AttributeError: 'AcmeTerminal' object has no attribute 'charge'" || fail "Acme should not fit the till ($out)"
+grep -q "AttributeError: 'AcmeTerminal' object has no attribute 'charge'" <<<"$out" || fail "Acme should not fit the till ($out)"
 at lesson-5-done
 git diff --quiet lesson-5-start lesson-5-done -- vendor cafe/till.py || fail "the adapter should not change Acme's code or the till"
 pass "Adapter: Acme fits the till without changing either"

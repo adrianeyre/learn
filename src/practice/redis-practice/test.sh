@@ -78,7 +78,7 @@ done
   || fail "the first commit has the wrong author or date"
 [ -x reset.sh ] || fail "reset.sh should be executable"
 while read -r image; do
-  echo "$image" | grep -Eq ':[0-9]+\.[0-9]+\.[0-9]+(-[a-z-]+)?$' || fail "image $image is not pinned to an exact version"
+  grep -Eq ':[0-9]+\.[0-9]+\.[0-9]+(-[a-z-]+)?$' <<<"$image" || fail "image $image is not pinned to an exact version"
 done < <(sed -n 's/^ *image: //p; s/^FROM //p' compose.yaml valkey.yaml menu/Dockerfile)
 grep -Eq '^redis==[0-9]+\.[0-9]+\.[0-9]+$' menu/requirements.txt || fail "redis-py should be pinned"
 [ "$(grep -c 'ports:' compose.yaml)" = 1 ] || fail "only the menu service should publish a port"

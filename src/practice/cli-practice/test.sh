@@ -56,7 +56,7 @@ pass "file dates are fixed"
 
 # The broken backup script fails in the ways Your First Shell Script fixes, but still says it finished.
 out="$(bash scripts/backup.sh 2>&1)" || fail "backup.sh should (wrongly) exit 0 before it's fixed"
-echo "$out" | grep -q "Backup finished" || fail "backup.sh should claim it finished"
+grep -q "Backup finished" <<<"$out" || fail "backup.sh should claim it finished"
 [ ! -d backups ] || fail "backup.sh shouldn't manage to make backups/"
 if bash -euo pipefail scripts/backup.sh >/dev/null 2>&1; then fail "set -euo pipefail should stop backup.sh"; fi
 pass "backup.sh is broken in the expected ways"

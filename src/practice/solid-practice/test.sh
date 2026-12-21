@@ -55,12 +55,12 @@ pass "tests pass at every lesson-N-start and lesson-N-done tag"
 # tests once the parts are split up.
 at receipt-change-tangled
 out="$(pytest_q || true)"
-echo "$out" | grep -q "^3 failed, 11 passed" || fail "receipt-change-tangled should fail 3 tests ($out)"
+grep -q "^3 failed, 11 passed" <<<"$out" || fail "receipt-change-tangled should fail 3 tests ($out)"
 [ "$(echo "$out" | grep -c '^FAILED tests/test_order_system.py')" = 3 ] || fail "the failures should be in test_order_system.py"
 at receipt-change-split
 out="$(pytest_q || true)"
-echo "$out" | grep -q "^1 failed, " || fail "receipt-change-split should fail 1 test ($out)"
-echo "$out" | grep -q '^FAILED tests/test_receipts.py' || fail "the failure should be in test_receipts.py"
+grep -q "^1 failed, " <<<"$out" || fail "receipt-change-split should fail 1 test ($out)"
+grep -q '^FAILED tests/test_receipts.py' <<<"$out" || fail "the failure should be in test_receipts.py"
 pass "a receipt change breaks pricing tests before Single Responsibility, and only receipt tests after"
 
 # Lesson 3: adding a discount edits PriceCalculator before Open/Closed, but not after.
@@ -73,7 +73,7 @@ pass "a new discount edits pricing.py before Open/Closed, and only discounts.py 
 # Lesson 4: a gift card without enough balance crashes the till, until it keeps the promise.
 at lesson-4-start
 out="$("$PYTHON" -m cafe latte --pay giftcard:1.00 2>&1 || true)"
-echo "$out" | grep -q "GiftCardError: gift card balance £1.00 is too low" || fail "lesson-4-start should crash ($out)"
+grep -q "GiftCardError: gift card balance £1.00 is too low" <<<"$out" || fail "lesson-4-start should crash ($out)"
 at lesson-4-done
 out="$("$PYTHON" -m cafe latte --pay giftcard:1.00 2>&1 || true)"
 [ "$out" = "Sorry: payment declined: gift card balance £1.00 is too low" ] || fail "lesson-4-done should decline ($out)"

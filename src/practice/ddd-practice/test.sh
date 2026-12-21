@@ -65,9 +65,9 @@ pass "the tangled till takes an order and orders croissants from the supplier"
 # Lesson 2: the glossary test fails on the old words, then passes once the code uses the café's words.
 at lesson-2-glossary
 out="$(pytest_q || true)"
-echo "$out" | grep -q "^FAILED tests/test_glossary.py::test_the_code_speaks_the_cafes_language" || fail "glossary test should fail ($out)"
-echo "$out" | grep -q "say Customer, not user" || fail "the glossary test should say Customer, not user ($out)"
-echo "$out" | grep -q "^1 failed, 4 passed" || fail "only the glossary test should fail ($out)"
+grep -q "^FAILED tests/test_glossary.py::test_the_code_speaks_the_cafes_language" <<<"$out" || fail "glossary test should fail ($out)"
+grep -q "say Customer, not user" <<<"$out" || fail "the glossary test should say Customer, not user ($out)"
+grep -q "^1 failed, 4 passed" <<<"$out" || fail "only the glossary test should fail ($out)"
 at lesson-2-done
 cafe order latte croissant --customer C42 | grep -q "^Stamps: 1$" || fail "lesson-2-done should say Stamps"
 [ -z "$(git grep -n -w -e user -e points -- cafe)" ] || fail "lesson-2-done should not say user or points"
@@ -80,14 +80,14 @@ for c in ordering loyalty supplies; do [ -f "cafe/$c/__init__.py" ] || fail "con
 cafe order latte croissant --customer C42 | grep -q "^Purchase Order raised: 12 croissant$" || fail "lesson-3-done should behave as before"
 at leaky-loyalty
 out="$(pytest_q || true)"
-echo "$out" | grep -q "cafe/loyalty/cards.py:3 reaches into cafe.ordering.menu: use cafe.ordering instead" || fail "leaky-loyalty ($out)"
-echo "$out" | grep -q "^1 failed, 10 passed" || fail "only the front-door test should fail ($out)"
+grep -q "cafe/loyalty/cards.py:3 reaches into cafe.ordering.menu: use cafe.ordering instead" <<<"$out" || fail "leaky-loyalty ($out)"
+grep -q "^1 failed, 10 passed" <<<"$out" || fail "only the front-door test should fail ($out)"
 pass "Ordering, Loyalty and Supplies, and a leak the boundary test catches"
 
 # Lesson 4: floats go a penny wrong; Money makes it exact; entities are known by their number.
 at lesson-4-red
 out="$(pytest_q || true)"
-echo "$out" | grep -q "assert 5.800000000000001 == 5.8" || fail "lesson-4-red should fail on 5.800000000000001 ($out)"
+grep -q "assert 5.800000000000001 == 5.8" <<<"$out" || fail "lesson-4-red should fail on 5.800000000000001 ($out)"
 at lesson-4-done
 [ "$("$PYTHON" -c 'from cafe.ordering import Money; print(Money(320) + Money(260), Money(320) == Money(320))')" = "£5.80 True" ] \
   || fail "Money should add up and compare by value"
@@ -108,7 +108,7 @@ out="$("$PYTHON" -c "
 from cafe.ordering import MENU, Till
 order = Till().place_order('C42', ['latte'])
 order.add('croissant', MENU['croissant'])" 2>&1 || true)"
-echo "$out" | grep -q "OrderError: Order 1 has been placed, so it can't be changed" || fail "a placed Order should refuse changes ($out)"
+grep -q "OrderError: Order 1 has been placed, so it can't be changed" <<<"$out" || fail "a placed Order should refuse changes ($out)"
 cafe order latte latte croissant --customer C42 | grep -q "^Order 1 for C42: 2 × Latte, 1 × Croissant$" || fail "lines should merge"
 pass "the Order aggregate keeps its rules"
 
@@ -133,8 +133,8 @@ cafe order tea --customer C7 --store json | grep -q "^Order 2 for C7" || fail "s
 [ "$(git status --porcelain)" = "" ] || fail "orders.json should be ignored by Git"
 at json-in-the-domain
 out="$(pytest_q || true)"
-echo "$out" | grep -q "cafe/ordering/till.py:3 imports json" || fail "json-in-the-domain should fail on the json import ($out)"
-echo "$out" | grep -q "^2 failed, 44 passed" || fail "only the two hexagon tests should fail ($out)"
+grep -q "cafe/ordering/till.py:3 imports json" <<<"$out" || fail "json-in-the-domain should fail on the json import ($out)"
+grep -q "^2 failed, 44 passed" <<<"$out" || fail "only the two hexagon tests should fail ($out)"
 pass "ports and adapters, and a domain that reaches outside is caught"
 
 # Lesson 9: SupplyCo's words leak into Supplies; the ACL keeps them out.

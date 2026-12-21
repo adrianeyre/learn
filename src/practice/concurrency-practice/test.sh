@@ -115,7 +115,7 @@ echo "$out" | head -1 | grep -q "^4 tills in [0-9.]*s$" || fail "sales should be
 at lesson-1-done
 timed "sequential at lesson-1-done" "$(lines "$rush6" "6 orders: 1.8s on the clock, 0.0s of it working" "Milk left: 14 (started with 20, 6 drinks made)")" "$(run sequential)"
 out="$(run sales | head -1)"
-echo "$out" | grep -q "^4 tills: [0-9.]*s on the clock, [0-9.]*s of it working$" || fail "sales line at lesson-1-done ($out)"
+grep -q "^4 tills: [0-9.]*s on the clock, [0-9.]*s of it working$" <<<"$out" || fail "sales line at lesson-1-done ($out)"
 [ "$(seconds "$out")" != "0.0" ] && [ "$(echo "$out" | sed 's/.*, \([0-9.]*\)s of it working/\1/')" != "0.0" ] \
   || fail "adding up the tills should be working, not waiting ($out)"
 pass "lesson 1: 1.8s on the clock and 0.0s working for the orders; the tills are all work"

@@ -114,7 +114,7 @@ for ref in lesson-1-start main; do
   at "$ref"
   grep -q 'host=LOCAL' cafe/__main__.py || fail "the café should only listen on 127.0.0.1 at $ref"
   if out="$("$PYTHON" -m cafe serve --host 0.0.0.0 --port "$PORT" 2>&1)"; then fail "serve --host 0.0.0.0 should fail at $ref"; fi
-  echo "$out" | grep -q '^Refusing to listen on 0.0.0.0. This café has security weaknesses on purpose' \
+  grep -q '^Refusing to listen on 0.0.0.0. This café has security weaknesses on purpose' <<<"$out" \
     || fail "serve --host 0.0.0.0 should explain why it refuses at $ref ($out)"
 done
 at lesson-1-start
@@ -135,13 +135,13 @@ at lesson-2-start
 serve
 sam="$(token sam@example.com sunshine1)"
 out="$(as "$sam" -X POST "$BASE/orders" -H "$json" -d "$negative")"
-echo "$out" | grep -q '"total":{"amount":"-32.00","currency":"GBP"}' || fail "a negative quantity should make a negative total ($out)"
+grep -q '"total":{"amount":"-32.00","currency":"GBP"}' <<<"$out" || fail "a negative quantity should make a negative total ($out)"
 at lesson-2-done
 serve
 sam="$(token sam@example.com sunshine1)"
 out="$(as "$sam" -i -X POST "$BASE/orders" -H "$json" -d "$negative" | tr -d '\r')"
-echo "$out" | grep -q '^HTTP/1.1 422 Unprocessable Content$' || fail "a negative quantity should be 422 ($out)"
-echo "$out" | grep -q '"errors":\[{"pointer":"#/lines/0/quantity","detail":"Input should be greater than or equal to 1"}\]' \
+grep -q '^HTTP/1.1 422 Unprocessable Content$' <<<"$out" || fail "a negative quantity should be 422 ($out)"
+grep -q '"errors":\[{"pointer":"#/lines/0/quantity","detail":"Input should be greater than or equal to 1"}\]' <<<"$out" \
   || fail "the 422 should point at the quantity ($out)"
 pass "Lesson 2: a negative quantity is exploitable, then turned away"
 
@@ -187,7 +187,7 @@ pass "Lesson 4: MD5 hashes and a login that gives emails away, then scrypt and o
 at lesson-5-start
 serve
 out="$(as "$(token sam@example.com sunshine1)" "$BASE/orders/2")"
-echo "$out" | grep -q '"customer_id":"C7",.*"note":"Oat milk, please"' || fail "Sam should be able to read Priya's order 2 ($out)"
+grep -q '"customer_id":"C7",.*"note":"Oat milk, please"' <<<"$out" || fail "Sam should be able to read Priya's order 2 ($out)"
 at lesson-5-done
 serve
 sam="$(token sam@example.com sunshine1)"
@@ -205,7 +205,7 @@ as "$forged" "$BASE/orders/2" | grep -q '"customer_id":"C7"' || fail "a forged t
 at lesson-6-done
 [ "$(git grep -c 'learn-cafe-secret-2026' -- cafe || true)" = "" ] || fail "the key should be gone from the code"
 if out="$(env -u CAFE_SECRET_KEY "$PYTHON" -m cafe serve --port "$PORT" 2>&1)"; then fail "serve should refuse to start without a key"; fi
-echo "$out" | grep -q "^Refusing to start. CAFE_SECRET_KEY isn't set, or is shorter than 32 characters." || fail "serve should say the key is missing ($out)"
+grep -q "^Refusing to start. CAFE_SECRET_KEY isn't set, or is shorter than 32 characters." <<<"$out" || fail "serve should say the key is missing ($out)"
 serve
 [ "$(as "$forged" -o /dev/null -w '%{http_code}' "$BASE/orders/2")" = 401 ] || fail "a forged token should be refused"
 token priya@example.com sunshine1 | grep -q '^C7\.' || fail "logging in should still work with a key from the environment"
@@ -222,8 +222,8 @@ at lesson-7-done
 serve
 note_order
 page="$(as "$(token martin@example.com flat-white-forever)" "$BASE/kitchen")"
-echo "$page" | grep -qF "<p>Note: &lt;script&gt;alert(&#x27;hacked&#x27;)&lt;/script&gt;</p>" || fail "the note should be escaped ($page)"
-echo "$page" | grep -qF "$script" && fail "the script shouldn't reach the kitchen page"
+grep -qF "<p>Note: &lt;script&gt;alert(&#x27;hacked&#x27;)&lt;/script&gt;</p>" <<<"$page" || fail "the note should be escaped ($page)"
+grep -qF "$script" <<<"$page" && fail "the script shouldn't reach the kitchen page"
 pass "Lesson 7: a note's script reaches the kitchen screen, then it's escaped"
 
 # Lesson 8: login can be guessed for ever, until 5 wrong passwords a minute.
@@ -239,7 +239,7 @@ at lesson-8-done
 serve
 [ "$(guesses)" = "401 401 401 401 401 429 " ] || fail "the sixth guess should be 429 at lesson-8-done"
 out="$(curl -s -i -X POST "$BASE/login" -H "$json" -d '{"email":"sam@example.com","password":"sunshine1"}' | tr -d '\r')"
-echo "$out" | grep -q '^retry-after: [1-6][0-9]*$' || fail "429 should say when to try again ($out)"
+grep -q '^retry-after: [1-6][0-9]*$' <<<"$out" || fail "429 should say when to try again ($out)"
 pass "Lesson 8: passwords can be guessed for ever, then 429 after 5 wrong"
 
 # Lesson 9: a pinned AnyIO with known vulnerabilities, until it's upgraded.
@@ -247,8 +247,8 @@ at lesson-9-start
 grep -q '^anyio==4.14.1$' requirements.txt || fail "lesson-9-start should pin anyio 4.14.1"
 if [ "$AUDIT" = 1 ]; then
   if out="$("$PYTHON" -m pip_audit -r requirements.txt --no-deps --disable-pip 2>&1)"; then fail "pip-audit should find anyio's vulnerabilities ($out)"; fi
-  echo "$out" | grep -q '^Found 3 known vulnerabilities in 1 package$' || fail "pip-audit should find 3 vulnerabilities ($out)"
-  echo "$out" | grep -q '^anyio 4.14.1  PYSEC-2026-4025 4.14.2$' || fail "pip-audit should name anyio 4.14.1 ($out)"
+  grep -q '^Found 3 known vulnerabilities in 1 package$' <<<"$out" || fail "pip-audit should find 3 vulnerabilities ($out)"
+  grep -q '^anyio 4.14.1  PYSEC-2026-4025 4.14.2$' <<<"$out" || fail "pip-audit should name anyio 4.14.1 ($out)"
 fi
 at lesson-9-done
 grep -q '^anyio==4.16.0$' requirements.txt || fail "lesson-9-done should pin anyio 4.16.0"
@@ -256,7 +256,7 @@ grep -q '^anyio==4.16.0$' requirements.txt || fail "lesson-9-done should pin any
  1 file changed, 1 insertion(+), 1 deletion(-)" ] || fail "Lesson 9 should only change requirements.txt"
 if [ "$AUDIT" = 1 ]; then
   out="$("$PYTHON" -m pip_audit -r requirements.txt --no-deps --disable-pip 2>&1)" || fail "pip-audit should pass at lesson-9-done ($out)"
-  echo "$out" | grep -q '^No known vulnerabilities found$' || fail "pip-audit should find nothing ($out)"
+  grep -q '^No known vulnerabilities found$' <<<"$out" || fail "pip-audit should find nothing ($out)"
   pass "Lesson 9: pip-audit finds AnyIO 4.14.1's vulnerabilities, then none"
 else
   pass "Lesson 9: AnyIO is pinned at 4.14.1, then 4.16.0 (pip-audit skipped: --no-audit)"
@@ -277,7 +277,7 @@ as "$sam" "$BASE/orders/1/receipt" | grep -q '^Learn Café: order 1 for Sam Okaf
 [ "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/menu")" = 200 ] || fail "the menu should still be public"
 h="$(curl -s -i "$BASE/menu" | tr -d '\r')"
 for header in "x-content-type-options: nosniff" "x-frame-options: DENY" "content-security-policy: default-src 'none'; frame-ancestors 'none'"; do
-  echo "$h" | grep -qF "$header" || fail "every answer should have $header ($h)"
+  grep -qF "$header" <<<"$h" || fail "every answer should have $header ($h)"
 done
 pass "Lesson 10: a new endpoint is open to anyone, then a login is the default"
 

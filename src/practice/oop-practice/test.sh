@@ -27,7 +27,7 @@ example() { "$PYTHON" -m "examples.$1" 2>&1 || true; }
 passed() {
   local out
   out="$(pytest_q)" || fail "tests fail at $(git describe --tags --exact-match 2>/dev/null || git rev-parse --short HEAD)"
-  echo "$out" | grep -q "^$1 passed" || fail "expected $1 passing tests, got: $(echo "$out" | tail -n 1)"
+  grep -q "^$1 passed" <<<"$out" || fail "expected $1 passing tests, got: $(echo "$out" | tail -n 1)"
 }
 
 bash "$SCRIPT" >/dev/null
@@ -152,9 +152,9 @@ at lesson-7-done
 passed 32
 [ "$(mypy | tail -n 1)" = "Success: no issues found in 7 source files" ] || fail "mypy should pass at lesson-7-done"
 out="$(mypy examples/protocol_check.py || true)"
-echo "$out" | grep -q '^examples/protocol_check.py:21: error: Argument 1 to "add" of "Order" has incompatible type "Biscuit"; expected "Sellable"  \[arg-type\]$' \
+grep -q '^examples/protocol_check.py:21: error: Argument 1 to "add" of "Order" has incompatible type "Biscuit"; expected "Sellable"  \[arg-type\]$' <<<"$out" \
   || fail "mypy should find the Biscuit that doesn't fit Sellable ($out)"
-echo "$out" | grep -q "^examples/protocol_check.py:21: note:     vat_in$" || fail "mypy should name vat_in"
+grep -q "^examples/protocol_check.py:21: note:     vat_in$" <<<"$out" || fail "mypy should name vat_in"
 example protocol_check | grep -q "AttributeError: 'Biscuit' object has no attribute 'vat_in'" \
   || fail "the Biscuit should fail when it runs"
 [ "$(example abstract_classes)" = "$(printf '%s\n' \

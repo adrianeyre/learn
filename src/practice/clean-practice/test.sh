@@ -65,7 +65,7 @@ pass "tests pass, and the receipt and kitchen ticket are the same, at every tag"
 at lesson-1-start
 pytest_q | grep -q "^13 passed" || fail "lesson-1-start should have 13 passing tests"
 out="$(cafe latte mocha latte=two)"
-echo "$out" | grep -q "^Latte x2           £6.40$" || fail "lesson-1-start should quietly drop the mocha ($out)"
+grep -q "^Latte x2           £6.40$" <<<"$out" || fail "lesson-1-start should quietly drop the mocha ($out)"
 grep -q "^def calc(o, d = None, c = None, k = False, w = 24, cur = '£', save_to = None, lang = \"en\"):$" \
   cafe/receipts.py || fail "lesson-1-start should have the tangled calc"
 at lesson-1-done
@@ -110,7 +110,7 @@ ruff format --check --no-cache . >/dev/null 2>&1 && fail "ruff format should wan
 [ ! -e pyproject.toml ] || fail "lesson-5-start should have no pyproject.toml"
 git show lesson-5-done:pyproject.toml >pyproject.toml
 out="$(ruff check --no-cache --output-format concise . 2>&1 || true)"
-echo "$out" | grep -q "^Found 23 errors." || fail "ruff check should find 23 errors at lesson-5-start ($out)"
+grep -q "^Found 23 errors." <<<"$out" || fail "ruff check should find 23 errors at lesson-5-start ($out)"
 rm pyproject.toml
 at lesson-5-done
 ruff format --check --no-cache . >/dev/null || fail "ruff format should be happy at lesson-5-done"
@@ -120,10 +120,10 @@ pass "ruff finds 23 problems at lesson-5-start, and none at lesson-5-done"
 # Lesson 6: mypy finds a real mistake once there are type hints, and the fix makes the till say so.
 at lesson-6-start
 out="$(mypy cafe 2>&1 || true)"
-echo "$out" | grep -q "^Found 2 errors in 1 file" || fail "mypy cafe should find 2 errors at lesson-6-start ($out)"
+grep -q "^Found 2 errors in 1 file" <<<"$out" || fail "mypy cafe should find 2 errors at lesson-6-start ($out)"
 at lesson-6-hints
 out="$(mypy 2>&1 || true)"
-echo "$out" | grep -q 'error: Argument 1 to "add_stamps" has incompatible type "LoyaltyCard | None"; expected "LoyaltyCard"  \[arg-type\]' \
+grep -q 'error: Argument 1 to "add_stamps" has incompatible type "LoyaltyCard | None"; expected "LoyaltyCard"  \[arg-type\]' <<<"$out" \
   || fail "mypy should find the unknown card at lesson-6-hints ($out)"
 cafe latte --card LC-9999 | grep -q "AttributeError: 'NoneType' object has no attribute 'stamps'" \
   || fail "an unknown card should crash at lesson-6-hints"

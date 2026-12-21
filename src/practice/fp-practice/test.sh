@@ -91,10 +91,10 @@ grep -q "prices = menu.load_prices()" cafe/report.py || fail "price_line should 
 [ ! -e cafe/pricing.py ] || fail "lesson-2-start should have no pricing.py"
 at lesson-2-property
 out="$("$PYTHON" -m pytest -q -p no:cacheprovider 2>&1 || true)"
-echo "$out" | grep -q "^1 failed, 8 passed" || fail "lesson-2-property should have 1 failing test ($out)"
-echo "$out" | grep -q "^FAILED tests/test_pricing.py::test_a_discount_never_takes_off_more_than_it_says" \
+grep -q "^1 failed, 8 passed" <<<"$out" || fail "lesson-2-property should have 1 failing test ($out)"
+grep -q "^FAILED tests/test_pricing.py::test_a_discount_never_takes_off_more_than_it_says" <<<"$out" \
   || fail "hypothesis should find the discount mistake at lesson-2-property"
-echo "$out" | grep -q "unit_price=1," && echo "$out" | grep -q "quantity=5," && echo "$out" | grep -q "discount='STUDENT'," \
+grep -q "unit_price=1," <<<"$out" && grep -q "quantity=5," <<<"$out" && grep -q "discount='STUDENT'," <<<"$out" \
   || fail "hypothesis should shrink the mistake to 1p x 5 with STUDENT ($out)"
 [ "$(py 'from cafe.pricing import line_price; print(line_price(1, 5, "STUDENT"), line_price(350, 1, "STAFF"))')" = "4 262" ] || fail "1p x 5 STUDENT should be 4p, and a STAFF hot chocolate 262p, at lesson-2-property"
 at lesson-2-done
