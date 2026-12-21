@@ -89,9 +89,10 @@ first="$(git rev-list --max-parents=0 main)"
   || fail "first commit has the wrong author or date"
 pass "tags created in order, with fixed authors and dates"
 
-# On macOS, the pytest arguments that leave out the tests that check wall-clock times.
+# On macOS, the pytest arguments that leave out the tests that check wall-clock times, or that need one thread to
+# start within 0.05s of another (the forced deadlock: a slow runner can start Ben after Ana has made her mocha).
 untimed=()
-[ "$(uname -s)" = Darwin ] && untimed=(-k "not (time_of_one or on_the_clock or slow_one_is_given_up or without_a_deadlock)")
+[ "$(uname -s)" = Darwin ] && untimed=(-k "not (time_of_one or on_the_clock or slow_one_is_given_up or without_a_deadlock or deadlocks_and_says_so)")
 for ref in $(git tag --list 'lesson-*'); do
   at "$ref"
   # Some tests time real waits, and a busy CI runner can be late. Try once more; macOS runners are slow enough
