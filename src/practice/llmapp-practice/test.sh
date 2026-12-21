@@ -30,7 +30,7 @@ slow() { "$PYTHON" -m cafe "$@" 2>&1 || true; }
 passed() {
   local out
   out="$(pytest_q)" || fail "tests fail at $(git describe --tags --exact-match 2>/dev/null || git rev-parse --short HEAD)"
-  echo "$out" | grep -q "^$1 passed" || fail "expected $1 passing tests, got: $(echo "$out" | tail -n 1)"
+  grep -q "^$1 passed" <<<"$out" || fail "expected $1 passing tests, got: $(echo "$out" | tail -n 1)"
 }
 # same "WANT" "GOT" WHAT — fail unless the output is exactly as expected.
 same() { [ "$1" = "$2" ] || fail "$3: expected
@@ -95,12 +95,12 @@ passed 15
 same "$(printf '%s\n' "Latte              £3.20   allergens: milk" "Flat white         £3.30   allergens: milk")" \
   "$(cafe menu | head -n 2)" "the menu"
 raw="$(PRACTICE_MODEL_DELAY=0 "$PYTHON" -m practice_model "What time do you open?")"
-echo "$raw" | grep -q '"id": "pm-1a2d6df3f6"' || fail "the Practice Model's response id changed"
-echo "$raw" | grep -q '"content": "It depends on the café! Many cafés open at about 7 or 8 in the morning. Which café do you mean?"' \
+grep -q '"id": "pm-1a2d6df3f6"' <<<"$raw" || fail "the Practice Model's response id changed"
+grep -q '"content": "It depends on the café! Many cafés open at about 7 or 8 in the morning. Which café do you mean?"' <<<"$raw" \
   || fail "the Practice Model's first answer changed"
-echo "$raw" | grep -q '"total_tokens": 40' || fail "the first answer's usage changed"
+grep -q '"total_tokens": 40' <<<"$raw" || fail "the first answer's usage changed"
 short="$(PRACTICE_MODEL_DELAY=0 "$PYTHON" -m practice_model --max-tokens 5 "What time do you open?")"
-echo "$short" | grep -q '"content": "It depends on the"' && echo "$short" | grep -q '"finish_reason": "length"' \
+grep -q '"content": "It depends on the"' <<<"$short" && grep -q '"finish_reason": "length"' <<<"$short" \
   || fail "--max-tokens 5 should stop with finish_reason length"
 at lesson-1-done
 passed 17
@@ -229,7 +229,7 @@ at lesson-9-start
 cafe ask --usage "Is the flapjack vegan?" | grep -q "^\[1 model call: [0-9]* prompt tokens (0 cached), 18 completion tokens\]$" \
   || fail "Lesson 9's --usage"
 before="$(echo "$chat_questions" | PRACTICE_MODEL_DELAY=0 "$PYTHON" -m cafe chat --usage)"
-echo "$before" | grep -q "^Our flapjack is £2.20.$" || fail "Lesson 9's chat should know what 'it' is"
+grep -q "^Our flapjack is £2.20.$" <<<"$before" || fail "Lesson 9's chat should know what 'it' is"
 same "576 128 192" "$(echo "$before" | sed -n 's/.*prompt tokens (\([0-9]*\) cached).*/\1/p' | tail -n 3 | tr '\n' ' ' | sed 's/ $//')" \
   "Lesson 9's cached tokens before the system prompt is kept first"
 at lesson-9-done

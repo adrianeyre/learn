@@ -115,14 +115,24 @@ echo "$out" | head -1 | grep -q "^4 tills in [0-9.]*s$" || fail "sales should be
 at lesson-1-done
 timed "sequential at lesson-1-done" "$(lines "$rush6" "6 orders: 1.8s on the clock, 0.0s of it working" "Milk left: 14 (started with 20, 6 drinks made)")" "$(run sequential)"
 out="$(run sales | head -1)"
-echo "$out" | grep -q "^4 tills: [0-9.]*s on the clock, [0-9.]*s of it working$" || fail "sales line at lesson-1-done ($out)"
+grep -q "^4 tills: [0-9.]*s on the clock, [0-9.]*s of it working$" <<<"$out" || fail "sales line at lesson-1-done ($out)"
 [ "$(seconds "$out")" != "0.0" ] && [ "$(echo "$out" | sed 's/.*, \([0-9.]*\)s of it working/\1/')" != "0.0" ] \
   || fail "adding up the tills should be working, not waiting ($out)"
 pass "lesson 1: 1.8s on the clock and 0.0s working for the orders; the tills are all work"
 
 # Lesson 2: a thread per order makes the rush in 0.3s, and the shared milk count goes wrong.
 at lesson-2-done
-timed "threaded at lesson-2-done" "$(lines "6 orders: 0.3s on the clock, 0.0s of it working" "$rush6" "Milk left: 19 (started with 20, 6 drinks made)")" "$(run threaded)"
+if [ "$LATE" = 0.2 ]; then
+  same "threaded at lesson-2-done" "$(lines "6 orders: 0.3s on the clock, 0.0s of it working" "$rush6" "Milk left: 19 (started with 20, 6 drinks made)")" "$(run threaded)"
+else
+  # Every barista reads the milk count within the same 0.1s pour only if their 0.2s brews end together. A macOS
+  # runner's sleeps can overshoot by more than that, so a late barista may read a count another already wrote: check
+  # that updates were lost (more than 14 left), not exactly how many.
+  out="$(run threaded)"
+  near "threaded at lesson-2-done" "$(lines "6 orders: 0.3s on the clock, 0.0s of it working" "$rush6")" "$(echo "$out" | sed '$d')"
+  echo "$out" | tail -1 | grep -qE '^Milk left: 1[5-9] \(started with 20, 6 drinks made\)$' \
+    || fail "threaded at lesson-2-done should lose some of the milk updates ($(echo "$out" | tail -1))"
+fi
 pass "lesson 2: threads take 0.3s, and lose 5 portions of milk"
 
 # Lesson 3: the rush loses 15 updates every time; with an instant pour, the race hides.

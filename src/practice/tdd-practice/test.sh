@@ -52,7 +52,7 @@ for ref in $(git tag --list 'lesson-*-start' 'lesson-*-done') lesson-2-green les
   at "$ref"
   out="$(pytest_q 2>&1)" && continue
   # A project with no tests yet is fine (pytest's exit code 5).
-  echo "$out" | grep -q "^no tests ran" || fail "tests fail at $ref ($out)"
+  grep -q "^no tests ran" <<<"$out" || fail "tests fail at $ref ($out)"
 done
 pass "tests pass at every lesson-N-start, lesson-N-done and green step"
 
@@ -63,8 +63,8 @@ at no-tests
 [ "$("$PYTHON" -m loyalty.quick_card 8)" = "8 stamps: 0 free drinks" ] || fail "no-tests should give 0 free drinks for 8 stamps"
 at safety-net
 out="$(pytest_q || true)"
-echo "$out" | grep -q "^FAILED tests/test_quick_card.py::test_eight_stamps_earn_a_free_drink" || fail "safety-net should catch the bug ($out)"
-echo "$out" | grep -q "^1 failed, 3 passed" || fail "safety-net should fail 1 of 4 tests ($out)"
+grep -q "^FAILED tests/test_quick_card.py::test_eight_stamps_earn_a_free_drink" <<<"$out" || fail "safety-net should catch the bug ($out)"
+grep -q "^1 failed, 3 passed" <<<"$out" || fail "safety-net should fail 1 of 4 tests ($out)"
 pass "the quick card gets 8 stamps wrong, and the safety net catches it"
 
 # Lesson 2: red, green, refactor on format_price.
@@ -88,19 +88,19 @@ pass "the first test fails to import, then fails for the right reason"
 # Lesson 4: the fake passes one test; a second example forces the real rule.
 at lesson-4-triangulate
 out="$(pytest_q || true)"
-echo "$out" | grep -q "^FAILED tests/test_card.py::test_sixteen_drinks_earn_two_free_drinks" || fail "triangulation should fail ($out)"
-echo "$out" | grep -q "assert 1 == 2" || fail "the fake should give 1 free drink for 16 drinks ($out)"
+grep -q "^FAILED tests/test_card.py::test_sixteen_drinks_earn_two_free_drinks" <<<"$out" || fail "triangulation should fail ($out)"
+grep -q "assert 1 == 2" <<<"$out" || fail "the fake should give 1 free drink for 16 drinks ($out)"
 pass "a second example breaks the fake"
 
 # Lesson 5: the same bug, reported by unhelpful and by clear test names.
 at redeem-bug-before
 out="$(pytest_q || true)"
-echo "$out" | grep -q "^FAILED tests/test_redeem.py::test_1 " || fail "redeem-bug-before should fail test_1 ($out)"
-echo "$out" | grep -q "^FAILED tests/test_redeem.py::test_redeem_stuff " || fail "redeem-bug-before should fail test_redeem_stuff ($out)"
+grep -q "^FAILED tests/test_redeem.py::test_1 " <<<"$out" || fail "redeem-bug-before should fail test_1 ($out)"
+grep -q "^FAILED tests/test_redeem.py::test_redeem_stuff " <<<"$out" || fail "redeem-bug-before should fail test_redeem_stuff ($out)"
 at redeem-bug-after
 out="$(pytest_q || true)"
-echo "$out" | grep -q "^FAILED tests/test_redeem.py::test_redeeming_a_free_drink_uses_it_up " || fail "redeem-bug-after ($out)"
-echo "$out" | grep -q "^2 failed, 7 passed" || fail "redeem-bug-after should fail 2 tests ($out)"
+grep -q "^FAILED tests/test_redeem.py::test_redeeming_a_free_drink_uses_it_up " <<<"$out" || fail "redeem-bug-after ($out)"
+grep -q "^2 failed, 7 passed" <<<"$out" || fail "redeem-bug-after should fail 2 tests ($out)"
 pass "the same bug, with unhelpful and clear test names"
 
 # Lesson 6: real devices can't run in a test.
@@ -120,9 +120,9 @@ at lesson-8-start
 [ -f bugs/42-a-round-of-drinks.md ] || fail "bug 42's report is missing"
 at lesson-8-red
 out="$(pytest_q || true)"
-echo "$out" | grep -q "^FAILED tests/test_card.py::test_a_round_of_drinks_that_passes_eight_stamps_earns_a_free_drink" \
+grep -q "^FAILED tests/test_card.py::test_a_round_of_drinks_that_passes_eight_stamps_earns_a_free_drink" <<<"$out" \
   || fail "lesson-8-red should reproduce bug 42 ($out)"
-echo "$out" | grep -q "^1 failed, 21 passed" || fail "only the new test should fail ($out)"
+grep -q "^1 failed, 21 passed" <<<"$out" || fail "only the new test should fail ($out)"
 pass "bug 42 is reproduced by one failing test"
 
 # Lesson 9: the acceptance test stays red until the last layer is done.
@@ -130,19 +130,19 @@ at lesson-9-acceptance
 { pytest_q 2>&1 || true; } | grep -q "No module named 'loyalty.till'" || fail "lesson-9-acceptance should fail to import the till"
 at lesson-9-till
 out="$(pytest_q || true)"
-echo "$out" | grep -q "^FAILED tests/test_till_acceptance.py::" || fail "only the acceptance test should fail ($out)"
-echo "$out" | grep -q "^1 failed, 25 passed" || fail "lesson-9-till should fail 1 test ($out)"
+grep -q "^FAILED tests/test_till_acceptance.py::" <<<"$out" || fail "only the acceptance test should fail ($out)"
+grep -q "^1 failed, 25 passed" <<<"$out" || fail "lesson-9-till should fail 1 test ($out)"
 at lesson-9-done
 out="$("$PYTHON" -m loyalty --card card-42 --drinks 8)"
-echo "$out" | grep -q "^Free drink earned!$" || fail "eight drinks at the till should earn a free drink ($out)"
-echo "$out" | grep -q "^(text to card-42) You've earned a free drink at the Learn Café!$" || fail "the text should be printed ($out)"
+grep -q "^Free drink earned!$" <<<"$out" || fail "eight drinks at the till should earn a free drink ($out)"
+grep -q "^(text to card-42) You've earned a free drink at the Learn Café!$" <<<"$out" || fail "the text should be printed ($out)"
 [ -f cards.json ] || fail "the till should save cards.json"
 pass "outside-in: the acceptance test goes green, and the till runs"
 
 # Lesson 10: the old report prints the same before and after its sums are pulled out.
 at lesson-10-start
 before="$("$PYTHON" -m legacy.daily_report)"
-echo "$before" | grep -q "^Takings: £47.7$" || fail "the old report should print £47.7 ($before)"
+grep -q "^Takings: £47.7$" <<<"$before" || fail "the old report should print £47.7 ($before)"
 at lesson-10-done
 [ "$("$PYTHON" -m legacy.daily_report)" = "$before" ] || fail "the report should print the same after the refactoring"
 pass "the old report prints exactly the same after it is changed"

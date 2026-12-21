@@ -114,7 +114,7 @@ red 9 test_loyalty_points.py
 red 10 test_documents.py test_kv.py
 at lesson-4-start
 out="$("$PYTHON" -c 'from cafe.reports import menu; menu(None, "food")' 2>&1 || true)"
-echo "$out" | grep -q '^NotImplementedError: Lesson 4 builds this: see README.md$' || fail "an unwritten query should say which Lesson writes it ($out)"
+grep -q '^NotImplementedError: Lesson 4 builds this: see README.md$' <<<"$out" || fail "an unwritten query should say which Lesson writes it ($out)"
 pass "each Lesson's new tests fail at its start"
 
 # Lesson 1: two tills lose an order in a file but not in the database; a first query.
@@ -148,7 +148,7 @@ insert_99="INSERT INTO orders (customer_id, placed_at) VALUES (99, '2026-04-27 0
 same "the sqlite3 shell doesn't check foreign keys" "" "$(sql cafe.db "$insert_99")"
 same "an order for nobody" "(28, 99, '2026-04-27 08:00')" "$(sql cafe.db "SELECT * FROM orders WHERE customer_id = 99")"
 out="$(printf 'PRAGMA foreign_keys = ON;\n%s;\n' "$insert_99" | sql cafe.db || true)"
-echo "$out" | grep -q 'IntegrityError (SQLITE_CONSTRAINT_FOREIGNKEY): FOREIGN KEY constraint failed' || fail "PRAGMA foreign_keys = ON should reject it ($out)"
+grep -q 'IntegrityError (SQLITE_CONSTRAINT_FOREIGNKEY): FOREIGN KEY constraint failed' <<<"$out" || fail "PRAGMA foreign_keys = ON should reject it ($out)"
 same "UNIQUE" "IntegrityError (SQLITE_CONSTRAINT_UNIQUE): UNIQUE constraint failed: customers.email" \
   "$(sql cafe.db "INSERT INTO customers (name, email) VALUES ('Priya Patel', 'priya@example.com')")"
 same "NOT NULL" "IntegrityError (SQLITE_CONSTRAINT_NOTNULL): NOT NULL constraint failed: customers.name" \

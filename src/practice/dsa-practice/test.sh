@@ -110,7 +110,7 @@ red 8 test_menu_node.py test_loyalty_tree.py
 red 9 test_routes.py
 at lesson-3-start
 out="$("$PYTHON" -c 'from cafe.handmade.dynamic_array import DynamicArray; DynamicArray()' 2>&1 || true)"
-echo "$out" | grep -q '^NotImplementedError: Lesson 3 builds this: see README.md$' || fail "an unbuilt structure should say which Lesson builds it ($out)"
+grep -q '^NotImplementedError: Lesson 3 builds this: see README.md$' <<<"$out" || fail "an unbuilt structure should say which Lesson builds it ($out)"
 pass "each Lesson's new tests fail at its start"
 
 # Lesson 1: the same membership check, fast or slow only because of the structure.
@@ -186,7 +186,7 @@ table = HashTable()
 for item in MENU: table.put(item.name, item.price)
 print(table.bucket_sizes())")" = "[1, 2, 6, 4, 2, 2, 2, 3]" ] || fail "the menu's buckets should be the same on every computer"
 out="$("$PYTHON" -c "hash(['Latte'])" 2>&1 || true)"
-echo "$out" | grep -q "^TypeError: unhashable type: 'list'$" || fail "a list should be unhashable ($out)"
+grep -q "^TypeError: unhashable type: 'list'$" <<<"$out" || fail "a list should be unhashable ($out)"
 pass "Lesson 4: dict beats a list scan and the hand-built hash table"
 
 # Lesson 5: the hand-built stack and queue, then list and deque; heapq for rush orders.
@@ -218,7 +218,7 @@ at lesson-6-done
 [ "$("$PYTHON" -c "from cafe.menu_tree import count_items; from cafe.samples import deep_menu; print(count_items(deep_menu(900)))")" = 1 ] \
   || fail "count_items should manage 900 levels"
 out="$("$PYTHON" -c "from cafe.menu_tree import count_items; from cafe.samples import deep_menu; print(count_items(deep_menu(2_000)))" 2>&1 || true)"
-echo "$out" | grep -q '^RecursionError: maximum recursion depth exceeded' || fail "count_items should hit the recursion limit at 2,000 levels ($out)"
+grep -q '^RecursionError: maximum recursion depth exceeded' <<<"$out" || fail "count_items should hit the recursion limit at 2,000 levels ($out)"
 [ "$("$PYTHON" -c "from cafe.menu_tree import count_items_loop; from cafe.samples import deep_menu; print(count_items_loop(deep_menu(2_000)))")" = 1 ] \
   || fail "count_items_loop should manage 2,000 levels"
 pass "Lesson 6: recursion stops at the limit, and the loop doesn't"

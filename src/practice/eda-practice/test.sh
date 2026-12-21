@@ -60,7 +60,7 @@ pass "tests pass at every lesson-N-start and lesson-N-done tag"
 # Lesson 1: with direct calls, loyalty being down fails the whole order; with events, only loyalty fails.
 at lesson-1-start
 out="$(cafe order latte --customer Ali --break loyalty || true)"
-echo "$out" | grep -q "^Sorry: the order failed: loyalty is down$" || fail "lesson-1-start should fail the order ($out)"
+grep -q "^Sorry: the order failed: loyalty is down$" <<<"$out" || fail "lesson-1-start should fail the order ($out)"
 grep -q "^from cafe.kitchen" cafe/till.py 2>/dev/null || grep -q "self.kitchen" cafe/till.py || fail "the till should call the kitchen"
 at lesson-1-done
 cafe order latte --customer Ali --break loyalty >"$WORK/out" || fail "lesson-1-done should not fail the order"
@@ -92,8 +92,8 @@ pass "event notification needs the till; event-carried state transfer doesn't"
 at lesson-5-done
 for style in choreography orchestration; do
   out="$(cafe checkout latte croissant --style "$style" --sold-out croissant)"
-  echo "$out" | grep -q "payments: refunded £5.80 for order 1" || fail "$style should refund ($out)"
-  echo "$out" | grep -q "kitchen: making" && fail "$style should not make a cancelled order"
+  grep -q "payments: refunded £5.80 for order 1" <<<"$out" || fail "$style should refund ($out)"
+  grep -q "kitchen: making" <<<"$out" && fail "$style should not make a cancelled order"
 done
 pass "choreography and orchestration both refund a sold-out checkout"
 
@@ -129,7 +129,7 @@ cafe reset >/dev/null
 cafe order tea --deliver newest-first | tail -1 | grep -q "^screen: order 1 preparing$" || fail "the screen should go backwards"
 git restore --source lesson-8-done -- tests/test_delivery.py
 out="$(pytest_q tests/test_delivery.py || true)"
-echo "$out" | grep -q "^2 failed" || fail "lesson-8-done's tests should fail at lesson-8-start ($out)"
+grep -q "^2 failed" <<<"$out" || fail "lesson-8-done's tests should fail at lesson-8-start ($out)"
 at lesson-8-done
 [ "$(cafe order latte --deliver twice | grep -c '^kitchen: making latte')" = 1 ] || fail "lesson-8-done should make it once"
 cafe reset >/dev/null
@@ -141,7 +141,7 @@ at lesson-9-start~1
 CAFE_STORE=data/last-week.jsonl CAFE_DASHBOARD=last-week.json cafe rebuild >/dev/null || fail "last week should rebuild before the change"
 at lesson-9-start
 out="$(CAFE_STORE=data/last-week.jsonl CAFE_DASHBOARD=last-week.json cafe rebuild 2>&1 || true)"
-echo "$out" | grep -q "^ValueError: too many values to unpack (expected 2)" || fail "lesson-9-start should crash ($out)"
+grep -q "^ValueError: too many values to unpack (expected 2)" <<<"$out" || fail "lesson-9-start should crash ($out)"
 at lesson-9-done
 CAFE_STORE=data/last-week.jsonl CAFE_DASHBOARD=last-week.json cafe rebuild >/dev/null || fail "lesson-9-done should rebuild"
 CAFE_DASHBOARD=last-week.json cafe dashboard | grep -q "^  takings  £16.30$" || fail "last week's takings are wrong"

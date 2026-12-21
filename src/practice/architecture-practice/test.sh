@@ -107,11 +107,11 @@ pass "the tangled app serves the café, and its parts are written down"
 # Lesson 2: the menu cache trades a stale price for fewer database reads.
 at lesson-2-done
 out="$(cafe bench)"
-echo "$out" | grep -q "database reads:    1000$" || fail "bench without a cache should read the database every time ($out)"
-echo "$out" | grep -q "saw the new price: 10 of 10$" || fail "bench without a cache should see the new price ($out)"
+grep -q "database reads:    1000$" <<<"$out" || fail "bench without a cache should read the database every time ($out)"
+grep -q "saw the new price: 10 of 10$" <<<"$out" || fail "bench without a cache should see the new price ($out)"
 out="$(cafe bench --cache-menu 60)"
-echo "$out" | grep -q "database reads:    1$" || fail "bench with a cache should read the database once ($out)"
-echo "$out" | grep -q "saw the new price: 0 of 10$" || fail "bench with a cache should not see the new price ($out)"
+grep -q "database reads:    1$" <<<"$out" || fail "bench with a cache should read the database once ($out)"
+grep -q "saw the new price: 0 of 10$" <<<"$out" || fail "bench with a cache should not see the new price ($out)"
 grep -q "Correctness" docs/quality-attributes.md || fail "the quality attributes should be ranked"
 pass "the menu cache is faster on reads but shows a stale price"
 
@@ -121,7 +121,7 @@ for layer in presentation application domain data; do [ -f "cafe/$layer/__init__
 [ -z "$(git grep -n '^from cafe\|^import cafe' -- cafe/domain cafe/data)" ] || fail "the domain and data layers should import nothing from the café"
 git grep -q "cafe.presentation\|cafe.application" -- cafe/domain cafe/data cafe/application/services.py && fail "a layer imports a layer above it"
 stat="$(git diff --stat lesson-3-done oat-milk -- cafe)"
-for layer in presentation application domain data; do echo "$stat" | grep -q "cafe/$layer/" || fail "oat-milk should change the $layer layer"; done
+for layer in presentation application domain data; do grep -q "cafe/$layer/" <<<"$stat" || fail "oat-milk should change the $layer layer"; done
 at oat-milk
 pytest_q >/dev/null || fail "tests should pass on oat-milk"
 pass "the layers only call downwards, and oat milk touches every one of them"
@@ -130,7 +130,7 @@ pass "the layers only call downwards, and oat milk touches every one of them"
 at lesson-4-done
 out="$(cafe routes)"
 [ "$(echo "$out" | head -n 1)" = "One process, cafe, serves every route:" ] || fail "routes should say one process serves everything ($out)"
-echo "$out" | grep -q "POST /orders              ordering, loyalty, supplies" || fail "routes should list POST /orders ($out)"
+grep -q "POST /orders              ordering, loyalty, supplies" <<<"$out" || fail "routes should list POST /orders ($out)"
 up
 get /health | grep -q '"status": "ok"' || fail "lesson-4-done should be healthy"
 pass "one process serves every route"
@@ -141,13 +141,13 @@ for m in ordering loyalty supplies; do [ -f "cafe/$m/__init__.py" ] || fail "mod
 [ ! -f .importlinter ] || fail "lesson-5-modules should have no contracts yet"
 at lesson-5-done
 out="$(lint)" || fail "lint-imports should pass at lesson-5-done ($out)"
-echo "$out" | grep -q "Contracts: 3 kept, 0 broken." || fail "three contracts should be kept ($out)"
+grep -q "Contracts: 3 kept, 0 broken." <<<"$out" || fail "three contracts should be kept ($out)"
 grep -q "lint-imports" .github/workflows/ci.yml || fail "CI should run lint-imports"
 at forbidden-import
 pytest_q >/dev/null || fail "tests should still pass on forbidden-import"
 out="$(lint)" && fail "lint-imports should fail on forbidden-import"
-echo "$out" | grep -q "cafe.ordering is not allowed to import cafe.loyalty.store:" || fail "lint-imports should name the forbidden import ($out)"
-echo "$out" | grep -q "Contracts: 2 kept, 1 broken." || fail "one contract should be broken ($out)"
+grep -q "cafe.ordering is not allowed to import cafe.loyalty.store:" <<<"$out" || fail "lint-imports should name the forbidden import ($out)"
+grep -q "Contracts: 2 kept, 1 broken." <<<"$out" || fail "one contract should be broken ($out)"
 pass "the modules keep to their public interfaces, and lint-imports catches a forbidden import that the tests miss"
 
 # Lesson 6: Loyalty runs in its own process, behind a router.
@@ -171,7 +171,7 @@ out="$(send POST /orders '{"customer": "C42", "items": ["latte"]}')"
 at lesson-7-done
 up --down loyalty
 out="$(send POST /orders '{"customer": "C42", "items": ["latte", "flat_white"]}')"
-echo "$out" | grep -q '"stamps": "pending"' || fail "lesson-7-done: the order should be placed with stamps pending ($out)"
+grep -q '"stamps": "pending"' <<<"$out" || fail "lesson-7-done: the order should be placed with stamps pending ($out)"
 logged "^cafe     loyalty refused the connection; trying again in 0.2s$" || fail "the cafe service should retry"
 logged "^cafe     loyalty refused the connection; giving up$" || fail "the cafe service should give up after its retries"
 "$PYTHON" -m cafe serve loyalty --port 8002 >"$WORK/loyalty.log" 2>&1 &
@@ -183,7 +183,7 @@ kill -TERM "$LOYALTY" && wait "$LOYALTY" 2>/dev/null || true
 stop
 up --slow loyalty
 out="$(send POST /orders '{"customer": "C42", "items": ["latte"]}')"
-echo "$out" | grep -q '"stamps": "pending"' || fail "a slow loyalty service should time out ($out)"
+grep -q '"stamps": "pending"' <<<"$out" || fail "a slow loyalty service should time out ($out)"
 logged "^cafe     loyalty timed out; trying again in 0.2s$" || fail "the cafe service should time out and retry"
 sleep 3
 get /loyalty/C42 | grep -q '"stamps": 1,' || fail "retries should never add the same order's stamps twice"
@@ -195,8 +195,8 @@ git grep -q "FROM menu" -- cafe/loyalty || fail "lesson-8-start: Loyalty should 
 at rename-kind
 out="$(lint)" || fail "lint-imports should still pass on rename-kind ($out)"
 out="$(pytest_q 2>&1)" && fail "tests should fail on rename-kind"
-echo "$out" | grep -q "no such column: kind" || fail "rename-kind should fail because Loyalty reads the kind column ($out)"
-echo "$out" | grep -q "^FAILED tests/test_modules.py::test_loyalty_gives_a_stamp_per_drink" || fail "Loyalty's own test should fail on rename-kind ($out)"
+grep -q "no such column: kind" <<<"$out" || fail "rename-kind should fail because Loyalty reads the kind column ($out)"
+grep -q "^FAILED tests/test_modules.py::test_loyalty_gives_a_stamp_per_drink" <<<"$out" || fail "Loyalty's own test should fail on rename-kind ($out)"
 at lesson-8-done
 git grep -q "FROM menu" -- cafe/loyalty && fail "lesson-8-done: Loyalty should not read Ordering's tables"
 up
@@ -213,7 +213,7 @@ at lesson-9-shadow
 up
 send POST /orders '{"customer": "C42", "items": ["latte", "croissant"]}' >/dev/null
 out="$(cafe compare)" || fail "the old and new stock levels should match ($out)"
-echo "$out" | grep -q "✓ The old and new stock levels match." || fail "compare should say they match ($out)"
+grep -q "✓ The old and new stock levels match." <<<"$out" || fail "compare should say they match ($out)"
 get /stock >/dev/null
 logged "^router   GET /stock -> cafe 200$" || fail "in shadow, GET /stock should still go to the cafe service"
 at lesson-9-done
@@ -234,7 +234,7 @@ head -n 1 docs/adr/0002-replace-supplies-with-a-strangler-fig.md | grep -q "^# 0
   || fail "the new ADR should have its number and title"
 at lesson-10-done
 out="$(cafe adr list)"
-echo "$out" | grep -q "^0002. Split Loyalty into its own service  *Accepted$" || fail "ADR 0002 should be accepted ($out)"
+grep -q "^0002. Split Loyalty into its own service  *Accepted$" <<<"$out" || fail "ADR 0002 should be accepted ($out)"
 for section in Context Decision Consequences; do grep -q "^## $section$" docs/adr/0002-split-loyalty-into-its-own-service.md || fail "ADR 0002 needs $section"; done
 for doc in docs/c4/1-system-context.md docs/c4/2-containers.md; do grep -q '```mermaid' "$doc" || fail "$doc should have a diagram"; done
 pass "ADRs start from the template, and the café is drawn at two C4 levels"
