@@ -37,6 +37,7 @@ def environment(slug: str) -> dict[str, str]:
     env.update(
         PATH=f"{bin_folder}:{env['PATH']}",
         PRACTICE_MODEL_STRICT="1",
+        LANGGRAPH_NO_VERSION_CHECK="true",  # or `langgraph dev` asks PyPI for a newer version
         PYTHONDONTWRITEBYTECODE="1",
         PYTHONIOENCODING="utf-8",
         COLUMNS="80",

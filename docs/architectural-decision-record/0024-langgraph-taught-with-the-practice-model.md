@@ -44,7 +44,8 @@ Teaching it raises these problems:
 - **The LangGraph CLI and its local server are a separate install** (`requirements-server.txt`), for Lessons 15 and 16
   only, so the first fourteen Lessons need about 85 MB rather than about 265 MB.
 - **The CLI's usage analytics are turned off** with `LANGGRAPH_CLI_NO_ANALYTICS=1`, in the Labs and in CI, and Lesson
-  15 says why.
+  15 says why. `langgraph dev` also asks PyPI for a newer version when it starts. CI turns that off with
+  `LANGGRAPH_NO_VERSION_CHECK=true`, which isn't in the public documentation, and Lesson 15 tells Learners about it.
 - **CI replays every Terminal Lab**, with no AI keys set. It fails if an output differs, if a prompt has no authored
   answer, or if a Python program tries to connect to anywhere but the computer it runs on.
 
