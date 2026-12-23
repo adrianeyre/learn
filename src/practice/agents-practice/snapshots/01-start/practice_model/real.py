@@ -2,7 +2,7 @@
 
 Optional, and never needed for a Lesson. Set PRACTICE_MODEL_URL to the endpoint's base URL, such as Ollama's
 http://localhost:11434/v1, and PRACTICE_MODEL_NAME to the model to use. If the endpoint needs a key, put it in
-PRACTICE_MODEL_KEY. A hosted model may cost money, and a real model's answers will differ from the Terminal Labs.
+PRACTICE_MODEL_API_KEY. A hosted model may cost money, and a real model's answers will differ from the Terminal Labs.
 """
 
 import json
@@ -21,7 +21,7 @@ def chat(messages: list[dict], tools: list[dict] | None = None, **options) -> di
         body["tools"] = tools
     body.update({k: v for k, v in options.items() if v is not None})
     headers = {"Content-Type": "application/json"}
-    if key := os.environ.get("PRACTICE_MODEL_KEY"):
+    if key := os.environ.get("PRACTICE_MODEL_API_KEY"):
         headers["Authorization"] = f"Bearer {key}"
     url = os.environ["PRACTICE_MODEL_URL"].rstrip("/") + "/chat/completions"
     request = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers, method="POST")

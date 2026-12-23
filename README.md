@@ -25,7 +25,7 @@ your browser. Live at **https://learn.adrianeyre.co.uk**.
 
 ## What's inside
 
-- **50 Courses, over 400 Lessons** across Technology (Docker, Kubernetes, Git, Kafka, SQL, Terraform, …),
+- **52 Courses, over 500 Lessons** across Technology (Docker, Kubernetes, Git, Kafka, SQL, Terraform, …),
   Development Fundamentals (Clean Code, SOLID, TDD, Design Patterns, Secure Coding, How LLMs Work, RAG, …) and Leadership & Management
   (Becoming a Manager, Difficult Conversations, Communicating Clearly, Money & Metrics for Managers, Leading Leaders, …).
 - **Terminal Labs**: a practice terminal in the browser that explains each command, lets you type it, and shows what

@@ -45,7 +45,7 @@ Nothing in the Course needs this. To try your own prompts against a real model, 
 ```sh
 export PRACTICE_MODEL_URL=http://localhost:11434/v1   # any OpenAI-compatible endpoint, such as Ollama on your computer
 export PRACTICE_MODEL_NAME=llama3.2                   # the model to use
-export PRACTICE_MODEL_KEY=...                         # only if the endpoint needs a key
+export PRACTICE_MODEL_API_KEY=...                     # only if the endpoint needs a key
 ```
 
 A hosted model may cost money, and a real model's answers and timings will differ from the Terminal Labs.
