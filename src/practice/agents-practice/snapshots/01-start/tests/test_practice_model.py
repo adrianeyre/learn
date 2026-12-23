@@ -52,6 +52,7 @@ def test_a_real_model_can_be_used_instead(monkeypatch):
     class Endpoint(BaseHTTPRequestHandler):
         def do_POST(self):
             seen["path"] = self.path
+            seen["authorization"] = self.headers["Authorization"]
             seen["body"] = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             answer = {"choices": [{"message": {"role": "assistant", "content": "Hello from a real model"}}]}
             body = json.dumps(answer).encode()
@@ -68,8 +69,10 @@ def test_a_real_model_can_be_used_instead(monkeypatch):
     threading.Thread(target=server.handle_request, daemon=True).start()
     monkeypatch.setenv("PRACTICE_MODEL_URL", f"http://127.0.0.1:{server.server_port}/v1")
     monkeypatch.setenv("PRACTICE_MODEL_NAME", "some-model")
+    monkeypatch.setenv("PRACTICE_MODEL_API_KEY", "some-key")
     reply = model.chat(LEMON)
     server.server_close()
     assert reply["choices"][0]["message"]["content"] == "Hello from a real model"
     assert seen["path"] == "/v1/chat/completions"
     assert seen["body"]["model"] == "some-model"
+    assert seen["authorization"] == "Bearer some-key"

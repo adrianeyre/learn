@@ -46,7 +46,7 @@ any OpenAI-compatible endpoint, such as [Ollama](https://ollama.com) running on 
 ```sh
 export PRACTICE_MODEL_URL=http://localhost:11434/v1
 export PRACTICE_MODEL_NAME=llama3.2
-export PRACTICE_MODEL_KEY=...       # only if the endpoint needs one
+export PRACTICE_MODEL_API_KEY=...   # only if the endpoint needs one
 ```
 
 A hosted model may cost money, and a real model's answers, tokens and timings will differ from the Terminal Labs.
