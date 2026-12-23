@@ -5,7 +5,8 @@ Date: 2026-12-03
 ## Status
 
 Accepted. Applies to every Practice Repository (PRD §10.1). Until now each one has used the Python standard library
-plus a pinned `pytest`; this records that rule and the one exception it needs.
+plus a pinned `pytest`; this records that rule and the one exception it needs. Updated 2026-12-23 to allow LangGraph
+and the packages its Course teaches.
 
 ## Context
 
@@ -30,7 +31,11 @@ point is a shared SDK. Some Courses also teach a developer tool by name, such as
   - the official **MCP Python SDK** (the Model Context Protocol's `mcp` package, with the packages it needs) in AI
     Agents & Tool Use, whose Lesson on the Model Context Protocol runs a real café MCP server and client. The other AI
     Courses use the standard-library Practice Model
-    ([ADR 0023](0023-ai-courses-taught-with-a-deterministic-practice-model.md)) and no model SDK.
+    ([ADR 0023](0023-ai-courses-taught-with-a-deterministic-practice-model.md)) and no model SDK;
+  - **LangGraph**, its **SQLite checkpointer** (`langgraph-checkpoint-sqlite`), **LangChain** (for its messages, tools
+    and ready-made agent) and the **LangGraph CLI** with its local server (`langgraph-cli[inmem]`, in a requirements
+    file of its own), with the packages they need, in LangGraph's Practice Repository only
+    ([ADR 0024](0024-langgraph-taught-with-the-practice-model.md)). It still uses the Practice Model and no model SDK.
 - **Pinned developer tools are always allowed**: `pytest`, `ruff`, `mypy`, `hypothesis`, `pip-audit` and
   `import-linter`, and for Bash, `shellcheck` and `bats-core` (pinned in the Bash Scripting repository's
   `tools/install.sh`, with checksums, as there is no `requirements.txt`).

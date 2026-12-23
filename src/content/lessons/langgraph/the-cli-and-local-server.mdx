@@ -1,0 +1,172 @@
+---
+title: "The CLI & Local Server"
+description: "Serve the café's agent over HTTP on your own computer with the LangGraph CLI, talk to it with curl and the Python SDK, and approve a refund from another program."
+estimatedMinutes: 18
+recommendedLessons:
+  - langgraph/human-approval
+  - http-and-curl/calling-apis-from-the-shell
+  - api-design/what-makes-a-good-api
+relatedCheatsheets:
+  - cli-and-local-server
+lastVerified:
+  date: 2026-12-23
+  tools:
+    Python: '3.15'
+    LangGraph: '1.3.6'
+    LangGraph CLI: '0.5.2'
+    Git: '2.54'
+---
+
+<Overview>
+So far every conversation with the café's agent has started with a command in your terminal. That's no good for the café's website, which is written in another language and runs on another computer. It needs to send a message over HTTP and get an answer back.
+
+You could wrap the graph in a small web service of your own, and many people do. You'd soon find you're writing the same things as everyone else: start a conversation, send a message, stream the reply, list what's waiting for approval, resume it. LangGraph has a server that already does all of that, called **Agent Server**, and a command-line tool, the **LangGraph CLI**, that runs it on your computer while you're developing.
+
+In this Lesson you'll install the CLI, describe your app in a small file called `langgraph.json`, and start a local server. Then you'll talk to it in two ways: with `curl`, and with the Python SDK.
+
+In the Terminal Labs you'll check the config, ask the server about lemon cake, and approve a refund that's paused on the server. It all stays on your own computer, with no account and no API key.
+</Overview>
+
+<Step id="install" title="Install the CLI on its own">
+The CLI and its server bring in about three times as many packages as LangGraph itself. The café keeps them in a separate file and a separate virtual environment, so your everyday one stays small:
+
+```bash caption="A second virtual environment, just for the CLI"
+python3 -m venv .venv-server
+source .venv-server/bin/activate
+pip install -r requirements-server.txt
+```
+
+The main line in that file is `langgraph-cli[inmem]`. The part in square brackets is an **extra**: it adds the server that runs on your computer without Docker. Without it, `langgraph dev` tells you it's missing.
+
+Python 3.12, 3.13 or 3.14 is best for this environment. The server needs one package, `grpcio-tools`, that isn't ready-made for Python 3.15 yet, so on 3.15 `pip` builds it on your computer. That takes several minutes and needs a C++ compiler. If you have an older Python too, name it in the first command: `python3.14 -m venv .venv-server`.
+
+These are the commands you'll use most:
+
+| Command | What it does |
+| --- | --- |
+| `langgraph new` | Makes a new project from a template (it downloads one, so it needs the internet) |
+| `langgraph validate` | Checks `langgraph.json` |
+| `langgraph dev` | Runs the server on your computer, and reloads when you change your code |
+| `langgraph dockerfile` | Writes a Dockerfile, which you'll read in Lesson 16 |
+</Step>
+
+<Step id="analytics" title="Turn off usage reports">
+The CLI sends reports of how it's used to the people who make it: which command you ran, your operating system, and your Python and CLI versions. It doesn't ask first. To turn it off, set this in your terminal:
+
+```bash caption="Stop the CLI reporting how it's used"
+export LANGGRAPH_CLI_NO_ANALYTICS=1
+```
+
+This Course sets it for a simple reason: nothing in a Lesson should send anything about you anywhere, unless you decide that it should. To set it in every new terminal, add the line to your shell's start-up file.
+
+One request is left. When `langgraph dev` starts, it asks PyPI, the site `pip` installs from, whether there's a newer version of the server. It doesn't send your code or your messages. To skip that too, set `LANGGRAPH_NO_VERSION_CHECK=true`. That setting isn't in LangGraph's public documentation, so it could change.
+</Step>
+
+<Step id="langgraph-json" title="Describe your app in langgraph.json">
+The server needs to know where your graph is. That's the job of `langgraph.json`, in the top folder of the project:
+
+```json caption="langgraph.json, from lesson-15-done"
+{
+  "dependencies": ["."],
+  "graphs": {
+    "cafe": "./cafe/server.py:graph"
+  },
+  "python_version": "3.13",
+  "image_distro": "wolfi"
+}
+```
+
+- `graphs` gives each graph a name. Here, `cafe` is the variable called `graph` in `cafe/server.py`.
+- `dependencies` says what to install. `"."` means this folder, using its `requirements.txt`.
+- `python_version` and `image_distro` are only used when you build a Docker image.
+
+A project can also have an `env` line, which names a file of settings such as API keys. Keep that file out of Git.
+
+And here's the whole of `cafe/server.py`:
+
+```python caption="The graph for the server, with no checkpointer"
+from cafe.agent import build
+
+graph = build()
+```
+
+There's **no checkpointer** and no store. That isn't a mistake. The server has its own, and gives them to your graph when it runs. If you leave one in, `langgraph dev` stops with an error that asks you to take it out.
+
+In this Terminal Lab you'll install the CLI and check the config.
+
+<TerminalLab id="set-up-the-server" />
+</Step>
+
+<Step id="assistants-threads-runs" title="Assistants, threads and runs">
+The server has three main ideas, and you know two of them already:
+
+- An **assistant** is a graph plus its settings. You get one for each graph in `langgraph.json`, so the café has an assistant called `cafe`. You could make a second from the same graph, with different settings.
+- A **thread** is one conversation, just as in Lesson 5.
+- A **run** is one go of an assistant. Each message you send starts a run.
+
+You reach them all over HTTP. These are the calls the Labs use:
+
+| Request | What it does |
+| --- | --- |
+| `GET /ok` | Says if the server is up |
+| `POST /runs/wait` | Runs an assistant with no thread, and waits for the answer |
+| `POST /threads` | Starts a conversation |
+| `POST /threads/{thread_id}/runs/wait` | Runs an assistant in that conversation, and waits |
+
+There's also a `/runs/stream` for each `/runs/wait`, which streams like Lesson 9. While the server is running, `http://127.0.0.1:2024/docs` lists every call.
+
+`127.0.0.1` means "this computer", so nobody else can reach the server. Keep it that way: it has no sign-in, so anyone who could reach it could approve a refund.
+</Step>
+
+<Step id="python-sdk" title="Use the Python SDK">
+From Python, the **SDK** (a library that makes the HTTP calls for you) is easier than building requests by hand:
+
+```python caption="Start a conversation, then approve what it's waiting for, from cafe/commands/remote.py"
+client = get_sync_client(url="http://127.0.0.1:2024")
+thread = client.threads.create()
+state = client.runs.wait(thread["thread_id"], "cafe", input=start)
+
+if client.threads.get(thread["thread_id"])["status"] == "interrupted":
+    state = client.runs.wait(thread["thread_id"], "cafe", command={"resume": {"type": "approve"}})
+```
+
+It's Lesson 6 again, from a distance. The graph calls `interrupt()`, the thread's status becomes `interrupted`, and `command={"resume": ...}` carries on. The program that approves doesn't need the café's code at all, only the address of the server. There's an SDK for JavaScript too.
+
+In this Terminal Lab you'll start the server, use it in both ways, and stop it.
+
+<TerminalLab id="talk-to-the-server" />
+</Step>
+
+<Step id="what-dev-is-for" title="What langgraph dev is for, and what it isn't">
+`langgraph dev` is for developing. It keeps threads in memory and in a folder called `.langgraph_api`, has no sign-in and serves only your computer. It isn't for real customers. Lesson 16 is about what is.
+
+**Studio is optional.** When the server starts, it offers a link to Studio, a visual debugger. Studio is a page on LangSmith's website that connects to your local server, so it needs a LangSmith account and sends what you do there through their page. `--no-browser` stops it from opening. You won't need it: `draw`, `history` and `state` have shown you the same things.
+</Step>
+
+<Step id="try-it-yourself" title="Try it yourself">
+On your own computer, at `lesson-15-done`, with `.venv-server` active and `LANGGRAPH_CLI_NO_ANALYTICS=1` set. Start the server in one terminal:
+
+<TryIt>
+
+```bash caption="Run the server where you can see its log. Press Ctrl and C to stop it"
+langgraph dev --no-browser
+```
+
+```bash caption="In a second terminal: refuse a refund, then list the assistants"
+source .venv-server/bin/activate
+python -m cafe remote "My flat white on order O-1001 was cold. Can I have my money back?" --reject
+curl -s -X POST http://127.0.0.1:2024/assistants/search -H 'Content-Type: application/json' -d '{}' | python -m json.tool
+```
+
+</TryIt>
+
+Open `http://127.0.0.1:2024/docs` in your browser and find the call that lists threads. How would you use it to make a page that shows a manager everything waiting for approval?
+</Step>
+
+<KeyPoints>
+- Install `langgraph-cli[inmem]` in its own virtual environment, and set `LANGGRAPH_CLI_NO_ANALYTICS=1` to stop it reporting how it's used.
+- `langgraph.json` names your graphs and says where they are. `langgraph validate` checks it.
+- `langgraph dev` serves them on your own computer. It has no sign-in, so keep it there.
+- An assistant is a graph with its settings, a thread is a conversation, and a run is one go.
+- Compile the graph without a checkpointer: the server brings its own.
+</KeyPoints>

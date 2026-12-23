@@ -1,0 +1,134 @@
+---
+title: "Testing Graphs"
+description: "Prove that no refund can skip approval: test routing functions on their own, run whole graphs with a fresh checkpointer, start part-way through, and check the path as well as the answer."
+estimatedMinutes: 16
+recommendedLessons:
+  - langgraph/human-approval
+  - tdd/naming-tests-and-arrange-act-assert
+  - building-with-llms/your-first-evals
+relatedCheatsheets:
+  - persistence-and-human-approval
+lastVerified:
+  date: 2026-12-23
+  tools:
+    Python: '3.15'
+    LangGraph: '1.3.6'
+    LangChain: '1.7.1'
+    pytest: '9.2.0'
+    Git: '2.54'
+---
+
+<Overview>
+Someone at the café has had an idea. Managers are tired of approving tiny refunds, so anything under £5 now goes straight through. It's a one-line change. The agent still answers politely, a big refund still waits, and all the tests pass. It's also a hole: a customer can now ask for £4.99 back as often as they like, and nobody will know.
+
+The tests passed because they checked the **words**. The words were fine. What went wrong was the **path**: a refund went from the model straight to the tools, without passing a person.
+
+Testing agents has a reputation for being hard, because models give different answers each time. But most of a graph isn't a model. Routing functions, approval steps and tools are ordinary code, and you can test them quickly and exactly, with a scripted model standing in for the real one.
+
+In this Lesson you'll write tests for a routing function, a whole graph, and a graph that starts half-way through. In the Terminal Lab you'll bring in tests that catch the missing approval, watch four of them fail, and fix the edge.
+</Overview>
+
+<Step id="plain-functions" title="Test nodes as plain functions">
+A node takes a state and returns an update. A routing function takes a state and returns a name. You can call either one without a graph:
+
+```python caption="Every refund must go to a person, from tests/test_paths.py"
+@pytest.mark.parametrize("pence", [1, 320, 3400])
+def test_every_refund_goes_to_a_person(pence):
+    asked = asks_for("refund_order", order_id="O-1042", amount_pence=pence)
+    assert next_step({"messages": [asked]}) == "ask_person"
+```
+
+`asks_for` is a small helper that builds an `AIMessage` with one tool call. There's no model, no checkpointer and no waiting. `parametrize` runs the same test for a penny, for £3.20 and for £34.
+
+These are the cheapest tests you'll ever write for an agent, and they guard its most important rules. If you find a rule that's hard to test like this, it may be hidden inside a prompt or a big node. Move it into a function of its own.
+</Step>
+
+<Step id="whole-graph" title="Test the whole graph with a fresh checkpointer">
+Next, check that the pieces are joined up properly. Give each test a **new** graph with a **new** `InMemorySaver`:
+
+```python caption="A fixture, so every test starts clean"
+@pytest.fixture
+def agent():
+    return build(InMemorySaver())
+```
+
+If two tests shared a checkpointer and a `thread_id`, the second would carry on the first one's conversation. It might then pass on its own and fail with the others, and that's a miserable thing to track down. `InMemorySaver` is quick, leaves no files behind and disappears after the test.
+
+This is why the café's `build()` takes the checkpointer as an argument, and doesn't make its own. The program passes in SQLite, and the tests pass in memory.
+</Step>
+
+<Step id="check-the-path" title="Check the path, not only the words">
+What an agent says and what it does are different things. Check what it does:
+
+```python caption="Which nodes ran, and in what order?"
+path = [node for update in agent.stream(start, HERE, stream_mode="updates") for node in update]
+assert path == ["remember", "recall", "model", "tools", "model"]
+```
+
+Better still, check what happened in the world:
+
+```python caption="No money moves until a person says yes"
+agent.invoke({"messages": [REFUND_PLEASE]}, HERE)
+assert shop.current.till == []
+agent.invoke(Command(resume={"type": "approve"}), HERE)
+assert shop.current.till == ["printed a refund slip for O-1001", "refunded £3.20 on O-1001"]
+```
+
+This tests the interrupt from both sides: nothing happened before the approval, and exactly the right things happened after it.
+
+Be a little careful with exact paths. A test that lists every node breaks each time you add a harmless step. Keep a few for the routes that matter, and for the rest check that something important did, or didn't, happen.
+</Step>
+
+<Step id="part-way" title="Start part-way through">
+To test the approval step you don't have to act out the whole conversation. Put the state you need in the thread, and say which node it came from:
+
+```python caption="Start as if the model had just asked for a refund"
+agent.update_state(HERE, {"messages": ["Can I have £1 back?", asked]}, as_node="model")
+agent.invoke(None, HERE)
+assert agent.get_state(HERE).next == ("ask_person",)
+```
+
+You met `update_state` in Lesson 7. `as_node="model"` tells LangGraph to treat the update as the model node's work, so what follows is whatever comes after the model. It's a good way to reach states that are hard to get to by chatting, such as a model that asks for something strange.
+
+In this Terminal Lab you'll see why the old tests missed the problem.
+
+<TerminalLab id="catch-the-shortcut" />
+</Step>
+
+<Step id="what-it-cant-tell-you" title="What these tests can't tell you">
+The Practice Model does exactly what its script says. That's ideal for testing **your** code, and tells you nothing about how a **real** model will behave. Will it pick the right tool when a customer words things oddly? Will it stay polite? Will it do as well after you change the prompt?
+
+For those you need **evals**: many example questions, run against the real model, and scored. [Your First Evals](/technology/building-with-llms/your-first-evals/) in Building with LLMs shows how. Use both:
+
+| Question | Tests | Evals |
+| --- | --- | --- |
+| Which model? | Scripted | The real one |
+| What does it ask? | Does my code follow its rules? | Does the model behave well? |
+| What do you get? | Pass or fail | A score |
+| When do you run it? | On every change, in seconds | When the prompt or model changes |
+
+Rules that must never be broken belong in code and in tests. Never rely on an eval score to protect money.
+</Step>
+
+<Step id="try-it-yourself" title="Try it yourself">
+On your own computer, at `lesson-14-done`:
+
+<TryIt>
+
+```bash caption="Read the tests that check the path, then run just those"
+cat tests/test_paths.py
+python -m pytest -q tests/test_paths.py
+```
+
+</TryIt>
+
+Write one more test: when a manager **rejects** a refund, the till must stay empty and the customer must still get an answer. Resume with `{"type": "reject"}`. Then break the code on purpose, by sending rejections to `tools`, and make sure your test fails. A test you've never seen fail might not be testing anything.
+</Step>
+
+<KeyPoints>
+- Nodes and routing functions are plain functions, so test your most important rules by calling them directly.
+- Give each test its own graph and a new `InMemorySaver`, so no test can see another's conversation.
+- Check which nodes and tools ran, and what changed in the world, not only what the agent said.
+- `update_state` with `as_node` starts a run part-way through, and `Command(resume=...)` tests both sides of an interrupt.
+- Tests with a scripted model check your code. Evals with the real model check its behaviour.
+</KeyPoints>

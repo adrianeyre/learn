@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { startingPoints, suggestedPath, suggestedPaths } from '../../src/lib/content/suggested-path';
+import {
+  comesFromElsewhere,
+  pathsFromOtherSubjects,
+  startingPoints,
+  suggestedPath,
+  suggestedPaths,
+} from '../../src/lib/content/suggested-path';
 
 describe('suggestedPath', () => {
   it('derives Docker → Kubernetes Fundamentals → Kubernetes in the Cloud from Recommended Courses', () => {
@@ -67,5 +73,33 @@ describe('suggestedPaths and startingPoints (#353)', () => {
     ]);
     expect(paths).toHaveLength(1);
     expect(paths[0]).toHaveLength(2);
+  });
+});
+
+describe('pathsFromOtherSubjects (#42)', () => {
+  const fundamentals = [
+    { id: 'how-llms-work', recommendedCourses: [] },
+    { id: 'building-with-llms', recommendedCourses: ['how-llms-work'] },
+    { id: 'rag', recommendedCourses: ['building-with-llms'] },
+    { id: 'ai-agents-and-tool-use', recommendedCourses: ['building-with-llms'] },
+    { id: 'observability', recommendedCourses: [] },
+  ];
+  const technology = [
+    { id: 'docker', recommendedCourses: [] },
+    { id: 'monitoring', recommendedCourses: ['observability', 'docker'] },
+    { id: 'langgraph', recommendedCourses: ['ai-agents-and-tool-use'] },
+  ];
+  const all = [...fundamentals, ...technology];
+
+  it('shows the whole chain to a Course whose Recommended Courses are all in another Subject', () => {
+    expect(pathsFromOtherSubjects(technology, all)).toEqual([
+      ['how-llms-work', 'building-with-llms', 'ai-agents-and-tool-use', 'langgraph'],
+    ]);
+  });
+
+  it('adds nothing for a Course already on a path in its own Subject, or before the others are released', () => {
+    expect(comesFromElsewhere(technology[1]!, technology, all)).toBe(false);
+    expect(pathsFromOtherSubjects(fundamentals, all)).toEqual([]);
+    expect(pathsFromOtherSubjects(technology, technology)).toEqual([]);
   });
 });

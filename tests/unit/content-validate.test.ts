@@ -957,6 +957,53 @@ describe('real content', () => {
     expect(scenes).toEqual(['the-agent-loop', 'the-model-context-protocol-mcp']);
   });
 
+  it('LangGraph is complete and released under Technology, recommends AI Agents & Tool Use, with all 16 Lessons, 3 Cheatsheets and Scenes in Lessons 2, 5 and 11 only (#22–#42)', async () => {
+    const langgraph = parseYamlFile(
+      await readFile(new URL('../../src/content/courses/langgraph.yaml', import.meta.url), 'utf8'),
+    ) as { overview: string };
+    // PRD §10.55, in its order.
+    expect(langgraph).toMatchObject({
+      subject: 'technology',
+      title: 'LangGraph',
+      order: 18,
+      topicTags: ['AI', 'Architecture'],
+      recommendedCourses: ['ai-agents-and-tool-use'],
+      released: true,
+      lessons: [
+        'what-is-langgraph',
+        'state-and-reducers',
+        'branching-and-loops',
+        'models-messages-and-tools',
+        'checkpoints-and-threads',
+        'human-approval',
+        'time-travel',
+        'long-term-memory',
+        'streaming',
+        'running-work-in-parallel',
+        'subgraphs-and-multi-agent-teams',
+        'retries-timeouts-and-recovery',
+        'the-functional-api',
+        'testing-graphs',
+        'the-cli-and-local-server',
+        'getting-ready-for-production',
+      ],
+      cheatsheets: ['langgraph-essentials', 'persistence-and-human-approval', 'cli-and-local-server'],
+    });
+    expect(langgraph).not.toHaveProperty('upcoming');
+    expect(langgraph.overview).toContain('No Lesson needs an AI provider, an account or an API key.');
+    expect(langgraph.overview).toContain('bash learn/src/practice/langgraph-practice/setup.sh');
+    expect(langgraph.overview).toContain(
+      '(https://github.com/adrianeyre/learn/tree/main/src/practice/langgraph-practice)',
+    );
+
+    const { readdir } = await import('node:fs/promises');
+    const scenes = (await readdir(new URL('../../src/scenes/langgraph/', import.meta.url)))
+      .filter((f) => f.endsWith('.meta.ts'))
+      .map((f) => f.replace('.meta.ts', ''))
+      .sort();
+    expect(scenes).toEqual(['checkpoints-and-threads', 'state-and-reducers', 'subgraphs-and-multi-agent-teams']);
+  });
+
   // Courses 27–30 (PRD §10.28–§10.31): Lessons and Cheatsheets move from `upcoming` to the lists as they are
   // written, keeping the PRD's order; each stays hidden until nothing is upcoming.
   it.each([

@@ -1,6 +1,6 @@
 import { getCollection, getEntry } from 'astro:content';
 import type { CollectionEntry } from 'astro:content';
-import { startingPoints, suggestedPaths } from './suggested-path';
+import { comesFromElsewhere, pathsFromOtherSubjects, startingPoints, suggestedPaths } from './suggested-path';
 import { breadcrumbTrail, byCourseOrder, visibleSubjects } from './subjects';
 import type { Crumb } from './subjects';
 import type { ChallengeData } from './schemas';
@@ -53,12 +53,16 @@ export async function subjectsWithCourses(): Promise<
   { subject: Subject; courses: Course[]; paths: Course[][]; starts: Course[] }[]
 > {
   const [subjects, courses] = await Promise.all([getCollection('subjects'), releasedCourses()]);
+  const node = (c: Course) => ({ id: c.id, recommendedCourses: c.data.recommendedCourses });
+  const all = courses.map(node);
   return visibleSubjects(subjects, courses).map(({ subject, courses: own }) => {
-    const byId = new Map(own.map((c) => [c.id, c]));
+    const byId = new Map(courses.map((c) => [c.id, c]));
     const toCourses = (ids: string[]) => ids.map((id) => byId.get(id)).filter((c): c is Course => c !== undefined);
-    const graph = own.map((c) => ({ id: c.id, recommendedCourses: c.data.recommendedCourses }));
-    const paths = suggestedPaths(graph).map(toCourses);
-    const starts = toCourses(startingPoints(graph));
+    const graph = own.map(node);
+    // The Subject's own paths come first: the home page's "start here" Course is the first one on them.
+    const paths = [...suggestedPaths(graph), ...pathsFromOtherSubjects(graph, all)].map(toCourses);
+    const elsewhere = new Set(graph.filter((c) => comesFromElsewhere(c, graph, all)).map((c) => c.id));
+    const starts = toCourses(startingPoints(graph).filter((id) => !elsewhere.has(id)));
     return { subject, courses: own, paths, starts };
   });
 }

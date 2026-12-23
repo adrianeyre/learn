@@ -1,0 +1,140 @@
+---
+title: "State & Reducers"
+description: "Give the café a typed state that every node can read and update safely, and use a reducer so one node's work never wipes out another's."
+estimatedMinutes: 15
+recommendedLessons:
+  - langgraph/what-is-langgraph
+  - clean-code/type-hints-for-readers
+relatedCheatsheets:
+  - langgraph-essentials
+lastVerified:
+  date: 2026-12-23
+  tools:
+    Python: '3.15'
+    LangGraph: '1.3.6'
+    LangChain: '1.7.1'
+    Git: '2.54'
+---
+
+<Overview>
+A customer orders a cheese toastie and a flat white. One step of the graph adds the food, the next adds the drink, and the customer gets… only a coffee. Nothing crashed, and there was no error message. The second step simply wrote over what the first had done.
+
+That bug comes from how a graph's steps share what they know. They don't pass values to each other directly. They all read and write one shared **state**, and each key in the state has a rule for what happens when a node writes to it. Get the rule right and steps can work together without knowing about each other. Get it wrong and work quietly goes missing.
+
+In this Lesson you'll describe the state with a `TypedDict`, see what nodes read and return, and learn the two rules: **overwrite** and **combine**. You'll also meet `MessagesState`, the ready-made state nearly every agent uses, and see how to keep a graph's private notes out of its answer.
+
+In the Terminal Lab you'll run the order that loses its toastie, add a **reducer** to fix it, and watch how messages are joined up.
+</Overview>
+
+<Step id="state-is-shared" title="State is a shared notepad">
+Think of the state as one notepad on the café's counter. Every node can read all of it. When a node finishes, it hands in a note saying only what changed, and LangGraph updates the notepad before the next node starts.
+
+You describe the notepad with a `TypedDict`, a dictionary whose keys and types are written down:
+
+```python caption="The order's state and its first node, from cafe/order.py at lesson-2-start"
+class Order(TypedDict, total=False):
+    food: str
+    drink: str
+    items: list[str]
+
+
+def add_food(state: Order) -> Order:
+    return {"items": [state["food"]]}
+```
+
+`add_food` reads `food` and returns a **partial update**: just `items`. It doesn't return the whole state, and it doesn't change `state` directly. Return only what you changed. If you change the dictionary you were given, LangGraph may never see it, so it won't be saved.
+</Step>
+
+<Step id="overwrite-or-combine" title="Overwrite or combine">
+What happens when a second node writes to a key that already has a value? By default, the new value **overwrites** the old one. So this happens to the order:
+
+| Step | The node returns | `items` afterwards |
+| --- | --- | --- |
+| `add_food` | `["cheese toastie"]` | `["cheese toastie"]` |
+| `add_drink` | `["flat white"]` | `["flat white"]` |
+
+The toastie is gone. To keep both, give the key a **reducer**: a function that takes the old value and the new one, and returns what to keep. You attach it to the type with `Annotated`:
+
+```python caption="A reducer on items, from cafe/order.py at lesson-2-done"
+items: Annotated[list[str], operator.add]
+```
+
+`operator.add` is Python's `+` as a function, and `+` joins two lists. Now each node's list is added to the end of the one before. The nodes didn't change at all: only the rule did.
+
+Overwriting isn't wrong. It's right for anything with one current value, such as the customer's name or the order's total. Combining is right for things that build up, such as items, messages or errors. For each key, ask: **if two nodes write here, do I want the last one, or both?**
+
+In this Terminal Lab you'll see the bug, bring in the fix and see both items kept.
+
+<TerminalLab id="keep-every-item" />
+</Step>
+
+<Step id="messages-state" title="MessagesState: the state most agents use">
+An agent's state is mostly a conversation: a list of messages that grows. That needs a reducer, and LangGraph has one ready-made, called `add_messages`. The `MessagesState` class is a state with one key, `messages`, that already uses it:
+
+```python caption="Add your own keys to the ready-made MessagesState"
+class Conversation(MessagesState):
+    preferences: list[str]
+```
+
+`add_messages` does two things a plain `+` doesn't:
+
+- **It adds new messages to the end**, like `operator.add`.
+- **It replaces a message that has the same id.** Every message gets an id, so a node can correct one that's already there instead of adding a second copy.
+
+You saw both at the end of the Lab: the reply was added, then "A tea, please" was replaced by "A hot chocolate, please" in the same place. The café will use that in Lesson 6, when a manager changes the amount of a refund.
+</Step>
+
+<Step id="input-output-private" title="What goes in, what comes out, and what stays private">
+So far everyone sees everything. That's fine for a small graph, but the order at `lesson-2-done` keeps a running total in pence that customers don't need. You can describe three things separately:
+
+```python caption="Separate input and output, from cafe/order.py at lesson-2-done"
+class OrderIn(TypedDict):
+    food: str
+    drink: str
+
+
+class OrderOut(TypedDict):
+    items: list[str]
+    total: str
+
+
+class Order(OrderIn, OrderOut):
+    items: Annotated[list[str], operator.add]
+    pence: Annotated[int, operator.add]
+
+
+graph = StateGraph(Order, input_schema=OrderIn, output_schema=OrderOut)
+```
+
+- `input_schema` is what the caller must send.
+- `output_schema` is what the caller gets back.
+- `Order` is everything the nodes share. `pence` is in neither of the others, so it's **private**: nodes can use it, but it never appears in the answer.
+
+Private doesn't mean secret. LangGraph still saves private keys, so never put a card number or a password in any state.
+</Step>
+
+<Step id="try-it-yourself" title="Try it yourself">
+On your own computer, at `lesson-2-done`:
+
+<TryIt>
+
+```bash caption="Order two different things and check both are kept"
+python -m cafe order scone tea
+```
+
+```bash caption="Read the state, and find the two keys that have a reducer"
+sed -n '/^class OrderIn/,/^def add_food/p' cafe/order.py
+```
+
+</TryIt>
+
+Take the reducer off `pence`, so it says `pence: int`, and run the order again. Before you do, write down what you expect the total to be. Then put it back.
+</Step>
+
+<KeyPoints>
+- The state is shared by every node. A node reads what it needs and returns only the keys it changed.
+- By default a new value overwrites the old one. A reducer, attached with `Annotated`, combines them instead.
+- For each key, ask whether you want the last value or all of them.
+- `MessagesState` has a `messages` key whose reducer adds new messages, and replaces one with the same id.
+- `input_schema` and `output_schema` say what goes in and what comes out. Private keys are hidden from the caller, but still saved.
+</KeyPoints>

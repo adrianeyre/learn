@@ -1,0 +1,148 @@
+---
+title: "Branching & Loops"
+description: "Send each café request to the right desk with conditional edges and Command, and write loops that always stop, with a recursion limit to catch the ones that don't."
+estimatedMinutes: 16
+recommendedLessons:
+  - langgraph/state-and-reducers
+  - ai-agents-and-tool-use/the-agent-loop
+relatedCheatsheets:
+  - langgraph-essentials
+lastVerified:
+  date: 2026-12-23
+  tools:
+    Python: '3.15'
+    LangGraph: '1.3.6'
+    Git: '2.54'
+---
+
+<Overview>
+So far every run takes the same road from start to end. Real requests don't. "What cakes do you have?" is a question for the menu. "A table for two, please" belongs to bookings. "Can I order a scone?" goes to orders, unless the scones have sold out. A graph has to **choose**, and that's what makes it more than a list of steps.
+
+Some work also has to **repeat**. The kitchen bakes trays of scones until there are enough. An agent calls tools until it can answer. A loop is just an arrow that goes back to an earlier step, and it needs a way out. A loop that never finds its way out can run all night, and if it calls a model each time round, it can cost real money while you sleep.
+
+In this Lesson you'll write a **routing function** that picks the next node, use `Command` to update the state and choose the next node in one go, and build a loop with a condition for stopping. You'll also meet the **recursion limit**, the safety net for a loop that goes wrong.
+
+In the Terminal Lab you'll send requests to different desks, run a baking loop that misses its exit, read the `GraphRecursionError` it causes, and fix it.
+</Overview>
+
+<Step id="conditional-edges" title="Conditional edges choose the next node">
+A normal edge always goes to the same place. A **conditional edge** asks a function where to go:
+
+```python caption="A routing function and its conditional edge, from cafe/desks.py"
+def choose_desk(state: Request) -> Literal["menu", "bookings", "orders"]:
+    text = state["text"].lower()
+    if "table" in text or "book" in text:
+        return "bookings"
+    if "order" in text:
+        return "orders"
+    return "menu"
+
+
+graph.add_conditional_edges(START, choose_desk)
+```
+
+`choose_desk` is a **routing function**. It reads the state and returns the name of a node. It changes nothing, so you can test it like any other function, with no graph at all.
+
+The `Literal[...]` type lists every answer it can give. Python doesn't enforce it when the graph runs, but LangGraph reads it to draw the diagram, and your editor uses it to spot a misspelt name.
+
+This router looks for words, because that's quick, free and gives the same answer every time. A router can also ask a model to choose, which copes with more ways of saying things but costs a call and can be wrong. Start with plain code, and use a model when plain code isn't enough.
+</Step>
+
+<Step id="command" title="Command: update and choose together">
+Sometimes the step that works something out is also the best one to decide what comes next. The orders desk has to find which item the customer wants, then go one way if there's some left and another if there isn't. With a routing function you'd do that work twice. A `Command` does both at once:
+
+```python caption="The orders desk returns a Command, from cafe/desks.py at lesson-3-done"
+def orders(state: Request) -> Command[Literal["take_order", "sold_out"]]:
+    item = next((name for name in STOCK if name in state["text"].lower()), "tea")
+    return Command(update={"item": item}, goto="take_order" if STOCK[item] else "sold_out")
+```
+
+- `update` is the partial update, just like a normal node returns.
+- `goto` is the name of the next node.
+
+Which should you use?
+
+| Use | When |
+| --- | --- |
+| A normal edge | The next step is always the same |
+| A conditional edge | The choice only needs to **read** the state |
+| `Command` | The node has just worked something out, and the choice depends on it |
+
+Don't give a node both a `Command` and a normal edge. The `goto` doesn't cancel the edge, so both next steps would run.
+</Step>
+
+<Step id="loops" title="Loops need a way out">
+A loop is a conditional edge that can go back to a node that has already run:
+
+```python caption="A baking loop that can miss its exit, from cafe/baking.py at lesson-3-start"
+def bake_a_tray(state: Baking) -> dict:
+    return {"baked": state["baked"] + TRAY}
+
+
+def enough(state: Baking) -> Literal["bake_a_tray", "__end__"]:
+    return END if state["baked"] == state["wanted"] else "bake_a_tray"
+
+
+graph.add_conditional_edges("bake_a_tray", enough)
+```
+
+A tray holds 5 scones. Ask for 10 and it works: 5, 10, stop. Ask for 12 and the count goes 5, 10, 15, 20… It never **equals** 12, so the loop never stops. The bug hides until someone asks for an awkward number.
+
+The fix is one character: `>=` rather than `==`. Conditions such as "at least", "no more than" and "or we've tried 3 times" are safer than "exactly", because they can't be stepped over.
+</Step>
+
+<Step id="recursion-limit" title="The recursion limit catches runaway loops">
+Even a careful loop can have a bug, so give every run a **recursion limit**: the most steps it may take before LangGraph stops it with a `GraphRecursionError`.
+
+```python caption="Give a run at most 8 steps"
+graph.invoke({"wanted": 12, "baked": 0}, {"recursion_limit": 8})
+```
+
+Set it yourself. In the version these Lessons use, the default is 10,007 steps, which is far too many to protect you: an agent that makes a model call on every other step would make about 5,000 calls before it stopped. Work out what a normal run needs, add some room, and use that.
+
+The error message suggests raising the limit. Read that with care. If a normal run really needs more steps, raise it. If the graph is going round in circles, a bigger number only makes it go round for longer. Look at the exit condition first.
+
+In this Terminal Lab you'll try the desks and find out why 12 scones are harder than 10.
+
+<TerminalLab id="desks-and-trays" />
+</Step>
+
+<Step id="read-the-diagram" title="Check the routes in the diagram">
+You've seen that `draw` prints a graph as text. It's most useful once a graph has branches. In the diagram, `-->` is a normal edge and `-.->` is one that's chosen when the graph runs.
+
+Look for three things:
+
+- **A node with no arrow in.** Nothing can reach it.
+- **A missing arrow.** If a route you wrote isn't there, its name is probably missing from the `Literal[...]`.
+- **A loop with only one way out of its deciding node.** It needs an arrow back, and an arrow on.
+
+The diagram shows where a graph **can** go, not where it **did** go. For that, watch the updates as it runs, as the café's commands do.
+</Step>
+
+<Step id="try-it-yourself" title="Try it yourself">
+On your own computer, at `lesson-3-done`:
+
+<TryIt>
+
+```bash caption="Send some requests of your own"
+python -m cafe desks "Can I book a table for four?"
+python -m cafe desks "I want to order a hot chocolate"
+```
+
+```bash caption="A sensible loop can still need more steps than you allow"
+python -m cafe bake 60
+python -m cafe bake 60 --limit 20
+```
+
+</TryIt>
+
+Now try "I'd like to order a table for two". Which desk gets it, and is that right? Look at the order of the checks in `choose_desk` to see why. Can you think of a request it would get wrong?
+</Step>
+
+<KeyPoints>
+- A conditional edge calls a routing function, which reads the state and returns the name of the next node.
+- `Command(update=..., goto=...)` updates the state and chooses the next node together.
+- Every loop needs a way out it can't step over, such as `>=` rather than `==`.
+- Set `recursion_limit` for each run. The default is far too high to protect you from a runaway loop.
+- When you see a `GraphRecursionError`, check the exit condition before you raise the limit.
+</KeyPoints>

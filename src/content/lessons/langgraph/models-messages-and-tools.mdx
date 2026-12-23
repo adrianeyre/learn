@@ -1,0 +1,150 @@
+---
+title: "Models, Messages & Tools"
+description: "Rebuild the café's agent loop as a graph of two nodes, a model and its tools, see what happens when a tool fails, and compare it with LangChain's ready-made agent."
+estimatedMinutes: 17
+recommendedLessons:
+  - langgraph/branching-and-loops
+  - ai-agents-and-tool-use/the-agent-loop
+  - ai-agents-and-tool-use/designing-good-tools
+relatedCheatsheets:
+  - langgraph-essentials
+lastVerified:
+  date: 2026-12-23
+  tools:
+    Python: '3.15'
+    LangGraph: '1.3.6'
+    LangChain: '1.7.1'
+    Git: '2.54'
+---
+
+<Overview>
+Ask the café's assistant whether there's any lemon cake left, and a model on its own can only shrug. It learned from text written long ago, so it can't know what's on the counter this afternoon. To answer, it needs a **tool**: a function it can ask your code to run.
+
+You met this loop in AI Agents & Tool Use. The model asks for a tool, your code runs it, the result goes back to the model, and round it goes until the model has an answer. In that Course you wrote the loop by hand. Now you know what nodes, edges and state are, you can see the same loop as a very small graph: a **model** node and a **tools** node, with an arrow each way.
+
+In this Lesson you'll look at messages and chat models, turn functions into tools with `@tool`, and join the two nodes with LangGraph's ready-made parts. You'll see what should happen when a tool fails, and you'll meet `create_agent`, which builds the whole graph for you.
+
+In the Terminal Lab you'll ask about lemon cake with no tools, add the stock tool, watch the call and its result, then ask the ready-made agent the same thing and compare.
+</Overview>
+
+<Step id="messages" title="Four kinds of message">
+A chat model takes a list of **messages** and returns one more. LangChain has a class for each kind:
+
+| Class | Who it's from | At the café |
+| --- | --- | --- |
+| `SystemMessage` | You, the developer | "You are Ask the Café. Answer briefly and kindly." |
+| `HumanMessage` | The customer | "Is there any lemon cake left?" |
+| `AIMessage` | The model | An answer, or a request to use tools |
+| `ToolMessage` | Your code | "3 × lemon cake left" |
+
+A model remembers nothing between calls. Each time, you send the whole conversation again. That's why the state holds a growing list of messages, and why `MessagesState` from Lesson 2 fits so well.
+
+An `AIMessage` that wants a tool has little or no text. Instead it has `tool_calls`: a list with the tool's name, its arguments and an id. The `ToolMessage` that answers it carries the same id, so the model can tell which result belongs to which call.
+</Step>
+
+<Step id="tools" title="Turn a function into a tool">
+Put `@tool` above an ordinary function:
+
+```python caption="The stock tool, from cafe/tools.py at lesson-4-done"
+@tool
+def check_stock(item: str) -> str:
+    """How many of a menu item are left. Only looks: it doesn't save any."""
+    return f"{shop.current.left(item)} × {item} left"
+```
+
+`@tool` reads three things and describes them to the model: the function's **name**, its **type hints** and its **docstring**. So they aren't just for tidy code. They're the only instructions the model gets about when and how to use the tool. Designing Good Tools in AI Agents & Tool Use covers how to write them well.
+
+Then tell the model which tools it may ask for:
+
+```python caption="The model node, from cafe/agent.py at lesson-4-done"
+def model(state: MessagesState) -> dict:
+    with_tools = chat_model().bind_tools(TOOLS)
+    return {"messages": [with_tools.invoke([SystemMessage(SYSTEM), *state["messages"]])]}
+```
+
+`bind_tools` sends the descriptions with every call. It doesn't let the model run anything. The model can only ask, and your code decides.
+</Step>
+
+<Step id="two-nodes" title="The agent loop is two nodes">
+Here's the whole agent:
+
+```python caption="The agent's graph, from cafe/agent.py at lesson-4-done"
+graph = StateGraph(MessagesState)
+graph.add_node("model", model)
+graph.add_node("tools", ToolNode(TOOLS, handle_tool_errors=explain))
+graph.add_edge(START, "model")
+graph.add_conditional_edges("model", tools_condition)
+graph.add_edge("tools", "model")
+```
+
+Two parts come ready-made from `langgraph.prebuilt`:
+
+- **`ToolNode`** reads the last message, runs every tool it asks for, and adds a `ToolMessage` for each result.
+- **`tools_condition`** is a routing function. If the last message asks for a tool, it returns `"tools"`. If not, the model has answered, so it returns `END`.
+
+That's a loop with a way out, just like the baking loop. The model decides when to leave, which is why an agent needs a recursion limit even more than the scones did.
+
+In this Terminal Lab you'll build up to that agent.
+
+<TerminalLab id="lemon-cake" />
+</Step>
+
+<Step id="when-a-tool-fails" title="When a tool fails">
+Someone asks for unicorn cake, which the café doesn't sell. The tool raises a `ShopError`. What should happen next?
+
+If the model is told what went wrong, it can put it right: try another item, or apologise. So send the error back as a `ToolMessage`, marked as an error. That's what `explain` does:
+
+```python caption="Turn the café's own errors into a message the model can use"
+def explain(error: ShopError) -> str:
+    return f"Error: {error}"
+```
+
+LangGraph reads the type hint, `ShopError`, and only sends **those** errors to `explain`. Anything else, such as a spelling mistake in your code, still stops the run. That's on purpose. The model can't fix a bug, and you'd never find out about it if the model politely apologised instead.
+
+Without `handle_tool_errors`, `ToolNode` tells the model about arguments of the wrong type, and lets every other error stop the run.
+
+Be careful what an error says. The model reads it, and may repeat it to the customer, so leave out passwords, file paths and other people's details.
+</Step>
+
+<Step id="create-agent" title="The ready-made version">
+This loop is so common that LangChain has written it for you:
+
+```python caption="The same agent with create_agent, from cafe/agent.py"
+create_agent(chat_model(), TOOLS, system_prompt=SYSTEM, middleware=[explain_failures])
+```
+
+`create_agent` returns a LangGraph graph with the same two nodes, so everything you learn next works with it too: saving, pausing and streaming. You change what it does with **middleware**, functions that run around each model call or tool call. Here, `explain_failures` does the job of `explain`.
+
+Which should you choose?
+
+- **Use `create_agent`** when your agent is a model and some tools, and middleware covers what you need. That's most agents.
+- **Build the graph** when the steps matter: fixed steps before or after the model, different routes for different requests, or work that runs in parallel.
+
+This Course builds its own graph, because the café needs those extra steps, and because it's much easier to fix a ready-made agent once you know what's inside.
+</Step>
+
+<Step id="try-it-yourself" title="Try it yourself">
+On your own computer, at `lesson-4-done`:
+
+<TryIt>
+
+```bash caption="Ask for something the café doesn't sell, and read the line with the ✗"
+python -m cafe agent "Is there any unicorn cake left?"
+```
+
+```bash caption="Watch the agent go round the loop twice"
+python -m cafe agent "Find a table for 4 at 19:00 and book it for Priya"
+```
+
+</TryIt>
+
+Next, change `check_stock` in `cafe/tools.py` so it also says the price. `shop.MENU[item]` is the price in pence, and `shop.pounds()` turns it into pounds. The Practice Model's answer is scripted, so it won't mention the price, but you'll see your new text in the tool's result.
+</Step>
+
+<KeyPoints>
+- A chat model takes a list of messages and returns one more: either an answer, or a request to use tools.
+- `@tool` describes a function to the model from its name, type hints and docstring. `bind_tools` offers it, and your code runs it.
+- An agent loop is two nodes: the model, and a `ToolNode`, joined by `tools_condition` and an edge back.
+- Send errors the model can put right back to it as messages. Let bugs stop the run.
+- `create_agent` builds this graph for you. Build your own when you need extra steps or routes.
+</KeyPoints>

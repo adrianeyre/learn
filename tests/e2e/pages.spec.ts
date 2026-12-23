@@ -4,7 +4,7 @@ import { parse as parseYaml } from 'yaml';
 import { expect, test } from './fixtures';
 import { builtRoutes, expectNoAxeViolations, hydrated, sitemapPaths } from './helpers';
 import type { Page } from '@playwright/test';
-import { suggestedPaths } from '../../src/lib/content/suggested-path';
+import { pathsFromOtherSubjects, suggestedPaths } from '../../src/lib/content/suggested-path';
 
 const paths = sitemapPaths();
 /** Every built page, including ones the sitemap leaves out such as /404.html (#64). */
@@ -140,13 +140,15 @@ test('home page shows Subjects with released Courses and Topic Tags', async ({ p
   await expect(page).toHaveURL(/\/courses\/docker\/$/);
 
   // The Subject page keeps the Suggested Paths. They start at Docker, which Kafka and Kubernetes Fundamentals both recommend; built from Recommended Courses.
-  // Each Subject has its own Suggested Paths, built from its own released Courses.
-  const released = courseFiles
-    .filter((c) => c.subject === 'technology' && builtCourse(c.id))
-    .sort((a, b) => a.order - b.order);
-  const expected = suggestedPaths(
-    released.map((c) => ({ id: c.id, recommendedCourses: c.recommendedCourses ?? [] })),
-  ).map((path) => path.map((id) => released.find((c) => c.id === id)!.title));
+  // Each Subject has its own Suggested Paths, built from its own released Courses. Paths that start in another Subject,
+  // such as the one to LangGraph, come after them.
+  const everyCourse = courseFiles
+    .filter((c) => builtCourse(c.id))
+    .map((c) => ({ ...c, recommendedCourses: c.recommendedCourses ?? [] }));
+  const released = everyCourse.filter((c) => c.subject === 'technology').sort((a, b) => a.order - b.order);
+  const expected = [...suggestedPaths(released), ...pathsFromOtherSubjects(released, everyCourse)].map((path) =>
+    path.map((id) => everyCourse.find((c) => c.id === id)!.title),
+  );
   expect(expected[0]![0]).toBe('Docker');
   await page.goto('/subjects/technology/');
   expect(await pathTitles(page)).toEqual(expected);
@@ -975,6 +977,39 @@ test('the AI Agents & Tool Use Course is under Development Fundamentals and link
   await expect(overview).toContainText('Practice Model');
   const breadcrumb = page.getByRole('navigation', { name: 'Breadcrumb' });
   await expect(breadcrumb.getByRole('link')).toHaveText(['Home', 'Development Fundamentals']);
+});
+
+test('the LangGraph Course is under Technology, links to its Practice Repository and has a Suggested Path that starts in Development Fundamentals', async ({
+  page,
+}) => {
+  test.skip(!builtCourse('langgraph'), 'the LangGraph Course is not released');
+  await page.goto('/courses/langgraph/');
+  const overview = page.getByRole('region', { name: 'About this Course' });
+  await expect(overview.getByRole('link', { name: 'practice repository instructions' })).toHaveAttribute(
+    'href',
+    'https://github.com/adrianeyre/learn/tree/main/src/practice/langgraph-practice',
+  );
+  await expect(overview).toContainText('bash learn/src/practice/langgraph-practice/setup.sh');
+  await expect(overview).toContainText('No Lesson needs an AI provider, an account or an API key.');
+  const breadcrumb = page.getByRole('navigation', { name: 'Breadcrumb' });
+  await expect(breadcrumb.getByRole('link')).toHaveText(['Home', 'Technology']);
+
+  await page.goto('/');
+  const card = page
+    .getByRole('listitem')
+    .filter({ has: page.getByRole('link', { name: 'LangGraph', exact: true }) })
+    .filter({ has: page.getByRole('list', { name: 'Topic Tags' }) });
+  await expect(card.getByRole('list', { name: 'Topic Tags' }).getByRole('listitem')).toHaveText(['AI', 'Architecture']);
+  await expect(card).toContainText('Good to learn AI Agents & Tool Use first');
+
+  // Its path starts with the AI Courses, which are in another Subject (PRD §5.2).
+  await page.goto('/subjects/technology/');
+  expect(await pathTitles(page)).toContainEqual([
+    'How LLMs Work',
+    'Building with LLMs',
+    'AI Agents & Tool Use',
+    'LangGraph',
+  ]);
 });
 
 test('the Secure Coding Course is under Development Fundamentals and links to its Practice Repository', async ({

@@ -1,0 +1,160 @@
+---
+title: LangGraph Essentials
+description: LangGraph in Python on two pages. Install it, describe the state and its reducers, join nodes with edges, choose routes with Command, run work in parallel with Send, add tools, stream, retry and test, and choose between the Graph API and the Functional API.
+lastVerified:
+  date: 2026-12-23
+  tools:
+    Python: '3.15'
+    LangGraph: '1.3.6'
+    LangChain: '1.7.1'
+---
+
+## Install
+
+Needs Python 3.12 or newer. Nothing here needs an AI account: `chat_model()` stands for any LangChain chat model.
+
+```bash caption="A virtual environment, LangGraph, LangChain and the SQLite checkpointer"
+python3 -m venv .venv && source .venv/bin/activate
+pip install langgraph langchain
+pip install langgraph-checkpoint-sqlite
+pip show langgraph | grep Version
+```
+
+## A graph from start to finish
+
+```python caption="State, nodes, edges, compile, invoke"
+import operator
+from typing import Annotated, TypedDict
+from langgraph.graph import END, START, StateGraph
+
+class Order(TypedDict, total=False):
+    # No reducer: the newest value wins
+    name: str
+    # A reducer: keep them all
+    items: Annotated[list[str], operator.add]
+
+def add_tea(state: Order) -> Order:
+    return {"items": ["tea"]}  # only what changed
+
+graph = StateGraph(Order)
+graph.add_node("add_tea", add_tea)
+graph.add_edge(START, "add_tea")
+graph.add_edge("add_tea", END)
+app = graph.compile()
+
+app.invoke({"name": "Sam", "items": ["scone"]})
+# {'name': 'Sam', 'items': ['scone', 'tea']}
+print(app.get_graph().draw_mermaid())
+```
+
+`StateGraph` also takes `input_schema=` and `output_schema=`, and `compile` takes `checkpointer=` and `store=`. `MessagesState` has a `messages` key whose reducer, `add_messages`, adds new messages and **replaces** one with the same id.
+
+## Choosing what runs next
+
+| You want | Write |
+| --- | --- |
+| Always the same next step | `graph.add_edge("a", "b")` |
+| A choice that only reads the state | `graph.add_conditional_edges("a", route)`, where `route(state)` returns a node's name |
+| To update and choose together | `return Command(update={"item": "tea"}, goto="b")` |
+| Two nodes at once | Two edges out of the same node |
+| To wait for several nodes | `graph.add_edge(["a", "b"], "c")` |
+| One task for each item in a list | `route` returns `[Send("check", {"item": i}) for i in state["items"]]` |
+
+- Say where a function can go: `-> Literal["b", "__end__"]` or `-> Command[Literal["b"]]`. The diagram uses it.
+- A loop needs a way out it can't step over: `>=`, not `==`.
+- Nodes that run together and write to the same key need a **reducer**, or you get an `InvalidUpdateError`.
+
+```python caption="Set limits on every run"
+limits = {"recursion_limit": 20, "max_concurrency": 5}
+app.invoke(order, limits)
+```
+
+## Tools and the agent loop
+
+```python caption="An agent is a model node and a tools node"
+# The model reads the name, types and docstring
+@tool
+def check_stock(item: str) -> str:
+    """How many of a menu item are left."""
+    return f"3 × {item} left"
+
+TOOLS = [check_stock]
+
+def model(state: MessagesState) -> dict:
+    llm = chat_model().bind_tools(TOOLS)
+    return {"messages": [llm.invoke(state["messages"])]}
+
+tools = ToolNode(TOOLS, handle_tool_errors=explain)
+graph = StateGraph(MessagesState)
+graph.add_node("model", model)
+graph.add_node("tools", tools)
+graph.add_edge(START, "model")
+# To "tools" if the model asked for one, or END
+graph.add_conditional_edges("model", tools_condition)
+graph.add_edge("tools", "model")
+```
+
+- `explain(error: ShopError) -> str` turns **your own** errors into a message for the model. Other errors stop the run.
+- Ready-made: `create_agent(chat_model(), [check_stock], system_prompt="…", middleware=[…])`.
+- Imports: `from langchain_core.tools import tool`, `from langgraph.prebuilt import ToolNode, tools_condition`, `from langchain.agents import create_agent`, `from langgraph.types import Command, Send, RetryPolicy, interrupt`.
+
+## Streaming
+
+`for update in app.stream(start, config, stream_mode="updates")`. The async version is `astream()`.
+
+| `stream_mode=` | You get | Good for |
+| --- | --- | --- |
+| `values` | The whole state after each step | Fixing bugs |
+| `updates` | What each node returned | A list of finished steps |
+| `messages` | `(piece, details)`: the model's words | A chat window |
+| `custom` | Whatever `get_stream_writer()("…")` was given | Progress in a slow step |
+
+A list of modes gives `(mode, data)` pairs. Add `subgraphs=True` to see inside subgraphs.
+
+## When things go wrong
+
+```python caption="Settings on the risky node"
+retry = RetryPolicy(retry_on=KitchenBusy, max_attempts=3)
+graph.add_node(
+    "send",
+    send,  # must be async def, for the timeout
+    retry_policy=retry,
+    timeout=30,  # seconds for each try
+    error_handler=apologise,  # after the last try
+)
+```
+
+Write the handler as `def apologise(state, error: NodeError)`: LangGraph finds the error argument by its type.
+
+A step can always run twice, so make side effects safe to repeat: save a request id in an **earlier** step.
+
+## Subgraphs and teams
+
+- States share keys? `graph.add_node("bookings", bookings_graph)`. Different states? Call it from a wrapper function.
+- Give the checkpointer to the outer graph only. Start with **one agent**: a team makes more model calls.
+
+## Graph API or Functional API?
+
+| Graph API: work you'd **draw** | Functional API: work you'd **list** |
+| --- | --- |
+| Many routes, teams, a checkpoint for every step | Mostly a straight line, or code you already have |
+| `StateGraph`, nodes, edges, reducers | `@entrypoint`, `@task`, `if` and `for` |
+
+```python caption="The Functional API: tasks run in parallel, and their results are saved"
+@task
+def count(item: str) -> int:
+    return len(item)
+
+@entrypoint(checkpointer=InMemorySaver())
+def check(items: list[str]) -> int:
+    futures = [count(i) for i in items]  # all start now
+    return sum(f.result() for f in futures)
+```
+
+Put side effects, model calls, random values and times in tasks: everything outside a task runs again on resume.
+
+## Testing
+
+- Nodes and routing functions are plain functions: `assert next_step(state) == "ask_person"`.
+- Give each test a new graph with a new `InMemorySaver`.
+- Check the path and the tools, not only the words. Use evals to judge a real model.

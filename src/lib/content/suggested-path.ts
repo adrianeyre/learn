@@ -123,3 +123,31 @@ export function startingPoints(courses: readonly PathCourse[]): string[] {
   }
   return linked.size ? courses.map((c) => c.id).filter((id) => !linked.has(id)) : [];
 }
+
+/**
+ * Suggested Paths that lead into a Subject from others (PRD §5.2): for each of the Subject's Courses whose Recommended
+ * Courses are all in other Subjects, every chain that ends at it, such as How LLMs Work → Building with LLMs →
+ * AI Agents & Tool Use → LangGraph. A Course that recommends any Course in its own Subject is already on a path there.
+ */
+export function pathsFromOtherSubjects(own: readonly PathCourse[], all: readonly PathCourse[]): string[][] {
+  const byId = new Map(all.map((c) => [c.id, c]));
+  return own
+    .filter((c) => comesFromElsewhere(c, own, all))
+    .flatMap((course) => {
+      const needed = new Set([course.id]);
+      for (const id of needed) {
+        for (const before of byId.get(id)?.recommendedCourses ?? []) if (byId.has(before)) needed.add(before);
+      }
+      return suggestedPaths(all.filter((c) => needed.has(c.id))).filter((path) => path.at(-1) === course.id);
+    });
+}
+
+/** True when a Course recommends Courses, and every one of them is in another Subject. */
+export function comesFromElsewhere(
+  course: PathCourse,
+  own: readonly PathCourse[],
+  all: readonly PathCourse[],
+): boolean {
+  const known = course.recommendedCourses.filter((id) => id !== course.id && all.some((c) => c.id === id));
+  return known.length > 0 && !known.some((id) => own.some((c) => c.id === id));
+}

@@ -1,0 +1,168 @@
+---
+title: "Getting Ready for Production"
+description: "Get the café's agent ready for real customers: choose where to save and how to run it, change a graph without losing paused conversations, tidy up old threads and set safe limits."
+estimatedMinutes: 19
+recommendedLessons:
+  - langgraph/the-cli-and-local-server
+  - ai-agents-and-tool-use/prompt-injection-and-permissions
+  - observability/traces-and-spans
+relatedCheatsheets:
+  - cli-and-local-server
+  - persistence-and-human-approval
+lastVerified:
+  date: 2026-12-23
+  tools:
+    Python: '3.15'
+    LangGraph: '1.3.6'
+    LangGraph CLI: '0.5.2'
+    Git: '2.54'
+---
+
+<Overview>
+The agent works, the tests pass and the café's owner would like it on the website by Friday. What could go wrong? Two customers write at the same moment, and the file they share is busy. A developer renames one node to something clearer, and eleven refunds that were waiting for a manager quietly disappear. Six months later there are two million checkpoints, and somebody's home address is in one of them.
+
+None of those is about the model being clever. They're about where things are saved, how the agent runs, and what happens on the day you change it.
+
+This last Lesson is a tour of what's different once real people depend on your agent. You'll choose a checkpointer and a way to run it, and find out which of them need a licence. You'll learn how to change a graph while conversations are paused, how to clean up, and which limits to set.
+
+In the Terminal Labs you'll generate a Dockerfile and read it. Then you'll rename a node while Sam's refund is waiting, watch the refund vanish without any error, and get it back.
+</Overview>
+
+<Step id="where-to-save" title="Choose where to save">
+| Saver | Use it for | Why not for everything? |
+| --- | --- | --- |
+| `InMemorySaver` | Tests | Everything goes when the program stops, and two copies of the program can't share it |
+| `SqliteSaver` | One program on one computer | Only one program can write at a time, and other computers can't reach the file |
+| `PostgresSaver` | A real service | You have a database to run, back up and keep secure |
+
+Move from SQLite to PostgreSQL when you need **more than one copy** of your program running, when many people write at once, or when losing the file would matter. The same goes for the store from Lesson 8: there's a `PostgresStore`.
+
+Moving is a small change in the code, because every checkpointer has the same methods. You swap it in one function, `cafe/saving.py`. Old conversations don't move by themselves, though, so choose early if you can. Run its `setup()` once to make the tables, and give conversations the same backups and access rules as any other customer data.
+</Step>
+
+<Step id="ways-to-run" title="Three ways to run it">
+| Question | In your own web service | Self-hosted Agent Server | Hosted for you |
+| --- | --- | --- | --- |
+| What is it? | Your own API calls `graph.invoke()` | The server from Lesson 15, on your computers | LangChain runs the server |
+| What do you look after? | Everything: API, queue, sign-in | The server, PostgreSQL and Redis | Your code |
+| Which licence? | LangGraph is under the MIT licence: free, with no key | Elastic License 2.0, and needs a **licence key** | A paid plan |
+
+Some details, checked in December 2026. They change, so check again before you decide:
+
+- **In your own service**, you need nothing but the library. Use `PostgresSaver`, and handle sign-in, streaming and long waits yourself. For a small agent this is often the simplest choice.
+- **A self-hosted Agent Server** needs a licence key and a LangSmith API key as well as its databases. It contacts LangChain's servers to check the licence and report usage, unless you arrange to run it cut off from the internet. LangChain's pricing page lists self-hosting under its Enterprise plan. The free `langgraph dev` is for development only.
+- **The hosted service** isn't part of LangChain's free plan. Your customers' conversations are kept on someone else's computers, so check that your privacy rules allow it.
+
+For the last two, the CLI builds a Docker image from your `langgraph.json`. You can read what would go into it without Docker, an account or a key.
+
+In this Terminal Lab you'll write that Dockerfile and look inside.
+
+<TerminalLab id="read-the-dockerfile" />
+</Step>
+
+<Step id="changing-a-graph" title="Change a graph while threads are paused">
+When you release a new version, some conversations will be half-way through. Their checkpoints say things like "next: `ask_person`". If your new version has no node with that name, there's nothing to run next. LangGraph doesn't raise an error. It finds nothing to do, and says that the run has finished.
+
+These changes are **safe**: adding a node, adding a key to the state that old conversations can do without, or changing what's inside a node, as long as its interrupts stay in the same order.
+
+These need **care**, because old checkpoints may depend on them:
+
+- **Renaming or removing a node** that a thread may be waiting at.
+- **Renaming or removing a key** in the state, or changing its type.
+- **Moving, adding or removing an `interrupt()`** in a node that's paused.
+
+The fix is the same as for any API that people rely on: keep the old name working until nobody needs it.
+
+```python caption="Both names lead to the same function, from cafe/agent.py at lesson-16-done"
+graph.add_node("manager_decides", manager_decides)
+graph.add_node("ask_person", manager_decides)  # conversations paused before the change wait here
+```
+
+New conversations use the new name, and the old ones finish under the old one. When no thread is waiting there any more, take it out. Before each release, try resuming a thread that was paused by the version that's running now. It's an easy test, and few people have it.
+
+In this Terminal Lab you'll lose a refund, and find it again.
+
+<TerminalLab id="rename-a-node" />
+</Step>
+
+<Step id="clean-up" title="Clean up old threads">
+A checkpoint is saved for every step of every conversation, and nothing deletes them unless you do. They take up space, slow down your backups and hold things people have told you.
+
+```python caption="Delete a conversation and all of its checkpoints"
+checkpointer.delete_thread("sam")
+```
+
+Decide how long you need conversations for, write it down, and run a job every night that deletes the older ones. Don't delete threads that are still waiting for a person. When a customer asks you to delete what you hold about them, remember **both** places: their threads, and their memories in the store.
+</Step>
+
+<Step id="limits" title="Permissions, secrets and limits">
+You've met each of these, here or in AI Agents & Tool Use. Before launch, check them all:
+
+- **Permissions.** Each tool should do as little as it can. Take the customer's name from your sign-in, never from the chat. Check that a person owns a thread before you open it.
+- **Approval.** Ordinary code decides what waits for a person, and a test proves it.
+- **Secrets.** Keep API keys in the environment, not in code, the state or a Docker image.
+- **Steps.** Set `recursion_limit` on every run. The default is far too high to protect you.
+- **Cost.** Limit how much each customer can use, and set a spending limit with your model provider.
+- **Time.** Give model calls and tools a timeout, and tell people when something fails.
+
+[Prompt Injection & Permissions](/technology/ai-agents-and-tool-use/prompt-injection-and-permissions/) explains why instructions in a prompt are never enough on their own.
+</Step>
+
+<Step id="tracing" title="Record what happened">
+When someone says "the agent refused my refund", you need to find that run. For each run, record:
+
+- the thread's id, the version of your code and when it happened
+- each step: which node, how long it took and how it ended
+- each model call: which model, and how many tokens it used
+- each tool call: its name, whether it worked, and who approved it
+- how the run finished: answered, paused, failed or hit a limit
+
+Leave out card numbers and passwords, and think hard before recording whole conversations. You can get most of this from `stream_mode="updates"` and send it to whatever you use for logs already. [Traces & Spans](/technology/observability/traces-and-spans/) in Observability shows how traces fit together.
+
+**LangSmith is optional.** LangChain's own service records LangGraph runs with very little set-up. It needs an account, and your customers' messages go to it, so treat it like any other company you share data with.
+</Step>
+
+<Step id="recap" title="What you've built">
+You started with two nodes that wrote a receipt. Ask the Café now:
+
+- keeps its state safely, and takes the right route (Lessons 2 to 4)
+- remembers conversations, waits for a person and can go back in time (Lessons 5 to 7)
+- knows its regulars, shows its progress and works on several things at once (Lessons 8 to 10)
+- hands work round a team, and survives a power cut (Lessons 11 and 12)
+- can be written as plain functions, tested and served over HTTP (Lessons 13 to 15)
+
+Nearly all of it came from one idea: **save the state after every step**.
+
+Where next? Take a script of your own that has to wait for somebody, and rebuild it with `interrupt()` and a SQLite file. Then:
+
+- [Your First Evals](/technology/building-with-llms/your-first-evals/), to measure a real model's answers
+- [Traces & Spans](/technology/observability/traces-and-spans/), to see what your agent does once it's live
+- [Why Containers?](/technology/docker/why-containers/), if the Dockerfile was new to you
+</Step>
+
+<Step id="try-it-yourself" title="Try it yourself">
+On your own computer, at `lesson-16-done`:
+
+<TryIt>
+
+```bash caption="See which conversations are saved, and delete one"
+python -m cafe threads
+python -m cafe threads --delete sam
+```
+
+```bash caption="Find both names for the same node"
+grep -n "manager_decides" cafe/agent.py
+```
+
+</TryIt>
+
+Write a page called "Before we launch" for an agent you'd like to build. For each limit in this Lesson, put a number, and who decided it.
+</Step>
+
+<KeyPoints>
+- Use an in-memory saver for tests, SQLite for one program, and PostgreSQL once you need several copies or many writers.
+- Running the library in your own service needs no key. A self-hosted Agent Server needs a licence key, and the hosted service a paid plan.
+- If you rename a node while threads wait at it, they're lost without an error. Keep the old name until none are left.
+- Delete old threads on a schedule, and remember the store when someone asks to be forgotten.
+- Set limits on steps, time and cost, keep secrets out of the state and the image, and record what each run did.
+</KeyPoints>

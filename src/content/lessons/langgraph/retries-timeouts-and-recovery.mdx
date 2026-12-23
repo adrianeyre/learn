@@ -1,0 +1,142 @@
+---
+title: "Retries, Timeouts & Recovery"
+description: "Keep an order safe when the kitchen is busy, silent or cut off: retry the right errors, stop waiting in time, resume after a crash, and never cook the same order twice."
+estimatedMinutes: 17
+recommendedLessons:
+  - langgraph/checkpoints-and-threads
+  - api-design/idempotency-and-safe-retries
+  - building-with-llms/errors-retries-and-rate-limits
+relatedCheatsheets:
+  - persistence-and-human-approval
+lastVerified:
+  date: 2026-12-23
+  tools:
+    Python: '3.15'
+    LangGraph: '1.3.6'
+    Git: '2.54'
+---
+
+<Overview>
+The café's agent sends an order to the kitchen's own computer. Usually it's fine. Sometimes the kitchen is too busy and says "try again". Sometimes it doesn't answer at all. And once, in the middle of an order for a cheese toastie, the power went off.
+
+Each of those needs a different answer. If it's busy, ask again in a moment. If it's silent, stop waiting. If it's really not going to work, tell the customer. And if the power goes, start again, but from where you left off and **without cooking a second toastie**.
+
+You could write all of that yourself, and it would soon be longer than the graph. LangGraph has a setting for each. You give a node a **retry policy**, a **timeout** and an **error handler**, and the checkpoints you already have let you resume.
+
+The last part, not cooking it twice, is yours to do, and it's the part most often forgotten. In the Terminal Lab you'll order from a pretend kitchen that goes wrong on purpose. You'll turn the power off, see two toasties appear, and fix it.
+</Overview>
+
+<Step id="retry" title="Retry errors that might go away">
+Some errors fix themselves: a busy service, a dropped connection. Trying again a moment later often works. Give the node a `RetryPolicy`:
+
+```python caption="Try up to three times, but only if the kitchen is busy"
+retry_policy=RetryPolicy(retry_on=KitchenBusy, max_attempts=3, initial_interval=0.1)
+```
+
+- `retry_on` says **which** errors to retry. Leave out the ones that will never fix themselves, such as an order for something that isn't on the menu. Trying again just wastes time.
+- `max_attempts` counts every try, so 3 means one try and two retries.
+- `initial_interval` is the wait, in seconds, before the first retry. Each wait after that is about twice as long, with a little chance mixed in so that a hundred customers don't all come back at the same moment.
+
+A retry runs the **whole node** again, from its first line, so keep the node small: one risky thing in each.
+</Step>
+
+<Step id="timeout" title="Stop waiting">
+A service that says "no" is easier to deal with than one that says nothing. Without a limit, a node waits for as long as it takes, and the customer waits too.
+
+```python caption="Give each try one second"
+graph.add_node("send_to_kitchen", send_to_kitchen, timeout=1)
+```
+
+The timeout is in seconds, and applies to each try. When time's up, the node fails with a `NodeTimeoutError`.
+
+**It only works on `async` nodes.** Python has no safe way to stop an ordinary function half-way, but it can stop an async one while it waits. That's why `send_to_kitchen` is written with `async def`. For an ordinary function, use the timeout of whatever you're calling: most libraries for web requests and models have one.
+
+One second suits a pretend kitchen. For a real model call, allow far more, perhaps a minute.
+</Step>
+
+<Step id="error-handler" title="When it's failed for good">
+After the last try, someone has to tell the customer. An **error handler** is a function that runs in place of the failed node's result:
+
+```python caption="Say sorry and finish, from cafe/kitchen.py at lesson-12-done"
+def apologise(state: KitchenOrder, error: NodeError) -> Command:
+    answer = f"Sorry, the kitchen can't make your {state['item']} just now. ({type(error.error).__name__})"
+    return Command(update={"answer": answer}, goto=END)
+```
+
+Attach it with `error_handler=apologise` on `add_node`. It gets the state and the error, and it can update the state and choose where to go. Keep the type hint `NodeError`: it's how LangGraph knows which argument is the error. The café's handler ends the run politely. Yours could ask a person, or try a second kitchen.
+
+With no handler, the error stops the run and comes out of `invoke()`. That's fine too, if your program is ready to catch it.
+</Step>
+
+<Step id="resume" title="Resume after a crash">
+None of that helps if the program itself stops. No code runs during a power cut. But the checkpoint from the last finished step is safely on the disk, so run the thread again with **no new input**:
+
+```python caption="Carry on from the last checkpoint"
+graph.invoke(None, config)
+```
+
+`None` means "nothing new, carry on". Finished steps don't run again. The step that was running when the power went starts again from its first line.
+
+How much could you lose? That depends on when checkpoints are written, which is the `durability` setting:
+
+| `durability` | When it saves | Trade-off |
+| --- | --- | --- |
+| `"exit"` | Only when the run ends or pauses | Fastest. A crash loses the whole run |
+| `"async"` (the default) | While the next step is already running | Quick, with a small chance of losing the last step |
+| `"sync"` | Before the next step starts | Safest, and a little slower |
+
+```python caption="Wait for each checkpoint to be saved"
+await graph.ainvoke(order, config, durability="sync")
+```
+
+Use `"sync"` when steps move money or place orders.
+</Step>
+
+<Step id="safe-to-repeat" title="Make side effects safe to repeat">
+Here's the trap. The kitchen took the order, and then the power went off, **before** the node could finish. The checkpoint doesn't know about the order. So when you resume, the node runs again and orders another toastie.
+
+You can't stop a step from running twice. You **can** make twice the same as once. Send an id with the order, and have the kitchen check whether it's seen that id before. This is called **idempotency**, and [Idempotency & Safe Retries](/technology/api-design/idempotency-and-safe-retries/) in API Design covers it from the kitchen's side.
+
+The id has to be the same on both tries. So where you make it matters:
+
+```python caption="Make the id in an earlier step, so it's saved before it's used"
+def take_order(state: KitchenOrder) -> KitchenOrder:
+    return {"item": state["item"].lower(), "request_id": uuid.uuid4().hex}
+
+
+async def send_to_kitchen(state: KitchenOrder, runtime: Runtime[PretendKitchen]) -> KitchenOrder:
+    return {"order_id": await runtime.context.cook(state["item"], state["request_id"])}
+```
+
+If `send_to_kitchen` made the id itself, it'd make a **new** one the second time, and the kitchen would cook again. In its own step, it's in a checkpoint before anything uses it.
+
+In this Terminal Lab you'll try each kind of trouble.
+
+<TerminalLab id="kitchen-trouble" />
+</Step>
+
+<Step id="try-it-yourself" title="Try it yourself">
+On your own computer, at `lesson-12-done`:
+
+<TryIt>
+
+```bash caption="A kitchen that stays busy, whatever you do"
+python -m cafe kitchen ola tea --mood down
+```
+
+```bash caption="Find every setting on the risky node"
+grep -A 8 '"send_to_kitchen",' cafe/kitchen.py
+```
+
+</TryIt>
+
+Change `max_attempts` to 2 and order with `--mood flaky`, which needs three tries. What does the customer see? Then think about a service you use at work. Which of its errors are worth retrying, and which aren't?
+</Step>
+
+<KeyPoints>
+- Retry only errors that may go away, a few times, waiting longer each time. A retry runs the whole node again.
+- `timeout` limits each try, and works only on `async` nodes.
+- An error handler runs when a node has failed for good, so the customer still gets an answer.
+- After a crash, run the thread again with `None` as the input. `durability="sync"` saves each step before the next one starts.
+- A step can always run twice, so make side effects safe to repeat, with an id saved in an earlier step.
+</KeyPoints>

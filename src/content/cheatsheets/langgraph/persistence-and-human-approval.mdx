@@ -1,0 +1,144 @@
+---
+title: Persistence & Human Approval
+description: Save, pause, resume and go back in time with LangGraph. Checkpointers and threads, reading and forking history, long-term stores, interrupt and Command resume, recovering from a crash, and the mistakes that lose work or do it twice.
+lastVerified:
+  date: 2026-12-23
+  tools:
+    Python: '3.15'
+    LangGraph: '1.3.6'
+    LangChain: '1.7.1'
+---
+
+## Two kinds of memory
+
+| Question | Checkpointer | Store |
+| --- | --- | --- |
+| Remembers | One conversation (a **thread**) | Facts that outlive a conversation |
+| Found by | `thread_id` | A namespace and a key |
+| Written | By LangGraph, after every step | By your code, when you decide |
+| For tests | `InMemorySaver` | `InMemoryStore` |
+| In one file | `SqliteSaver` | `SqliteStore` |
+| For a real service | `PostgresSaver` | `PostgresStore` |
+
+## Checkpointers and threads
+
+```python caption="Save every step, in a file"
+import sqlite3
+from langgraph.checkpoint.sqlite import SqliteSaver
+
+file = sqlite3.connect("cafe.db", check_same_thread=False)
+saver = SqliteSaver(file)
+app = graph.compile(checkpointer=saver)
+
+# Send only the new message
+sam = {"configurable": {"thread_id": "sam"}}
+app.invoke({"messages": [HumanMessage("Hello")]}, sam)
+
+saved = app.get_state(sam)
+saved.values      # what's known
+saved.next        # what runs next
+saved.interrupts  # what's waiting for a person
+
+# Delete every checkpoint in the thread
+saver.delete_thread("sam")
+```
+
+Use long random thread ids in a real app, and check that the signed-in person owns the thread.
+
+## Go back in time
+
+```python caption="Read the history, replay from a checkpoint, or fork from it"
+# It gives the newest first, so turn it round
+history = list(app.get_state_history(sam))[::-1]
+before = history[2]
+# .values .next .config .parent_config
+
+# Replay: run again from here
+app.invoke(None, before.config)
+
+# Fork: run again with one thing changed
+change = {"quantity": 2}
+branch = app.update_state(before.config, change)
+app.invoke(None, branch)
+```
+
+- The bad step is the one that ran **between** the last good checkpoint and the first bad one.
+- `update_state` goes through the reducers, and never changes the old checkpoint.
+- Steps **after** the checkpoint really run again: orders are placed and cards are charged. Work on a copy.
+
+## Pause for a person
+
+```python caption="Pause, then resume from any program that can reach the checkpoints"
+Next = Command[Literal["pay", "refuse"]]
+
+def ask_person(state: State) -> Next:
+    # What the person needs to see
+    answer = interrupt({"refund": state["pence"]})
+    # Side effects only below that line
+    yes = answer == "yes"
+    return Command(goto="pay" if yes else "refuse")
+
+app.invoke({"pence": 320}, sam)  # stops there
+app.get_state(sam).interrupts[0].value
+# {'refund': 320}
+
+# interrupt() now returns "yes"
+app.invoke(Command(resume="yes"), sam)
+```
+
+| Decision | What to do |
+| --- | --- |
+| **Approve** | Go on to the tools |
+| **Edit** | Replace the model's message with a corrected copy that has the **same id**, then go on |
+| **Reject** | Add a `ToolMessage` for **every** tool call, saying no, and go back to the model |
+
+With `create_agent`, use `HumanInTheLoopMiddleware(interrupt_on={"refund_order": True})` from `langchain.agents.middleware`.
+
+## Long-term memory
+
+```python caption="Write and read a store from a node"
+# One function decides whose memories
+def folder(run: Runtime[Customer]) -> tuple:
+    return ("customers", run.context.name)
+
+def remember(state: State, runtime: Runtime[Customer]):
+    milk = {"text": "oat milk"}
+    runtime.store.put(folder(runtime), "milk", milk)
+
+def recall(state: State, runtime: Runtime[Customer]):
+    found = runtime.store.search(folder(runtime))
+    texts = [memory.value["text"] for memory in found]
+    return {"preferences": texts}
+
+graph = StateGraph(State, context_schema=Customer)
+# Add the nodes and edges, and compile with store=
+
+# The app says who has signed in
+app.invoke(start, sam, context=Customer("sam"))
+```
+
+Save little, never save secrets, and let people see and delete what you keep: `store.delete(("customers", "sam"), "milk")`.
+
+## After a crash
+
+`app.invoke(None, config)` carries on from the last checkpoint. The step that was running starts again from its first line.
+
+| `durability=` | Saves | If it crashes |
+| --- | --- | --- |
+| `"exit"` | When the run ends or pauses | The whole run is lost |
+| `"async"` (default) | While the next step runs | Might lose the last step |
+| `"sync"` | Before the next step starts | Safest, and a little slower |
+
+## Mistakes to avoid
+
+| Mistake | What happens | Do this |
+| --- | --- | --- |
+| A side effect above `interrupt()` | It happens twice: the node runs again from its first line | Put it below, or in its own node |
+| `interrupt()` with no checkpointer | It stops, but can never be resumed | Compile with one, and pass a `thread_id` |
+| `interrupt()` inside a bare `except` | The pause is swallowed | Catch only the errors you expect |
+| Making a request id in the step that uses it | A new id on the second try, and two orders | Make it in an earlier step |
+| Renaming a node while threads wait at it | The run looks finished, with no error | Keep the old name too, until none are waiting |
+| The model decides what needs approval | A customer can talk it round | A routing function in ordinary code, with a test |
+| Secrets in the state | A copy in every later checkpoint | Take them out before the graph starts |
+| Trusting a name typed in the chat | One customer reads another's memories | Use the signed-in name, through the context |
+| Never deleting threads | They pile up, with people's details in them | A nightly job, and remember the store as well |

@@ -1,0 +1,115 @@
+---
+title: "Time Travel"
+description: "Read back every step of an order that went wrong, run it again from an earlier checkpoint, and change the past on a new branch to see if your fix would have worked."
+estimatedMinutes: 15
+recommendedLessons:
+  - langgraph/checkpoints-and-threads
+  - ai-agents-and-tool-use/tracing-and-debugging-agents
+relatedCheatsheets:
+  - persistence-and-human-approval
+lastVerified:
+  date: 2026-12-23
+  tools:
+    Python: '3.15'
+    LangGraph: '1.3.6'
+    Git: '2.54'
+---
+
+<Overview>
+Mei texted the café: "2 teas for table 4". Four teas arrived. The order is in the till and the tea is going cold, and someone has to work out what happened. Did Mei type the wrong number? Did a step misread it? Was the price wrong as well?
+
+With most programs you'd add some logging and hope it happens again. A graph with a checkpointer has already written down everything it knew after every step. You can read that history, find the exact step where a 2 became a 4, and even go back to just before it.
+
+LangGraph calls this **time travel**. There are three things you can do: **inspect** the history, **replay** a run from an old checkpoint, or **fork** it, which means changing something in the past and carrying on down a new branch. The original stays exactly as it was.
+
+In the Terminal Lab you'll find the bad step in Mei's order, fork from it with the right quantity, and compare the two results. You'll also learn why time travel isn't free: the steps you run again really do run again.
+</Overview>
+
+<Step id="inspect" title="Inspect: read the history">
+`get_state_history` gives you every checkpoint in a thread, **newest first**. The café turns the list round, so it reads like a story:
+
+```python caption="Every checkpoint, oldest first, from cafe/time_travel.py"
+def history(graph, config: dict) -> list[StateSnapshot]:
+    return list(graph.get_state_history(config))[::-1]
+```
+
+For each checkpoint you can see:
+
+- `values`: what the graph knew
+- `next`: which node was about to run
+- `config`: the checkpoint's own id, which you need for going back to it
+- `parent_config`: the checkpoint it came from
+
+Real checkpoint ids are long and random. The café's commands number them from 1 instead, so they're easier to read and type.
+
+To find a bad step, read down the list until a value is wrong. The culprit is the node that ran **between** the last good checkpoint and the first bad one.
+</Step>
+
+<Step id="fork" title="Fork: change the past on a new branch">
+Now you know which step went wrong. Would the order have come out right if that step had given the right answer? A **fork** finds out:
+
+```python caption="Change the state at a checkpoint and carry on, from cafe/time_travel.py"
+def fork(graph, config: dict, number: int, changes: dict) -> dict:
+    branch = graph.update_state(history(graph, config)[number - 1].config, changes)
+    return graph.invoke(None, branch)
+```
+
+1. `update_state` takes an old checkpoint and some changes. It saves a **new** checkpoint, and doesn't touch the old one.
+2. `invoke(None, branch)` carries on from there. `None` means "no new input, just keep going".
+
+The changes go through the state's reducers, exactly as if a node had returned them. So a change to `quantity` replaces it, but a change to a list that has a reducer is added to it.
+
+Your fork is now the newest thing in the thread, so the next run on that thread carries on from the fork. The original steps are still in the history.
+</Step>
+
+<Step id="replay" title="Replay: run it again from here">
+A **replay** is a fork with no changes. You run the graph from an old checkpoint and see what happens this time:
+
+```python caption="Run again from a checkpoint, from cafe/time_travel.py"
+def replay(graph, config: dict, number: int) -> dict:
+    return graph.invoke(None, history(graph, config)[number - 1].config)
+```
+
+It's most useful after you change the **code**. Fix the node, replay from just before it, and see if the same input now gives the right answer, without repeating the slow or costly steps that came earlier.
+
+With a real model, a replay can give a different answer, because models vary. It's a new run from an old starting point, not a recording.
+</Step>
+
+<Step id="side-effects" title="Replayed steps really happen">
+Nodes **before** the checkpoint don't run again: their results are already saved. Nodes **after** it do run again, for real. If one of them places an order, there'll be another order. If it charges a card, the card is charged again.
+
+Before you replay or fork, look at what comes next and ask what it touches. You can:
+
+- work on a **copy** of the checkpoints, with the tools pointed at a test shop
+- choose a checkpoint, and stop **before** the step with the side effect
+- make side effects **safe to repeat**, which Lesson 12 covers
+
+In this Terminal Lab you'll track down the extra teas, and see what your time travel did to the till.
+
+<TerminalLab id="too-many-teas" />
+</Step>
+
+<Step id="try-it-yourself" title="Try it yourself">
+On your own computer, at `lesson-7-done`:
+
+<TryIt>
+
+```bash caption="Place an order, then fork it to make it a big one"
+python -m cafe reset
+python -m cafe takeaway priya "3 teas for table 6"
+python -m cafe fork priya 3 --quantity 30
+python -m cafe history priya
+```
+
+</TryIt>
+
+Read the last column of the history. Which checkpoint did the branch come from? Then fork from checkpoint 4 instead of 3, and look at the total. Why is it wrong now? Think about which step works out the price, and whether it ran again.
+</Step>
+
+<KeyPoints>
+- `get_state_history` lists every checkpoint, newest first: what was known, and what was about to run.
+- The bad step is the node that ran between the last good checkpoint and the first bad one.
+- `update_state` makes a new branch from an old checkpoint, and the original stays as it was.
+- To replay, run with `None` as the input and an old checkpoint's config. It suits testing a fix to your code.
+- Steps after the checkpoint really run again, side effects included.
+</KeyPoints>
