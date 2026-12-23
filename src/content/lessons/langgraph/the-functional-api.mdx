@@ -1,0 +1,142 @@
+---
+title: "The Functional API"
+description: "Write the café's refund flow as ordinary Python functions, with if statements in place of edges, and still save, pause and resume it. Then decide which style suits your project."
+estimatedMinutes: 15
+recommendedLessons:
+  - langgraph/human-approval
+  - langgraph/running-work-in-parallel
+relatedCheatsheets:
+  - langgraph-essentials
+lastVerified:
+  date: 2026-12-23
+  tools:
+    Python: '3.15'
+    LangGraph: '1.3.6'
+    Git: '2.54'
+---
+
+<Overview>
+Here's a refund, the way you'd explain it to a new colleague. Look up the order. Look up the customer. Ask a manager. If they say yes, pay it back. If not, don't. That's five short lines. As a graph, it's a state class, five nodes, a routing function and a page of `add_edge`.
+
+Sometimes the graph is worth it. Sometimes you'd just like to write the five lines. LangGraph's **Functional API** lets you do that. You write an ordinary function, with `if`, `for` and variables, and mark two things: the function that is the whole workflow, and the steps inside it that are worth saving.
+
+You keep the good parts. It still saves its progress, still pauses with `interrupt()`, still resumes from a different program, and can still run steps in parallel. What you've been using until now is called the **Graph API**, and both run on the same machinery underneath, so everything you know about threads and checkpoints still holds.
+
+In the Terminal Lab you'll run the refund flow written as functions, pause it, resume it, and check that finished work isn't done again. Then you'll be able to say which style suits which job.
+</Overview>
+
+<Step id="entrypoint-and-task" title="Two decorators: entrypoint and task">
+```python caption="A step worth saving, and the workflow that uses it"
+@task
+def pay_back(order_id: str, pence: int) -> str:
+    shop.current.refund(order_id, pence)
+    return shop.pounds(pence)
+
+
+@entrypoint(checkpointer=checkpointer)
+def refund(request: dict) -> str:
+    ...
+```
+
+- **`@entrypoint`** marks the function that is the whole workflow. It takes one argument, the input, and gives you something with `invoke()` and `stream()`, just like a compiled graph.
+- **`@task`** marks a step. When a task finishes, its **result is saved**.
+
+There's no state class, no reducers and no edges. The variables in your function are the state, and the order of the lines is the order of the steps.
+</Step>
+
+<Step id="futures" title="Tasks give you futures">
+Calling a task doesn't give you its answer. It starts the task and hands you a **future**: a promise of an answer. `result()` waits for it.
+
+```python caption="Two look-ups at the same time, from cafe/refund_steps.py"
+order = look_up_order(request["order_id"])
+orders_made = look_up_customer(request["customer"])
+total, orders = order.result()["total"], orders_made.result()
+```
+
+Both tasks start before either `result()` is called, so they run **at the same time**. If you'd rather have one after the other, call `result()` straight away: `look_up_order("O-1001").result()`.
+
+For a list, use an ordinary loop. This is Lesson 10's map-reduce with no `Send` and no reducer:
+
+```python caption="Check every item in parallel, then collect the results"
+checks = [check_item(item) for item in items]
+results = [check.result() for check in checks]
+```
+</Step>
+
+<Step id="pausing" title="Pausing, and what runs again">
+`interrupt()` and `Command(resume=...)` work just as they did in Lesson 6:
+
+```python caption="Ask a person, then use an ordinary if"
+if interrupt(question) != "yes":
+    return entrypoint.final(value="No refund this time.", save=so_far)
+```
+
+On resume, the **whole entrypoint function runs again from its first line**. That sounds expensive, but when it reaches a task that has already finished, it doesn't run it. It uses the saved result. So the function hurries through what's been done, and does real work again only after the pause.
+
+That gives you one firm rule: **anything with a side effect, or a result that can change, belongs in a task.**
+
+- A **side effect**, such as paying a refund, would happen again on every resume.
+- A **random number, the time or a model's answer** could be different the second time. Your function might then take a different path from the one the manager approved.
+
+In a task, each happens once and its result is remembered.
+</Step>
+
+<Step id="previous" title="Remember the last run">
+With a checkpointer, an entrypoint can see what it returned the last time it ran on this thread. Ask for an argument called `previous`:
+
+```python caption="Count this customer's refunds, from cafe/refund_steps.py"
+def refund(request: dict, *, previous: int | None = None) -> entrypoint.final[str, int]:
+    so_far = previous or 0
+    ...
+    return entrypoint.final(value="Refunded £3.20.", save=so_far + 1)
+```
+
+Normally `previous` is whatever you returned. `entrypoint.final` lets you return one thing to the caller, `value`, and save another for next time, `save`. The café tells the customer about the refund, and saves the count.
+
+In this Terminal Lab, watch the lines that start with `task:`. Each is printed when a task really runs.
+
+<TerminalLab id="refund-with-functions" />
+</Step>
+
+<Step id="which-api" title="Graph API or Functional API?">
+| | Graph API | Functional API |
+| --- | --- | --- |
+| You write | Nodes, edges and a state | Functions, `if` and `for` |
+| You can draw it | Yes, with every route | No useful picture |
+| Sharing data | One state, with reducers | Ordinary variables |
+| Checkpoints | After every step | Each task's result, and the end of the run |
+| Going back in time | To any step | Much less useful |
+| Best for | Many routes, teams of agents, work you need to explain | A mostly straight line, or code you already have |
+
+Neither is more grown-up than the other, and you can mix them: a node can call an entrypoint, and an entrypoint can call a graph.
+
+A good rule of thumb: if you'd explain the work by **drawing** it, use the Graph API. If you'd explain it by **listing** the steps, use the Functional API.
+</Step>
+
+<Step id="try-it-yourself" title="Try it yourself">
+On your own computer, at `lesson-13-done`:
+
+<TryIt>
+
+```bash caption="Say no, and see which tasks run"
+python -m cafe reset
+python -m cafe refund Mei O-1001
+python -m cafe refund Mei --no
+```
+
+```bash caption="Read the whole workflow. It fits on one screen"
+cat cafe/refund_steps.py
+```
+
+</TryIt>
+
+Take the `@task` off `look_up_customer`, and change `orders_made.result()` to `orders_made`. Then ask for a refund and approve it. How many times is `task: look_up_customer` printed now? Put it back afterwards.
+</Step>
+
+<KeyPoints>
+- `@entrypoint` marks a function as the whole workflow, and `@task` marks each step whose result should be saved.
+- A task call returns a future. Start several, then call `result()` on each, and they run in parallel.
+- On resume the entrypoint runs again from its first line, but finished tasks give back their saved results.
+- Put side effects, random values, times and model calls in tasks.
+- Use the Graph API for work you'd draw, and the Functional API for work you'd list.
+</KeyPoints>

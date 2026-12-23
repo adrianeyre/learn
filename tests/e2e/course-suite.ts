@@ -49,12 +49,13 @@ const hasScene = (course: string, lesson: string) =>
 /** Whether the Course's pages are in this build: true for released Courses, and for a local preview build. */
 export const isBuilt = (id: string) => builtRoutes().includes(`/courses/${id}/`);
 
-/** Technical Courses that have Scenes only in the Lessons their PRD section lists (PRD §10.51–§10.54). */
+/** Technical Courses that have Scenes only in the Lessons their PRD section lists (PRD §10.51–§10.55). */
 const SCENES_ONLY_WHERE_LISTED = new Set([
   'how-llms-work',
   'building-with-llms',
   'retrieval-augmented-generation',
   'ai-agents-and-tool-use',
+  'langgraph',
 ]);
 
 export function courseContentSuite(id: string): void {

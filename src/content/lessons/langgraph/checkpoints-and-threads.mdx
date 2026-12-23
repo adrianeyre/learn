@@ -1,0 +1,128 @@
+---
+title: "Checkpoints & Threads"
+description: "Let the café remember a conversation after the program stops: save the state after every step with a checkpointer, and keep each customer's conversation in its own thread."
+estimatedMinutes: 16
+recommendedLessons:
+  - langgraph/models-messages-and-tools
+  - ai-agents-and-tool-use/memory-and-state
+relatedCheatsheets:
+  - persistence-and-human-approval
+  - langgraph-essentials
+lastVerified:
+  date: 2026-12-23
+  tools:
+    Python: '3.15'
+    LangGraph: '1.3.6'
+    LangChain: '1.7.1'
+    Git: '2.54'
+---
+
+<Overview>
+Sam tells the café's agent their name, then someone restarts the program. "What's my name?" asks Sam. The agent has no idea. Everything it knew lived in the memory of one running program, and it went when the program did.
+
+Real programs stop all the time. You release a new version, a computer restarts, a laptop closes. If a conversation lives only in memory, each of those loses it. So LangGraph can save the state after every step. Each saved copy is called a **checkpoint**, and the part that does the saving is a **checkpointer**.
+
+This is LangGraph's most important idea. Pausing for a person, going back in time and recovering from a crash, the subjects of the next few Lessons, are all things you can do *because* the state has been saved.
+
+In this Lesson you'll give the agent a checkpointer, keep each conversation in its own **thread**, and look at exactly what was saved. In the Terminal Lab you'll talk to the agent, restart it and watch it forget. Then you'll switch to saving in a file and watch it carry on.
+</Overview>
+
+<Step id="checkpointers" title="A checkpointer saves after every step">
+You give the checkpointer to `compile()`:
+
+```python caption="Compile a graph with a checkpointer"
+agent = graph.compile(checkpointer=checkpointer())
+```
+
+Nothing else in the graph changes. From now on, LangGraph saves a checkpoint when a run starts and after each step. Each checkpoint holds:
+
+- the **values**: everything in the state at that moment
+- what runs **next**: the node or nodes that were about to run
+- its **parent**: the checkpoint that came before it
+
+So Sam's first question, which uses the stock tool, makes five checkpoints: one for the input, one when the graph is ready to begin, and one after each of the three steps (model, tools, model).
+</Step>
+
+<Step id="threads" title="A thread is one conversation">
+The café talks to many people at once, and their conversations mustn't mix. Each one is a **thread**, and you say which thread a run belongs to by giving it a `thread_id`:
+
+```python caption="Say which conversation a run belongs to"
+config = {"configurable": {"thread_id": "sam"}}
+agent.invoke({"messages": [HumanMessage("What's my name?")]}, config)
+```
+
+You send only the **new** message. LangGraph loads the last checkpoint in Sam's thread, adds the message with the reducer from Lesson 2, and carries on. A different `thread_id` starts from nothing.
+
+The café uses short names like `sam` so the Labs are easy to read. A real app shouldn't. If ids can be guessed, someone could try `priya` and read Priya's conversation. Use a long random id, and check on **your** side that the signed-in customer owns the thread. LangGraph doesn't check who's asking.
+</Step>
+
+<Step id="which-saver" title="In memory, or in a file">
+Checkpointers share the same methods, so you can swap one for another:
+
+| Checkpointer | Where it saves | Good for |
+| --- | --- | --- |
+| `InMemorySaver` | The program's own memory | Tests, and trying things out |
+| `SqliteSaver` | One file on this computer | Learning, and small tools with one user |
+| `PostgresSaver` | A PostgreSQL database | Real services, with many users and several servers |
+
+```python caption="Save conversations in a file, from cafe/saving.py at lesson-5-done"
+def checkpointer() -> SqliteSaver:
+    VAR.mkdir(exist_ok=True)
+    return SqliteSaver(sqlite3.connect(VAR / "cafe.db", check_same_thread=False))
+```
+
+`SqliteSaver` comes in its own package, `langgraph-checkpoint-sqlite`, which is already in the café's `requirements.txt`.
+
+In this Terminal Lab you'll see the difference that one function makes. Each `python -m cafe` command is a new program, so each one is a restart.
+
+<TerminalLab id="remember-sam" />
+</Step>
+
+<Step id="look-inside" title="Look at what was saved">
+The Lab's `state` command uses `get_state`, which returns the latest checkpoint in a thread:
+
+```python caption="Read the latest checkpoint"
+saved = agent.get_state(config)
+saved.values["messages"]  # everything said so far
+saved.next                # what runs next: () means the run has finished
+```
+
+`next` is the useful one when something looks stuck. If it's empty, the run finished. If it names a node, the run stopped before that node, because it's waiting for someone or because something went wrong.
+</Step>
+
+<Step id="what-not-to-save" title="What not to put in the state">
+Everything in the state is now written to a file, again and again, once for each step. So think about what goes in:
+
+- **Never save secrets**: passwords, API keys or card numbers. Deleting a message later doesn't remove it from the older checkpoints.
+- **Keep big things elsewhere.** Save a photo in a file and put its name in the state, not the photo.
+- **Keep it simple.** Text, numbers, lists and dictionaries save well. An open file or a database connection doesn't.
+- **Decide how long to keep it.** Conversations are personal information, so delete a thread when you no longer need it. You'll do that in Lesson 16.
+</Step>
+
+<Step id="try-it-yourself" title="Try it yourself">
+On your own computer, at `lesson-5-done`:
+
+<TryIt>
+
+```bash caption="Start a conversation, then look at its checkpoints"
+python -m cafe reset
+python -m cafe chat sam "Hello, I'm Sam. Is there any lemon cake left?"
+python -m cafe state sam
+```
+
+```bash caption="The café's memory is one file, and deleting it deletes everything"
+ls var/
+```
+
+</TryIt>
+
+How many checkpoints are there after the first message, and how many more does "What's my name?" add? Work it out before you run it: one when the message arrives, one when the graph is ready, and one for each step.
+</Step>
+
+<KeyPoints>
+- A checkpointer saves the whole state after every step. Each saved copy is a checkpoint.
+- A `thread_id` says which conversation a run belongs to. Send only the new message, and LangGraph loads the rest.
+- `InMemorySaver` forgets when the program stops. `SqliteSaver` saves to a file, and a real service would use a database such as PostgreSQL.
+- `get_state` shows the saved values and what runs next.
+- Never put secrets in the state. Old checkpoints keep them, even after you delete the message.
+</KeyPoints>

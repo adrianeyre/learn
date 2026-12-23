@@ -1,0 +1,145 @@
+---
+title: "Human Approval"
+description: "Pause a run before the café gives money back, let a person approve, change or refuse the refund from a different program, and keep side effects from happening twice."
+estimatedMinutes: 17
+recommendedLessons:
+  - langgraph/checkpoints-and-threads
+  - ai-agents-and-tool-use/guardrails-and-human-approval
+relatedCheatsheets:
+  - persistence-and-human-approval
+lastVerified:
+  date: 2026-12-23
+  tools:
+    Python: '3.15'
+    LangGraph: '1.3.6'
+    LangChain: '1.7.1'
+    Git: '2.54'
+---
+
+<Overview>
+"My flat white was cold. Can I have my money back?" The café's agent is kind, quick and very willing to help, so it refunds £3.20 on the spot. Nobody checked if the coffee was cold, or if that order was theirs. Next time it might be £320.
+
+Some actions shouldn't happen until a person says yes. The hard part isn't asking. It's **waiting**. The manager might answer in ten seconds, or after the weekend. You can't leave a program sitting there for two days, and it would lose its place if the computer restarted.
+
+With checkpoints, waiting is easy. The graph saves where it is and stops completely. When the person decides, any program can load the checkpoint and carry on. In LangGraph you pause with `interrupt()`, and resume with `Command(resume=...)`.
+
+In this Lesson you'll pause the café's refunds, then approve, change and reject them. You'll also meet the one rule everybody trips over: when a run resumes, the paused node starts again **from its first line**. In the Terminal Labs you'll approve a refund from a different program, then watch a careless line of code print two refund slips, and fix it.
+</Overview>
+
+<Step id="interrupt" title="Pause with interrupt">
+The café adds a node between the model and the tools. If the model asks for a refund, a routing function sends the run to `ask_person` first:
+
+```python caption="The heart of the approval node, from cafe/agent.py at lesson-6-done"
+def ask_person(state: MessagesState) -> Command[Literal["tools", "model"]]:
+    asked = state["messages"][-1]
+    decision = interrupt([{"tool": call["name"], **call["args"]} for call in asked.tool_calls])
+    if decision["type"] == "approve":
+        return Command(goto="tools")
+```
+
+`interrupt()` does three things:
+
+1. It hands its argument to whoever is running the graph. This is what the person needs to see before they decide: here, the tool, the order and the amount.
+2. It saves a checkpoint, with `next` set to `ask_person`.
+3. It stops the run.
+
+It needs a **checkpointer** and a `thread_id`. Without them, there'd be nowhere to save the pause and nothing to come back to.
+
+Notice who chooses to ask. It isn't the model. It's `next_step`, an ordinary function that sends **every** `refund_order` to `ask_person`. A customer can't talk their way round it.
+</Step>
+
+<Step id="resume" title="Resume with Command">
+To carry on, run the same thread again. Instead of a new message, send the person's decision:
+
+```python caption="Resume a paused thread"
+agent.invoke(Command(resume={"type": "approve"}), config)
+```
+
+Whatever you put in `resume` becomes the value that `interrupt()` returns. So `decision` is now `{"type": "approve"}`, and the node carries on.
+
+The program that resumes needn't be the one that paused. It only needs the same graph, the same checkpoints and the same `thread_id`. The customer could be chatting on a website while the manager approves from an office page a day later.
+</Step>
+
+<Step id="approve-edit-reject" title="Approve, edit or reject">
+A person usually wants more than yes or no. The café has three answers:
+
+| Decision | What `ask_person` does |
+| --- | --- |
+| **Approve** | Goes to `tools`, and the refund happens as asked |
+| **Edit** | Replaces the model's message with one that has the new amount, then goes to `tools` |
+| **Reject** | Adds a message saying staff said no, then goes back to `model` |
+
+Edit relies on Lesson 2. The corrected message has the **same id** as the original, so `add_messages` replaces it. From then on, the conversation agrees with what really happened.
+
+Reject goes back to the model, so it can tell the customer kindly. Every tool call needs a `ToolMessage` that answers it, even when the answer is "no". Real AI providers refuse a conversation that has a tool call with no result.
+
+In this Terminal Lab you'll stop a refund that nobody checked, approve one, and reject one.
+
+<TerminalLab id="approve-a-refund" />
+</Step>
+
+<Step id="runs-again" title="The node runs again from its first line">
+Here's the rule to remember. When you resume, LangGraph doesn't jump back to the line with `interrupt()`. It runs the **whole node again**, and this time `interrupt()` returns the decision instead of pausing.
+
+So anything *above* `interrupt()` happens twice. The version at `lesson-6-approval` has this:
+
+```python caption="A side effect before the interrupt happens twice"
+asked = state["messages"][-1]
+print_slips(asked.tool_calls)       # runs when it pauses, and again when it resumes
+decision = interrupt(...)
+```
+
+Reading the state twice does no harm. Printing a slip twice puts two in the till. Sending an email, charging a card or adding a row to a database would be worse. These are **side effects**: things a function changes in the outside world.
+
+There are three ways to stay safe:
+
+- **Put side effects after `interrupt()`.** This is the simplest.
+- **Put them in their own node**, after the one that pauses.
+- **Make them safe to repeat**, so doing it twice has the same effect as doing it once. Lesson 12 shows how.
+
+Two more traps. Don't wrap `interrupt()` in a `try` with a bare `except`: it works by raising a special error, and you'd catch it. And if a node calls `interrupt()` more than once, keep the calls in the same order every time, because LangGraph matches the answers to them by position.
+
+In this Terminal Lab you'll find two slips for one refund, and fix it.
+
+<TerminalLab id="two-slips" />
+</Step>
+
+<Step id="middleware" title="The ready-made version">
+If you use `create_agent`, there's middleware that does this for you:
+
+```python caption="Ask a person before a refund, with create_agent"
+ask_first = HumanInTheLoopMiddleware(interrupt_on={"refund_order": True})
+create_agent(chat_model(), TOOLS, middleware=[ask_first], checkpointer=checkpointer)
+```
+
+It pauses before any tool you name, and accepts approve, edit and reject decisions. Its messages have their own shape, so check LangChain's documentation before you build a page for managers to use. Underneath, it calls the same `interrupt()`.
+</Step>
+
+<Step id="try-it-yourself" title="Try it yourself">
+On your own computer, at `lesson-6-done`:
+
+<TryIt>
+
+```bash caption="Give back half: approve the refund with a different amount, in pence"
+python -m cafe reset
+python -m cafe chat sam "My flat white on order O-1001 was cold. Can I have my money back?"
+python -m cafe approve sam --amount 160
+python -m cafe till
+```
+
+```bash caption="Try to approve it a second time"
+python -m cafe approve sam
+```
+
+</TryIt>
+
+Think about your own work. Which actions should wait for a person? Good candidates cost money, can't be undone or are seen by people outside. If you ask about everything, people stop reading and just press yes.
+</Step>
+
+<KeyPoints>
+- `interrupt()` saves the state and stops the run. It needs a checkpointer and a `thread_id`.
+- `Command(resume=...)` carries on, from any program that can reach the same checkpoints. Its value is what `interrupt()` returns.
+- Let the person approve, edit or reject, and give every tool call a result, even when the answer is no.
+- On resume, the whole node runs again from its first line, so put side effects after the interrupt.
+- Ordinary code, not the model, must decide what needs approval.
+</KeyPoints>

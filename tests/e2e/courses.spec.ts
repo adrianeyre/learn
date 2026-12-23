@@ -59,5 +59,6 @@ courseContentSuite('how-llms-work');
 courseContentSuite('building-with-llms');
 courseContentSuite('retrieval-augmented-generation');
 courseContentSuite('ai-agents-and-tool-use');
+courseContentSuite('langgraph');
 
 hiddenCourseSuite('kubernetes-cloud');

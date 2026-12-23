@@ -1,0 +1,121 @@
+---
+title: CLI & Local Server
+description: Serve a LangGraph graph over HTTP on your own computer. Install the CLI, turn off its usage reports, write langgraph.json, use the main commands, HTTP calls and Python SDK calls, approve a paused run, and what changes for production.
+lastVerified:
+  date: 2026-12-23
+  tools:
+    Python: '3.15'
+    LangGraph: '1.3.6'
+    LangGraph CLI: '0.5.2'
+---
+
+## Install, and turn off usage reports
+
+```bash caption="Keep the CLI in its own virtual environment: it's about three times the size"
+python3 -m venv .venv-server && source .venv-server/bin/activate
+pip install "langgraph-cli[inmem]"
+export LANGGRAPH_CLI_NO_ANALYTICS=1
+```
+
+The CLI reports which commands you run, your operating system and your versions, unless you set `LANGGRAPH_CLI_NO_ANALYTICS=1`. Each new terminal needs it, so add it to your shell's start-up file.
+
+## langgraph.json
+
+```json caption="In the top folder of the project"
+{
+  "dependencies": ["."],
+  "graphs": { "cafe": "./cafe/server.py:graph" },
+  "env": ".env",
+  "python_version": "3.13",
+  "image_distro": "wolfi"
+}
+```
+
+| Key | What it says |
+| --- | --- |
+| `graphs` | A name for each graph, then its file and variable: `./file.py:variable` |
+| `dependencies` | What to install. `"."` is this folder, with its `requirements.txt` or `pyproject.toml` |
+| `env` | Optional. A file of settings and keys. Never commit it to Git |
+| `python_version`, `image_distro` | Only used to build a Docker image |
+
+Compile that graph with **no checkpointer and no store**. The server brings its own, and `langgraph dev` refuses a graph that has one.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `langgraph new PATH` | Makes a project from a template. It downloads one, so it needs the internet |
+| `langgraph validate` | Checks `langgraph.json` |
+| `langgraph dev --no-browser` | Runs the server at `http://127.0.0.1:2024`, and reloads when your code changes |
+| `langgraph dev --port 8000` | Uses another port |
+| `langgraph dockerfile Dockerfile.cafe` | Writes a Dockerfile, and builds nothing |
+
+`langgraph dev` is for development: **it has no sign-in**, so leave it on `127.0.0.1`. Without `--no-browser` it opens Studio, a page on LangSmith's website that needs an account. Nothing here depends on it.
+
+## Three words to know
+
+| Word | Meaning |
+| --- | --- |
+| **Assistant** | A graph with its settings. You get one for each graph in `langgraph.json` |
+| **Thread** | One saved conversation |
+| **Run** | One go of an assistant: usually, one message and its answer |
+
+## HTTP calls
+
+| Request | What it does |
+| --- | --- |
+| `GET /ok` | Is the server up? |
+| `GET /docs` | Every call, in your browser |
+| `POST /assistants/search` | Lists the assistants |
+| `POST /runs/wait` | One run with no thread, and waits for the final state |
+| `POST /runs/stream` | The same, streamed. Add `"stream_mode": "updates"` |
+| `POST /threads` | Starts a conversation, and gives you its `thread_id` |
+| `POST /threads/{thread_id}/runs/wait` | One run in that conversation |
+| `GET /threads/{thread_id}/state` | What's saved, and what runs next |
+
+```bash caption="Is it up? Then ask it something"
+curl -s http://127.0.0.1:2024/ok
+curl -s http://127.0.0.1:2024/runs/wait -H 'Content-Type: application/json' \
+  -d '{"assistant_id":"cafe","input":{"messages":[{"role":"user","content":"Any lemon cake?"}]}}'
+```
+
+To resume a paused thread, send `"command": {"resume": …}` in place of `"input"`.
+
+## Python SDK
+
+```python caption="Start a conversation, and approve what it's waiting for"
+from langgraph_sdk import get_sync_client             # get_client() for async code
+
+client = get_sync_client(url="http://127.0.0.1:2024")
+thread = client.threads.create()
+start = {"messages": [{"role": "user", "content": "Can I have my money back?"}]}
+state = client.runs.wait(thread["thread_id"], "cafe", input=start)
+if client.threads.get(thread["thread_id"])["status"] == "interrupted":
+    print(state["__interrupt__"][0]["value"])         # what the person needs to see
+    client.runs.wait(thread["thread_id"], "cafe", command={"resume": {"type": "approve"}})
+```
+
+## Before real customers
+
+| Way to run it | Licence and keys (checked in December 2026; check again) |
+| --- | --- |
+| The library in **your own web service** | MIT licence, and no key. Use `PostgresSaver`, and write the API and sign-in yourself |
+| A **self-hosted** Agent Server | Elastic License 2.0. Needs a licence key, a LangSmith API key, PostgreSQL and Redis |
+| **Hosted** by LangChain | A paid plan. Conversations are kept on their computers |
+
+| ✓ | Check |
+| --- | --- |
+| ☐ | People sign in, and can open only their own threads |
+| ☐ | Limits on steps (`recursion_limit`), time and cost |
+| ☐ | A `.dockerignore`: `COPY .` would put saved conversations and keys in the image |
+| ☐ | A paused thread from the live version still resumes with the new one |
+| ☐ | Old threads are deleted on a schedule |
+
+## If something goes wrong
+
+| You see | Do this |
+| --- | --- |
+| Port 2024 is already in use | `pkill -f "langgraph dev"`, or use `--port` |
+| `Required package 'langgraph-api' is not installed` | Install `langgraph-cli[inmem]`, with the part in brackets |
+| "Your graph includes a custom checkpointer" | Compile the graph for the server without one |
+| It started, but your graph isn't there | Run `langgraph validate`, and check the name after the colon |

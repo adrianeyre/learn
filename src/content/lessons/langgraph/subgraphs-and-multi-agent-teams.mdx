@@ -1,0 +1,134 @@
+---
+title: "Subgraphs & Multi-Agent Teams"
+description: "Put a graph inside another graph, build a supervisor that hands work to a bookings agent and an orders agent, and count what a team costs compared with one agent."
+estimatedMinutes: 18
+recommendedLessons:
+  - langgraph/branching-and-loops
+  - langgraph/checkpoints-and-threads
+  - ai-agents-and-tool-use/when-not-to-use-an-agent
+relatedCheatsheets:
+  - langgraph-essentials
+lastVerified:
+  date: 2026-12-23
+  tools:
+    Python: '3.15'
+    LangGraph: '1.3.6'
+    LangChain: '1.7.1'
+    Git: '2.54'
+---
+
+<Overview>
+The café's agent has collected five tools, and there are plans for ten more. Its instructions now cover stock, tables, orders and refunds. Each new line makes it a little easier for the model to pick the wrong tool, and a little harder for you to work out why.
+
+People solve this by sharing the work out. A café has someone who takes bookings and someone who takes orders, and a manager who knows who does what. You can build software the same way: several small agents, each with one job, its own instructions and only the tools it needs.
+
+In LangGraph, each small agent is a graph. A graph can be a **node** in a bigger graph, and then it's called a **subgraph**. You'll use one here as the café's bookings desk. Then you'll add a **supervisor**: an agent whose only job is to hand each part of a request to the right desk.
+
+Teams aren't free, though. In the Terminal Lab you'll run a desk on its own, follow one request from the supervisor to both desks and back, and then give the same request to a single agent. Count the model calls before you decide which you prefer.
+</Overview>
+
+<Step id="subgraphs" title="A graph can be a node">
+A compiled graph can go where a function would:
+
+```python caption="The bookings desk is a whole graph, from cafe/team.py"
+graph.add_node("bookings", build_bookings())
+```
+
+This works because the two graphs **share some keys**. The team's state has a `job` and a `report`, and so does the desk's. When the subgraph starts, the keys they share are copied in. When it ends, they're copied out again.
+
+The bookings desk also has a `messages` key, which the team doesn't have. So the desk's conversation, with every tool call, stays inside the desk. The team sees only the report. That's one of the best things about a subgraph: it does the detailed work, and hands back a short answer.
+</Step>
+
+<Step id="wrapper" title="Different state? Write a wrapper">
+The orders desk was built with `create_agent`, which knows about `messages` and nothing else. It shares no keys with the team, so it can't be added as a node directly. Put a small function round it:
+
+```python caption="A wrapper node, from cafe/team.py"
+def orders(state: Team) -> dict:
+    done = build_orders().invoke({"messages": [state["job"]]})
+    return {"report": done["messages"][-1].text}
+```
+
+The wrapper changes the team's words into the agent's, runs it, and changes the answer back.
+
+| | Add the graph as a node | Call it from a wrapper |
+| --- | --- | --- |
+| Use when | The two states share the keys they need | The states are different |
+| You write | One line | A function that changes one into the other |
+</Step>
+
+<Step id="saving-and-streaming" title="Saving and streaming with subgraphs">
+**Saving.** Give a checkpointer to the **outer** graph only. The subgraphs use it too, so an `interrupt()` deep inside a desk pauses the whole team, and resuming carries on inside the desk. When a wrapper calls the subgraph, the wrapper runs again from its first line on resume, just like any other node.
+
+Each time the team calls a desk, the desk starts with an empty conversation. That's usually what you want. If a desk should remember its earlier jobs in the same thread, compile it with `checkpointer=True`.
+
+**Streaming.** By default you only see the outer graph's steps. Add `subgraphs=True` to see inside, and each result then comes with a **namespace** that says which subgraph it's from:
+
+```python caption="See inside the desks as they work"
+for namespace, update in team.stream(start, stream_mode="updates", subgraphs=True):
+    ...
+```
+
+An empty namespace means the outer graph. The café's `team` command turns this into the `[bookings]` and `[supervisor]` labels you'll see in the Lab.
+</Step>
+
+<Step id="supervisor" title="A supervisor hands work over">
+The supervisor is an agent whose tools are the desks. When its model "calls" `ask_bookings`, no function runs. The node reads the call, and hands over with a `Command`:
+
+```python caption="The handoff, from cafe/team.py"
+call = reply.tool_calls[0]
+desk = call["name"].removeprefix("ask_")
+return Command(goto=desk, update={"conversation": [reply], "job": call["args"]["job"]})
+```
+
+Moving a job from one agent to another is a **handoff**. After the desk finishes, a node called `report_back` puts its report into the supervisor's conversation, as the result of the call. The supervisor reads it, and either hands out the next job or answers the customer.
+
+This is one of two common shapes:
+
+- **Supervisor**: every desk reports back to one agent, who decides what's next. It's easier to follow and to limit, and it's what the café uses.
+- **Handoffs between equals**: each agent can pass the customer straight to another, with no one in charge. It takes fewer calls, but two agents can pass a customer back and forth for ever, so set a recursion limit.
+
+There are packages that build these for you. You don't need one: a `Command` is enough, and you can see exactly what it does.
+
+In this Terminal Lab you'll follow one request round the team.
+
+<TerminalLab id="round-the-team" />
+</Step>
+
+<Step id="cost" title="What a team costs">
+In the Lab, the team made 8 model calls to do what one agent did in 4. The supervisor thinks before each handoff, again after each report, and every desk has its own loop. More calls mean more money, more waiting and more places for something to go wrong. Every handoff is also a chance to lose a detail: the bookings desk knows only what the supervisor wrote in `job`.
+
+Start with **one agent**. Think about a team when:
+
+- one agent has so many tools that it often picks the wrong one
+- parts of the work need different permissions, such as only one desk being able to touch refunds
+- parts can run at the same time, as in Lesson 10
+- different people look after different parts
+
+Before you build a team, try a simpler fix: fewer tools, clearer descriptions, or a plain routing function like `choose_desk` from Lesson 3. That costs no model calls at all.
+</Step>
+
+<Step id="try-it-yourself" title="Try it yourself">
+On your own computer, at `lesson-11-done`:
+
+<TryIt>
+
+```bash caption="Look at the team's arrows. How does a run leave the loop?"
+python -m cafe draw team | grep -e "->"
+```
+
+```bash caption="Which tools does each desk have?"
+grep -n -e "bind_tools" -e "create_agent(" cafe/desk_agents.py
+```
+
+</TryIt>
+
+Sketch a third desk for refunds. Which tools would it have? What would the supervisor's new tool be called, and what would its description say? Where would the approval step from Lesson 6 go?
+</Step>
+
+<KeyPoints>
+- A compiled graph can be a node in another graph. Keys that both states share are copied in and out.
+- When the states are different, call the subgraph from a wrapper function that changes one into the other.
+- Give the checkpointer to the outer graph only. Use `subgraphs=True` to stream what happens inside.
+- A supervisor hands a job to another agent with `Command(goto=...)`, and gets a report back.
+- A team makes more model calls and has more ways to go wrong. Start with one agent.
+</KeyPoints>

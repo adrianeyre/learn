@@ -484,6 +484,9 @@ export const sceneLoaders: Record<SceneId, () => Promise<{ default: SceneDefinit
   'ai-agents-and-tool-use-the-model-context-protocol-mcp': () =>
     import('./ai-agents-and-tool-use/the-model-context-protocol-mcp'),
   'ai-agents-and-tool-use-the-agent-loop': () => import('./ai-agents-and-tool-use/the-agent-loop'),
+  'langgraph-state-and-reducers': () => import('./langgraph/state-and-reducers'),
+  'langgraph-checkpoints-and-threads': () => import('./langgraph/checkpoints-and-threads'),
+  'langgraph-subgraphs-and-multi-agent-teams': () => import('./langgraph/subgraphs-and-multi-agent-teams'),
   'bash-scripting-automating-cafe-jobs': () => import('./bash-scripting/automating-cafe-jobs'),
   'how-llms-work-predicting-the-next-token': () => import('./how-llms-work/predicting-the-next-token'),
   'how-llms-work-context-windows': () => import('./how-llms-work/context-windows'),

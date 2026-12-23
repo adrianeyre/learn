@@ -51,12 +51,14 @@ def new_repository(folder: Path) -> Path:
     return (folder / "learn-langgraph-practice").resolve()
 
 
-def normal(text: str, repository: Path | None = None) -> str:
-    """The repository at /home/you, and no test timings, Python version, trailing spaces or blank lines at the end."""
+def normal(text: str, repository: Path | None = None, exact: bool = False) -> str:
+    """The repository at /home/you, and no trailing spaces or blank lines at the end. Unless `exact`, how long tests
+    took and Python's patch version become the same every time too."""
     if repository:
         text = text.replace(str(repository), "/home/you/learn-langgraph-practice")
-    text = re.sub(r" in \d+\.\d+s", " in 0.00s", text)
-    text = re.sub(r"^Python 3\.\d+\.\d+$", "Python 3.x.x", text, flags=re.MULTILINE)
+    if not exact:
+        text = re.sub(r" in \d+\.\d+s", " in 0.00s", text)
+        text = re.sub(r"^Python 3\.\d+\.\d+$", "Python 3.x.x", text, flags=re.MULTILINE)
     return "\n".join(line.rstrip() for line in text.split("\n")).rstrip("\n")
 
 
@@ -100,8 +102,9 @@ def replay(slug: str, repository: Path) -> tuple[int, list[str], list[str]]:
                 outputs.append(None)
                 continue
             ran += 1
-            got = normal(shell.run(command), repository)
-            outputs.append(got)
+            real = shell.run(command)
+            got = normal(real, repository)
+            outputs.append(normal(real, repository, exact=True))
             want = normal(step.get("output") or "")
             if got != want:
                 problems.append(f"{slug} › {lab['id']} › step {number}: {command}\n--- Lab\n{want}\n--- real\n{got}\n")

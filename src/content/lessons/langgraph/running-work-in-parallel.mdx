@@ -1,0 +1,127 @@
+---
+title: "Running Work in Parallel"
+description: "Check a party's table and every item on its list at the same time: draw several arrows out of one step, join the results safely, and make as many tasks as the order needs."
+estimatedMinutes: 16
+recommendedLessons:
+  - langgraph/state-and-reducers
+  - langgraph/branching-and-loops
+relatedCheatsheets:
+  - langgraph-essentials
+lastVerified:
+  date: 2026-12-23
+  tools:
+    Python: '3.15'
+    LangGraph: '1.3.6'
+    Git: '2.54'
+---
+
+<Overview>
+Eight people are coming to the café tomorrow. They'd like tea, lemon cake, scones and tomato soup. Is there a table big enough? Is there enough of everything? One person checking the list on their own walks to the till, then the cake stand, then the cupboard, then the fridge. Four people could each check one thing, and be back in the time of the longest walk.
+
+Agents spend most of their time waiting: for a model, a database or another service. If two pieces of work don't need each other's answers, there's no reason to do them one after the other.
+
+In LangGraph, running work **in parallel** is as easy as drawing two arrows out of one node. The care is needed when the results come back, because several nodes now write to the state at once. If you've skipped the reducer, LangGraph will tell you, loudly.
+
+In this Lesson you'll split work and join it up again, fix an `InvalidUpdateError`, and use `Send` when you don't know in advance how many tasks there'll be. In the Terminal Lab you'll check that party's order.
+</Overview>
+
+<Step id="fan-out" title="Fan out, then fan in">
+Two edges out of the same place mean that both nodes run:
+
+```python caption="Two checks at once, from cafe/party.py at lesson-10-start"
+graph.add_edge(START, "check_table")
+graph.add_edge(START, "check_items")
+graph.add_edge(["check_table", "check_items"], "write_report")
+graph.add_edge("write_report", END)
+```
+
+Splitting up like this is called **fan-out**, and joining again is **fan-in**.
+
+LangGraph runs a graph in rounds, which its documentation calls **super-steps**. All the nodes that are ready run together in one round. When **every** one has finished, their updates are put into the state together, a checkpoint is saved, and the next round starts. So `check_table` and `check_items` can't see each other's results, but `write_report` sees both.
+
+The last-but-one edge has a list of nodes at its start. It means "wait for **all** of these". Here both checks take one round, so two ordinary edges would work too. The list matters when one branch is longer than the other: without it, `write_report` would run when the short branch arrives, and again when the long one does.
+</Step>
+
+<Step id="parallel-writes" title="Two writes to one key need a reducer">
+Both checks write to `checks`. In Lesson 2, two nodes wrote to `items` one after the other, and the second quietly won. In the same round there's no "second", so LangGraph can't choose, and stops:
+
+```text caption="Two nodes wrote to the same key in one round"
+InvalidUpdateError: At key 'checks': Can receive only one value per step.
+Use an Annotated key to handle multiple values.
+```
+
+This is a helpful error. It tells you which key, and what to do: give it a reducer.
+
+```python caption="The fix"
+checks: Annotated[list[str], operator.add]
+```
+
+Parallel nodes can finish in any order. LangGraph puts their updates together in an order that doesn't depend on which was quickest, but don't rely on that order meaning anything. If it matters, sort the results where you join them, as the café's `write_report` does.
+</Step>
+
+<Step id="send" title="Send: when you don't know how many">
+The start of this Lesson has one node that checks the whole list, one item after another. It'd be better to have one check for each item, all at once. But you can't draw the arrows, because you don't know if a party will order two things or twenty.
+
+`Send` makes tasks while the graph is running:
+
+```python caption="One check for each item, from cafe/party.py at lesson-10-done"
+def one_check_each(state: Party) -> list[Send]:
+    return [Send("check_item", {"item": item, "people": state["people"]}) for item in state["items"]]
+
+
+graph.add_conditional_edges(START, one_check_each, ["check_item"])
+```
+
+This is a routing function like the ones in Lesson 3. Those returned a node's name. This returns a list of `Send`s, each with a node's name **and the input to give it**. So `check_item` runs once for each item, and each copy sees only its own item, not the whole state.
+
+This pattern is called **map-reduce**. The **map** does the same thing to each item. The **reduce** puts the results together: here, the reducer on `checks`, and then `write_report`, which waits for every check.
+</Step>
+
+<Step id="limit" title="Limit how many run at once">
+Twenty checks at once is fine for counting cakes. Two hundred model calls at once isn't: the provider will turn you away, or your database will run out of connections. Set a limit for the run:
+
+```python caption="At most two nodes at the same time"
+graph.invoke(party, {"max_concurrency": 2})
+```
+
+All the tasks still run. They just queue up. The answer is the same, and takes a little longer.
+
+If one of the parallel nodes fails, the round fails, and none of its updates go into the state. With a checkpointer, LangGraph remembers which of them had finished, so when you resume, only the ones that failed run again. Lesson 12 is about resuming.
+
+In this Terminal Lab you'll run into the error, fix it, and then check each item at the same time.
+
+<TerminalLab id="party-of-eight" />
+</Step>
+
+<Step id="when" title="When it's worth it">
+Parallel work helps when the tasks are **slow because they're waiting**, and **don't depend on each other**.
+
+- **Good**: asking three suppliers for a price, checking twenty items, summarising ten reviews.
+- **Not worth it**: adding up a list, or anything that takes a thousandth of a second. Setting up the tasks takes longer than doing them.
+- **Not possible**: finding a table, then booking it. The second step needs the first one's answer.
+
+Remember that running ten model calls at once costs the same as running them one after the other. You save time, not money.
+</Step>
+
+<Step id="try-it-yourself" title="Try it yourself">
+On your own computer, at `lesson-10-done`:
+
+<TryIt>
+
+```bash caption="Time six checks, two at once and then all together"
+time python -m cafe party 2 tea scone "flat white" "lemon cake" "tomato soup" "cheese toastie" --at-once 2
+time python -m cafe party 2 tea scone "flat white" "lemon cake" "tomato soup" "cheese toastie"
+```
+
+</TryIt>
+
+Each check takes a fifth of a second. How much time would you expect to save? Most of what `time` shows is Python starting up, so compare the difference and not the totals.
+</Step>
+
+<KeyPoints>
+- Several edges out of one node run the next nodes at the same time, and their updates go into the state together when all have finished.
+- Parallel nodes that write to the same key need a reducer. Without one you get an `InvalidUpdateError`.
+- `Send` gives a node its own input, and lets you make as many tasks as you need while the graph runs.
+- `max_concurrency` limits how many nodes run at once.
+- Parallel work saves time when tasks are slow and independent. It doesn't save money.
+</KeyPoints>

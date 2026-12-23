@@ -138,6 +138,9 @@ import bashScriptingArraysHeredocsReadingFiles from './bash-scripting/arrays-her
 import bashScriptingLintingTestingScripts from './bash-scripting/linting-testing-scripts.meta';
 import aiAgentsAndToolUseTheModelContextProtocolMcp from './ai-agents-and-tool-use/the-model-context-protocol-mcp.meta';
 import aiAgentsAndToolUseTheAgentLoop from './ai-agents-and-tool-use/the-agent-loop.meta';
+import langgraphStateAndReducers from './langgraph/state-and-reducers.meta';
+import langgraphCheckpointsAndThreads from './langgraph/checkpoints-and-threads.meta';
+import langgraphSubgraphsAndMultiAgentTeams from './langgraph/subgraphs-and-multi-agent-teams.meta';
 import bashScriptingAutomatingCafeJobs from './bash-scripting/automating-cafe-jobs.meta';
 import buildingWithLlmsToolCalling from './building-with-llms/tool-calling.meta';
 import ragEmbeddingsAndVectorSearch from './retrieval-augmented-generation/embeddings-and-vector-search.meta';
@@ -804,6 +807,9 @@ export const sceneManifest = {
   'bash-scripting-linting-testing-scripts': bashScriptingLintingTestingScripts,
   'ai-agents-and-tool-use-the-model-context-protocol-mcp': aiAgentsAndToolUseTheModelContextProtocolMcp,
   'ai-agents-and-tool-use-the-agent-loop': aiAgentsAndToolUseTheAgentLoop,
+  'langgraph-state-and-reducers': langgraphStateAndReducers,
+  'langgraph-checkpoints-and-threads': langgraphCheckpointsAndThreads,
+  'langgraph-subgraphs-and-multi-agent-teams': langgraphSubgraphsAndMultiAgentTeams,
   'bash-scripting-automating-cafe-jobs': bashScriptingAutomatingCafeJobs,
   'how-llms-work-predicting-the-next-token': howLlmsWorkPredictingTheNextToken,
   'how-llms-work-context-windows': howLlmsWorkContextWindows,
