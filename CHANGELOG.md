@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.0.4](https://github.com/adrianeyre/learn/compare/v1.0.3...v1.0.4) (2026-12-23)
+
+### Bug Fixes
+
+* **agents-practice:** read PRACTICE_MODEL_API_KEY, and correct the Course counts ([2db878c](https://github.com/adrianeyre/learn/commit/2db878cba1a5d901f69a46295e053172587f5f42))
+
 ## [1.0.3](https://github.com/adrianeyre/learn/compare/v1.0.2...v1.0.3) (2026-12-21)
 
 ### Bug Fixes
