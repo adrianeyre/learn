@@ -104,24 +104,27 @@ once `upcoming` is empty (the build reminds you).
 
 Recommended Courses also build the **Suggested Paths** on the Subject page, e.g. Docker → Kubernetes Fundamentals →
 Kubernetes in the Cloud: one for each chain, with Courses on no chain that need nothing first listed as Courses to
-start with. The build fails if a Course names an unknown Subject or Course, or lists a Lesson that
+start with. A Course whose Recommended Courses are all in other Subjects, such as LangGraph, gets a path that crosses
+Subjects. The build fails if a Course names an unknown Subject or Course, or lists a Lesson that
 doesn't exist.
 
 ## Practice Repository
 
 Some Courses need a small codebase of their own, such as Git's café menu or SOLID's café ordering system. That is a
 **Practice Repository**: a folder at the top of this repository (`src/practice/git-practice/`, `src/practice/solid-practice/`,
-`src/practice/eda-practice/`, `src/practice/tdd-practice/`, `src/practice/patterns-practice/`, `src/practice/ddd-practice/`, `src/practice/cli-practice/`, `src/practice/networking-practice/`, `src/practice/api-practice/`, `src/practice/secure-practice/`, `src/practice/dsa-practice/`, `src/practice/sql-practice/`, `src/practice/db-practice/`, `src/practice/clean-practice/`, `src/practice/debug-practice/`, `src/practice/terraform-practice/`, `src/practice/observability-practice/`, `src/practice/architecture-practice/`, `src/practice/redis-practice/`, `src/practice/fp-practice/`, `src/practice/concurrency-practice/`, `src/practice/oop-practice/`, `src/practice/llm-practice/`, `src/practice/agents-practice/`, `src/practice/llmapp-practice/`) with a `setup.sh` that builds it on the Learner's own computer, a `README.md` saying how, and a
+`src/practice/eda-practice/`, `src/practice/tdd-practice/`, `src/practice/patterns-practice/`, `src/practice/ddd-practice/`, `src/practice/cli-practice/`, `src/practice/networking-practice/`, `src/practice/api-practice/`, `src/practice/secure-practice/`, `src/practice/dsa-practice/`, `src/practice/sql-practice/`, `src/practice/db-practice/`, `src/practice/clean-practice/`, `src/practice/debug-practice/`, `src/practice/terraform-practice/`, `src/practice/observability-practice/`, `src/practice/architecture-practice/`, `src/practice/redis-practice/`, `src/practice/fp-practice/`, `src/practice/concurrency-practice/`, `src/practice/oop-practice/`, `src/practice/llm-practice/`, `src/practice/agents-practice/`, `src/practice/llmapp-practice/`, `src/practice/langgraph-practice/`) with a `setup.sh` that builds it on the Learner's own computer, a `README.md` saying how, and a
 `test.sh` that checks every exercise the Lessons rely on. CI runs `test.sh` on every change. Give every commit a fixed author and date, so commit
 ids match the Lessons on every computer, and add a tag for each Lesson's starting point, so Lessons can be taken in
 any order. Terminal Labs show output from the Practice Repository, so run their commands for real again whenever it
 changes. Link to its README from the Course `overview`. Use the Python standard library and pinned developer tools
-only, unless a library is what the Course teaches, such as FastAPI in API Design, the OpenTelemetry SDK in Observability or the MCP Python SDK in AI Agents & Tool Use
+only, unless a library is what the Course teaches, such as FastAPI in API Design, the OpenTelemetry SDK in Observability the MCP Python SDK in AI Agents & Tool Use, or LangGraph, its SQLite checkpointer, LangChain and the LangGraph CLI in LangGraph
 ([ADR 0020](docs/architectural-decision-record/0020-third-party-libraries-in-practice-repositories.md)). The AI Courses never call a
 real model in their Labs: their Practice Repositories include the **Practice Model**, a small scripted stand-in for an
 LLM that is free, offline and gives the same output every run, with authored answers for every prompt a Lab sends
 ([ADR 0023](docs/architectural-decision-record/0023-ai-courses-taught-with-a-deterministic-practice-model.md)). Add an
-authored answer to its `model/` folder for each new prompt; CI fails a Lab whose prompt has none. A Practice Repository for a tool, such as Terraform's, pins the tool's providers and images
+authored answer to its `model/` folder for each new prompt; CI fails a Lab whose prompt has none. LangGraph uses it through a chat-model adapter, and never prints LangGraph's random ids
+([ADR 0024](docs/architectural-decision-record/0024-langgraph-taught-with-the-practice-model.md)); after changing it, run
+`python src/practice/langgraph-practice/check_labs.py` to replay every Lab. A Practice Repository for a tool, such as Terraform's, pins the tool's providers and images
 exactly instead, and keeps any paid cloud resources to the Course's Cloud Lessons
 ([ADR 0021](docs/architectural-decision-record/0021-terraform-taught-with-the-docker-provider.md)).
 

@@ -37,36 +37,37 @@ bash learn/src/practice/tdd-practice/setup.sh            # creates ./learn-tdd-p
 bash learn/src/practice/tdd-practice/setup.sh --force    # start again from scratch
 ```
 
-| Folder                                                                            | Course                               | Needs (as well as Git 2.28+)                            | Windows  |
-| --------------------------------------------------------------------------------- | ------------------------------------ | ------------------------------------------------------- | -------- |
-| [`src/practice/cli-practice/`](../src/practice/cli-practice/)                     | The Command Line                     | bash 3.2+                                               | WSL      |
-| [`src/practice/bash-practice/`](../src/practice/bash-practice/)                   | Bash Scripting                       | Bash 5 (`brew install bash` on a Mac)                   | WSL      |
-| [`src/practice/git-practice/`](../src/practice/git-practice/)                     | Git                                  | —                                                       | Git Bash |
-| [`src/practice/networking-practice/`](../src/practice/networking-practice/)       | Networking for Developers            | Docker with Compose                                     | WSL      |
-| [`src/practice/sql-practice/`](../src/practice/sql-practice/)                     | SQL & PostgreSQL                     | Docker with Compose                                     | WSL      |
-| [`src/practice/redis-practice/`](../src/practice/redis-practice/)                 | Redis & Caching                      | Docker with Compose, `curl`                             | WSL      |
-| [`src/practice/terraform-practice/`](../src/practice/terraform-practice/)         | Terraform                            | Docker, Terraform 1.17+ (or OpenTofu)                   | WSL      |
-| [`src/practice/cdk-practice/`](../src/practice/cdk-practice/)                     | AWS CDK in TypeScript                | Node.js 24+ (Lessons 3 and 11: AWS CLI, an AWS account) | WSL      |
-| [`src/practice/clean-practice/`](../src/practice/clean-practice/)                 | Clean Code                           | Python 3.12+                                            | WSL      |
-| [`src/practice/fp-practice/`](../src/practice/fp-practice/)                       | Functional Programming Concepts      | Python 3.12+                                            | WSL      |
-| [`src/practice/oop-practice/`](../src/practice/oop-practice/)                     | Object-Oriented Programming          | Python 3.12+                                            | WSL      |
-| [`src/practice/solid-practice/`](../src/practice/solid-practice/)                 | SOLID Principles                     | Python 3.12+                                            | WSL      |
-| [`src/practice/tdd-practice/`](../src/practice/tdd-practice/)                     | Test-Driven Development              | Python 3.12+                                            | WSL      |
-| [`src/practice/patterns-practice/`](../src/practice/patterns-practice/)           | Design Patterns                      | Python 3.12+                                            | WSL      |
-| [`src/practice/ddd-practice/`](../src/practice/ddd-practice/)                     | Domain-Driven Design                 | Python 3.12+                                            | WSL      |
-| [`src/practice/architecture-practice/`](../src/practice/architecture-practice/)   | Software Architecture Styles         | Python 3.12+, `curl`                                    | WSL      |
-| [`src/practice/eda-practice/`](../src/practice/eda-practice/)                     | Event-Driven Architecture            | Python 3.12+ (Lesson 11: Docker)                        | WSL      |
-| [`src/practice/api-practice/`](../src/practice/api-practice/)                     | API Design                           | Python 3.12+, `curl`                                    | WSL      |
-| [`src/practice/secure-practice/`](../src/practice/secure-practice/)               | Secure Coding                        | Python 3.12+, `curl`                                    | WSL      |
-| [`src/practice/dsa-practice/`](../src/practice/dsa-practice/)                     | Data Structures & Algorithms         | Python 3.12+                                            | WSL      |
-| [`src/practice/db-practice/`](../src/practice/db-practice/)                       | Databases & Data Modelling           | Python 3.12+                                            | WSL      |
-| [`src/practice/concurrency-practice/`](../src/practice/concurrency-practice/)     | Concurrency & Async                  | Python 3.12+                                            | WSL      |
-| [`src/practice/debug-practice/`](../src/practice/debug-practice/)                 | Debugging & Troubleshooting          | Python 3.12+                                            | WSL      |
-| [`src/practice/observability-practice/`](../src/practice/observability-practice/) | Observability                        | Python 3.12+, `curl`                                    | WSL      |
-| [`src/practice/llm-practice/`](../src/practice/llm-practice/)                     | How LLMs Work                        | Python 3.12+ (free and offline: no account or API key)  | WSL      |
-| [`src/practice/llmapp-practice/`](../src/practice/llmapp-practice/)               | Building with LLMs                   | Python 3.12+ (a real model is optional)                 | WSL      |
-| [`src/practice/agents-practice/`](../src/practice/agents-practice/)               | AI Agents & Tool Use                 | Python 3.12+                                            | WSL      |
-| [`src/practice/rag-practice/`](../src/practice/rag-practice/)                     | Retrieval-Augmented Generation (RAG) | Python 3.12+ (free and offline: no account or API key)  | WSL      |
+| Folder                                                                            | Course                               | Needs (as well as Git 2.28+)                                       | Windows  |
+| --------------------------------------------------------------------------------- | ------------------------------------ | ------------------------------------------------------------------ | -------- |
+| [`src/practice/cli-practice/`](../src/practice/cli-practice/)                     | The Command Line                     | bash 3.2+                                                          | WSL      |
+| [`src/practice/bash-practice/`](../src/practice/bash-practice/)                   | Bash Scripting                       | Bash 5 (`brew install bash` on a Mac)                              | WSL      |
+| [`src/practice/git-practice/`](../src/practice/git-practice/)                     | Git                                  | —                                                                  | Git Bash |
+| [`src/practice/networking-practice/`](../src/practice/networking-practice/)       | Networking for Developers            | Docker with Compose                                                | WSL      |
+| [`src/practice/sql-practice/`](../src/practice/sql-practice/)                     | SQL & PostgreSQL                     | Docker with Compose                                                | WSL      |
+| [`src/practice/redis-practice/`](../src/practice/redis-practice/)                 | Redis & Caching                      | Docker with Compose, `curl`                                        | WSL      |
+| [`src/practice/terraform-practice/`](../src/practice/terraform-practice/)         | Terraform                            | Docker, Terraform 1.17+ (or OpenTofu)                              | WSL      |
+| [`src/practice/cdk-practice/`](../src/practice/cdk-practice/)                     | AWS CDK in TypeScript                | Node.js 24+ (Lessons 3 and 11: AWS CLI, an AWS account)            | WSL      |
+| [`src/practice/clean-practice/`](../src/practice/clean-practice/)                 | Clean Code                           | Python 3.12+                                                       | WSL      |
+| [`src/practice/fp-practice/`](../src/practice/fp-practice/)                       | Functional Programming Concepts      | Python 3.12+                                                       | WSL      |
+| [`src/practice/oop-practice/`](../src/practice/oop-practice/)                     | Object-Oriented Programming          | Python 3.12+                                                       | WSL      |
+| [`src/practice/solid-practice/`](../src/practice/solid-practice/)                 | SOLID Principles                     | Python 3.12+                                                       | WSL      |
+| [`src/practice/tdd-practice/`](../src/practice/tdd-practice/)                     | Test-Driven Development              | Python 3.12+                                                       | WSL      |
+| [`src/practice/patterns-practice/`](../src/practice/patterns-practice/)           | Design Patterns                      | Python 3.12+                                                       | WSL      |
+| [`src/practice/ddd-practice/`](../src/practice/ddd-practice/)                     | Domain-Driven Design                 | Python 3.12+                                                       | WSL      |
+| [`src/practice/architecture-practice/`](../src/practice/architecture-practice/)   | Software Architecture Styles         | Python 3.12+, `curl`                                               | WSL      |
+| [`src/practice/eda-practice/`](../src/practice/eda-practice/)                     | Event-Driven Architecture            | Python 3.12+ (Lesson 11: Docker)                                   | WSL      |
+| [`src/practice/api-practice/`](../src/practice/api-practice/)                     | API Design                           | Python 3.12+, `curl`                                               | WSL      |
+| [`src/practice/secure-practice/`](../src/practice/secure-practice/)               | Secure Coding                        | Python 3.12+, `curl`                                               | WSL      |
+| [`src/practice/dsa-practice/`](../src/practice/dsa-practice/)                     | Data Structures & Algorithms         | Python 3.12+                                                       | WSL      |
+| [`src/practice/db-practice/`](../src/practice/db-practice/)                       | Databases & Data Modelling           | Python 3.12+                                                       | WSL      |
+| [`src/practice/concurrency-practice/`](../src/practice/concurrency-practice/)     | Concurrency & Async                  | Python 3.12+                                                       | WSL      |
+| [`src/practice/debug-practice/`](../src/practice/debug-practice/)                 | Debugging & Troubleshooting          | Python 3.12+                                                       | WSL      |
+| [`src/practice/observability-practice/`](../src/practice/observability-practice/) | Observability                        | Python 3.12+, `curl`                                               | WSL      |
+| [`src/practice/llm-practice/`](../src/practice/llm-practice/)                     | How LLMs Work                        | Python 3.12+ (free and offline: no account or API key)             | WSL      |
+| [`src/practice/llmapp-practice/`](../src/practice/llmapp-practice/)               | Building with LLMs                   | Python 3.12+ (a real model is optional)                            | WSL      |
+| [`src/practice/agents-practice/`](../src/practice/agents-practice/)               | AI Agents & Tool Use                 | Python 3.12+                                                       | WSL      |
+| [`src/practice/rag-practice/`](../src/practice/rag-practice/)                     | Retrieval-Augmented Generation (RAG) | Python 3.12+ (free and offline: no account or API key)             | WSL      |
+| [`src/practice/langgraph-practice/`](../src/practice/langgraph-practice/)         | LangGraph                            | Python 3.12+ (free: no account or API key; offline once installed) | WSL      |
 
 Every one works on macOS and Linux natively. Each folder's README has the full steps, the tags and what each Lesson
 uses.

@@ -62,6 +62,13 @@ const SUITES = {
   redis: { seconds: 120, linux: 'docker' },
   cdk: { seconds: 400, linux: true, macos: true, macosSeconds: 420 },
   llm: { seconds: 30, linux: true, macos: true, also: ['src/content/labs/how-llms-work/'] },
+  langgraph: {
+    seconds: 300,
+    linux: true,
+    macos: true,
+    macosSeconds: 900,
+    also: ['src/content/labs/langgraph/', 'src/content/courses/langgraph.yaml'],
+  },
   llmapp: { seconds: 40, linux: true, macos: true, macosSeconds: 1170 },
 };
 
