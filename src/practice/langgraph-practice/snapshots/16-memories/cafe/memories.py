@@ -18,7 +18,7 @@ CARD_NUMBER = re.compile(r"\b(?:\d[ -]?){12,18}\d\b")
 class Customer:
     """Who this run is for. The app fills it in when they sign in; the model never chooses it."""
 
-    name: str
+    name: str = ""  # nobody has signed in
 
 
 class Conversation(MessagesState):
@@ -29,6 +29,10 @@ def folder(name: str) -> tuple[str, str, str]:
     return ("customers", name.lower(), "preferences")
 
 
+def signed_in(runtime: Runtime[Customer]) -> bool:
+    return bool(runtime.context and runtime.context.name)
+
+
 def worth_keeping(text: str) -> bool:
     """Only what the customer asks us to remember, and never a card number."""
     return "remember" in text.lower() and not CARD_NUMBER.search(text)
@@ -37,14 +41,14 @@ def worth_keeping(text: str) -> bool:
 def remember(state: Conversation, runtime: Runtime[Customer]) -> None:
     """A node that writes to the store, if there's something to keep."""
     text = state["messages"][-1].text
-    if runtime.context and worth_keeping(text):
+    if signed_in(runtime) and worth_keeping(text):
         fact = text.split(". ")[0]  # "I always have oat milk. Please remember that." → "I always have oat milk"
         runtime.store.put(folder(runtime.context.name), fact.lower(), {"text": fact})
 
 
 def recall(state: Conversation, runtime: Runtime[Customer]) -> dict:
     """A node that reads this customer's memories into the state, for the model to use."""
-    return {"preferences": preferences(runtime.store, runtime.context.name) if runtime.context else []}
+    return {"preferences": preferences(runtime.store, runtime.context.name) if signed_in(runtime) else []}
 
 
 def preferences(store: BaseStore, name: str) -> list[str]:
