@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.1.0](https://github.com/adrianeyre/learn/compare/v1.0.4...v1.1.0) (2026-12-23)
+
+### Features
+
+* **langgraph:** 16 Lessons, 3 Cheatsheets and 3 Scenes, and release the Course ([bd32c80](https://github.com/adrianeyre/learn/commit/bd32c8016c4a986dd11253f59ea5c264aaf63f58))
+* **langgraph:** practice code for Lessons 1 to 14 ([e85773c](https://github.com/adrianeyre/learn/commit/e85773c83c0c2fb6980fd2b54b822e1d08c93b3e))
+* **langgraph:** Practice Repository setup, tests and Lab replay ([6548d1d](https://github.com/adrianeyre/learn/commit/6548d1d24a4db6803fc6fa52d8d1ea86136b8c66))
+
+### Bug Fixes
+
+* **langgraph:** name every table header, keep Cheatsheet code on its lines, and let the Course Quiz test cope with 16 Lessons ([9d0558a](https://github.com/adrianeyre/learn/commit/9d0558af0a731a0cb6af7acde626ef926ae76e73))
+* **langgraph:** no bold marks in text that shows them as asterisks ([0f8c43f](https://github.com/adrianeyre/learn/commit/0f8c43fcb04ce1f84989a4492ad965cbdfe793d6))
+* **langgraph:** replay Labs as a Learner would in CI, and don't build grpcio-tools there ([8652bd8](https://github.com/adrianeyre/learn/commit/8652bd851b6d917413bd99b8de4b1246e429f685))
+* **langgraph:** turn off the local server's version check in CI, and tell Learners about it ([aff9c82](https://github.com/adrianeyre/learn/commit/aff9c820583dad84d83b36303916eec05d1033d6))
+
 ## [1.0.4](https://github.com/adrianeyre/learn/compare/v1.0.3...v1.0.4) (2026-12-23)
 
 ### Bug Fixes
