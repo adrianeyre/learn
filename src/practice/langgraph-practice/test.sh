@@ -12,7 +12,12 @@ SCRIPT="$HERE/setup.sh"
 PYTHON="${PYTHON:-python3}"
 PYTHON="$(command -v "$PYTHON")"
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+replays=()
+finish() { # stop replays that are still going, then tidy up
+  [ ${#replays[@]} -eq 0 ] || kill "${replays[@]}" 2>/dev/null || true
+  rm -rf "$WORK"
+}
+trap finish EXIT
 cd "$WORK"
 pass() { echo "✓ $1"; }
 fail() {
@@ -73,7 +78,16 @@ pass "every package is pinned"
 
 # ---- no AI keys, and no network --------------------------------------------------------------------------------
 if [ -z "${SERVER_BIN:-}" ]; then
-  "$PYTHON" -m venv "$WORK/server"
+  # grpcio-tools, which the server needs at exactly this version, has no ready-made package for Python 3.15, and
+  # building it takes minutes. Use an older Python if there is one.
+  server_python="$PYTHON"
+  for name in python3.14 python3.13 python3.12; do
+    if "$name" -c 'import venv, ensurepip' 2>/dev/null; then
+      server_python="$name"
+      break
+    fi
+  done
+  "$server_python" -m venv "$WORK/server"
   "$WORK/server/bin/pip" install --quiet --disable-pip-version-check -r requirements-server.txt
   SERVER_BIN="$WORK/server/bin"
 fi
@@ -87,7 +101,20 @@ export PYTHONPATH="$HERE/no_network" LEARN_BLOCKED_LOG="$WORK/blocked.log"
 [ -s "$LEARN_BLOCKED_LOG" ] || fail "the network guard didn't write down what it blocked"
 : >"$LEARN_BLOCKED_LOG"
 
+# Replaying every Terminal Lab takes the longest, so it runs beside the checks below, in repositories of its own. The
+# results are read further down.
+if [ -f "$HERE/../../content/courses/langgraph.yaml" ]; then
+  "$PYTHON" "$HERE/check_labs.py" >"$WORK/labs.log" 2>&1 &
+  replays+=($!)
+  "$PYTHON" "$HERE/check_labs.py" --in-turn >"$WORK/labs-in-turn.log" 2>&1 &
+  replays+=($!)
+fi
+
+tested=" "
 for ref in $(git tag --list 'lesson-*'); do
+  tree="$(git rev-parse "$ref^{tree}")"
+  case "$tested" in *" $tree "*) continue ;; esac # the same files as a tag that has passed
+  tested="$tested$tree "
   at "$ref"
   out="$("$PYTHON" -m pytest -q -p no:cacheprovider --tb=short 2>&1)" || fail "tests fail at $ref: $out"
 done
@@ -210,9 +237,11 @@ expect "is valid" "$out" "langgraph validate"
 pass "langgraph.json is valid, and the tests pass with the server's packages"
 
 # ---- every Terminal Lab ----------------------------------------------------------------------------------------
-if [ -f "$HERE/../../content/courses/langgraph.yaml" ]; then
-  "$PYTHON" "$HERE/check_labs.py" || fail "a Terminal Lab doesn't show what its commands print"
-  "$PYTHON" "$HERE/check_labs.py" --in-turn || fail "a Terminal Lab goes wrong when the Lessons are taken in turn"
+if [ ${#replays[@]} -gt 0 ]; then
+  wait "${replays[0]}" || fail "a Terminal Lab doesn't show what its commands print: $(cat "$WORK/labs.log")"
+  wait "${replays[1]}" || fail "a Terminal Lab goes wrong when the Lessons are taken in turn: $(cat "$WORK/labs-in-turn.log")"
+  replays=()
+  cat "$WORK/labs.log" "$WORK/labs-in-turn.log"
   pass "every Terminal Lab shows exactly what its commands print, and every prompt has an authored answer"
 fi
 [ ! -s "$LEARN_BLOCKED_LOG" ] || fail "something tried to use the network: $(sort -u "$LEARN_BLOCKED_LOG")"

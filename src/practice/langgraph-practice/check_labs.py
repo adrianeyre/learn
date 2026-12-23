@@ -11,11 +11,14 @@ Lessons that need the LangGraph CLI. PRACTICE_MODEL_STRICT makes any prompt with
 can't show the Practice Model's fallback by accident.
 """
 
+import fcntl
 import os
 import re
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import yaml
@@ -24,14 +27,16 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 LABS = ROOT / "src/content/labs/langgraph"
 COURSE = ROOT / "src/content/courses/langgraph.yaml"
-SERVER_LESSONS = {"the-cli-and-local-server", "getting-ready-for-production"}
+SERVER_LESSON = "the-cli-and-local-server"  # the only one that starts the local server
+SERVER_LESSONS = {SERVER_LESSON, "getting-ready-for-production"}
 SKIP = re.compile(r"^(python3? -m venv |source |deactivate|pip3? install|bash learn/|cd |git clone )")
 END = "<<end of step>>"
 
 
 def environment(slug: str) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith(("LANGSMITH_", "LANGCHAIN_", "PRACTICE_MODEL_"))}
-    for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
+    # pytest prints longer lines when CI or BUILD_NUMBER is set, and Learners have neither.
+    for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CI", "BUILD_NUMBER"):
         env.pop(name, None)
     bin_folder = os.environ.get("SERVER_BIN") if slug in SERVER_LESSONS else str(Path(sys.executable).parent)
     env.update(
@@ -92,6 +97,17 @@ class Shell:
         self.process.wait(timeout=30)
 
 
+@contextmanager
+def alone(slug: str) -> Iterator[None]:
+    """The local server always uses port 2024, so test.sh's two replays take turns at its Lesson."""
+    if slug != SERVER_LESSON:
+        yield
+        return
+    with open(Path(tempfile.gettempdir()) / "learn-langgraph-server.lock", "w", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def replay(slug: str, repository: Path) -> tuple[int, list[str], list[str]]:
     """How many Steps ran, what was wrong, and every output in order ('' for the skipped ones)."""
     ran, problems, outputs = 0, [], []
@@ -143,7 +159,7 @@ def main(arguments: list[str]) -> int:
     with tempfile.TemporaryDirectory() as folder:
         shared = new_repository(Path(folder)) if in_turn else None
         for slug in slugs:
-            with tempfile.TemporaryDirectory() as own:
+            with alone(slug), tempfile.TemporaryDirectory() as own:
                 ran, problems, outputs = replay(slug, shared or new_repository(Path(own)))
             if filling:
                 fill(slug, outputs)

@@ -33,7 +33,8 @@ Every commit has a fixed author and date, so commit ids are the same on every co
 your global Git settings.
 
 Lessons 15 and 16 also use the LangGraph CLI and its local server. They are about three times the size, so they have
-their own virtual environment:
+their own virtual environment. Python 3.12, 3.13 or 3.14 is best for it: on 3.15, `pip` has to build one of the packages
+(`grpcio-tools`), which takes several minutes and needs a C++ compiler.
 
 ```sh
 python3 -m venv .venv-server
@@ -50,6 +51,7 @@ export LANGGRAPH_CLI_NO_ANALYTICS=1      # the CLI reports how it's used unless 
 | `No module named langgraph`                     | Run `source .venv/bin/activate`: every new terminal needs it                  |
 | `ensurepip is not available` (Linux)            | `sudo apt install python3-venv`                                               |
 | `Could not find a version` or `Requires-Python` | Check `python --version` says 3.12 or newer                                   |
+| `Failed to build` `grpcio-tools` (Lesson 15)    | Use an older Python: `python3.14 -m venv .venv-server`                        |
 | Port 2024 is already in use (Lesson 15)         | Another server is running: stop it with `pkill -f "langgraph dev"`            |
 
 ## What it uses, and why
