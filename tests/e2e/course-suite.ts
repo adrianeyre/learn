@@ -202,8 +202,10 @@ export function courseContentSuite(id: string): void {
         await answerByKeyboard(page, quiz, true, id);
         await page.keyboard.press('Enter');
       }
-      // 15 Questions over every Lesson (ADR 0007): every Lesson is drawn from.
-      expect([...drawnFrom.keys()].sort()).toEqual(lessons);
+      // 15 Questions, at least one per Lesson where possible (ADR 0007): every Lesson is drawn from, or 15 different
+      // ones if the Course has more.
+      if (lessons.length <= 15) expect([...drawnFrom.keys()].sort()).toEqual(lessons);
+      else expect(drawnFrom.size).toBe(15);
       await expect(quiz.getByRole('heading', { name: /Passed!/ })).toBeFocused();
       await expectNoAxeViolations(page);
     });

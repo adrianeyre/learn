@@ -15,7 +15,8 @@ Needs Python 3.12 or newer. Nothing here needs an AI account: `chat_model()` sta
 
 ```bash caption="A virtual environment, LangGraph, LangChain and the SQLite checkpointer"
 python3 -m venv .venv && source .venv/bin/activate
-pip install langgraph langchain langgraph-checkpoint-sqlite
+pip install langgraph langchain
+pip install langgraph-checkpoint-sqlite
 pip show langgraph | grep Version
 ```
 
@@ -27,22 +28,26 @@ from typing import Annotated, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 class Order(TypedDict, total=False):
-    name: str                                     # overwrite: keep the newest
-    items: Annotated[list[str], operator.add]     # reducer: keep them all
+    # No reducer: the newest value wins
+    name: str
+    # A reducer: keep them all
+    items: Annotated[list[str], operator.add]
 
 def add_tea(state: Order) -> Order:
-    return {"items": ["tea"]}                     # only what changed
+    return {"items": ["tea"]}  # only what changed
 
-graph = StateGraph(Order)                         # also input_schema=, output_schema=
+graph = StateGraph(Order)
 graph.add_node("add_tea", add_tea)
 graph.add_edge(START, "add_tea")
 graph.add_edge("add_tea", END)
-app = graph.compile()                             # checkpointer=, store=
-app.invoke({"name": "Sam", "items": ["scone"]})   # items: ['scone', 'tea']
-print(app.get_graph().draw_mermaid())             # a diagram, as text
+app = graph.compile()
+
+app.invoke({"name": "Sam", "items": ["scone"]})
+# {'name': 'Sam', 'items': ['scone', 'tea']}
+print(app.get_graph().draw_mermaid())
 ```
 
-`MessagesState` has a `messages` key whose reducer, `add_messages`, adds new messages and **replaces** one with the same id.
+`StateGraph` also takes `input_schema=` and `output_schema=`, and `compile` takes `checkpointer=` and `store=`. `MessagesState` has a `messages` key whose reducer, `add_messages`, adds new messages and **replaces** one with the same id.
 
 ## Choosing what runs next
 
@@ -60,25 +65,32 @@ print(app.get_graph().draw_mermaid())             # a diagram, as text
 - Nodes that run together and write to the same key need a **reducer**, or you get an `InvalidUpdateError`.
 
 ```python caption="Set limits on every run"
-app.invoke(order, {"recursion_limit": 20, "max_concurrency": 5})
+limits = {"recursion_limit": 20, "max_concurrency": 5}
+app.invoke(order, limits)
 ```
 
 ## Tools and the agent loop
 
 ```python caption="An agent is a model node and a tools node"
+# The model reads the name, types and docstring
 @tool
 def check_stock(item: str) -> str:
-    """How many of a menu item are left. Only looks."""   # the model reads this
+    """How many of a menu item are left."""
     return f"3 × {item} left"
 
-def model(state: MessagesState) -> dict:
-    return {"messages": [chat_model().bind_tools([check_stock]).invoke(state["messages"])]}
+TOOLS = [check_stock]
 
+def model(state: MessagesState) -> dict:
+    llm = chat_model().bind_tools(TOOLS)
+    return {"messages": [llm.invoke(state["messages"])]}
+
+tools = ToolNode(TOOLS, handle_tool_errors=explain)
 graph = StateGraph(MessagesState)
 graph.add_node("model", model)
-graph.add_node("tools", ToolNode([check_stock], handle_tool_errors=explain))
+graph.add_node("tools", tools)
 graph.add_edge(START, "model")
-graph.add_conditional_edges("model", tools_condition)     # to "tools", or END
+# To "tools" if the model asked for one, or END
+graph.add_conditional_edges("model", tools_condition)
 graph.add_edge("tools", "model")
 ```
 
@@ -90,7 +102,7 @@ graph.add_edge("tools", "model")
 
 `for update in app.stream(start, config, stream_mode="updates")`. The async version is `astream()`.
 
-| Mode | You get | Good for |
+| `stream_mode=` | You get | Good for |
 | --- | --- | --- |
 | `values` | The whole state after each step | Fixing bugs |
 | `updates` | What each node returned | A list of finished steps |
@@ -102,11 +114,13 @@ A list of modes gives `(mode, data)` pairs. Add `subgraphs=True` to see inside s
 ## When things go wrong
 
 ```python caption="Settings on the risky node"
+retry = RetryPolicy(retry_on=KitchenBusy, max_attempts=3)
 graph.add_node(
-    "send", send,                                 # async def: timeout needs it
-    retry_policy=RetryPolicy(retry_on=KitchenBusy, max_attempts=3),
-    timeout=30,                                   # seconds for each try
-    error_handler=apologise,                      # runs after the last try
+    "send",
+    send,  # must be async def, for the timeout
+    retry_policy=retry,
+    timeout=30,  # seconds for each try
+    error_handler=apologise,  # after the last try
 )
 ```
 
@@ -133,8 +147,8 @@ def count(item: str) -> int:
 
 @entrypoint(checkpointer=InMemorySaver())
 def check(items: list[str]) -> int:
-    futures = [count(item) for item in items]     # all start now
-    return sum(future.result() for future in futures)
+    futures = [count(i) for i in items]  # all start now
+    return sum(f.result() for f in futures)
 ```
 
 Put side effects, model calls, random values and times in tasks: everything outside a task runs again on resume.

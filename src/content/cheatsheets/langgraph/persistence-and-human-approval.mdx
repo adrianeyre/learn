@@ -11,7 +11,7 @@ lastVerified:
 
 ## Two kinds of memory
 
-| | Checkpointer | Store |
+| Question | Checkpointer | Store |
 | --- | --- | --- |
 | Remembers | One conversation (a **thread**) | Facts that outlive a conversation |
 | Found by | `thread_id` | A namespace and a key |
@@ -26,13 +26,21 @@ lastVerified:
 import sqlite3
 from langgraph.checkpoint.sqlite import SqliteSaver
 
-saver = SqliteSaver(sqlite3.connect("cafe.db", check_same_thread=False))
+file = sqlite3.connect("cafe.db", check_same_thread=False)
+saver = SqliteSaver(file)
 app = graph.compile(checkpointer=saver)
+
+# Send only the new message
 sam = {"configurable": {"thread_id": "sam"}}
-app.invoke({"messages": [HumanMessage("Hello")]}, sam)   # send only what's new
+app.invoke({"messages": [HumanMessage("Hello")]}, sam)
+
 saved = app.get_state(sam)
-saved.values, saved.next, saved.interrupts               # what's known, what runs next, what's waiting
-saver.delete_thread("sam")                               # every checkpoint
+saved.values      # what's known
+saved.next        # what runs next
+saved.interrupts  # what's waiting for a person
+
+# Delete every checkpoint in the thread
+saver.delete_thread("sam")
 ```
 
 Use long random thread ids in a real app, and check that the signed-in person owns the thread.
@@ -40,11 +48,18 @@ Use long random thread ids in a real app, and check that the signed-in person ow
 ## Go back in time
 
 ```python caption="Read the history, replay from a checkpoint, or fork from it"
-history = list(app.get_state_history(sam))[::-1]         # it gives the newest first
-before = history[2]                                      # .values .next .config .parent_config
-app.invoke(None, before.config)                          # replay: run again from here
-branch = app.update_state(before.config, {"quantity": 2})
-app.invoke(None, branch)                                 # fork: with one thing changed
+# It gives the newest first, so turn it round
+history = list(app.get_state_history(sam))[::-1]
+before = history[2]
+# .values .next .config .parent_config
+
+# Replay: run again from here
+app.invoke(None, before.config)
+
+# Fork: run again with one thing changed
+change = {"quantity": 2}
+branch = app.update_state(before.config, change)
+app.invoke(None, branch)
 ```
 
 - The bad step is the one that ran **between** the last good checkpoint and the first bad one.
@@ -54,14 +69,21 @@ app.invoke(None, branch)                                 # fork: with one thing 
 ## Pause for a person
 
 ```python caption="Pause, then resume from any program that can reach the checkpoints"
-def ask_person(state: State) -> Command[Literal["pay", "refuse"]]:
-    decision = interrupt({"refund": state["pence"]})     # what the person needs to see
-    # side effects only below this line
-    return Command(goto="pay" if decision == "yes" else "refuse")
+Next = Command[Literal["pay", "refuse"]]
 
-app.invoke({"pence": 320}, sam)                          # stops at the interrupt
-app.get_state(sam).interrupts[0].value                   # {'refund': 320}
-app.invoke(Command(resume="yes"), sam)                   # interrupt() returns "yes"
+def ask_person(state: State) -> Next:
+    # What the person needs to see
+    answer = interrupt({"refund": state["pence"]})
+    # Side effects only below that line
+    yes = answer == "yes"
+    return Command(goto="pay" if yes else "refuse")
+
+app.invoke({"pence": 320}, sam)  # stops there
+app.get_state(sam).interrupts[0].value
+# {'refund': 320}
+
+# interrupt() now returns "yes"
+app.invoke(Command(resume="yes"), sam)
 ```
 
 | Decision | What to do |
@@ -75,21 +97,27 @@ With `create_agent`, use `HumanInTheLoopMiddleware(interrupt_on={"refund_order":
 ## Long-term memory
 
 ```python caption="Write and read a store from a node"
-def folder(name: str) -> tuple[str, ...]:
-    return ("customers", name, "preferences")            # one function decides whose memories
+# One function decides whose memories
+def folder(run: Runtime[Customer]) -> tuple:
+    return ("customers", run.context.name)
 
-def remember(state: State, runtime: Runtime[Customer]) -> None:
-    runtime.store.put(folder(runtime.context.name), "milk", {"text": "oat milk"})
+def remember(state: State, runtime: Runtime[Customer]):
+    milk = {"text": "oat milk"}
+    runtime.store.put(folder(runtime), "milk", milk)
 
-def recall(state: State, runtime: Runtime[Customer]) -> dict:
-    found = runtime.store.search(folder(runtime.context.name))
-    return {"preferences": [memory.value["text"] for memory in found]}
+def recall(state: State, runtime: Runtime[Customer]):
+    found = runtime.store.search(folder(runtime))
+    texts = [memory.value["text"] for memory in found]
+    return {"preferences": texts}
 
-app = StateGraph(State, context_schema=Customer)         # then nodes and edges, as usual
-app.invoke(start, sam, context=Customer("sam"))          # the app says who has signed in
+graph = StateGraph(State, context_schema=Customer)
+# Add the nodes and edges, and compile with store=
+
+# The app says who has signed in
+app.invoke(start, sam, context=Customer("sam"))
 ```
 
-Save little, never save secrets, and let people see and delete what you keep: `store.delete(folder("sam"), "milk")`.
+Save little, never save secrets, and let people see and delete what you keep: `store.delete(("customers", "sam"), "milk")`.
 
 ## After a crash
 
