@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.1.1](https://github.com/adrianeyre/learn/compare/v1.1.0...v1.1.1) (2026-12-26)
+
+### Bug Fixes
+
+* **deploy:** try again when GitHub hasn't listed the Pages artifact yet ([58c7f05](https://github.com/adrianeyre/learn/commit/58c7f057cd303b50372c97e1602227de4876f252)), references [actions/deploy-pages#451](https://github.com/actions/deploy-pages/issues/451)
+
 ## [1.1.0](https://github.com/adrianeyre/learn/compare/v1.0.4...v1.1.0) (2026-12-23)
 
 ### Features
