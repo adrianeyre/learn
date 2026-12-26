@@ -231,6 +231,8 @@ test.describe('Overview and "How it fits together" clip', () => {
     await expect(controls.getByRole('button', { name: 'Pause' })).toBeVisible();
     await controls.getByRole('button', { name: 'Pause' }).click();
     const caption = clip.locator('.scene-clip__caption');
+    // On a slow runner the clip can be past the first shot before Pause lands, so start from shot 1.
+    await controls.getByRole('button', { name: /Shot 1 of/ }).click();
     const before = await caption.textContent();
     await controls.getByRole('button', { name: 'Next shot' }).click();
     await expect(caption).not.toHaveText(before ?? '');
