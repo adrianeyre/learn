@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.4.1](https://github.com/adrianeyre/learn/compare/v1.4.0...v1.4.1) (2026-12-27)
+
+### Bug Fixes
+
+* **deploy:** publish the site after a release, so it shows the new version ([a32501d](https://github.com/adrianeyre/learn/commit/a32501df02ede7b441152eb9064bae3b7e153e19))
+* **lesson:** always start the new page from the top after Back and Next ([dd3f4fb](https://github.com/adrianeyre/learn/commit/dd3f4fbe132b556a4c433e79510fb7c88f8cb21d))
+* **lesson:** scroll only the Lesson, above the Back/Next bar and the footer ([d8d8e33](https://github.com/adrianeyre/learn/commit/d8d8e3383419ccb643d062e261d7efc60c1016fc))
+
 ## [1.4.0](https://github.com/adrianeyre/learn/compare/v1.3.0...v1.4.0) (2026-12-27)
 
 ### Features
