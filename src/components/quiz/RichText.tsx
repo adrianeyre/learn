@@ -12,7 +12,19 @@ import type { CodeHighlights } from '../../lib/code/tokens';
 export const CodeHighlightsContext = createContext<CodeHighlights>({});
 
 function Inlines({ parts }: { parts: Inline[] }) {
-  return <>{parts.map((part, i) => (part.type === 'code' ? <code key={i}>{part.text}</code> : part.text))}</>;
+  return (
+    <>
+      {parts.map((part, i) => {
+        if (part.type === 'text') return part.text;
+        if (part.type === 'code') return <code key={i}>{part.text}</code>;
+        return (
+          <strong key={i}>
+            <Inlines parts={part.content} />
+          </strong>
+        );
+      })}
+    </>
+  );
 }
 
 /** A code block's text, coloured like VS Code when it was highlighted at build time. */
@@ -40,8 +52,8 @@ function CodeText({ lang, code }: { lang: string; code: string }) {
 }
 
 /**
- * Renders a Question prompt, Option or Explanation with inline code and short
- * code blocks. `phrasing` uses only inline elements, for use inside `<label>`
+ * Renders a Question prompt, Option or Explanation with inline code, bold and
+ * short code blocks. `phrasing` uses only inline elements, for use inside `<label>`
  * and `<legend>`.
  */
 export function RichText({ text, phrasing = false }: { text: string; phrasing?: boolean }) {

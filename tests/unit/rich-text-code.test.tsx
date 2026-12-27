@@ -48,3 +48,11 @@ describe('RichText code colours', () => {
     expect(container.querySelector('.code-token')).toBeNull();
   });
 });
+
+describe('RichText bold', () => {
+  it('shows bold words as strong text, without the asterisks', () => {
+    const { container } = render(<RichText text="This **mounts** it" />);
+    expect(container.textContent).toBe('This mounts it');
+    expect(container.querySelector('strong')!.textContent).toBe('mounts');
+  });
+});
