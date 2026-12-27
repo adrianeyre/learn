@@ -7,10 +7,12 @@ import {
   lessonSchema,
   questionPoolSchema,
   subjectSchema,
+  videoScriptSchema,
 } from './schemas';
 import type { CourseData, LessonData, SubjectData } from './schemas';
 import { checkCodeCaptions, checkLessonBody, checkToolVersions, terminalLabs } from './rules';
 import { checkScenario } from '../challenge/scenario';
+import { checkVideos } from '../video/validate';
 
 /**
  * Build-time content validation (PRD §13.1, ADR 0004). Takes every content
@@ -54,6 +56,10 @@ export interface ContentInput {
   questionPools: LessonDataFile[];
   challenges: LessonDataFile[];
   labs: LessonDataFile[];
+  /** Narration scripts, for the Lessons that have one; optional so tests can leave them out. */
+  videos?: LessonDataFile[];
+  /** Video thumbnails, as paths on the site, e.g. `/videos/git/branches.jpg`. */
+  thumbnails?: string[];
   /** GLB models anywhere in the project; optional so tests can leave it out. */
   models?: ModelFile[];
   /** Files that could not be parsed at all, e.g. broken YAML. */
@@ -392,6 +398,20 @@ export function validateContent(input: ContentInput): ContentError[] {
     ),
   );
   errors.push(...checkLabReferences(input));
+
+  errors.push(
+    ...lessonDataErrors(
+      input.videos ?? [],
+      lessonIds,
+      'video',
+      'videos',
+      'narration script',
+      (file) =>
+        listErrors(file.file, 'video', 'scenes', 'Scene', videoScriptSchema.safeParse(file.data).error?.issues ?? []),
+      () => false,
+    ),
+    ...checkVideos(input),
+  );
 
   for (const model of input.models ?? []) {
     if (model.bytes > GLB_BUDGET_BYTES) {

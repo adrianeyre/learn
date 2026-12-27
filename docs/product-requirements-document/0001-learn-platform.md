@@ -33,7 +33,7 @@ Initial Courses in Technology: **Docker**, **Kubernetes Fundamentals**, **Kubern
 ## 3. Non-goals (v1)
 
 - Accounts, sign-in or cross-device Progress sync.
-- Analytics or tracking of any kind (no cookie banner required).
+- Analytics or tracking of Learners by the site (it sets no cookies, so no cookie banner is required). A YouTube video loads only after the Learner presses play, beside text saying what YouTube receives and may store ([ADR 0026](../architectural-decision-record/0026-click-to-load-youtube-videos.md)).
 - Leaderboards, daily streaks or any social features.
 - Offline / PWA support.
 - Site search and Course filtering.
@@ -148,6 +148,13 @@ Subject (e.g. Technology)
 - Course URLs are flat (`/courses/<course>/…`) and never include the Subject ([ADR 0014](../architectural-decision-record/0014-flat-course-urls-independent-of-subject.md)).
 - **v1**: Technology (`order: 1`), then **Development Fundamentals** (`order: 2`): the ideas behind well-built software, whatever the language or tools: design principles, testing, design patterns and architecture, then designing APIs, writing secure code and choosing the right data structures. Development Fundamentals is a Subject, not a Topic Tag within Technology, and was added as content only: a Subject file and its Courses.
 - Then **Leadership & Management** (`order: 3`, `terminalLabs: optional`): people skills for managers and leads, starting with first-time managers. The platform stays Subject-agnostic: technical-only rules (Cloud Lesson, code-block captions, tool versions in Last Verified, required Terminal Labs) apply only when that content is present or the Subject asks for it. Its hands-on practice is the **Scenario** Challenge (§5.5).
+
+### 5.10 Videos
+
+- A Course or Lesson may have a narrated video on YouTube. Its id is `youtubeId` in the Course or Lesson file; a page without one shows nothing extra.
+- The page shows a thumbnail from this site, a play button and a transcript. Nothing is asked of YouTube until the Learner presses play, and text beside the button says what happens then ([ADR 0026](../architectural-decision-record/0026-click-to-load-youtube-videos.md)).
+- Videos are built from committed narration scripts, and approved by the site owner before they are uploaded ([ADR 0025](../architectural-decision-record/0025-videos-built-from-narration-scripts.md), [Videos](../videos.md)).
+- A video never teaches anything its Lesson doesn't.
 
 ## 6. Quiz requirements
 
@@ -1478,7 +1485,7 @@ WCAG 2.2 Level AA is a **release-blocking requirement for the whole site** — e
 | Browsers       | Last 2 versions of Chrome, Edge, Firefox, Safari (desktop, iOS, Android)                                                                                                                                                                                                                                                                 |
 | Performance    | Lighthouse Performance ≥ 90 on Course pages; Scenes lazy-loaded; one WebGL canvas per page; GLB ≤ ~2 MB                                                                                                                                                                                                                                  |
 | SEO / sharing  | Per-page title, description and canonical URL; sitemap and `robots.txt`; Open Graph and X/Twitter cards with an image per Course and per Lesson; JSON-LD structured data (WebSite, EducationalOrganization, Course, LearningResource, BreadcrumbList); favicons, app icons and a web app manifest for every platform; Lighthouse SEO 100 |
-| Privacy        | No cookies, no analytics, no personal data, no third-party requests at runtime except Read Aloud's voice downloads from Hugging Face (ADR 0016)                                                                                                                                                                                          |
+| Privacy        | The site sets no cookies, has no analytics and holds no personal data. No third-party requests at runtime except two the Learner asks for: Read Aloud's voice downloads from Hugging Face (ADR 0016) and YouTube's player after pressing play on a video (ADR 0026)                                                                      |
 | Language       | English only (`en-GB`)                                                                                                                                                                                                                                                                                                                   |
 
 ## 13. Technical overview

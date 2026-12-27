@@ -1,9 +1,12 @@
-import { getCollection, getEntry } from 'astro:content';
+import { getCollection, getEntry, render } from 'astro:content';
 import type { CollectionEntry } from 'astro:content';
 import { comesFromElsewhere, pathsFromOtherSubjects, startingPoints, suggestedPaths } from './suggested-path';
 import { breadcrumbTrail, byCourseOrder, visibleSubjects } from './subjects';
 import type { Crumb } from './subjects';
 import type { ChallengeData } from './schemas';
+import { thumbnailHref } from '../video/settings';
+import { transcriptOf } from '../video/transcript';
+import type { TranscriptSection } from '../video/transcript';
 import type { QuizQuestion } from '../quiz/types';
 import type { PreferenceInfo } from '../preferences/info';
 import { LEARNING_PREFERENCES } from '../preferences/effects';
@@ -119,6 +122,39 @@ export async function questionPoolFor(lessonId: string): Promise<QuizQuestion[]>
 /** A Lesson's Challenges, in the order written. */
 export async function challengesFor(lessonId: string): Promise<ChallengeData[]> {
   return (await getEntry('challenges', lessonId))?.data.challenges ?? [];
+}
+
+export interface PageVideo {
+  youtubeId: string;
+  title: string;
+  thumbnail: string;
+  transcript: TranscriptSection[];
+}
+
+async function lessonTranscript(lesson: Lesson): Promise<TranscriptSection[]> {
+  const script = await getEntry('videos', lesson.id);
+  if (!script) return [];
+  const { remarkPluginFrontmatter } = await render(lesson);
+  return transcriptOf(script.data, {
+    title: lesson.data.title,
+    steps: (remarkPluginFrontmatter['steps'] ?? []) as { id: string; title: string }[],
+    labs: (await getEntry('labs', lesson.id))?.data.labs ?? [],
+  });
+}
+
+/** A Lesson's video (ADR 0026), or undefined when it has none. */
+export async function lessonVideo(lesson: Lesson): Promise<PageVideo | undefined> {
+  const { youtubeId, title } = lesson.data;
+  if (!youtubeId) return undefined;
+  return { youtubeId, title, thumbnail: thumbnailHref(lesson.id), transcript: await lessonTranscript(lesson) };
+}
+
+/** A Course's video, its Lessons' videos joined together, or undefined when it has none. */
+export async function courseVideo(course: Course): Promise<PageVideo | undefined> {
+  const { youtubeId, title } = course.data;
+  if (!youtubeId) return undefined;
+  const transcript = (await Promise.all((await lessonsOf(course)).map(lessonTranscript))).flat();
+  return { youtubeId, title, thumbnail: thumbnailHref(course.id), transcript };
 }
 
 export type LearningPreferenceEntry = CollectionEntry<'learningPreferences'>;
