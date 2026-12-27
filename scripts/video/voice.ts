@@ -31,14 +31,18 @@ async function pinnedFile(dir: string, file: PiperFile): Promise<Uint8Array> {
 
 /** Writes a file under another name first, so a run that's stopped part way never leaves half a file behind. */
 async function writeWhole(path: string, data: Uint8Array): Promise<void> {
-  await writeFile(`${path}.part`, data);
-  await rename(`${path}.part`, path);
+  const part = `${path}.${process.pid}.part`; // several renders can share the folder
+  await writeFile(part, data);
+  await rename(part, path);
 }
 
 export interface Voice {
   sampleRate: number;
   speak(text: string): Promise<Float32Array>;
 }
+
+/** Says nothing, at once: for checking a script without making its video. */
+export const silentVoice: Voice = { sampleRate: 1000, speak: () => Promise.resolve(new Float32Array(100)) };
 
 export async function loadVoice(model: PiperModel, cacheDir: string): Promise<Voice> {
   await mkdir(cacheDir, { recursive: true });

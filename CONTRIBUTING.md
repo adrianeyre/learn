@@ -37,6 +37,7 @@ src/content/
 ├── questions/<course>/<lesson>.yaml Each Lesson's Question Pool
 ├── challenges/<course>/<lesson>.yaml Each Lesson's Challenges
 ├── labs/<course>/<lesson>.yaml      Each Lesson's Terminal Labs (where its Subject needs them)
+├── videos/<course>.yaml             Narration script of the Course's overview video
 ├── videos/<course>/<lesson>.yaml    Narration scripts of the Lessons that have a video
 └── cheatsheets/<course>/<slug>.mdx  Cheatsheets
 src/scenes/                          3D Scenes, written in code, played as "How it fits together" clips
@@ -96,7 +97,7 @@ upcoming: # planned but not written yet, by title; shown on the Course page as "
   lessons: [Docker Compose]
   cheatsheets: [Dockerfile Reference]
 # ogImage: /og/custom.png  # optional; one is generated otherwise
-# youtubeId: abcdefghijk    # optional; the Course's video on YouTube (docs/videos.md)
+# youtubeId: abcdefghijk    # optional; the Course's overview video on YouTube (docs/videos.md)
 ```
 
 A Course appears on the site only when it is complete (PRD §10), so **the build fails if a released Course still has

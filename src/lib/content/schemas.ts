@@ -454,18 +454,27 @@ const narration = z
 /** Term → how to say it, in plain letters the voice reads well, e.g. `kubectl: cube control`. */
 export const pronunciationSchema = z.record(z.string().trim().min(1), z.string().trim().min(1));
 
+const videoCues = z
+  .array(
+    z.strictObject({
+      say: narration,
+      /** Some text on the page: the paragraph, list item, table row or code block holding it is brought into view and marked. */
+      show: z.string().trim().min(1).optional(),
+    }),
+  )
+  .min(1);
+
 /** One of a Lesson's pages: "About this Lesson" (`overview`) or a Step, by its id. */
-const videoPageSceneSchema = z.strictObject({
-  page: slug,
-  cues: z
-    .array(
-      z.strictObject({
-        say: narration,
-        /** Some text on the page: the paragraph, list item or code block holding it is brought into view and marked. */
-        show: z.string().trim().min(1).optional(),
-      }),
-    )
-    .min(1),
+const videoPageSceneSchema = z.strictObject({ page: slug, cues: videoCues });
+
+/** The Lesson's 3D clip, shot by shot. The narrator reads each shot's own caption, so there's nothing to write. */
+const videoClipSceneSchema = z.strictObject({ clip: z.literal(true) });
+
+/** One of the Lesson's Challenges, shown before anyone has tried it. */
+const videoChallengeSceneSchema = z.strictObject({
+  challenge: slug,
+  /** Introduces it, without giving the answer away. */
+  say: narration,
 });
 
 /** One of a Lesson's Terminal Labs, each command typed into the practice terminal. */
@@ -497,10 +506,15 @@ export const videoScriptSchema = z.strictObject({
   pronunciation: pronunciationSchema.default({}),
   /** Said over the title card. */
   opening: narration,
-  scenes: z.array(z.union([videoPageSceneSchema, videoLabSceneSchema])).min(1),
+  scenes: z
+    .array(z.union([videoPageSceneSchema, videoClipSceneSchema, videoLabSceneSchema, videoChallengeSceneSchema]))
+    .min(1),
   /** Said over the closing card, which shows the credits. */
   closing: narration,
 });
+
+/** A Course overview video's narration script: `src/content/videos/<course>.yaml`. It shows the Course page. */
+export const courseVideoScriptSchema = videoScriptSchema.omit({ scenes: true }).extend({ cues: videoCues });
 
 /**
  * How a typed command is compared with the accepted ones: surrounding space
@@ -538,3 +552,4 @@ export type ScenarioOutcome = (typeof SCENARIO_OUTCOMES)[number];
 export type ChallengeFileData = z.infer<typeof challengeFileSchema>;
 export type QuestionPoolData = z.infer<typeof questionPoolSchema>;
 export type VideoScriptData = z.infer<typeof videoScriptSchema>;
+export type CourseVideoScriptData = z.infer<typeof courseVideoScriptSchema>;

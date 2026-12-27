@@ -64,16 +64,16 @@ pnpm dev                                                 # http://localhost:4321
 On Windows without WSL, clone with `git clone --config core.autocrlf=false …` so files keep Unix line endings
 ([why](docs/setup/windows.md#2-get-the-code-with-unix-line-endings)).
 
-| Command         | What it does                                                           |
-| --------------- | ---------------------------------------------------------------------- |
-| `pnpm dev`      | Start the dev server at http://localhost:4321                          |
-| `pnpm build`    | Validate all content, then build the static site into `dist/`          |
-| `pnpm preview`  | Serve the built `dist/` locally                                        |
-| `pnpm lint`     | ESLint and Prettier checks (`pnpm format` fixes formatting)            |
-| `pnpm check`    | Type-check with TypeScript                                             |
-| `pnpm test`     | Unit tests (Vitest)                                                    |
-| `pnpm test:e2e` | End-to-end and axe accessibility tests (run `pnpm build` first)        |
-| `pnpm video`    | Render a Lesson's or Course's narrated video ([guide](docs/videos.md)) |
+| Command         | What it does                                                            |
+| --------------- | ----------------------------------------------------------------------- |
+| `pnpm dev`      | Start the dev server at http://localhost:4321                           |
+| `pnpm build`    | Validate all content, then build the static site into `dist/`           |
+| `pnpm preview`  | Serve the built `dist/` locally                                         |
+| `pnpm lint`     | ESLint and Prettier checks (`pnpm format` fixes formatting)             |
+| `pnpm check`    | Type-check with TypeScript                                              |
+| `pnpm test`     | Unit tests (Vitest)                                                     |
+| `pnpm test:e2e` | End-to-end and axe accessibility tests (run `pnpm build` first)         |
+| `pnpm video`    | Render a Lesson's or Course's narrated videos ([guide](docs/videos.md)) |
 
 Every command is in the [Development guide](docs/development.md).
 

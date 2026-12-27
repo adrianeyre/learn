@@ -9,6 +9,7 @@ import {
   lessonSchema,
   questionPoolSchema,
   subjectSchema,
+  courseVideoScriptSchema,
   videoScriptSchema,
 } from './lib/content/schemas';
 
@@ -60,5 +61,10 @@ export const collections = {
     // Narration scripts, `<course>/<lesson>`, for the Lessons that have one (ADR 0025).
     loader: glob({ pattern: '*/*.{yaml,yml}', base: './src/content/videos' }),
     schema: videoScriptSchema,
+  }),
+  courseVideos: defineCollection({
+    // Narration scripts of the Course overview videos, `<course>`. `_pronunciation.yaml` isn't one.
+    loader: glob({ pattern: '[!_]*.{yaml,yml}', base: './src/content/videos' }),
+    schema: courseVideoScriptSchema,
   }),
 };

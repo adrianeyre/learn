@@ -57,7 +57,7 @@ A 3D model that shows how the parts of a concept fit together, played as a short
 _Avoid_: Model, viewer, 3D widget, video
 
 **Video**:
-A narrated recording of a Lesson, or of a whole Course, on YouTube, with its transcript on the page.
+A narrated recording of a Lesson, or a short overview of a Course, on YouTube, with its transcript on the page.
 _Avoid_: Clip (a Scene's), screencast, tutorial
 
 **Narration script**:
