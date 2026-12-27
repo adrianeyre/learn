@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.4.0](https://github.com/adrianeyre/learn/compare/v1.3.0...v1.4.0) (2026-12-27)
+
+### Features
+
+* **video:** show the videos of nine Lessons of The Command Line ([e084fc4](https://github.com/adrianeyre/learn/commit/e084fc44f8038abf0c0e634938c20c77bebdfa66))
+
 ## [1.3.0](https://github.com/adrianeyre/learn/compare/v1.2.0...v1.3.0) (2026-12-27)
 
 ### Features
