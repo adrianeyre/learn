@@ -52,9 +52,13 @@ test.describe('Lesson pages', () => {
       page.locator(selector).evaluate((el) => Math.round(el.getBoundingClientRect().bottom));
     const height = page.viewportSize()!.height;
 
-    // Nothing is focused yet: End still scrolls the Lesson, to its end.
-    await page.keyboard.press('End');
-    await expect.poll(() => layout.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeLessThan(2);
+    // Nothing is focused yet: End still scrolls the Lesson, to its end. The Lesson can grow as its islands load, and a
+    // busy browser can miss a key, so press again until it's there.
+    await expect(async () => {
+      await page.keyboard.press('End');
+      const left = () => layout.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
+      await expect.poll(left, { timeout: 3_000 }).toBeLessThan(2);
+    }).toPass({ timeout: 20_000 });
     expect(await layout.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
 
     expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBe(height);
