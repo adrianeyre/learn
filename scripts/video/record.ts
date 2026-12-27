@@ -72,7 +72,6 @@ export async function recordLesson(studio: Studio, lesson: LessonToRecord, dir?:
   const headings = transcriptOf(script, { ...lesson, clip: [] }).map((s) => s.heading);
   const image = `/og/lessons/${id}.png`;
   return recordFilm(studio, { id, image, headings, script, closing: closingCard(lesson) }, dir, async (page, film) => {
-    await page.locator('.lesson__steps[data-enhanced]').waitFor();
     for (const [i, scene] of script.scenes.entries()) {
       film.chapter(headings[i + 1]!);
       if ('page' in scene) await recordPage(page, film, scene, lesson.steps.at(-1)!.id);
@@ -145,7 +144,7 @@ async function recordFilm(
     await film.say(script.opening);
 
     await page.goto(`${site}/courses/${id}/`);
-    await page.addStyleTag({ content: VIDEO_STYLES });
+    await dress(page);
     await middle(page, film);
 
     film.chapter(headings.at(-1)!);
@@ -156,6 +155,12 @@ async function recordFilm(
   } finally {
     await context.close();
   }
+}
+
+/** Gets a page of the site ready to be recorded. */
+async function dress(page: Page): Promise<void> {
+  await page.addStyleTag({ content: VIDEO_STYLES });
+  if ((await page.locator('.lesson__steps').count()) > 0) await page.locator('.lesson__steps[data-enhanced]').waitFor();
 }
 
 type PageScene = Extract<VideoScriptData['scenes'][number], { page: string }>;
@@ -233,7 +238,9 @@ async function recordClip(page: Page, film: Film): Promise<void> {
     if (film.taking) await page.waitForTimeout(1500);
     await film.say(((await clip.locator('.scene-clip__caption').textContent()) ?? '').trim());
   }
-  await page.evaluate(() => document.body.removeAttribute('data-video-clip'));
+  // The model would be drawn, slowly, for as long as the page is open. A fresh page doesn't start it.
+  await page.reload();
+  await dress(page);
 }
 
 /** Shows a Challenge as it is before anyone has tried it. */

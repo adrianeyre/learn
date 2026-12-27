@@ -198,7 +198,7 @@ async function preview(): Promise<{ url: string; stop: () => void }> {
   const stop = () => void child.kill();
   process.once('exit', stop);
   const url = `http://localhost:${port}`;
-  for (let i = 0; i < 100; i++) {
+  for (let i = 0; i < 300; i++) {
     if (
       await fetch(url).then(
         (r) => r.ok,
