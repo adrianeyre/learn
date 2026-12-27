@@ -179,6 +179,8 @@ export function correctAnswers(
   course = 'docker',
 ): Map<string, { correct: string; options: string[]; lesson: string }> {
   const plain = (s: string) => inlineText(parseInline(s)).trim();
+  // An Option can be a whole code block: the page shows its code, without the fence.
+  const optionText = (s: string) => /^```[^\n]*\n([\s\S]*?)\n```\s*$/.exec(s)?.[1]?.trim() ?? plain(s);
   const answers = new Map<string, { correct: string; options: string[]; lesson: string }>();
   for (const id of lessonId ? [lessonId] : poolIds(course)) {
     const source = readFileSync(join(process.cwd(), 'src', 'content', 'questions', `${id}.yaml`), 'utf8');
@@ -191,8 +193,8 @@ export function correctAnswers(
       const key = promptKey(plain(lines[0]!), fence >= 0 ? (lines.slice(fence + 1).find((l) => l.trim()) ?? '') : '');
       if (answers.has(key)) throw new Error(`Two Questions are both "${key}": tests can't tell them apart`);
       answers.set(key, {
-        correct: plain(q.options.find((o) => o.correct)!.text),
-        options: q.options.map((o) => plain(o.text)),
+        correct: optionText(q.options.find((o) => o.correct)!.text),
+        options: q.options.map((o) => optionText(o.text)),
         lesson: id,
       });
     }
