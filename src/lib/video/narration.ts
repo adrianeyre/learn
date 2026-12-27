@@ -1,3 +1,5 @@
+import { speakableCode } from '../read-aloud/speakable-code.ts';
+
 /**
  * Turns a script's narration into what the voice says and what the subtitles show (ADR 0025). Everything here is
  * plain data, so it is unit-tested; the voice and the recorder in `scripts/video/` do the rest.
@@ -20,6 +22,22 @@ export function pronounce(text: string, pronunciation: Readonly<Record<string, s
   if (terms.length === 0) return text;
   const pattern = new RegExp(`(?<![\\p{L}\\p{N}])(?:${terms.map(escapeRegExp).join('|')})(?![\\p{L}\\p{N}])`, 'gu');
   return text.replace(pattern, (term) => pronunciation[term] ?? term);
+}
+
+/** Paths, options, variables and other symbols; or numbers with two dots or more, such as an IP address. */
+const CODE = /[/\\_=~|<>*#$&@]|^-[A-Za-z]|^\+\w|[A-Za-z]\.[A-Za-z]|^\d+(?:\.\d+){2,}$/;
+
+/**
+ * Spells out what's left that looks like code, as Read Aloud does: `$1` → "dollar 1". Scripts are written without any,
+ * but the narrator also reads the 3D clips' captions. A short option is said letter by letter: `-nr` → "dash n r".
+ */
+export function spellCode(text: string): string {
+  return text.replace(/[^\s“”"()]+/g, (word) => {
+    const [, code = '', end = ''] = /^(.*?)([.,;:!?’']*)$/.exec(word) ?? [];
+    if (!CODE.test(code)) return word;
+    const option = /^-[A-Za-z]{1,3}$/.test(code);
+    return speakableCode(option ? `-${[...code.slice(1)].join(' ')}` : code) + end;
+  });
 }
 
 export interface Caption {

@@ -19,6 +19,7 @@ import {
   longEnoughChapters,
   pronounce,
   sentences,
+  spellCode,
   toSrt,
 } from '../../src/lib/video/narration';
 import { VIDEO_VOICE, VOICE_CREDIT, thumbnailHref } from '../../src/lib/video/settings';
@@ -75,6 +76,13 @@ describe('narration', () => {
       'hed heads ahead; ghit log, digit, ghit. C plus plus!',
     );
     expect(pronounce('HEAD', {})).toBe('HEAD');
+  });
+
+  it('spells out code, but leaves words, prices and times alone', () => {
+    expect(spellCode('Run set -euo in /usr/bin, with $1 (or “sort -nr”). Tea is 2.50 at 9:30.')).toBe(
+      'Run set dash e u o in slash usr slash bin, with dollar 1 (or “sort dash n r”). Tea is 2.50 at 9:30.',
+    );
+    expect(spellCode('Ask 172.30.80.53 for cafe.sh.')).toBe('Ask 172 dot 30 dot 80 dot 53 for cafe dot sh.');
   });
 
   it('shares a long sentence between captions of at most two short lines, with no gaps', () => {

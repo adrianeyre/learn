@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Page, PageScreenshotOptions } from '@playwright/test';
-import { captionsFor, pronounce, sentences } from '../../src/lib/video/narration.ts';
+import { captionsFor, pronounce, sentences, spellCode } from '../../src/lib/video/narration.ts';
 import type { Caption, Chapter } from '../../src/lib/video/narration.ts';
 import type { Voice } from './voice.ts';
 
@@ -102,7 +102,7 @@ export class Film {
   async say(text: string, action?: (end: number) => Promise<void>): Promise<void> {
     let at = this.time;
     for (const sentence of sentences(text)) {
-      const samples = await this.voice.speak(pronounce(sentence, this.pronunciation));
+      const samples = await this.voice.speak(spellCode(pronounce(sentence, this.pronunciation)));
       const end = at + samples.length / this.voice.sampleRate;
       this.sounds.push({ at, samples });
       this.captions.push(...captionsFor(sentence, at, end));

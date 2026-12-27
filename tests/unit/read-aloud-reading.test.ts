@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { readingFor, speakableCode, textForReading } from '../../src/lib/read-aloud/reading';
+import { readingFor, textForReading } from '../../src/lib/read-aloud/reading';
+import { speakableCode } from '../../src/lib/read-aloud/speakable-code';
 import { createReadAloud } from '../../src/lib/read-aloud/service';
 import type { SpeechLike } from '../../src/lib/read-aloud/service';
 import { HIGHLIGHT_NAME, followReading } from '../../src/lib/read-aloud/highlight';
