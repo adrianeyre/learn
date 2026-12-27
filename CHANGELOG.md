@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.6.0](https://github.com/adrianeyre/learn/compare/v1.5.0...v1.6.0) (2026-12-27)
+
+### Features
+
+* **video:** narration scripts for Helm & GitOps ([c986561](https://github.com/adrianeyre/learn/commit/c9865610b81e25d993ca447ef817c3a08ca74099))
+* **video:** narration scripts for Kafka ([6830c8a](https://github.com/adrianeyre/learn/commit/6830c8a6a8223309a344d401693d0d5a048f8ae7))
+* **video:** narration scripts for Kubernetes Fundamentals ([8d10309](https://github.com/adrianeyre/learn/commit/8d1030925b272524ab863e12bd3bdff593b2b939))
+* **video:** narration scripts for Kubernetes in the Cloud ([4448c6e](https://github.com/adrianeyre/learn/commit/4448c6e6ca66f94ddde1f26cb9faacb1a6cc89a3))
+* **video:** narration scripts for Monitoring with Prometheus & Grafana ([49d0c09](https://github.com/adrianeyre/learn/commit/49d0c09109a7f4d6ae28e68650b0b2b8ccb1a478))
+* **video:** say every form of config the same way ([fff8a1c](https://github.com/adrianeyre/learn/commit/fff8a1cb87f3330ad329393ada15a8d395647fa6))
+* **video:** teach the narrator Kafka, Kubernetes and monitoring terms ([793ebf0](https://github.com/adrianeyre/learn/commit/793ebf0f7df8e83d3311afd325631e168c3b8bb7))
+
+### Bug Fixes
+
+* **content:** correct mistakes found while narrating five Courses ([adcaeec](https://github.com/adrianeyre/learn/commit/adcaeec8d5c6cb04a298703e06e363b2e0c7496f))
+* **courses:** show bold words in Course overviews, not asterisks ([f016eb6](https://github.com/adrianeyre/learn/commit/f016eb619267d2ed029aa8be150db846bf271629))
+* **video:** record Challenges that a cost notice pushes out of view ([45f29df](https://github.com/adrianeyre/learn/commit/45f29dfa591a59c74800ddc56198c08d292c0f07))
+
 ## [1.5.0](https://github.com/adrianeyre/learn/compare/v1.4.1...v1.5.0) (2026-12-27)
 
 ### Features
