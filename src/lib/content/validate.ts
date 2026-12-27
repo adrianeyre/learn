@@ -58,6 +58,10 @@ export interface ContentInput {
   labs: LessonDataFile[];
   /** Narration scripts, for the Lessons that have one; optional so tests can leave them out. */
   videos?: LessonDataFile[];
+  /** Narration scripts of Course overview videos. */
+  courseVideos?: SourceFile[];
+  /** Ids of the Lessons' 3D clips, `<course>-<lesson>`. */
+  clips?: string[];
   /** Video thumbnails, as paths on the site, e.g. `/videos/git/branches.jpg`. */
   thumbnails?: string[];
   /** GLB models anywhere in the project; optional so tests can leave it out. */

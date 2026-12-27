@@ -5,7 +5,9 @@ import { breadcrumbTrail, byCourseOrder, visibleSubjects } from './subjects';
 import type { Crumb } from './subjects';
 import type { ChallengeData } from './schemas';
 import { thumbnailHref } from '../video/settings';
-import { transcriptOf } from '../video/transcript';
+import { courseTranscriptOf, transcriptOf } from '../video/transcript';
+import { clipFrames } from '../scene/clip';
+import { isSceneId, sceneManifest } from '../../scenes/manifest';
 import type { TranscriptSection } from '../video/transcript';
 import type { QuizQuestion } from '../quiz/types';
 import type { PreferenceInfo } from '../preferences/info';
@@ -131,6 +133,12 @@ export interface PageVideo {
   transcript: TranscriptSection[];
 }
 
+/** What the narrator reads over the Lesson's 3D clip: each shot's caption. */
+function clipCaptions(lesson: Lesson): string[] {
+  const id = lesson.id.replace('/', '-');
+  return isSceneId(id) ? clipFrames(sceneManifest[id]).map((f) => f.state.description) : [];
+}
+
 async function lessonTranscript(lesson: Lesson): Promise<TranscriptSection[]> {
   const script = await getEntry('videos', lesson.id);
   if (!script) return [];
@@ -139,6 +147,8 @@ async function lessonTranscript(lesson: Lesson): Promise<TranscriptSection[]> {
     title: lesson.data.title,
     steps: (remarkPluginFrontmatter['steps'] ?? []) as { id: string; title: string }[],
     labs: (await getEntry('labs', lesson.id))?.data.labs ?? [],
+    challenges: await challengesFor(lesson.id),
+    clip: clipCaptions(lesson),
   });
 }
 
@@ -149,11 +159,12 @@ export async function lessonVideo(lesson: Lesson): Promise<PageVideo | undefined
   return { youtubeId, title, thumbnail: thumbnailHref(lesson.id), transcript: await lessonTranscript(lesson) };
 }
 
-/** A Course's video, its Lessons' videos joined together, or undefined when it has none. */
+/** A Course's overview video, or undefined when it has none. */
 export async function courseVideo(course: Course): Promise<PageVideo | undefined> {
   const { youtubeId, title } = course.data;
   if (!youtubeId) return undefined;
-  const transcript = (await Promise.all((await lessonsOf(course)).map(lessonTranscript))).flat();
+  const script = await getEntry('courseVideos', course.id);
+  const transcript = script ? courseTranscriptOf(script.data, title) : [];
   return { youtubeId, title, thumbnail: thumbnailHref(course.id), transcript };
 }
 

@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { Page } from '@playwright/test';
-import { captionsFor, pronounce, sentences } from '../../src/lib/video/narration.ts';
+import type { Page, PageScreenshotOptions } from '@playwright/test';
+import { captionsFor, pronounce, sentences, spellCode } from '../../src/lib/video/narration.ts';
 import type { Caption, Chapter } from '../../src/lib/video/narration.ts';
 import type { Voice } from './voice.ts';
 
@@ -26,6 +26,19 @@ export function run(command: string, args: readonly string[]): Promise<string> {
   });
 }
 
+/** Takes a picture of a page. Chromium sometimes can't when the computer is busy, so it gets a few tries. */
+export async function picture(page: Page, options: PageScreenshotOptions): Promise<void> {
+  for (let tries = 5; ; tries--) {
+    try {
+      await page.screenshot(options);
+      return;
+    } catch (error) {
+      if (tries <= 1) throw error;
+      await page.waitForTimeout(1000);
+    }
+  }
+}
+
 /**
  * A video being made. Its clock isn't the real one: each picture of the page is given a length, and each sentence a
  * place on the same clock, so the sound and picture stay in step however fast or slow this computer is.
@@ -39,19 +52,27 @@ export class Film {
   private readonly page: Page;
   private readonly voice: Voice;
   private readonly pronunciation: Readonly<Record<string, string>>;
-  private readonly dir: string;
+  /** Where pictures are kept; without it none are taken, for checking a script. */
+  private readonly dir: string | undefined;
 
-  private constructor(page: Page, voice: Voice, pronunciation: Readonly<Record<string, string>>, dir: string) {
+  private constructor(page: Page, voice: Voice, pronunciation: Readonly<Record<string, string>>, dir?: string) {
     this.page = page;
     this.voice = voice;
     this.pronunciation = pronunciation;
     this.dir = dir;
   }
 
-  static async start(page: Page, voice: Voice, pronunciation: Readonly<Record<string, string>>, dir: string) {
-    await rm(dir, { recursive: true, force: true });
-    await mkdir(dir, { recursive: true });
+  static async start(page: Page, voice: Voice, pronunciation: Readonly<Record<string, string>>, dir?: string) {
+    if (dir) {
+      await rm(dir, { recursive: true, force: true });
+      await mkdir(dir, { recursive: true });
+    }
     return new Film(page, voice, pronunciation, dir);
+  }
+
+  /** Whether pictures are being taken, not just a script checked. */
+  get taking(): boolean {
+    return this.dir !== undefined;
   }
 
   get time(): number {
@@ -64,10 +85,11 @@ export class Film {
 
   /** Takes a picture of the page as it is now, to show for this many frames. */
   async shoot(frames = 1): Promise<void> {
-    const file = `${String(this.pictures.length).padStart(5, '0')}.png`;
-    await this.page.screenshot({ path: join(this.dir, file), scale: 'device' });
-    this.pictures.push({ file, frames });
     this.frames += frames;
+    if (!this.dir) return;
+    const file = `${String(this.pictures.length).padStart(5, '0')}.png`;
+    await picture(this.page, { path: join(this.dir, file), scale: 'device' });
+    this.pictures.push({ file, frames });
   }
 
   /** Shows the page as it is now until this time. */
@@ -80,7 +102,7 @@ export class Film {
   async say(text: string, action?: (end: number) => Promise<void>): Promise<void> {
     let at = this.time;
     for (const sentence of sentences(text)) {
-      const samples = await this.voice.speak(pronounce(sentence, this.pronunciation));
+      const samples = await this.voice.speak(spellCode(pronounce(sentence, this.pronunciation)));
       const end = at + samples.length / this.voice.sampleRate;
       this.sounds.push({ at, samples });
       this.captions.push(...captionsFor(sentence, at, end));
@@ -93,6 +115,7 @@ export class Film {
 
   /** Joins the pictures and sound into an MP4. */
   async save(output: string): Promise<void> {
+    if (!this.dir) throw new Error('No pictures were taken, so there is no video to save');
     const { sampleRate } = this.voice;
     const track = new Int16Array(Math.ceil(this.time * sampleRate));
     for (const { at, samples } of this.sounds) {

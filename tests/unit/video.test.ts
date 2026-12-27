@@ -1,9 +1,17 @@
 import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import { experimental_AstroContainer as AstroContainer } from 'astro/container';
 import { describe, expect, it } from 'vitest';
 import Video from '../../src/components/video/Video.astro';
 import { parseMdx, parseYamlFile } from '../../src/lib/content/parse';
-import { labFileSchema, lessonSchema, pronunciationSchema, videoScriptSchema } from '../../src/lib/content/schemas';
+import { loadContent } from '../../src/lib/content/load';
+import {
+  courseVideoScriptSchema,
+  labFileSchema,
+  lessonSchema,
+  pronunciationSchema,
+  videoScriptSchema,
+} from '../../src/lib/content/schemas';
 import type { ContentInput } from '../../src/lib/content/validate';
 import {
   captionsFor,
@@ -11,10 +19,11 @@ import {
   longEnoughChapters,
   pronounce,
   sentences,
+  spellCode,
   toSrt,
 } from '../../src/lib/video/narration';
 import { VIDEO_VOICE, VOICE_CREDIT, thumbnailHref } from '../../src/lib/video/settings';
-import { transcriptOf } from '../../src/lib/video/transcript';
+import { courseTranscriptOf, transcriptOf } from '../../src/lib/video/transcript';
 import { checkVideos } from '../../src/lib/video/validate';
 
 const read = (path: string) => readFile(new URL(`../../${path}`, import.meta.url), 'utf8');
@@ -33,12 +42,23 @@ const SCRIPT = {
         { before: 'Once more.', after: 'Done.' },
       ],
     },
+    { clip: true },
     { page: 'key-points', cues: [{ say: 'To sum up.' }] },
+    { challenge: 'match', say: 'Your turn.' },
   ],
   closing: 'Goodbye.',
 };
 const LAB_STEP = { guide: 'G', task: 'T', hint: 'H', accept: ['echo hi'], output: 'hi', explain: 'E' };
 const LABS = { labs: [{ id: 'lab-one', title: 'Say hi', intro: 'I', steps: [LAB_STEP, LAB_STEP, LAB_STEP] }] };
+
+const COURSE_SCRIPT = {
+  opening: 'Welcome.',
+  cues: [{ say: 'What you’ll learn.', show: 'About' }],
+  closing: 'Start now.',
+};
+const CHALLENGES = {
+  challenges: [{ id: 'match', type: 'order', title: 'Match them', instructions: 'I', items: ['a', 'b', 'c'] }],
+};
 
 describe('narration', () => {
   it('splits sentences, but not file names, versions or addresses', () => {
@@ -56,6 +76,13 @@ describe('narration', () => {
       'hed heads ahead; ghit log, digit, ghit. C plus plus!',
     );
     expect(pronounce('HEAD', {})).toBe('HEAD');
+  });
+
+  it('spells out code, but leaves words, prices and times alone', () => {
+    expect(spellCode('Run set -euo in /usr/bin, with $1 (or “sort -nr”). Tea is 2.50 at 9:30.')).toBe(
+      'Run set dash e u o in slash usr slash bin, with dollar 1 (or “sort dash n r”). Tea is 2.50 at 9:30.',
+    );
+    expect(spellCode('Ask 172.30.80.53 for cafe.sh.')).toBe('Ask 172 dot 30 dot 80 dot 53 for cafe dot sh.');
   });
 
   it('shares a long sentence between captions of at most two short lines, with no gaps', () => {
@@ -126,16 +153,20 @@ function content({
   lesson = {},
   course = {},
   thumbnails = [] as string[],
+  courseScript = undefined as unknown,
+  clips = ['c-l'],
 } = {}): ContentInput {
   return {
     subjects: [],
     cheatsheets: [],
     questionPools: [],
-    challenges: [],
+    challenges: [{ file: 'challenges.yaml', id: 'l', course: 'c', data: CHALLENGES }],
     courses: [{ file: 'c.yaml', id: 'c', data: { ...COURSE, ...course } }],
     lessons: [{ file: 'l.mdx', id: 'l', course: 'c', data: { ...META, ...lesson }, tree: parseMdx(BODY).tree }],
     labs: [{ file: 'labs.yaml', id: 'l', course: 'c', data: LABS }],
     videos: script === undefined ? [] : [{ file: 'v.yaml', id: 'l', course: 'c', data: script }],
+    courseVideos: courseScript === undefined ? [] : [{ file: 'cv.yaml', id: 'c', data: courseScript }],
+    clips,
     thumbnails,
   };
 }
@@ -149,17 +180,41 @@ describe('checkVideos', () => {
     expect(problems(content({ script: template }))).toEqual([]);
   });
 
-  it('finds Steps and Labs that do not exist, and Lab Steps left out', () => {
+  it('finds whatever a script leaves out of its Lesson', () => {
+    const scenes = [{ page: 'overview', cues: [{ say: 'Hi.' }] }];
+    expect(problems(content({ script: { ...SCRIPT, scenes } }))).toEqual([
+      'The script leaves out: page "key-points", page "one", lab "lab-one", challenge "match", the 3D clip',
+    ]);
+  });
+
+  it('accepts every script in the repository', async () => {
+    const input = await loadContent(fileURLToPath(new URL('../../', import.meta.url)));
+    expect(input.videos?.length).toBeGreaterThan(0);
+    expect(checkVideos(input)).toEqual([]);
+  }, 60_000); // it reads every content file
+
+  it('checks Course overview scripts', () => {
+    expect(problems(content({ courseScript: COURSE_SCRIPT }))).toEqual([]);
+    expect(problems(content({ courseScript: { ...COURSE_SCRIPT, cues: [] } }))[0]).toMatch(/^cues: /);
+    const elsewhere = { ...content(), courseVideos: [{ file: 'x.yaml', id: 'x', data: COURSE_SCRIPT }] };
+    expect(problems(elsewhere)).toEqual(['there is no Course src/content/courses/x.yaml']);
+  });
+
+  it('finds Steps, Labs, clips and Challenges that do not exist, and Lab Steps left out', () => {
     const lab = SCRIPT.scenes[2]!;
     const scenes = [
       { page: 'two', cues: [{ say: 'Hi.' }] },
       { ...lab, lab: 'lab-two' },
       { ...lab, steps: lab.steps!.slice(1) },
+      { clip: true },
+      { challenge: 'other', say: 'Hi.' },
     ];
-    expect(problems(content({ script: { ...SCRIPT, scenes } }))).toEqual([
+    expect(problems(content({ script: { ...SCRIPT, scenes }, clips: [] })).slice(1)).toEqual([
       'Scene 1: the Lesson has no Step "two"',
       'Scene 2: the Lesson has no Terminal Lab "lab-two"',
       'Scene 3: Lab "lab-one" has 3 Steps, but the script narrates 2',
+      'Scene 4: the Lesson has no 3D clip',
+      'Scene 5: the Lesson has no Challenge "other"',
     ]);
   });
 
@@ -174,10 +229,14 @@ describe('checkVideos', () => {
       "youtubeId is set, but src/content/videos/c/l.yaml isn't approved yet",
     ]);
     expect(problems(content({ lesson: { youtubeId }, script: approved, thumbnails: ['/videos/c/l.jpg'] }))).toEqual([]);
-    expect(problems(content({ course: { youtubeId }, script: approved }))).toEqual([
+    const courseScript = { ...COURSE_SCRIPT, approved: '2026-12-27' };
+    expect(problems(content({ course: { youtubeId }, courseScript: COURSE_SCRIPT }))[0]).toBe(
+      "youtubeId is set, but src/content/videos/c.yaml isn't approved yet",
+    );
+    expect(problems(content({ course: { youtubeId }, courseScript }))).toEqual([
       'youtubeId needs a thumbnail: add public/videos/c.jpg',
     ]);
-    expect(problems(content({ course: { youtubeId }, script: approved, thumbnails: ['/videos/c.jpg'] }))).toEqual([]);
+    expect(problems(content({ course: { youtubeId }, courseScript, thumbnails: ['/videos/c.jpg'] }))).toEqual([]);
   });
 
   it('takes a YouTube id, not an address, and narration without backticks', () => {
@@ -190,6 +249,8 @@ const transcript = transcriptOf(videoScriptSchema.parse(SCRIPT), {
   title: 'Branches',
   steps: [{ id: 'one', title: 'The first Step' }],
   labs: labFileSchema.parse(LABS).labs,
+  challenges: [{ id: 'match', title: 'Match them' }],
+  clip: ['The first shot.', 'The second shot.'],
 });
 
 describe('the transcript', () => {
@@ -199,7 +260,9 @@ describe('the transcript', () => {
       'About this Lesson',
       'The first Step',
       'Terminal Lab: Say hi',
+      'How it fits together',
       'Key Points',
+      'Challenge: Match them',
       'To finish',
     ]);
     expect(transcript[3]!.parts.slice(0, 4)).toEqual([
@@ -208,6 +271,12 @@ describe('the transcript', () => {
       { command: 'echo hi' },
       { say: 'It printed hi.' },
     ]);
+    expect(transcript[4]!.parts).toEqual([{ say: 'The first shot.' }, { say: 'The second shot.' }]);
+  });
+
+  it('has everything said in a Course overview', () => {
+    const course = courseTranscriptOf(courseVideoScriptSchema.parse(COURSE_SCRIPT), 'Git');
+    expect(course.map((s) => s.heading)).toEqual(['Git', 'About this Course', 'To finish']);
   });
 });
 

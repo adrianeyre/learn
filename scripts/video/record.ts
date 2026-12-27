@@ -1,8 +1,8 @@
-import type { Browser, Page } from '@playwright/test';
-import type { LabData, VideoScriptData } from '../../src/lib/content/schemas.ts';
+import type { Browser, Locator, Page } from '@playwright/test';
+import type { ChallengeData, CourseVideoScriptData, LabData, VideoScriptData } from '../../src/lib/content/schemas.ts';
 import { KEY_POINTS, VOICE_CREDIT } from '../../src/lib/video/settings.ts';
-import { OVERVIEW_STEP } from '../../src/lib/lesson/step-store.ts';
-import { transcriptOf } from '../../src/lib/video/transcript.ts';
+import { OVERVIEW_STEP, PRACTISE_STEP } from '../../src/lib/lesson/step-store.ts';
+import { courseTranscriptOf, transcriptOf } from '../../src/lib/video/transcript.ts';
 import { FPS, Film } from './film.ts';
 import type { Voice } from './voice.ts';
 
@@ -12,11 +12,14 @@ const SCALE = 2;
 /** Frames each typed character is shown for: about 12 characters a second. */
 const TYPING_FRAMES = 2;
 const SCROLL_FRAMES = 12;
+/** Frames each picture lasts while long output scrolls past. */
+const OUTPUT_FRAMES = 2;
 
 /** Hides what a viewer can't use, and marks the block being talked about. */
 const VIDEO_STYLES = `
-  .site-header, .site-footer, .lesson-controls, .lesson-menu, .breadcrumbs, .overview__clip, .video, .read-aloud,
-  .terminal-lab__header, .terminal-lab__actions, .copy-button { display: none !important; }
+  .site-header, .site-footer, .lesson-controls, .lesson-menu, .breadcrumbs, .video, .read-aloud,
+  .terminal-lab__header, .terminal-lab__actions, .copy-button, body:not([data-video-clip]) .overview__clip,
+  .scene-clip__controls { display: none !important; }
   .lesson-layout { display: block !important; }
   html { scroll-behavior: auto !important; scrollbar-width: none; }
   body { padding-bottom: 24rem; }
@@ -26,6 +29,15 @@ const VIDEO_STYLES = `
   .terminal-lab__task { flex: none; margin-top: 0 !important; }
   .terminal { flex: 1; min-height: 0; display: flex; flex-direction: column; }
   .terminal__screen { flex: 1; min-height: 0 !important; max-height: none !important; }
+  /* The 3D clip fills the picture, with its caption underneath. */
+  [data-video-clip] :is(.lesson-layout__main > .page-header, .overview__header, .overview__text) { display: none !important; }
+  .scene-clip { box-sizing: border-box; display: flex; flex-direction: column; height: calc(100vh - 16px);
+    max-width: none !important; margin: 0 !important; }
+  .scene-clip__screen { flex: 1; min-height: 0; width: 100%; max-height: none !important; aspect-ratio: auto !important; }
+  .scene-clip__caption { flex: none; }
+  /* Challenges are only introduced: no Quiz, and not Connect's second column, which can be in the answers' order. */
+  .connect-column ~ .connect-column, .connect-summary__title, .connect-summary__empty { display: none !important; }
+  .step--practise > :not([data-lesson-challenges]), .challenge__actions { display: none !important; }
   .step__title, .overview__title { outline: none !important; }
   *, ::before, ::after { animation: none !important; transition: none !important; caret-color: transparent !important; }
   [data-video-mark] { outline: 4px solid var(--accent); outline-offset: 8px; border-radius: 4px; }
@@ -38,16 +50,76 @@ export interface LessonToRecord {
   courseTitle: string;
   steps: { id: string; title: string }[];
   labs: LabData[];
+  challenges: ChallengeData[];
   script: VideoScriptData;
 }
 
-export async function recordLesson(
-  browser: Browser,
-  site: string,
-  lesson: LessonToRecord,
-  voice: Voice,
-  pronunciation: Readonly<Record<string, string>>,
-  dir: string,
+export interface CourseToRecord {
+  id: string;
+  title: string;
+  script: CourseVideoScriptData;
+}
+
+export interface Studio {
+  browser: Browser;
+  site: string;
+  voice: Voice;
+  pronunciation: Readonly<Record<string, string>>;
+}
+
+/** Records a Lesson's video. Without a folder for its pictures, it only checks that the script works on the site. */
+export async function recordLesson(studio: Studio, lesson: LessonToRecord, dir?: string): Promise<Film> {
+  const { script, id } = lesson;
+  // The transcript's headings are the chapters, so the two always agree.
+  const headings = transcriptOf(script, { ...lesson, clip: [] }).map((s) => s.heading);
+  const image = `/og/lessons/${id}.png`;
+  return recordFilm(studio, { id, image, headings, script, closing: closingCard(lesson) }, dir, async (page, film) => {
+    for (const [i, scene] of script.scenes.entries()) {
+      film.chapter(headings[i + 1]!);
+      if ('page' in scene) await recordPage(page, film, scene, lesson.steps.at(-1)!.id);
+      else if ('clip' in scene) await recordClip(page, film);
+      else if ('challenge' in scene) {
+        await recordChallenge(page, film, scene, lesson.challenges);
+      } else
+        await recordLab(
+          page,
+          film,
+          scene,
+          lesson.labs.find((l) => l.id === scene.lab)!,
+        );
+    }
+  });
+}
+
+/** Records a Course overview video, which shows the Course page. */
+export function recordCourse(studio: Studio, course: CourseToRecord, dir?: string): Promise<Film> {
+  const { script, id, title } = course;
+  const headings = courseTranscriptOf(script, title).map((s) => s.heading);
+  const closing = closingCard({ title, courseTitle: 'Course' });
+  return recordFilm(studio, { id, image: `/og/${id}.png`, headings, script, closing }, dir, async (page, film) => {
+    await page.waitForLoadState('networkidle');
+    film.chapter(headings[1]!);
+    await recordCues(page, film, script.cues, 'Course');
+  });
+}
+
+interface Outline {
+  /** Its page: `<course>` or `<course>/<lesson>`. */
+  id: string;
+  /** The title card's picture. */
+  image: string;
+  headings: readonly string[];
+  script: Pick<VideoScriptData, 'opening' | 'closing' | 'pronunciation'>;
+  /** The closing card. */
+  closing: string;
+}
+
+/** The title card, whatever `middle` shows of the page, then the closing card. */
+async function recordFilm(
+  { browser, site, voice, pronunciation }: Studio,
+  { id, image, headings, script, closing }: Outline,
+  dir: string | undefined,
+  middle: (page: Page, film: Film) => Promise<void>,
 ): Promise<Film> {
   const context = await browser.newContext({
     viewport: VIEWPORT,
@@ -66,33 +138,19 @@ export async function recordLesson(
   );
   try {
     const page = await context.newPage();
-    const film = await Film.start(page, voice, { ...pronunciation, ...lesson.script.pronunciation }, dir);
-    const { script } = lesson;
-    // The transcript's headings are the chapters, so the two always agree.
-    const headings = transcriptOf(script, lesson).map((s) => s.heading);
+    const film = await Film.start(page, voice, { ...pronunciation, ...script.pronunciation }, dir);
 
     film.chapter(headings[0]!);
-    await page.setContent(titleCard(`${site}/og/lessons/${lesson.id}.png`));
+    await page.setContent(titleCard(`${site}${image}`));
     await page.waitForFunction(() => [...document.images].every((i) => i.complete && i.naturalWidth > 0));
     await film.say(script.opening);
 
-    await page.goto(`${site}/courses/${lesson.id}/`);
-    await page.addStyleTag({ content: VIDEO_STYLES });
-    await page.locator('.lesson__steps[data-enhanced]').waitFor();
-    for (const [i, scene] of script.scenes.entries()) {
-      film.chapter(headings[i + 1]!);
-      if ('page' in scene) await recordPage(page, film, scene, lesson.steps.at(-1)!.id);
-      else
-        await recordLab(
-          page,
-          film,
-          scene,
-          lesson.labs.find((l) => l.id === scene.lab)!,
-        );
-    }
+    await page.goto(`${site}/courses/${id}/`);
+    await dress(page);
+    await middle(page, film);
 
     film.chapter(headings.at(-1)!);
-    await page.setContent(closingCard(lesson));
+    await page.setContent(closing);
     await film.say(script.closing);
     await film.holdUntil(film.time + 2);
     return film;
@@ -101,7 +159,14 @@ export async function recordLesson(
   }
 }
 
+/** Gets a page of the site ready to be recorded. */
+async function dress(page: Page): Promise<void> {
+  await page.addStyleTag({ content: VIDEO_STYLES });
+  if ((await page.locator('.lesson__steps').count()) > 0) await page.locator('.lesson__steps[data-enhanced]').waitFor();
+}
+
 type PageScene = Extract<VideoScriptData['scenes'][number], { page: string }>;
+type ChallengeScene = Extract<VideoScriptData['scenes'][number], { challenge: string }>;
 type LabScene = Extract<VideoScriptData['scenes'][number], { lab: string }>;
 
 /** Shows one of the Lesson's pages from its top, as the Lesson menu's links do. */
@@ -126,11 +191,15 @@ async function recordPage(page: Page, film: Film, scene: PageScene, lastStep: st
     const start = page.locator(keyPoints ? '.key-points' : `#step-${scene.page}-title`);
     await start.evaluate((el) => window.scrollBy(0, el.getBoundingClientRect().top - 32));
   }
-  for (const cue of scene.cues) {
+  await recordCues(page, film, scene.cues, scene.page);
+}
+
+async function recordCues(page: Page, film: Film, cues: PageScene['cues'], name: string): Promise<void> {
+  for (const cue of cues) {
     await film.say(cue.say, async () => {
       if (cue.show === undefined) return;
       const target = await mark(page, cue.show);
-      if (target === null) throw new Error(`"${cue.show}" isn't on the page "${scene.page}"`);
+      if (target === null) throw new Error(`"${cue.show}" isn't on the page "${name}"`);
       await scrollTo(page, film, target);
     });
   }
@@ -141,7 +210,7 @@ function mark(page: Page, text: string): Promise<number | null> {
   return page.evaluate((text) => {
     const plain = (s: string | null) => (s ?? '').replace(/\s+/g, ' ').trim();
     document.querySelectorAll('[data-video-mark]').forEach((el) => el.removeAttribute('data-video-mark'));
-    const block = [...document.querySelectorAll<HTMLElement>('.lesson__steps :is(p, li, pre, h2, h3)')].find(
+    const block = [...document.querySelectorAll<HTMLElement>('main :is(p, li, pre, tr, h2, h3)')].find(
       (el) => el.checkVisibility() && plain(el.textContent).includes(text),
     );
     if (!block) return null;
@@ -154,6 +223,47 @@ function mark(page: Page, text: string): Promise<number | null> {
     // Centred, or from its top when it's taller than the picture.
     return Math.max(0, scrollY + top - Math.max(margin, (innerHeight - height) / 2));
   }, text);
+}
+
+/** Shows each shot of the Lesson's 3D clip, while the narrator reads its caption. */
+async function recordClip(page: Page, film: Film): Promise<void> {
+  await page.evaluate(() => document.body.setAttribute('data-video-clip', ''));
+  await openPage(page, OVERVIEW_STEP.id);
+  const clip = page.locator('.overview__clip .scene-clip');
+  await clip.evaluate((el) => window.scrollBy(0, el.getBoundingClientRect().top - 8));
+  await page.locator('.scene-clip[data-status="ready"] canvas').waitFor({ timeout: 30_000 });
+  for (const [i, shot] of (await clip.locator('.scene-clip__dot').all()).entries()) {
+    // The controls are hidden from the picture, so press them from the page.
+    await shot.evaluate((el) => (el as HTMLElement).click());
+    await clip.locator(`.scene-clip__progress li:nth-child(${i + 1}) [aria-current]`).waitFor({ state: 'attached' });
+    // The model is drawn on the browser's own clock: give it time to settle.
+    if (film.taking) await page.waitForTimeout(1500);
+    await film.say(((await clip.locator('.scene-clip__caption').textContent()) ?? '').trim());
+  }
+  // The model would be drawn, slowly, for as long as the page is open. A fresh page doesn't start it.
+  await page.reload();
+  await dress(page);
+}
+
+/** Shows a Challenge as it is before anyone has tried it. */
+async function recordChallenge(
+  page: Page,
+  film: Film,
+  scene: ChallengeScene,
+  challenges: readonly ChallengeData[],
+): Promise<void> {
+  await openPage(page, PRACTISE_STEP.id);
+  await page.locator('astro-island:not([ssr]) > .challenges').waitFor();
+  const index = challenges.findIndex((c) => c.id === scene.challenge);
+  if (challenges.length > 1) {
+    const button = page.locator('.challenge-picker__button').nth(index);
+    await button.click();
+    await button.evaluate((el) => el.blur());
+  }
+  const challenge = page.locator('.challenges__item').nth(index);
+  await challenge.waitFor();
+  await challenge.evaluate((el) => window.scrollBy(0, el.getBoundingClientRect().top - 16));
+  await film.say(scene.say);
 }
 
 /** Scrolls smoothly, a picture at a time. */
@@ -205,7 +315,20 @@ async function recordLab(page: Page, film: Film, scene: LabScene, lab: LabData):
       const above = command ? command.getBoundingClientRect().top - screen.getBoundingClientRect().top - 12 : 0;
       if (above < 0) screen.scrollTop += above;
     });
-    await film.say(narration.after);
+    await film.say(narration.after, (end) => scrollOutput(screen, film, end));
+  }
+}
+
+/** Scrolls down output that's too long for the terminal, in the middle of its explanation, so all of it is seen. */
+async function scrollOutput(screen: Locator, film: Film, end: number): Promise<void> {
+  const { from, to } = await screen.evaluate((el) => ({ from: el.scrollTop, to: el.scrollHeight - el.clientHeight }));
+  if (to - from < 2) return;
+  const length = end - film.time;
+  await film.holdUntil(film.time + length * 0.35);
+  const pictures = Math.max(1, Math.round((length * 0.4 * FPS) / OUTPUT_FRAMES));
+  for (let i = 1; i <= pictures; i++) {
+    await screen.evaluate((el, y) => (el.scrollTop = y), from + ((to - from) * i) / pictures);
+    await film.shoot(OUTPUT_FRAMES);
   }
 }
 
@@ -222,7 +345,7 @@ const card = (body: string) =>
 
 export const titleCard = (image: string) => card(`<img src="${escapeHtml(image)}" alt="">`);
 
-const closingCard = (lesson: LessonToRecord) =>
+const closingCard = (lesson: Pick<LessonToRecord, 'title' | 'courseTitle'>) =>
   card(`<main><h1>${escapeHtml(lesson.title)}</h1><p>${escapeHtml(lesson.courseTitle)} · Learn</p>
     <p class="site">learn.adrianeyre.co.uk</p>
     <p><small>${credits().map(escapeHtml).join('<br>')}</small></p></main>`);

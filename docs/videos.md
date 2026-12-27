@@ -8,11 +8,13 @@ is in [ADR 0025](architectural-decision-record/0025-videos-built-from-narration-
 
 ```sh
 pnpm video git/branches     # one Lesson
-pnpm video git              # every Lesson of the Course that has a script, and all of them joined into one video
+pnpm video git --overview   # the Course's overview video
+pnpm video git              # the overview video, and one for every Lesson of the Course that has a script
 ```
 
-The steps are: write the script, render it, get it approved, upload it, then put it on the site. **The pilot is Git ›
-Branches. No other video is rendered until the site owner has approved it**, and the command enforces that.
+The steps are: write the script, check it, render it, get it approved, upload it, then put it on the site. A rendered
+video stays on your computer: **nothing is uploaded or shown on the site until the site owner has approved it**, and the
+build enforces the second part.
 
 ## What you need
 
@@ -27,7 +29,7 @@ Copy [`docs/templates/video.yaml`](templates/video.yaml) to `src/content/videos/
 | Field           | What it's for                                                              |
 | --------------- | -------------------------------------------------------------------------- |
 | `opening`       | Said over the title card                                                   |
-| `scenes`        | What's shown and said, in order: a `page` or a `lab`                       |
+| `scenes`        | What's shown and said, in order: a `page`, `clip`, `lab` or `challenge`    |
 | `closing`       | Said over the closing card, which shows the credits                        |
 | `pronunciation` | Optional: how to say terms in this video                                   |
 | `approved`      | The date the site owner approved the video. Leave it out: only they add it |
@@ -36,9 +38,15 @@ A **`page`** scene shows one of the Lesson's pages: `overview`, a Step's id, or 
 something to `say` and, optionally, some text to `show`: the paragraph, list item or code block holding that text is
 brought into view and marked. Without `show`, the picture stays as it is.
 
+**`clip: true`** plays the Lesson's 3D clip, shot by shot. The narrator reads each shot's own caption, so there's nothing to
+write.
+
 A **`lab`** scene plays one of the Lesson's Terminal Labs. It has an `intro`, then one entry in `steps` for every Lab
 Step. `before` is said while the command is typed, with Enter pressed as it ends, and `after` while its output is on
 screen. The commands come from the Lab itself, so you never write them again.
+
+A **`challenge`** scene shows one of the Lesson's Challenges before anyone has tried it, with something to `say`. Introduce
+it, but never give the answer away. Quiz Questions are never shown.
 
 The script is also the subtitles and the transcript, so:
 
@@ -46,7 +54,11 @@ The script is also the subtitles and the transcript, so:
 - say what matters on screen, for people who can't see it. "The star is next to main", not "as you can see here";
 - teach nothing that isn't in the Lesson.
 
-`pnpm build` checks that each script names real Steps and Labs, and narrates every Lab Step.
+`pnpm build` checks that each script covers its whole Lesson: the overview, every Step, the Key Points, every Lab Step, every
+Challenge, and the 3D clip if there is one.
+
+A **Course overview** script is `src/content/videos/<course>.yaml`. It has `opening`, `closing` and `pronunciation` as above, and
+`cues` instead of `scenes`: its pictures are of the Course page. Keep it to a minute or two.
 
 ### Pronunciation
 
@@ -62,7 +74,10 @@ YAML: yammel
 Terms match as whole words, exactly as written, capitals included, and the longest match wins. Subtitles and the
 transcript still show the real term.
 
-## 2. Render it
+## 2. Check it, then render it
+
+`pnpm video <course>/<lesson> --check` makes no video. In a few seconds it plays the script through the site, and lists any
+text that isn't on its page and any command a Lab doesn't accept. It works for a whole Course too.
 
 `pnpm video <course>/<lesson>` builds the site, then writes four files to the git-ignored `video-output/<course>/`:
 
@@ -73,8 +88,9 @@ transcript still show the real term.
 | `<lesson>.jpg` | Its thumbnail, 1280 × 720                                   |
 | `<lesson>.txt` | The description to paste into YouTube: chapters and credits |
 
-For a whole Course, the joined video is `video-output/<course>.mp4`, with the same four files. Lessons with no script are
-left out, and listed.
+A Course's overview video is `video-output/<course>.mp4`, with the same four files. Lessons with no script are left out, and
+listed. A Lesson takes a few minutes to render. To render several at once, build the site first, then run one command for
+each with `--no-build`.
 
 `--no-build` records the site already in `dist/`, which is quicker while you work on a script. Each sentence is spoken
 once and kept in `video-output/.cache/`, so rendering again changes only what you changed. Delete that folder to hear
@@ -90,8 +106,7 @@ fresh readings.
 3. If it's right, the site owner adds `approved: <today's date>` to the script. If not, change the script and go back to
    step 2.
 
-Approving the pilot, in `src/content/videos/git/branches.yaml`, is what lets other videos be rendered. If you change
-an approved script, remove its `approved` date.
+If you change an approved script, remove its `approved` date.
 
 ## 4. Upload it to YouTube
 
@@ -107,12 +122,13 @@ In [YouTube Studio](https://studio.youtube.com), choose **Create → Upload vide
 
 The id is the 11 characters after `v=` in the video's address.
 
+Put each Course's videos in one playlist, named after the Course: the overview video first, then the Lessons in order.
+
 ## 5. Put it on the site
 
 1. Copy the thumbnail to `public/videos/<course>/<lesson>.jpg` (or `public/videos/<course>.jpg` for a Course).
 2. Add `youtubeId: <id>` to the Lesson's frontmatter or the Course's YAML file.
-3. Run `pnpm build`. It fails unless the thumbnail is there and the script is approved. A Course's video needs an
-   approved script for every one of its Lessons, because they make its transcript.
+3. Run `pnpm build`. It fails unless the thumbnail is there and the script is approved.
 4. Before the **first** video is released, and whenever YouTube or the law changes, check the rules in
    [ADR 0026](architectural-decision-record/0026-click-to-load-youtube-videos.md#the-rules-checked) still hold:
    - with the browser's developer tools open, nothing is asked of YouTube or Google before you press play;

@@ -1,3 +1,4 @@
+import { sceneManifest } from '../../scenes/manifest';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { join, relative, basename, extname, sep } from 'node:path';
 import { parseMdx, parseYamlFile } from './parse';
@@ -133,6 +134,8 @@ export async function loadContent(root: string): Promise<ContentInput> {
     challenges: await lessonDataFiles('challenges'),
     labs: await lessonDataFiles('labs'),
     videos: await lessonDataFiles('videos'),
+    courseVideos: await yamlFiles(join(contentDir, 'videos')),
+    clips: Object.keys(sceneManifest),
     thumbnails: await findThumbnails(root),
     models: (await Promise.all(MODEL_DIRS.map((dir) => findModels(root, dir)))).flat(),
     parseErrors,

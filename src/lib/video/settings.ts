@@ -15,9 +15,6 @@ export const VOICE_CREDIT = {
   licence: { name: 'CC BY-SA 4.0', url: 'https://creativecommons.org/licenses/by-sa/4.0/' },
 } as const;
 
-/** The first video. No other is made until the site owner has approved it. */
-export const PILOT = 'git/branches';
-
 /** A page's thumbnail: `git/branches` (a Lesson) or `git` (a Course). */
 export const thumbnailHref = (id: string) => `/videos/${id}.jpg`;
 
