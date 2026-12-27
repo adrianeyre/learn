@@ -85,19 +85,19 @@ export default function LessonSteps({ steps: lessonSteps, intro, practise, conta
       requestAnimationFrame(() => {
         const heading = document.getElementById(`step-${id}-title`);
         if (options.focusHeading) heading?.focus({ preventScroll: true });
-        const behavior = prefersReducedMotion() ? 'auto' : 'smooth';
         // On a wide screen the Lesson scrolls inside `.lesson-layout`; on a phone the whole page does.
         const layout = document.querySelector('.lesson-layout');
-        // Back, Next and the Lesson menu start the new page from the top.
+        // Back, Next and the Lesson menu start the new page from the top. Jump there: the content has just been swapped,
+        // and a smooth scroll can stop short when the page's height changes or another scroll is still running.
         if (options.toTop) {
-          layout?.scrollTo({ top: 0, behavior });
-          window.scrollTo({ top: 0, behavior });
+          layout?.scrollTo({ top: 0, behavior: 'instant' });
+          window.scrollTo({ top: 0, behavior: 'instant' });
           return;
         }
         const section = document.getElementById(`step-${id}`);
         const top = Math.max(0, layout?.getBoundingClientRect().top ?? 0);
         if (section && section.getBoundingClientRect().top < top) {
-          section.scrollIntoView({ block: 'start', behavior });
+          section.scrollIntoView({ block: 'start', behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
         }
       });
     },
