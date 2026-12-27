@@ -86,13 +86,17 @@ export default function LessonSteps({ steps: lessonSteps, intro, practise, conta
         const heading = document.getElementById(`step-${id}-title`);
         if (options.focusHeading) heading?.focus({ preventScroll: true });
         const behavior = prefersReducedMotion() ? 'auto' : 'smooth';
-        // Back, Next and the Lesson menu start the new page from the top of the window.
+        // On a wide screen the Lesson scrolls inside `.lesson-layout`; on a phone the whole page does.
+        const layout = document.querySelector('.lesson-layout');
+        // Back, Next and the Lesson menu start the new page from the top.
         if (options.toTop) {
+          layout?.scrollTo({ top: 0, behavior });
           window.scrollTo({ top: 0, behavior });
           return;
         }
         const section = document.getElementById(`step-${id}`);
-        if (section && section.getBoundingClientRect().top < 0) {
+        const top = Math.max(0, layout?.getBoundingClientRect().top ?? 0);
+        if (section && section.getBoundingClientRect().top < top) {
           section.scrollIntoView({ block: 'start', behavior });
         }
       });
