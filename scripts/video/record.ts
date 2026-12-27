@@ -1,4 +1,4 @@
-import type { Browser, Page } from '@playwright/test';
+import type { Browser, Locator, Page } from '@playwright/test';
 import type { ChallengeData, CourseVideoScriptData, LabData, VideoScriptData } from '../../src/lib/content/schemas.ts';
 import { KEY_POINTS, VOICE_CREDIT } from '../../src/lib/video/settings.ts';
 import { OVERVIEW_STEP, PRACTISE_STEP } from '../../src/lib/lesson/step-store.ts';
@@ -12,6 +12,8 @@ const SCALE = 2;
 /** Frames each typed character is shown for: about 12 characters a second. */
 const TYPING_FRAMES = 2;
 const SCROLL_FRAMES = 12;
+/** Frames each picture lasts while long output scrolls past. */
+const OUTPUT_FRAMES = 2;
 
 /** Hides what a viewer can't use, and marks the block being talked about. */
 const VIDEO_STYLES = `
@@ -313,7 +315,20 @@ async function recordLab(page: Page, film: Film, scene: LabScene, lab: LabData):
       const above = command ? command.getBoundingClientRect().top - screen.getBoundingClientRect().top - 12 : 0;
       if (above < 0) screen.scrollTop += above;
     });
-    await film.say(narration.after);
+    await film.say(narration.after, (end) => scrollOutput(screen, film, end));
+  }
+}
+
+/** Scrolls down output that's too long for the terminal, in the middle of its explanation, so all of it is seen. */
+async function scrollOutput(screen: Locator, film: Film, end: number): Promise<void> {
+  const { from, to } = await screen.evaluate((el) => ({ from: el.scrollTop, to: el.scrollHeight - el.clientHeight }));
+  if (to - from < 2) return;
+  const length = end - film.time;
+  await film.holdUntil(film.time + length * 0.35);
+  const pictures = Math.max(1, Math.round((length * 0.4 * FPS) / OUTPUT_FRAMES));
+  for (let i = 1; i <= pictures; i++) {
+    await screen.evaluate((el, y) => (el.scrollTop = y), from + ((to - from) * i) / pictures);
+    await film.shoot(OUTPUT_FRAMES);
   }
 }
 
