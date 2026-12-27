@@ -18,8 +18,8 @@
 
 A free, fun, interactive training site. Each Course is split into bite-size Lessons: an Overview, Steps that teach one
 idea at a time, guided Terminal Labs where you type real commands and see real output, short 3D clips of how things fit
-together, then hands-on Challenges and randomised Quizzes. No accounts, no cookies, no tracking: your progress stays in
-your browser. Live at **https://learn.adrianeyre.co.uk**.
+together, then hands-on Challenges and randomised Quizzes. No accounts, and the site sets no cookies and doesn't
+track you: your progress stays in your browser, and YouTube videos load only if you play them. Live at **https://learn.adrianeyre.co.uk**.
 
 ![The Learn home page](docs/images/screenshots/home.png)
 
@@ -64,15 +64,16 @@ pnpm dev                                                 # http://localhost:4321
 On Windows without WSL, clone with `git clone --config core.autocrlf=false …` so files keep Unix line endings
 ([why](docs/setup/windows.md#2-get-the-code-with-unix-line-endings)).
 
-| Command         | What it does                                                    |
-| --------------- | --------------------------------------------------------------- |
-| `pnpm dev`      | Start the dev server at http://localhost:4321                   |
-| `pnpm build`    | Validate all content, then build the static site into `dist/`   |
-| `pnpm preview`  | Serve the built `dist/` locally                                 |
-| `pnpm lint`     | ESLint and Prettier checks (`pnpm format` fixes formatting)     |
-| `pnpm check`    | Type-check with TypeScript                                      |
-| `pnpm test`     | Unit tests (Vitest)                                             |
-| `pnpm test:e2e` | End-to-end and axe accessibility tests (run `pnpm build` first) |
+| Command         | What it does                                                           |
+| --------------- | ---------------------------------------------------------------------- |
+| `pnpm dev`      | Start the dev server at http://localhost:4321                          |
+| `pnpm build`    | Validate all content, then build the static site into `dist/`          |
+| `pnpm preview`  | Serve the built `dist/` locally                                        |
+| `pnpm lint`     | ESLint and Prettier checks (`pnpm format` fixes formatting)            |
+| `pnpm check`    | Type-check with TypeScript                                             |
+| `pnpm test`     | Unit tests (Vitest)                                                    |
+| `pnpm test:e2e` | End-to-end and axe accessibility tests (run `pnpm build` first)        |
+| `pnpm video`    | Render a Lesson's or Course's narrated video ([guide](docs/videos.md)) |
 
 Every command is in the [Development guide](docs/development.md).
 
@@ -90,6 +91,7 @@ Every command is in the [Development guide](docs/development.md).
 | [Sample App and Practice Repositories](docs/practice-repositories.md) | The code the Courses run on your own computer, and what each needs  |
 | [Continuous integration](docs/continuous-integration.md)              | Every CI job, what runs when, pinning and coverage                  |
 | [Deployment and releases](docs/deployment.md)                         | GitHub Pages, self-hosting, semantic-release                        |
+| [Videos](docs/videos.md)                                              | Narration scripts, rendering, approval, YouTube and privacy checks  |
 | [Brand, icons and sharing](docs/brand-and-sharing.md)                 | Icons, social cards, SEO and the footer documents                   |
 | [Troubleshooting](docs/troubleshooting.md)                            | Fixes for common set-up and build problems                          |
 

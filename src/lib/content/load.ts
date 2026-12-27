@@ -1,5 +1,5 @@
 import { readdir, readFile, stat } from 'node:fs/promises';
-import { join, relative, basename, extname } from 'node:path';
+import { join, relative, basename, extname, sep } from 'node:path';
 import { parseMdx, parseYamlFile } from './parse';
 import type { ContentError, ContentInput, LessonDataFile, LessonSourceFile, ModelFile, SourceFile } from './validate';
 
@@ -21,6 +21,19 @@ async function findModels(root: string, dir: string): Promise<ModelFile[]> {
       return { file: relative(root, path), bytes: (await stat(path)).size };
     }),
   );
+}
+
+/** Every video thumbnail, as its path on the site, e.g. `/videos/git/branches.jpg`. */
+async function findThumbnails(root: string): Promise<string[]> {
+  const dir = join(root, 'public', 'videos');
+  try {
+    const entries = await readdir(dir, { withFileTypes: true, recursive: true });
+    return entries
+      .filter((e) => e.isFile() && extname(e.name) === '.jpg')
+      .map((e) => `/videos/${relative(dir, join(e.parentPath, e.name)).split(sep).join('/')}`);
+  } catch {
+    return [];
+  }
 }
 
 /** Reads every content file from disk, ready for `validateContent`. */
@@ -119,6 +132,8 @@ export async function loadContent(root: string): Promise<ContentInput> {
     questionPools: await lessonDataFiles('questions'),
     challenges: await lessonDataFiles('challenges'),
     labs: await lessonDataFiles('labs'),
+    videos: await lessonDataFiles('videos'),
+    thumbnails: await findThumbnails(root),
     models: (await Promise.all(MODEL_DIRS.map((dir) => findModels(root, dir)))).flat(),
     parseErrors,
   };

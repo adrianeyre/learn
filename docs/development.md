@@ -6,19 +6,20 @@ Set up your computer first: [macOS](setup/macos.md), [Linux](setup/linux.md) or 
 
 ## Commands
 
-| Command              | What it does                                                        |
-| -------------------- | ------------------------------------------------------------------- |
-| `pnpm dev`           | Start the dev server at http://localhost:4321                       |
-| `pnpm build`         | Validate all content, then build the static site into `dist/`       |
-| `pnpm preview`       | Serve the built `dist/` locally                                     |
-| `pnpm lint`          | ESLint and Prettier checks (`pnpm format` fixes formatting)         |
-| `pnpm format`        | Rewrite files with Prettier                                         |
-| `pnpm check`         | Type-check with TypeScript                                          |
-| `pnpm test`          | Unit tests (Vitest)                                                 |
-| `pnpm test:watch`    | Unit tests, re-run as you save                                      |
-| `pnpm test:coverage` | Unit tests with a coverage report in `coverage/`                    |
-| `pnpm test:e2e`      | End-to-end and axe accessibility tests (Playwright) against `dist/` |
-| `pnpm lhci`          | Lighthouse CI against `dist/` (Performance ≥ 90 on Course pages)    |
+| Command                          | What it does                                                                       |
+| -------------------------------- | ---------------------------------------------------------------------------------- |
+| `pnpm dev`                       | Start the dev server at http://localhost:4321                                      |
+| `pnpm build`                     | Validate all content, then build the static site into `dist/`                      |
+| `pnpm preview`                   | Serve the built `dist/` locally                                                    |
+| `pnpm lint`                      | ESLint and Prettier checks (`pnpm format` fixes formatting)                        |
+| `pnpm format`                    | Rewrite files with Prettier                                                        |
+| `pnpm check`                     | Type-check with TypeScript                                                         |
+| `pnpm test`                      | Unit tests (Vitest)                                                                |
+| `pnpm test:watch`                | Unit tests, re-run as you save                                                     |
+| `pnpm test:coverage`             | Unit tests with a coverage report in `coverage/`                                   |
+| `pnpm test:e2e`                  | End-to-end and axe accessibility tests (Playwright) against `dist/`                |
+| `pnpm video <course>[/<lesson>]` | Render a narrated video into the git-ignored `video-output/` ([Videos](videos.md)) |
+| `pnpm lhci`                      | Lighthouse CI against `dist/` (Performance ≥ 90 on Course pages)                   |
 
 Before the first build or E2E run, install the browser: `pnpm exec playwright install chromium`. The build uses it to
 print each Cheatsheet as a PDF. Run `pnpm build` before `pnpm test:e2e` and `pnpm lhci`. See [Testing](testing.md).
@@ -28,7 +29,7 @@ print each Cheatsheet as a PDF. Run `pnpm build` before `pnpm test:e2e` and `pnp
 ```text
 .
 ├── src/
-│   ├── content/            Subjects, Courses, Lessons, Questions, Challenges, Terminal Labs and Cheatsheets
+│   ├── content/            Subjects, Courses, Lessons, Questions, Challenges, Terminal Labs, Cheatsheets and video scripts
 │   ├── pages/              Astro routes: home, Subjects, Courses, Lessons, Quizzes, icons and share images
 │   ├── components/         React and Astro components (lesson, quiz, terminal, challenge, read-aloud, …)
 │   ├── scenes/             The 3D "How it fits together" clips, written in code
@@ -44,7 +45,7 @@ print each Cheatsheet as a PDF. Run `pnpm build` before `pnpm test:e2e` and `pnp
 │   ├── unit/               Vitest tests
 │   └── e2e/                Playwright tests, including axe and keyboard-only journeys
 ├── sample-app/             The Learn Café, the Sample App used by many Courses
-├── scripts/                CI helpers and report summaries
+├── scripts/                CI helpers, report summaries and the video build (`video/`)
 └── docs/                   These guides, the PRD, the ADRs and content templates
 ```
 

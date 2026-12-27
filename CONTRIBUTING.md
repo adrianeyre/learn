@@ -37,9 +37,11 @@ src/content/
 ├── questions/<course>/<lesson>.yaml Each Lesson's Question Pool
 ├── challenges/<course>/<lesson>.yaml Each Lesson's Challenges
 ├── labs/<course>/<lesson>.yaml      Each Lesson's Terminal Labs (where its Subject needs them)
+├── videos/<course>/<lesson>.yaml    Narration scripts of the Lessons that have a video
 └── cheatsheets/<course>/<slug>.mdx  Cheatsheets
 src/scenes/                          3D Scenes, written in code, played as "How it fits together" clips
 public/scenes/                       Scene fallback pictures, shown where WebGL isn't available
+public/videos/                       Video thumbnails
 public/models/                       GLB models, only where truly needed (≤ 2 MB each)
 docs/templates/                      Templates to copy: lesson.mdx, labs.yaml, questions.yaml, challenges.yaml
 docs/learn-cafe-team.md              The Learn Café team: the cast of every Leadership & Management Lesson
@@ -94,6 +96,7 @@ upcoming: # planned but not written yet, by title; shown on the Course page as "
   lessons: [Docker Compose]
   cheatsheets: [Dockerfile Reference]
 # ogImage: /og/custom.png  # optional; one is generated otherwise
+# youtubeId: abcdefghijk    # optional; the Course's video on YouTube (docs/videos.md)
 ```
 
 A Course appears on the site only when it is complete (PRD §10), so **the build fails if a released Course still has
@@ -158,6 +161,7 @@ Challenges and the Lesson Quiz after the Key Points, for every Learner.
 | `relatedCheatsheets` | No        | Cheatsheet slugs from this Course                                                    |
 | `cloud`              | No        | `true` if the Lesson creates paid cloud resources                                    |
 | `hrCallout`          | No        | `true` if the Lesson touches employment policy or law: see [HR Callout](#hr-callout) |
+| `youtubeId`          | No        | The id of the Lesson's video on YouTube: see [Videos](docs/videos.md)                |
 
 ### Overview
 

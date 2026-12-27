@@ -56,6 +56,14 @@ _Avoid_: Simulator, console, sandbox, exercise
 A 3D model that shows how the parts of a concept fit together, played as a short "How it fits together" clip under a Lesson's Overview.
 _Avoid_: Model, viewer, 3D widget, video
 
+**Video**:
+A narrated recording of a Lesson, or of a whole Course, on YouTube, with its transcript on the page.
+_Avoid_: Clip (a Scene's), screencast, tutorial
+
+**Narration script**:
+The committed file a Video is made from: what the narrator says, and what is on screen as they say it. It is also the Video's subtitles and transcript.
+_Avoid_: Storyboard, voice-over
+
 **Hotspot**:
 A clickable point on a Scene that reveals a label or explanation (not shown in clips).
 _Avoid_: Marker, pin, annotation

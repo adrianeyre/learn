@@ -9,6 +9,7 @@ import {
   lessonSchema,
   questionPoolSchema,
   subjectSchema,
+  videoScriptSchema,
 } from './lib/content/schemas';
 
 /**
@@ -54,5 +55,10 @@ export const collections = {
     // Terminal Lab file ids are `<course>/<lesson>`, one per Lesson.
     loader: glob({ pattern: '*/*.{yaml,yml}', base: './src/content/labs' }),
     schema: labFileSchema,
+  }),
+  videos: defineCollection({
+    // Narration scripts, `<course>/<lesson>`, for the Lessons that have one (ADR 0025).
+    loader: glob({ pattern: '*/*.{yaml,yml}', base: './src/content/videos' }),
+    schema: videoScriptSchema,
   }),
 };

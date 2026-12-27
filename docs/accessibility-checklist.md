@@ -73,6 +73,7 @@ On each:
 - [ ] Images (Scene fallback pictures, Cheatsheet diagrams) have useful alt text; decorative ones are silent.
 - [ ] The welcome screen is announced as a dialog, the preferences as a group of checkboxes, and Escape skips it.
 - [ ] Read Aloud doesn't fight the screen reader: it never starts on its own before you interact, and stops when asked.
+- [ ] A video (where a page has one): the play button is announced with what pressing it sends to YouTube, focus moves to the player, and the transcript opens and reads in order.
 - [ ] iOS: swiping through a Lesson reaches every Step's text, and double-tap works on Challenges (select then target,
       no dragging needed).
 - [ ] The Cheatsheet PDF opens with a title, a language, bookmarks and a sensible reading order (VoiceOver: Preview;

@@ -1,0 +1,223 @@
+import { readFile } from 'node:fs/promises';
+import { experimental_AstroContainer as AstroContainer } from 'astro/container';
+import { describe, expect, it } from 'vitest';
+import Video from '../../src/components/video/Video.astro';
+import { parseMdx, parseYamlFile } from '../../src/lib/content/parse';
+import { labFileSchema, lessonSchema, pronunciationSchema, videoScriptSchema } from '../../src/lib/content/schemas';
+import type { ContentInput } from '../../src/lib/content/validate';
+import {
+  captionsFor,
+  describeVideo,
+  longEnoughChapters,
+  pronounce,
+  sentences,
+  toSrt,
+} from '../../src/lib/video/narration';
+import { VIDEO_VOICE, VOICE_CREDIT, thumbnailHref } from '../../src/lib/video/settings';
+import { transcriptOf } from '../../src/lib/video/transcript';
+import { checkVideos } from '../../src/lib/video/validate';
+
+const read = (path: string) => readFile(new URL(`../../${path}`, import.meta.url), 'utf8');
+
+const SCRIPT = {
+  opening: 'Welcome.',
+  scenes: [
+    { page: 'overview', cues: [{ say: 'What it is about.' }] },
+    { page: 'one', cues: [{ say: 'The first idea.', show: 'Hello' }] },
+    {
+      lab: 'lab-one',
+      intro: 'Let’s try it.',
+      steps: [
+        { before: 'Print something.', after: 'It printed hi.' },
+        { before: 'Again.', after: 'The same.' },
+        { before: 'Once more.', after: 'Done.' },
+      ],
+    },
+    { page: 'key-points', cues: [{ say: 'To sum up.' }] },
+  ],
+  closing: 'Goodbye.',
+};
+const LAB_STEP = { guide: 'G', task: 'T', hint: 'H', accept: ['echo hi'], output: 'hi', explain: 'E' };
+const LABS = { labs: [{ id: 'lab-one', title: 'Say hi', intro: 'I', steps: [LAB_STEP, LAB_STEP, LAB_STEP] }] };
+
+describe('narration', () => {
+  it('splits sentences, but not file names, versions or addresses', () => {
+    expect(sentences('Open menu.txt now.  Git 2.54 is\nout! See learn.adrianeyre.co.uk. Bye.')).toEqual([
+      'Open menu.txt now.',
+      'Git 2.54 is out!',
+      'See learn.adrianeyre.co.uk.',
+      'Bye.',
+    ]);
+  });
+
+  it('says whole terms as respelled, matching capitals and preferring the longest', () => {
+    const say = { HEAD: 'hed', git: 'ghit', 'git log': 'ghit log', 'C++': 'C plus plus' };
+    expect(pronounce('HEAD heads ahead; git log, digit, git. C++!', say)).toBe(
+      'hed heads ahead; ghit log, digit, ghit. C plus plus!',
+    );
+    expect(pronounce('HEAD', {})).toBe('HEAD');
+  });
+
+  it('shares a long sentence between captions of at most two short lines, with no gaps', () => {
+    const sentence = 'word '.repeat(40).trim();
+    const captions = captionsFor(sentence, 10, 20);
+    expect(captions.length).toBeGreaterThan(1);
+    expect(captions[0]!.start).toBe(10);
+    expect(captions.at(-1)!.end).toBe(20);
+    captions.forEach((c, i) => {
+      expect(c.text.split('\n').length).toBeLessThanOrEqual(2);
+      for (const line of c.text.split('\n')) expect(line.length).toBeLessThanOrEqual(42);
+      if (i > 0) expect(c.start).toBe(captions[i - 1]!.end);
+    });
+    expect(captions.map((c) => c.text.replace('\n', ' ')).join(' ')).toBe(sentence);
+  });
+
+  it('writes SubRip subtitles', () => {
+    expect(
+      toSrt([
+        { start: 0, end: 1.5, text: 'Hi.' },
+        { start: 3661.0005, end: 3662, text: 'Bye.' },
+      ]),
+    ).toBe('1\n00:00:00,000 --> 00:00:01,500\nHi.\n\n2\n01:01:01,001 --> 01:01:02,000\nBye.\n');
+  });
+
+  it('merges chapters YouTube would reject for being under 10 seconds', () => {
+    const chapters = [0, 8, 30, 39, 100, 108].map((start) => ({ start, title: `at ${start}` }));
+    // 8 is too soon after the start; 30 lasts 9 seconds, 100 lasts 8 and 108 only 4.
+    expect(longEnoughChapters(chapters, 112).map((c) => c.start)).toEqual([0, 39]);
+  });
+
+  it('puts the chapters and credits in the YouTube description', () => {
+    const text = describeVideo({
+      summary: 'S',
+      url: 'https://example.com/',
+      chapters: [
+        { start: 0, title: 'A' },
+        { start: 3725, title: 'B' },
+      ],
+      length: 4000,
+      credits: ['Credit'],
+    });
+    expect(text).toContain('0:00 A\n1:02:05 B');
+    expect(text).toContain('Credits\nCredit');
+  });
+});
+
+describe('the narrator', () => {
+  it('is a pinned voice, credited as its licence requires', () => {
+    expect(VIDEO_VOICE.model.sha256).toMatch(/^[0-9a-f]{64}$/);
+    // Changing the voice means changing its credit too.
+    expect(VIDEO_VOICE.licence).toBe('cc-by-4');
+    expect(VOICE_CREDIT.text).toContain('Cori Samuel');
+    expect(VOICE_CREDIT.source).toBe(VIDEO_VOICE.dataset.url);
+  });
+
+  it('has a valid pronunciation list', async () => {
+    pronunciationSchema.parse(parseYamlFile(await read('src/content/videos/_pronunciation.yaml')));
+  });
+});
+
+const BODY = '<Step id="one" title="One">\nHello\n\n<TerminalLab id="lab-one" />\n</Step>';
+const META = { title: 'T', description: 'D', estimatedMinutes: 5, lastVerified: { date: '2026-12-02' } };
+const COURSE = { subject: 's', title: 'C', order: 1, summary: 'S', topicTags: ['T'], lessons: ['l'] };
+
+function content({
+  script = SCRIPT as unknown,
+  lesson = {},
+  course = {},
+  thumbnails = [] as string[],
+} = {}): ContentInput {
+  return {
+    subjects: [],
+    cheatsheets: [],
+    questionPools: [],
+    challenges: [],
+    courses: [{ file: 'c.yaml', id: 'c', data: { ...COURSE, ...course } }],
+    lessons: [{ file: 'l.mdx', id: 'l', course: 'c', data: { ...META, ...lesson }, tree: parseMdx(BODY).tree }],
+    labs: [{ file: 'labs.yaml', id: 'l', course: 'c', data: LABS }],
+    videos: script === undefined ? [] : [{ file: 'v.yaml', id: 'l', course: 'c', data: script }],
+    thumbnails,
+  };
+}
+const problems = (input: ContentInput) => checkVideos(input).map((e) => e.message);
+
+describe('checkVideos', () => {
+  it('accepts a script that matches its Lesson, and the template', async () => {
+    expect(problems(content())).toEqual([]);
+    const template = parseYamlFile(await read('docs/templates/video.yaml'));
+    expect(videoScriptSchema.safeParse(template).error).toBeUndefined();
+    expect(problems(content({ script: template }))).toEqual([]);
+  });
+
+  it('finds Steps and Labs that do not exist, and Lab Steps left out', () => {
+    const lab = SCRIPT.scenes[2]!;
+    const scenes = [
+      { page: 'two', cues: [{ say: 'Hi.' }] },
+      { ...lab, lab: 'lab-two' },
+      { ...lab, steps: lab.steps!.slice(1) },
+    ];
+    expect(problems(content({ script: { ...SCRIPT, scenes } }))).toEqual([
+      'Scene 1: the Lesson has no Step "two"',
+      'Scene 2: the Lesson has no Terminal Lab "lab-two"',
+      'Scene 3: Lab "lab-one" has 3 Steps, but the script narrates 2',
+    ]);
+  });
+
+  it('shows a video only with an approved script and a thumbnail', () => {
+    const youtubeId = 'abcdefghijk';
+    const approved = { ...SCRIPT, approved: '2026-12-27' };
+    expect(problems(content({ lesson: { youtubeId }, script: null }))).toEqual([
+      'youtubeId needs a transcript: add the narration script src/content/videos/c/l.yaml',
+      'youtubeId needs a thumbnail: add public/videos/c/l.jpg',
+    ]);
+    expect(problems(content({ lesson: { youtubeId }, thumbnails: [thumbnailHref('c/l')] }))).toEqual([
+      "youtubeId is set, but src/content/videos/c/l.yaml isn't approved yet",
+    ]);
+    expect(problems(content({ lesson: { youtubeId }, script: approved, thumbnails: ['/videos/c/l.jpg'] }))).toEqual([]);
+    expect(problems(content({ course: { youtubeId }, script: approved }))).toEqual([
+      'youtubeId needs a thumbnail: add public/videos/c.jpg',
+    ]);
+    expect(problems(content({ course: { youtubeId }, script: approved, thumbnails: ['/videos/c.jpg'] }))).toEqual([]);
+  });
+
+  it('takes a YouTube id, not an address, and narration without backticks', () => {
+    expect(lessonSchema.safeParse({ ...META, youtubeId: 'https://youtu.be/abcdefghijk' }).success).toBe(false);
+    expect(videoScriptSchema.safeParse({ ...SCRIPT, opening: 'Run `ls`.' }).success).toBe(false);
+  });
+});
+
+const transcript = transcriptOf(videoScriptSchema.parse(SCRIPT), {
+  title: 'Branches',
+  steps: [{ id: 'one', title: 'The first Step' }],
+  labs: labFileSchema.parse(LABS).labs,
+});
+
+describe('the transcript', () => {
+  it('has everything said, under the page it is said on, with the commands typed', () => {
+    expect(transcript.map((s) => s.heading)).toEqual([
+      'Branches',
+      'About this Lesson',
+      'The first Step',
+      'Terminal Lab: Say hi',
+      'Key Points',
+      'To finish',
+    ]);
+    expect(transcript[3]!.parts.slice(0, 4)).toEqual([
+      { say: 'Let’s try it.' },
+      { say: 'Print something.' },
+      { command: 'echo hi' },
+      { say: 'It printed hi.' },
+    ]);
+  });
+});
+
+describe('the Video component', () => {
+  it('renders the fixture used by the E2E test, asking nothing of YouTube', async () => {
+    const container = await AstroContainer.create();
+    const props = { youtubeId: 'abcdefghijk', title: 'Branches', thumbnail: '/og/git.png', kind: 'Lesson', transcript };
+    const html = await container.renderToString(Video, { props });
+    expect(html).not.toMatch(/<(?:iframe|link|script[^>]*src)/);
+    expect(html).not.toMatch(/src="(?!\/)/);
+    await expect(`${html}\n`).toMatchFileSnapshot('../e2e/fixtures/video.html');
+  });
+});

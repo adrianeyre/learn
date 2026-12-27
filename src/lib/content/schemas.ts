@@ -28,6 +28,14 @@ export const calendarDate = z.preprocess(
   }),
 );
 
+/**
+ * The id of a video on YouTube, from its address: `https://www.youtube.com/watch?v=<id>` (ADR 0026). Set only once
+ * the video's script is approved and its thumbnail is in `public/videos/` (checked by the validator).
+ */
+export const youtubeId = z
+  .string()
+  .regex(/^[A-Za-z0-9_-]{11}$/, 'must be the 11-character id from the video’s YouTube address, not the whole address');
+
 export const subjectSchema = z.strictObject({
   title: z.string().min(1),
   summary: z.string().min(1),
@@ -93,6 +101,8 @@ export const courseSchema = z.strictObject({
    * you will be able to do by the end. Paragraphs are separated by a blank line; `inline code` is allowed.
    */
   overview: z.string().trim().min(1).optional(),
+  /** The Course's video on YouTube, shown on the Course page. */
+  youtubeId: youtubeId.optional(),
 });
 
 export const lastVerifiedSchema = z.strictObject({
@@ -117,6 +127,8 @@ export const lessonSchema = z.strictObject({
    * involve misconduct. The build then requires an `<HrCallout />` at the Step where the topic arises (ADR 0019).
    */
   hrCallout: z.boolean().default(false),
+  /** The Lesson's video on YouTube, shown on "About this Lesson". */
+  youtubeId: youtubeId.optional(),
 });
 
 /**
@@ -430,6 +442,67 @@ export const labFileSchema = z
   .superRefine((file, ctx) => uniqueIds(file.labs, ctx, 'labs'));
 
 /**
+ * What the narrator says: plain text, exactly as it appears in the subtitles and the transcript. Terms the voice gets
+ * wrong go in the pronunciation list, never here.
+ */
+const narration = z
+  .string()
+  .trim()
+  .min(1, 'needs something to say')
+  .regex(/^[^`]*$/, 'is read aloud, so write it without backticks');
+
+/** Term → how to say it, in plain letters the voice reads well, e.g. `kubectl: cube control`. */
+export const pronunciationSchema = z.record(z.string().trim().min(1), z.string().trim().min(1));
+
+/** One of a Lesson's pages: "About this Lesson" (`overview`) or a Step, by its id. */
+const videoPageSceneSchema = z.strictObject({
+  page: slug,
+  cues: z
+    .array(
+      z.strictObject({
+        say: narration,
+        /** Some text on the page: the paragraph, list item or code block holding it is brought into view and marked. */
+        show: z.string().trim().min(1).optional(),
+      }),
+    )
+    .min(1),
+});
+
+/** One of a Lesson's Terminal Labs, each command typed into the practice terminal. */
+const videoLabSceneSchema = z.strictObject({
+  lab: slug,
+  /** Said as the Lab comes into view. */
+  intro: narration,
+  /** One for every Lab Step, in order. */
+  steps: z
+    .array(
+      z.strictObject({
+        /** Said while the command is typed; Enter is pressed as it ends. */
+        before: narration,
+        /** Said while the output is on screen. */
+        after: narration,
+      }),
+    )
+    .min(1),
+});
+
+/**
+ * A video's narration script (ADR 0025): `src/content/videos/<course>/<lesson>.yaml`. It drives the recording, and
+ * is the video's subtitles and its transcript on the site.
+ */
+export const videoScriptSchema = z.strictObject({
+  /** The day the site owner watched the rendered video and approved it. Nobody else sets this. */
+  approved: calendarDate.optional(),
+  /** This video's own pronunciations, on top of `src/content/videos/_pronunciation.yaml`. */
+  pronunciation: pronunciationSchema.default({}),
+  /** Said over the title card. */
+  opening: narration,
+  scenes: z.array(z.union([videoPageSceneSchema, videoLabSceneSchema])).min(1),
+  /** Said over the closing card, which shows the credits. */
+  closing: narration,
+});
+
+/**
  * How a typed command is compared with the accepted ones: surrounding space
  * trimmed, a leading `$ ` dropped, runs of whitespace collapsed, and single
  * quotes treated as double quotes.
@@ -464,3 +537,4 @@ export type ScenarioGrade = (typeof SCENARIO_GRADES)[number];
 export type ScenarioOutcome = (typeof SCENARIO_OUTCOMES)[number];
 export type ChallengeFileData = z.infer<typeof challengeFileSchema>;
 export type QuestionPoolData = z.infer<typeof questionPoolSchema>;
+export type VideoScriptData = z.infer<typeof videoScriptSchema>;

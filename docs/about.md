@@ -2,8 +2,9 @@
 
 [← Back to the README](../README.md)
 
-Learn is a free, open-source training site at **https://learn.adrianeyre.co.uk**. There are no accounts, no cookies
-and no tracking: everything you do is saved in your own browser.
+Learn is a free, open-source training site at **https://learn.adrianeyre.co.uk**. There are no accounts,
+and the site sets no cookies and doesn't track you: everything you do is saved in your own browser. Videos are on
+YouTube, and load only if you play them.
 
 ## What's in it
 

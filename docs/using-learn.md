@@ -200,5 +200,7 @@ macOS, Linux and Windows.
 
 ## Privacy
 
-Learn has no accounts, no cookies and no tracking. Your progress, Notes and preferences stay in your browser. See the
+Learn has no accounts, sets no cookies and doesn't track you. Your progress, Notes and preferences stay in your browser.
+Where a Course or Lesson has a video, nothing is sent to YouTube until you press play; YouTube then receives data such as
+your IP address and may store data in your browser. The transcript on the page says everything the video does. See the
 **Privacy** and **Cookies** pages in the footer.

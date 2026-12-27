@@ -17,7 +17,7 @@ export interface SiteDocument {
 }
 
 /** When the documents were last reviewed, shown at the top of each. */
-export const DOCUMENTS_UPDATED = new Date('2026-12-03T00:00:00Z');
+export const DOCUMENTS_UPDATED = new Date('2026-12-27T00:00:00Z');
 
 export const SITE_DOCUMENTS: readonly SiteDocument[] = [
   {
@@ -41,14 +41,15 @@ export const SITE_DOCUMENTS: readonly SiteDocument[] = [
     label: 'Privacy',
     title: 'Privacy policy',
     description:
-      'Learn collects no personal data: no accounts, no analytics and no tracking. Your progress stays in your own browser.',
+      'Learn collects no personal data and doesn’t track you. Your progress stays in your browser. YouTube videos load only if you play them.',
     icon: 'privacy',
   },
   {
     slug: 'cookies',
     label: 'Cookies',
     title: 'Cookie policy',
-    description: 'Learn sets no cookies. This page lists what it keeps in your browser’s storage, and why.',
+    description:
+      'Learn sets no cookies. What it keeps in your browser’s storage and why, and what YouTube may store if you play a video.',
     icon: 'cookies',
   },
   {
