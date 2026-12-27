@@ -4,6 +4,7 @@ import AxeBuilder from '@axe-core/playwright';
 import { expect } from '@playwright/test';
 import type { Locator, Page } from '@playwright/test';
 import { parse as parseYaml } from 'yaml';
+import { inlineText, parseInline } from '../../src/lib/quiz/rich-text';
 
 const DIST = join(process.cwd(), 'dist');
 
@@ -158,8 +159,7 @@ export function poolIds(course = 'docker'): string[] {
  * How tests tell Questions apart: the prompt's first line, and the first line of its code block if it has one (many
  * Questions start "What does this print?" and differ only in their code).
  */
-const promptKey = (firstLine: string, code = '') =>
-  `${firstLine.replace(/`/g, '').trim()}${code.trim() ? ` | ${code.trim()}` : ''}`;
+const promptKey = (firstLine: string, code = '') => `${firstLine.trim()}${code.trim() ? ` | ${code.trim()}` : ''}`;
 
 /** The key (see `promptKey`) of the Question the Quiz is showing. */
 export async function shownPromptKey(quiz: Locator): Promise<string> {
@@ -178,7 +178,7 @@ export function correctAnswers(
   lessonId?: string,
   course = 'docker',
 ): Map<string, { correct: string; options: string[]; lesson: string }> {
-  const plain = (s: string) => s.replace(/`/g, '').trim();
+  const plain = (s: string) => inlineText(parseInline(s)).trim();
   const answers = new Map<string, { correct: string; options: string[]; lesson: string }>();
   for (const id of lessonId ? [lessonId] : poolIds(course)) {
     const source = readFileSync(join(process.cwd(), 'src', 'content', 'questions', `${id}.yaml`), 'utf8');
@@ -188,7 +188,7 @@ export function correctAnswers(
     for (const q of pool.questions) {
       const lines = q.prompt.split('\n');
       const fence = lines.findIndex((l) => l.trim().startsWith('```'));
-      const key = promptKey(lines[0]!, fence >= 0 ? (lines.slice(fence + 1).find((l) => l.trim()) ?? '') : '');
+      const key = promptKey(plain(lines[0]!), fence >= 0 ? (lines.slice(fence + 1).find((l) => l.trim()) ?? '') : '');
       if (answers.has(key)) throw new Error(`Two Questions are both "${key}": tests can't tell them apart`);
       answers.set(key, {
         correct: plain(q.options.find((o) => o.correct)!.text),

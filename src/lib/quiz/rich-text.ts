@@ -54,7 +54,8 @@ export function parseRichText(source: string): Block[] {
   return blocks;
 }
 
-const inlineText = (parts: Inline[]): string =>
+/** What a Learner sees of inline text, without its backticks and asterisks. */
+export const inlineText = (parts: Inline[]): string =>
   parts.map((part) => (part.type === 'strong' ? inlineText(part.content) : part.text)).join('');
 
 /** Plain text for reading aloud or for an accessible name: code blocks become "Code example". */
