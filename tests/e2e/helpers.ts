@@ -92,11 +92,15 @@ export async function chooseChallenge(page: Page, title: string): Promise<Locato
  */
 export async function hydrateAll(page: Page): Promise<void> {
   await page.evaluate(async () => {
-    for (let y = 0; y < document.documentElement.scrollHeight; y += window.innerHeight / 2) {
-      window.scrollTo({ top: y, behavior: 'instant' });
-      await new Promise((resolve) => setTimeout(resolve, 40));
+    // On a wide screen a Lesson scrolls inside its own area, not the page.
+    for (const scroller of [document.documentElement, document.querySelector('.lesson-layout')]) {
+      if (!scroller || scroller.scrollHeight <= scroller.clientHeight) continue;
+      for (let y = 0; y < scroller.scrollHeight; y += scroller.clientHeight / 2) {
+        scroller.scrollTo({ top: y, behavior: 'instant' });
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      }
+      scroller.scrollTo({ top: 0, behavior: 'instant' });
     }
-    window.scrollTo({ top: 0, behavior: 'instant' });
   });
   await expect
     .poll(
@@ -113,7 +117,10 @@ export async function hydrateAll(page: Page): Promise<void> {
       { timeout: 20_000 },
     )
     .toBe(0);
-  await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'instant' }));
+  await page.evaluate(() => {
+    window.scrollTo({ top: 0, behavior: 'instant' });
+    document.querySelector('.lesson-layout')?.scrollTo({ top: 0, behavior: 'instant' });
+  });
   await waitForStableLayout(page);
 }
 
