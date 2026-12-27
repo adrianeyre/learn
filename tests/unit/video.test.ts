@@ -183,7 +183,7 @@ describe('checkVideos', () => {
     const input = await loadContent(fileURLToPath(new URL('../../', import.meta.url)));
     expect(input.videos?.length).toBeGreaterThan(0);
     expect(checkVideos(input)).toEqual([]);
-  });
+  }, 60_000); // it reads every content file
 
   it('checks Course overview scripts', () => {
     expect(problems(content({ courseScript: COURSE_SCRIPT }))).toEqual([]);

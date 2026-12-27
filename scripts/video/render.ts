@@ -19,7 +19,7 @@ import {
 } from '../../src/lib/content/schemas.ts';
 import { describeVideo, toSrt } from '../../src/lib/video/narration.ts';
 import { VIDEO_VOICE } from '../../src/lib/video/settings.ts';
-import { run } from './film.ts';
+import { picture, run } from './film.ts';
 import type { Film } from './film.ts';
 import { credits, recordCourse, recordLesson, titleCard } from './record.ts';
 import type { LessonToRecord, Studio } from './record.ts';
@@ -177,7 +177,7 @@ async function thumbnail(browser: Browser, image: string, file: string): Promise
   try {
     await page.setContent(titleCard(image));
     await page.waitForFunction(() => [...document.images].every((i) => i.complete && i.naturalWidth > 0));
-    await page.screenshot({ path: file, type: 'jpeg', quality: 85 });
+    await picture(page, { path: file, type: 'jpeg', quality: 85 });
   } finally {
     await page.close();
   }

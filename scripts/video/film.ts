@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { Page } from '@playwright/test';
+import type { Page, PageScreenshotOptions } from '@playwright/test';
 import { captionsFor, pronounce, sentences } from '../../src/lib/video/narration.ts';
 import type { Caption, Chapter } from '../../src/lib/video/narration.ts';
 import type { Voice } from './voice.ts';
@@ -24,6 +24,19 @@ export function run(command: string, args: readonly string[]): Promise<string> {
       code === 0 ? resolve(out) : reject(new Error(`${command} failed (${code}):\n${err.slice(-2000)}`)),
     );
   });
+}
+
+/** Takes a picture of a page. Chromium sometimes can't when the computer is busy, so it gets a few tries. */
+export async function picture(page: Page, options: PageScreenshotOptions): Promise<void> {
+  for (let tries = 5; ; tries--) {
+    try {
+      await page.screenshot(options);
+      return;
+    } catch (error) {
+      if (tries <= 1) throw error;
+      await page.waitForTimeout(1000);
+    }
+  }
 }
 
 /**
@@ -75,7 +88,7 @@ export class Film {
     this.frames += frames;
     if (!this.dir) return;
     const file = `${String(this.pictures.length).padStart(5, '0')}.png`;
-    await this.page.screenshot({ path: join(this.dir, file), scale: 'device' });
+    await picture(this.page, { path: join(this.dir, file), scale: 'device' });
     this.pictures.push({ file, frames });
   }
 
