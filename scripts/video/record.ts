@@ -253,6 +253,8 @@ async function recordChallenge(
   challenges: readonly ChallengeData[],
 ): Promise<void> {
   await openPage(page, PRACTISE_STEP.id);
+  // Challenges load once they're in view, and a cost notice above them can fill the screen.
+  await page.locator('.challenges').evaluate((el) => el.scrollIntoView());
   await page.locator('astro-island:not([ssr]) > .challenges').waitFor();
   const index = challenges.findIndex((c) => c.id === scene.challenge);
   if (challenges.length > 1) {
