@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.3.0](https://github.com/adrianeyre/learn/compare/v1.2.0...v1.3.0) (2026-12-27)
+
+### Features
+
+* **video:** narration scripts for Bash Scripting, and spell out code in clip captions ([9b1fd66](https://github.com/adrianeyre/learn/commit/9b1fd66b733bc1bb73c888f86c34f51e392fa320))
+* **video:** narration scripts for The Command Line and Networking for Developers ([b1c398f](https://github.com/adrianeyre/learn/commit/b1c398fa8baee09fb043042fa47dbe170866988e))
+* **video:** narration scripts for the Git and HTTP & curl Courses ([fe5edfc](https://github.com/adrianeyre/learn/commit/fe5edfce2c09d8872cc207004759314e60702f32))
+* **video:** scroll through long Lab output while it's explained ([90a06a4](https://github.com/adrianeyre/learn/commit/90a06a4e93e7aa7a086f8654c800a8fb2eb26a5b))
+* **video:** show 3D clips and Challenges, make Course overview videos, and check scripts without rendering ([af91a24](https://github.com/adrianeyre/learn/commit/af91a247a9e72fff20ac3bc684b4bfcad6d0bb9f))
+
 ## [1.2.0](https://github.com/adrianeyre/learn/compare/v1.1.1...v1.2.0) (2026-12-27)
 
 ### Features
