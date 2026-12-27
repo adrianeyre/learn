@@ -26,6 +26,17 @@ describe('overviewParagraphs (a Course overview)', () => {
     ]);
   });
 
+  it('turns **bold** into strong text, and leaves asterisks in code and in sums', () => {
+    expect(overviewParagraphs('**Helm** packages `**YAML**`. 2 ** 3 ** 4.')).toEqual([
+      [
+        { text: 'Helm', strong: true },
+        { text: ' packages ' },
+        { text: '**YAML**', code: true },
+        { text: '. 2 ** 3 ** 4.' },
+      ],
+    ]);
+  });
+
   it('leaves anything that is not a safe link as text', () => {
     expect(overviewParagraphs('A [bad](javascript:alert(1)) link.')).toEqual([
       [{ text: 'A [bad](javascript:alert(1)) link.' }],
