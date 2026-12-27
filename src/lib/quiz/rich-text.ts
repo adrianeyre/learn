@@ -1,21 +1,24 @@
 /**
- * Question prompts and Options may contain `inline code` and short fenced
- * code blocks (PRD §5.7). This turns that small subset of Markdown into data
+ * Question prompts and Options may contain `inline code`, **bold** and short fenced
+ * code blocks (PRD §5.7), and so may a Terminal Lab's text. This turns that small subset of Markdown into data
  * that components render as React elements — never as an HTML string.
  */
 
-export type Inline = { type: 'text'; text: string } | { type: 'code'; text: string };
+export type Inline =
+  { type: 'text'; text: string } | { type: 'code'; text: string } | { type: 'strong'; content: Inline[] };
 
 export type Block = { type: 'paragraph'; content: Inline[] } | { type: 'code'; lang: string; code: string };
 
-/** Splits a line of text on backticks into text and inline code. */
+/** Splits a line of text into text, inline code and bold, which may hold inline code. Asterisks inside code stay. */
 export function parseInline(text: string): Inline[] {
   const parts: Inline[] = [];
-  const pattern = /`([^`]+)`/g;
+  const pattern = /`([^`]+)`|\*\*(?!\s)((?:`[^`]+`|[^`*])+)(?<!\s)\*\*/g;
   let last = 0;
   for (const match of text.matchAll(pattern)) {
     if (match.index > last) parts.push({ type: 'text', text: text.slice(last, match.index) });
-    parts.push({ type: 'code', text: match[1]! });
+    parts.push(
+      match[1] === undefined ? { type: 'strong', content: parseInline(match[2]!) } : { type: 'code', text: match[1] },
+    );
     last = match.index + match[0].length;
   }
   if (last < text.length) parts.push({ type: 'text', text: text.slice(last) });
@@ -51,9 +54,12 @@ export function parseRichText(source: string): Block[] {
   return blocks;
 }
 
+const inlineText = (parts: Inline[]): string =>
+  parts.map((part) => (part.type === 'strong' ? inlineText(part.content) : part.text)).join('');
+
 /** Plain text for reading aloud or for an accessible name: code blocks become "Code example". */
 export function plainText(source: string): string {
   return parseRichText(source)
-    .map((b) => (b.type === 'code' ? `Code example: ${b.code}` : b.content.map((c) => c.text).join('')))
+    .map((b) => (b.type === 'code' ? `Code example: ${b.code}` : inlineText(b.content)))
     .join(' ');
 }

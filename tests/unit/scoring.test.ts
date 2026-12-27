@@ -152,6 +152,27 @@ describe('rich text in Questions', () => {
     ]);
   });
 
+  it('splits bold, which may hold code', () => {
+    expect(parseInline('A **named `volume`** here')).toEqual([
+      { type: 'text', text: 'A ' },
+      {
+        type: 'strong',
+        content: [
+          { type: 'text', text: 'named ' },
+          { type: 'code', text: 'volume' },
+        ],
+      },
+      { type: 'text', text: ' here' },
+    ]);
+  });
+
+  it('leaves asterisks that are not bold alone', () => {
+    expect(parseInline('`f(**a, **b)` and 2 ** 3 ** 4')).toEqual([
+      { type: 'code', text: 'f(**a, **b)' },
+      { type: 'text', text: ' and 2 ** 3 ** 4' },
+    ]);
+  });
+
   it('parses paragraphs and fenced code blocks', () => {
     expect(parseRichText('What does this do?\n\n```bash\ndocker run --rm hello-world\n```\n')).toEqual([
       { type: 'paragraph', content: [{ type: 'text', text: 'What does this do?' }] },
@@ -160,6 +181,7 @@ describe('rich text in Questions', () => {
   });
 
   it('gives plain text for reading aloud', () => {
+    expect(plainText('A **new `term`**')).toBe('A new term');
     expect(plainText('Use `ls`:\n\n```\nls -la\n```')).toBe('Use ls: Code example: ls -la');
   });
 });
