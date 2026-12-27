@@ -98,7 +98,7 @@ an approved script, remove its `approved` date.
 In [YouTube Studio](https://studio.youtube.com), choose **Create → Upload videos** and pick the `.mp4`. Then:
 
 1. **Title**: the Lesson and the Course, such as "Branches · Git · Learn".
-2. **Description**: paste the whole `.txt` file. **Keep the credits**: the voice's licence, CC BY 4.0, requires them.
+2. **Description**: paste the whole `.txt` file. **Keep the credits**: the voice's licence, CC BY-SA 4.0, requires them.
 3. **Thumbnail**: the `.jpg`.
 4. **Audience**: not made for kids.
 5. **Subtitles**: English (United Kingdom), uploading the `.srt` **with timing**.
@@ -125,9 +125,9 @@ YouTube can't replace a video's file, so a new version gets a new id. Change `yo
 
 ## The narrator's voice
 
-The voice is Piper's `en_GB-cori-medium`, made from recordings by Cori Samuel in the
-[Hi-Fi Multi-Speaker English TTS dataset](https://www.openslr.org/109/). It is pinned in
+The voice is British male, Read Aloud's default: Piper's `en_GB-northern_english_male-medium`, made from recordings in
+[Google's crowdsourced UK and Ireland English dialect dataset](https://www.openslr.org/83/). It is pinned in
 [`piper-models.ts`](../src/lib/read-aloud/piper-models.ts). The recordings are
-[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), so **every video must credit them**. The render puts the
+[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/), so **every video must credit them**. The render puts the
 credit on the closing card and in the description, and it's on the site's Licences page. To change the voice, change
-`VIDEO_VOICE` and `VOICE_CREDIT` together in [`settings.ts`](../src/lib/video/settings.ts), and update ADR 0025.
+`VIDEO_VOICE` and `VOICE_CREDIT` together in [`settings.ts`](../src/lib/video/settings.ts), then update ADR 0025, render again and ask for approval again.

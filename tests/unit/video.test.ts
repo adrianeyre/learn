@@ -107,8 +107,8 @@ describe('the narrator', () => {
   it('is a pinned voice, credited as its licence requires', () => {
     expect(VIDEO_VOICE.model.sha256).toMatch(/^[0-9a-f]{64}$/);
     // Changing the voice means changing its credit too.
-    expect(VIDEO_VOICE.licence).toBe('cc-by-4');
-    expect(VOICE_CREDIT.text).toContain('Cori Samuel');
+    expect(VIDEO_VOICE.licence).toBe('cc-by-sa-4');
+    expect(VOICE_CREDIT.text).toContain('Northern English male');
     expect(VOICE_CREDIT.source).toBe(VIDEO_VOICE.dataset.url);
   });
 
