@@ -22,10 +22,11 @@ never keep up, and a video made by hand can't be reviewed in a pull request or m
   picture stay in step on any computer, and text is sharp.
 - **Terminal Labs are typed for real** into the practice terminal, a character at a time, with Enter pressed as the
   narrator finishes describing the command. The render fails if the terminal doesn't accept a command.
-- **The narrator is Piper's `en_GB-cori-medium`**, run on this computer with the packages Read Aloud already uses, and
-  pinned by revision, size and SHA-256 in `piper-models.ts`. Its recordings are **CC BY 4.0, which requires
-  attribution**: the credit is in `src/lib/video/settings.ts`, and goes on every video's closing card, in its YouTube
-  description and on the Licences page.
+- **The narrator is Piper's `en_GB-northern_english_male-medium`**, Read Aloud's default voice, chosen by the site
+  owner. It runs on this computer with the packages Read Aloud already uses, and is pinned by revision, size and SHA-256
+  in `piper-models.ts`. Its recordings are **CC BY-SA 4.0, which requires attribution**: the credit is in
+  `src/lib/video/settings.ts`, and goes on every video's closing card, in its YouTube description and on the Licences
+  page.
 - **Spoken sentences are kept** in `video-output/.cache/`, as Piper never says one the same way twice.
 - **Pronunciation is changed by respelling** a term, for every video (`_pronunciation.yaml`) or for one. Subtitles keep
   the real term.
@@ -37,13 +38,16 @@ never keep up, and a video made by hand can't be reviewed in a pull request or m
 
 - **Playwright's own video recording**: real time, so a slow computer makes a slow video that drifts from its
   narration, at a low quality that blurs small text.
-- **Read Aloud's default voice**, `en_GB-northern_english_male-medium`: CC BY-SA 4.0. Whether share-alike would reach
-  the videos is unclear, so a CC BY voice is simpler.
+- **Piper's `en_GB-cori-medium`** (British female): CC BY 4.0, so no share-alike question. The pilot was first rendered
+  with it, and the owner preferred the male voice.
 - **A cloud voice or video service**: costs money, needs an account, and can change or disappear.
 - **Rendering in CI**: slow, and every video needs a person to watch it anyway.
 
 ## Consequences
 
+- The voice's recordings are share-alike. We treat a video as using a voice made from them, not as an adaptation of the
+  recordings, so it keeps the Course content's own licence, CC BY-NC-SA 4.0. That is our reading, not settled law. If it
+  proved wrong, videos would need CC BY-SA 4.0 or a different voice.
 - Rendering needs ffmpeg (with ffprobe), which nothing else here does. It isn't needed to build or test the site.
 - A changed Lesson can leave its video behind. Editing a published script changes the transcript at once, so render and
   upload again in the same change.
