@@ -25,21 +25,53 @@ test.describe('Lesson pages', () => {
     await expect(nav).toContainText('Page 1 of 6');
   });
 
-  test('Next and Back start the new page from the top of the window', async ({ page }) => {
+  test('Next and Back start the new page from the top', async ({ page }) => {
     await page.goto(LESSON);
     await hydrated(page, STEP_NAV);
     const nav = page.getByRole('navigation', { name: 'Lesson Steps' });
+    const layout = page.locator('.lesson-layout');
+    const scrollTop = () => layout.evaluate((el) => el.scrollTop);
     for (const [button, position] of [
       ['Next', 'Page 2 of 6'],
       ['Next', 'Page 3 of 6'],
       ['Back', 'Page 2 of 6'],
     ] as const) {
-      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
-      await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
+      await layout.evaluate((el) => el.scrollTo(0, el.scrollHeight));
+      await expect.poll(scrollTop).toBeGreaterThan(0);
       await nav.getByRole('button', { name: button, exact: true }).click();
       await expect(nav).toContainText(position);
-      await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(0);
+      await expect.poll(scrollTop).toBe(0);
     }
+  });
+
+  test('only the Lesson scrolls, above the Back/Next bar and the footer, which stay put', async ({ page }) => {
+    await page.goto(LESSON);
+    await hydrated(page, STEP_NAV);
+    const layout = page.locator('.lesson-layout');
+    const bottom = (selector: string) =>
+      page.locator(selector).evaluate((el) => Math.round(el.getBoundingClientRect().bottom));
+    const height = page.viewportSize()!.height;
+
+    // Nothing is focused yet: End still scrolls the Lesson, to its end.
+    await page.keyboard.press('End');
+    await expect.poll(() => layout.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeLessThan(2);
+    expect(await layout.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+
+    expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBe(height);
+    const barTop = await page.locator('.lesson-controls').evaluate((el) => Math.round(el.getBoundingClientRect().top));
+    expect(await bottom('.lesson-layout')).toBe(barTop);
+    expect(await bottom('.site-footer')).toBe(height);
+    expect(await page.evaluate(() => getComputedStyle(document.documentElement).overscrollBehaviorY)).toBe('none');
+  });
+
+  test('on a phone the whole page scrolls, and the footer is at its end', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(LESSON);
+    await hydrated(page, STEP_NAV);
+    const layout = page.locator('.lesson-layout');
+    expect(await layout.evaluate((el) => getComputedStyle(el).overflowY)).toBe('visible');
+    await page.locator('.site-footer').scrollIntoViewIfNeeded();
+    await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
   });
 
   test('Tab reaches Next and Back, and Enter moves pages (keyboard only, #64)', async ({ page }) => {

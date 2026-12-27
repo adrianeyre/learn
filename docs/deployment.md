@@ -38,3 +38,7 @@ picks the next version:
 Anything else, such as `docs:`, `test:` or `chore:`, makes no release. The release writes the new version into
 `package.json` and the notes into `CHANGELOG.md`, so don't edit either by hand. The workflow is
 [`release.yml`](../.github/workflows/release.yml) and the settings are in [`release.config.js`](../release.config.js).
+
+A merge that makes a release deploys twice: first the merge itself, still showing the old version in the footer, then,
+about ten minutes later, the release. For the second, `release.yml` runs CI again on `main`, and that run's last job
+starts `deploy.yml`.

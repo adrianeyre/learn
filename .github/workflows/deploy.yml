@@ -1,5 +1,8 @@
 # When CI passes on `main`, deploy the exact `dist/` that CI built and tested to GitHub Pages at
 # https://learn.adrianeyre.co.uk (PRD §14, ADR 0001). No second build, so nothing untested ships.
+#
+# GitHub sends no `workflow_run` event for a CI run started with GITHUB_TOKEN, as release.yml's is, so after a release
+# ci.yml starts this by workflow_dispatch instead, with its own run ID.
 name: Deploy
 
 on:
@@ -7,6 +10,12 @@ on:
     workflows: [CI]
     types: [completed]
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      run-id:
+        description: ID of the CI run on main whose dist/ to deploy
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -18,10 +27,10 @@ concurrency:
 jobs:
   deploy:
     # Only after a successful CI run on main from a push, or run by hand (Actions → CI → Run workflow) to redeploy.
-    # Never for pull requests, even from a fork's branch called main.
+    # Never for pull requests, even from a fork's branch called main. A run given by ID is checked in the first step.
     if: >-
-      ${{ github.event.workflow_run.conclusion == 'success' &&
-      contains(fromJSON('["push", "workflow_dispatch"]'), github.event.workflow_run.event) }}
+      ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' &&
+      contains(fromJSON('["push", "workflow_dispatch"]'), github.event.workflow_run.event)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -33,12 +42,27 @@ jobs:
       url: >-
         ${{ steps.deploy-3.outputs.page_url || steps.deploy-2.outputs.page_url || steps.deploy-1.outputs.page_url }}
     steps:
+      # The run is still going when its last job starts this, so check its "CI result" job, not its conclusion.
+      - name: Check that the run is CI on main, and passed
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run-id }}
+        run: |
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { echo "::error::Not a run ID: $RUN_ID"; exit 1; }
+          run="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" \
+            --jq '[.path, .head_repository.full_name, .head_branch, .event] | join(" ")')"
+          result="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name == "CI result") | .conclusion')"
+          echo "$run: ${result:-no result}"
+          [[ "$run" =~ ^\.github/workflows/ci\.yml\ "$GITHUB_REPOSITORY"\ main\ (push|workflow_dispatch)$ &&
+            "$result" == success ]] || { echo '::error::Not a CI run on main that passed.'; exit 1; }
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: dist/
-          run-id: ${{ github.event.workflow_run.id }}
+          run-id: ${{ inputs.run-id || github.event.workflow_run.id }}
           github-token: ${{ github.token }}
       # One Pages artifact per attempt: an earlier attempt's artifact stays with the run, and deploy-pages refuses to
       # choose between two of the same name, so without this a failed deploy could never be re-run.
