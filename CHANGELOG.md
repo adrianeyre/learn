@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.2.0](https://github.com/adrianeyre/learn/compare/v1.1.1...v1.2.0) (2026-12-27)
+
+### Features
+
+* **video:** build narrated videos from scripts, and show them click-to-load ([f49eb0f](https://github.com/adrianeyre/learn/commit/f49eb0f024027acf813698448542a96ce7420195)), references [#51](https://github.com/adrianeyre/learn/issues/51) [#52](https://github.com/adrianeyre/learn/issues/52)
+* **video:** narrate videos in the British male voice ([e850051](https://github.com/adrianeyre/learn/commit/e85005192b4c9a87b0c970152463150debc2a91b))
+* **video:** record the site owner's approval of the pilot video ([d873c9e](https://github.com/adrianeyre/learn/commit/d873c9e57e2e417a5ccc30479edbc74405dcadcc)), references [#51](https://github.com/adrianeyre/learn/issues/51)
+
 ## [1.1.1](https://github.com/adrianeyre/learn/compare/v1.1.0...v1.1.1) (2026-12-26)
 
 ### Bug Fixes
