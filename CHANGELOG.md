@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.7.0](https://github.com/adrianeyre/learn/compare/v1.6.0...v1.7.0) (2026-12-27)
+
+### Features
+
+* **video:** narration scripts for AWS CDK in TypeScript ([6384bdc](https://github.com/adrianeyre/learn/commit/6384bdca846a15f3ca80716b629b91685561de22))
+* **video:** narration scripts for Clean Code ([ffd912e](https://github.com/adrianeyre/learn/commit/ffd912e21f5b26220ecfcb19dbccade2cf0cf798))
+* **video:** narration scripts for Debugging & Troubleshooting ([de7078f](https://github.com/adrianeyre/learn/commit/de7078f5ce8da8132db441953caa2347969453d0))
+* **video:** narration scripts for LangGraph ([56e09b2](https://github.com/adrianeyre/learn/commit/56e09b21f9bc97a75e53ae278269e94c4489aebc))
+* **video:** narration scripts for Terraform ([ba3571b](https://github.com/adrianeyre/learn/commit/ba3571b1fd70668db751e4659d4471f9dbccb703))
+* **video:** teach the narrator CDK, Terraform and Python terms ([a7e878b](https://github.com/adrianeyre/learn/commit/a7e878be4e1404330dc4e606c556e3c357aa3243))
+
+### Bug Fixes
+
+* **content:** correct mistakes found while narrating five Courses ([ab68601](https://github.com/adrianeyre/learn/commit/ab6860199ead56928df61bbf178beeeb2b423196))
+
 ## [1.6.0](https://github.com/adrianeyre/learn/compare/v1.5.0...v1.6.0) (2026-12-27)
 
 ### Features
