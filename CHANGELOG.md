@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.5.0](https://github.com/adrianeyre/learn/compare/v1.4.1...v1.5.0) (2026-12-27)
+
+### Features
+
+* **video:** narration scripts for CI/CD with GitHub Actions ([aa2537a](https://github.com/adrianeyre/learn/commit/aa2537a5a384fbeeee59f2c55e7015a80604a1fe))
+* **video:** narration scripts for Docker ([eb67ecb](https://github.com/adrianeyre/learn/commit/eb67ecbff533cf07a2a8679e971127941f9b8afc))
+* **video:** narration scripts for Nginx & HTTPS ([f0ab771](https://github.com/adrianeyre/learn/commit/f0ab7713b8133e6daae2e53743913cab69d07b49))
+* **video:** narration scripts for Redis & Caching ([5722e03](https://github.com/adrianeyre/learn/commit/5722e035bb0f04ecd0657347f9829fa54bc42527))
+* **video:** narration scripts for SQL & PostgreSQL ([e94199b](https://github.com/adrianeyre/learn/commit/e94199bbce10322843252b2234e9fbfdd48fea03))
+* **video:** teach the narrator more technical terms ([28e9164](https://github.com/adrianeyre/learn/commit/28e9164194992c0a6fdaa8e00a8f96e89ac3f295))
+
+### Bug Fixes
+
+* **content:** correct sample output in the Docker, Nginx and CI/CD Labs ([9d579e6](https://github.com/adrianeyre/learn/commit/9d579e66570687a953eb8d463c6774321727d3c0))
+* **labs:** show bold words in Terminal Labs and Quizzes, not asterisks ([a12a067](https://github.com/adrianeyre/learn/commit/a12a06747728542963c3a6eb0d47774b4807ac40))
+
 ## [1.4.1](https://github.com/adrianeyre/learn/compare/v1.4.0...v1.4.1) (2026-12-27)
 
 ### Bug Fixes
