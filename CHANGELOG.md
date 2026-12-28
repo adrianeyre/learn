@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.11.0](https://github.com/adrianeyre/learn/compare/v1.10.0...v1.11.0) (2026-12-28)
+
+### Features
+
+* **video:** narration scripts for AI Agents & Tool Use ([48312a0](https://github.com/adrianeyre/learn/commit/48312a003c7361309ed5c955246c56ab5a0b82c8))
+* **video:** narration scripts for Becoming a Manager ([feb13f3](https://github.com/adrianeyre/learn/commit/feb13f3e0227d0497ec0de020659ec2d2b07f87d))
+* **video:** narration scripts for Building with LLMs ([dd565cc](https://github.com/adrianeyre/learn/commit/dd565cc3e91bf908a9ed4b45e8e9086022a1ac5d))
+* **video:** narration scripts for Retrieval-Augmented Generation ([2a8b255](https://github.com/adrianeyre/learn/commit/2a8b255f9378c1c0d0fd810869b034bbd6aefa98))
+* **video:** narration scripts for Running Great Meetings ([a3bdcec](https://github.com/adrianeyre/learn/commit/a3bdcec985474ce08d8e1ae41c29573e6d8f7c6e))
+* **video:** teach the narrator agent, eval and leadership terms ([f5099fc](https://github.com/adrianeyre/learn/commit/f5099fc1df9ae3f01f424b9ee7275ab826e92bb7))
+
+### Bug Fixes
+
+* **content:** correct mistakes found while narrating five more Courses ([bd1b8b2](https://github.com/adrianeyre/learn/commit/bd1b8b21af55139169236f2353b8150497299f52))
+
 ## [1.10.0](https://github.com/adrianeyre/learn/compare/v1.9.0...v1.10.0) (2026-12-28)
 
 ### Features
