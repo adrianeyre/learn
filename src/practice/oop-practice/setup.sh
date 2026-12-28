@@ -133,7 +133,7 @@ tags lesson-10-start
 
 snapshot 13-review "Turn PriceFormatter and ReceiptPrinter back into functions
 
-Each was one method with getters and setters nobody called. REVIEW.md says
+Each was one method with setters nobody called. REVIEW.md says
 which of the till's classes earn their keep, and why."
 tags lesson-10-done
 
