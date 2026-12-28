@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.12.0](https://github.com/adrianeyre/learn/compare/v1.11.0...v1.12.0) (2026-12-28)
+
+### Features
+
+* **video:** narration scripts for Communicating Clearly ([5052ccd](https://github.com/adrianeyre/learn/commit/5052ccd58ba128c87ddeaa7c7a3c1afb30628239))
+* **video:** narration scripts for Difficult Conversations ([176d832](https://github.com/adrianeyre/learn/commit/176d8321261e773d93c883098b6acf1f745e9d18))
+* **video:** narration scripts for Making Good Decisions ([e3c1c03](https://github.com/adrianeyre/learn/commit/e3c1c038c06f09046ec001da84f5819bdf557f76))
+* **video:** narration scripts for Managing Performance ([292a75a](https://github.com/adrianeyre/learn/commit/292a75a624a760b991634f7ad32c88323a011d0b))
+* **video:** narration scripts for Mentoring & Growing People ([80df572](https://github.com/adrianeyre/learn/commit/80df5726eb7c8e05670315f143d1902ee04f75ce))
+* **video:** teach the narrator years, models and leadership authors ([724a6f1](https://github.com/adrianeyre/learn/commit/724a6f1c552d00bb57875c0051e0080a20b88389))
+
+### Bug Fixes
+
+* **content:** correct mistakes found while narrating five more Courses ([b431ae9](https://github.com/adrianeyre/learn/commit/b431ae99eb6fb965e8af0a4ef7baa2df654df5df))
+* **content:** keep Jordan's goodbye consistent with Tomasz's question ([8f7728a](https://github.com/adrianeyre/learn/commit/8f7728aab55e8f15647353188b79629a5da0c329))
+
 ## [1.11.0](https://github.com/adrianeyre/learn/compare/v1.10.0...v1.11.0) (2026-12-28)
 
 ### Features
