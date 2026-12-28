@@ -12,6 +12,6 @@ data with the behaviour that belongs to it, or when there are several kinds of t
 | `PaymentMethod` and its subclasses | Yes                 | Three ways to pay that behave differently, and more will come                          |
 | `Sellable`                         | Yes, as a Protocol  | Says what the till needs from anything it sells, and `mypy` checks it                  |
 | `PriceFormatter`, `Formatter`      | No: a function      | One method, a getter and setter nobody needs, and an ABC with only one subclass        |
-| `ReceiptPrinter`                   | No: a function      | Made, used once and thrown away; its getters and setters are never called              |
+| `ReceiptPrinter`                   | No: a function      | Made, used once and thrown away; its setters are never called                          |
 
 `format_price(pence)` and `receipt(order)` do the same jobs in two short functions, with nothing to set up first.
