@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.9.0](https://github.com/adrianeyre/learn/compare/v1.8.0...v1.9.0) (2026-12-28)
+
+### Features
+
+* **video:** narration scripts for API Design ([32fb7d1](https://github.com/adrianeyre/learn/commit/32fb7d132d867adac516c66e44c8662243127034))
+* **video:** narration scripts for Concurrency & Async ([6189585](https://github.com/adrianeyre/learn/commit/6189585885380d05f259ddc22cd89ffe219eb8d9))
+* **video:** narration scripts for Databases & Data Modelling ([5e935ab](https://github.com/adrianeyre/learn/commit/5e935abea428e0cd4e7a05d2e25f9ae948cfb545))
+* **video:** narration scripts for Design Patterns ([a0c84d6](https://github.com/adrianeyre/learn/commit/a0c84d623b93084086d3437a277d6263550652eb))
+* **video:** narration scripts for Secure Coding ([9c57c0d](https://github.com/adrianeyre/learn/commit/9c57c0d84443642acf0d3525ee6297cbe1ede024))
+* **video:** play a Scenario along its best path ([c9555da](https://github.com/adrianeyre/learn/commit/c9555dab2428607a6aeee1adb9c5f37c911af268))
+* **video:** teach the narrator API, async and Python terms ([1bd0ac8](https://github.com/adrianeyre/learn/commit/1bd0ac85640e9ba1cafffb271d344730d1b1ba99))
+* **video:** teach the narrator database terms ([4eb6296](https://github.com/adrianeyre/learn/commit/4eb6296c200874f0f4e3936f0c2c61e17367d5fd))
+
+### Bug Fixes
+
+* **content:** correct mistakes found while narrating five more Courses ([5fc3cbf](https://github.com/adrianeyre/learn/commit/5fc3cbffde22d15c23b4d4f5e43d1f5cb764f045))
+
 ## [1.8.0](https://github.com/adrianeyre/learn/compare/v1.7.0...v1.8.0) (2026-12-28)
 
 ### Features
