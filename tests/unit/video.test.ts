@@ -218,6 +218,36 @@ describe('checkVideos', () => {
     ]);
   });
 
+  it('wants a Scenario, and nothing else, walked through along its best path', () => {
+    const option = (grade: string, next: string) => ({ text: `${grade} ${next}`, grade, feedback: 'F', next });
+    const node = (id: string, rest: object) => ({ id, speaker: 'S', text: 'T', ...rest });
+    const ending = (outcome: string) => ({ ending: { outcome, text: 'E' } });
+    const scenario = {
+      ...{ id: 'talk', type: 'scenario', title: 'Talk it over', instructions: 'I' },
+      nodes: [
+        node('start', { options: [option('best', 'middle'), option('poor', 'bad')] }),
+        node('middle', { options: [option('poor', 'bad'), option('best', 'good')] }),
+        node('good', ending('good')),
+        node('bad', ending('poor')),
+      ],
+    };
+    const choice = { before: 'What to say?', after: 'Why it works.' };
+    const check = (challenge: string, choices?: object[]) => {
+      const walkthrough = choices && { choices, ending: 'It went well.' };
+      const others = SCRIPT.scenes.filter((s) => !('challenge' in s));
+      const scenes = [{ challenge: 'match', say: 'Hi.' }, ...others, { challenge, say: 'Hi.', walkthrough }];
+      const input = content({ script: { ...SCRIPT, scenes } });
+      const challenges = [...CHALLENGES.challenges, scenario];
+      return problems({ ...input, challenges: [{ ...input.challenges[0]!, data: { challenges } }] });
+    };
+    expect(check('talk', [choice, choice])).toEqual([]);
+    expect(check('talk')).toEqual(['Scene 7: Scenario "talk" needs a walkthrough of its best path']);
+    expect(check('talk', [choice])).toEqual(['Scene 7: Scenario "talk" has 2 decisions, but the script narrates 1']);
+    expect(check('match', [choice])).toContain(
+      'Scene 7: Challenge "match" isn\'t a Scenario, so it has no walkthrough',
+    );
+  });
+
   it('shows a video only with an approved script and a thumbnail', () => {
     const youtubeId = 'abcdefghijk';
     const approved = { ...SCRIPT, approved: '2026-12-27' };
@@ -272,6 +302,18 @@ describe('the transcript', () => {
       { say: 'It printed hi.' },
     ]);
     expect(transcript[4]!.parts).toEqual([{ say: 'The first shot.' }, { say: 'The second shot.' }]);
+  });
+
+  it('has a Scenario’s walkthrough', () => {
+    const walkthrough = { choices: [{ before: 'What to say?', after: 'Why it works.' }], ending: 'It went well.' };
+    const scenes = [{ challenge: 'match', say: 'Your turn.', walkthrough }];
+    const lesson = { title: 'T', steps: [], labs: [], challenges: [], clip: [] };
+    expect(transcriptOf(videoScriptSchema.parse({ ...SCRIPT, scenes }), lesson)[1]!.parts).toEqual([
+      { say: 'Your turn.' },
+      { say: 'What to say?' },
+      { say: 'Why it works.' },
+      { say: 'It went well.' },
+    ]);
   });
 
   it('has everything said in a Course overview', () => {

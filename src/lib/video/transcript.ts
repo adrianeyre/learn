@@ -43,7 +43,15 @@ export function transcriptOf(
       if ('clip' in scene) return { heading: CLIP_TITLE, parts: lesson.clip.map((say) => ({ say })) };
       if ('challenge' in scene) {
         const title = lesson.challenges.find((c) => c.id === scene.challenge)?.title ?? scene.challenge;
-        return { heading: `Challenge: ${title}`, parts: [{ say: scene.say }] };
+        const { choices = [], ending } = scene.walkthrough ?? {};
+        return {
+          heading: `Challenge: ${title}`,
+          parts: [
+            { say: scene.say },
+            ...choices.flatMap(({ before, after }) => [{ say: before }, { say: after }]),
+            ...(ending ? [{ say: ending }] : []),
+          ],
+        };
       }
       const lab = lesson.labs.find((l) => l.id === scene.lab);
       return {

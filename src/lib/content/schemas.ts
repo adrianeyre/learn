@@ -475,6 +475,24 @@ const videoChallengeSceneSchema = z.strictObject({
   challenge: slug,
   /** Introduces it, without giving the answer away. */
   say: narration,
+  /** For a Scenario, and only a Scenario: plays it through along its best path. */
+  walkthrough: z
+    .strictObject({
+      /** One for each decision on the best path, in order. */
+      choices: z
+        .array(
+          z.strictObject({
+            /** Said while the question and its Options are on screen; the best Option is chosen as it ends. */
+            before: narration,
+            /** Said while the choice's grade and feedback are on screen: why it's the best one. */
+            after: narration,
+          }),
+        )
+        .min(1),
+      /** Said over the ending. */
+      ending: narration,
+    })
+    .optional(),
 });
 
 /** One of a Lesson's Terminal Labs, each command typed into the practice terminal. */

@@ -1,5 +1,12 @@
 import type { Browser, Locator, Page } from '@playwright/test';
-import type { ChallengeData, CourseVideoScriptData, LabData, VideoScriptData } from '../../src/lib/content/schemas.ts';
+import type {
+  ChallengeData,
+  CourseVideoScriptData,
+  LabData,
+  ScenarioChallengeData,
+  VideoScriptData,
+} from '../../src/lib/content/schemas.ts';
+import { bestPath } from '../../src/lib/challenge/best-path.ts';
 import { KEY_POINTS, VOICE_CREDIT } from '../../src/lib/video/settings.ts';
 import { OVERVIEW_STEP, PRACTISE_STEP } from '../../src/lib/lesson/step-store.ts';
 import { courseTranscriptOf, transcriptOf } from '../../src/lib/video/transcript.ts';
@@ -266,6 +273,44 @@ async function recordChallenge(
   await challenge.waitFor();
   await challenge.evaluate((el) => window.scrollBy(0, el.getBoundingClientRect().top - 16));
   await film.say(scene.say);
+  const played = challenges[index];
+  if (scene.walkthrough && played?.type === 'scenario') {
+    await recordScenario(page, film, scene.walkthrough, challenge, played);
+  }
+}
+
+/** Plays a Scenario along its best path, choosing each Option as the narrator finishes describing it. */
+async function recordScenario(
+  page: Page,
+  film: Film,
+  { choices, ending }: NonNullable<ChallengeScene['walkthrough']>,
+  challenge: Locator,
+  scenario: ScenarioChallengeData,
+): Promise<void> {
+  const path = bestPath(scenario);
+  const click = (el: Element) => (el as HTMLElement).click();
+  // The buttons are hidden from the picture, so press them from the page.
+  const press = (name: string) => challenge.locator('button', { hasText: name }).evaluate(click);
+  /** Brings the newest thing said to the top of the picture. */
+  const latest = challenge.locator('.scenario__line').last();
+  const frame = async () =>
+    scrollTo(page, film, await latest.evaluate((el) => scrollY + el.getBoundingClientRect().top - 16));
+  for (const [i, { before, after }] of choices.entries()) {
+    const best = path[i]!;
+    await frame();
+    await film.say(before, async (end) => {
+      await film.holdUntil(end - 2);
+      await challenge.getByRole('radio', { name: best.text, exact: true }).evaluate(click);
+    });
+    await press('Confirm');
+    await challenge.locator('.scenario__feedback[data-grade="best"]').nth(i).waitFor({ timeout: 5000 });
+    await frame();
+    await film.say(after);
+    await press('Continue');
+  }
+  await challenge.locator('.scenario__ending[data-outcome="good"]').waitFor({ timeout: 5000 });
+  await frame();
+  await film.say(ending);
 }
 
 /** Scrolls smoothly, a picture at a time. */
