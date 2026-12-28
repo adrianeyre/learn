@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.10.0](https://github.com/adrianeyre/learn/compare/v1.9.0...v1.10.0) (2026-12-28)
+
+### Features
+
+* **video:** narration scripts for Domain-Driven Design ([4c079d6](https://github.com/adrianeyre/learn/commit/4c079d6d7ba0947552534aad32214d4168ba0c3d))
+* **video:** narration scripts for Event-Driven Architecture ([9cc3109](https://github.com/adrianeyre/learn/commit/9cc3109d38c973b7f6f77b1b5b86c78854ab7ff6))
+* **video:** narration scripts for How LLMs Work ([019873a](https://github.com/adrianeyre/learn/commit/019873a79ec8f7e31b16fc2eae5a7e285b4f60cd))
+* **video:** narration scripts for Observability ([814793a](https://github.com/adrianeyre/learn/commit/814793a8d8d9a552a75008d1fba76b16d1093f4d))
+* **video:** narration scripts for Software Architecture Styles ([b47aa37](https://github.com/adrianeyre/learn/commit/b47aa37033dafc1ea6fdf10081bdda8adbf13052))
+* **video:** teach the narrator architecture, DDD and AI terms ([c5df6ca](https://github.com/adrianeyre/learn/commit/c5df6ca68e1932ca741e2a38fd12e498adb486ac))
+
+### Bug Fixes
+
+* **content:** correct mistakes found while narrating five more Courses ([62848cb](https://github.com/adrianeyre/learn/commit/62848cbc82a5c5a504996bc761dbc7ce8111da24))
+
 ## [1.9.0](https://github.com/adrianeyre/learn/compare/v1.8.0...v1.9.0) (2026-12-28)
 
 ### Features
