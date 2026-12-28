@@ -43,7 +43,7 @@ export default defineSceneMeta({
       highlight: ['domain', 'calls'],
       keyTerm: 'Refactor',
       description:
-        'The teal domain floor lights up in the middle of the stack. Arrows reach it from above, but none leave it, so its rules can be tested on their own.',
+        'The teal domain floor lights up in the middle of the stack. Its rules need nothing from the other floors, so they can be tested on their own.',
     },
     'anaemic-layers': {
       camera: { position: [0, 3, 8.5], target: [0, 2.4, 0] },
