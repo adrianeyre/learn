@@ -1,5 +1,6 @@
 import type { ScenarioChallengeData, ScenarioGrade, ScenarioNodeData, ScenarioOutcome } from '../content/schemas';
 import { scorePercent, starRating } from '../quiz/scoring';
+import { bestPath } from './best-path';
 
 /**
  * The Scenario Challenge (ADR 0019): a short branching conversation. Pure functions, so the build-time
@@ -117,22 +118,7 @@ export function checkScenario(scenario: ScenarioLike): ScenarioViolation[] {
  * a decision has several). Scores are divided by this. A longer detour can score more, so scores are capped at 100%.
  */
 export function bestPathPoints(scenario: ScenarioLike): number {
-  const nodes = new Map(scenario.nodes.map((n) => [n.id, n]));
-  const memo = new Map<string, number>();
-  const visiting = new Set<string>();
-  const best = (id: string): number => {
-    const known = memo.get(id);
-    if (known !== undefined) return known;
-    const node = nodes.get(id);
-    if (!node?.options || visiting.has(id)) return 0;
-    visiting.add(id);
-    const bestOptions = node.options.filter((o) => o.grade === 'best');
-    const result = Math.max(0, ...bestOptions.map((o) => GRADE_POINTS.best + best(o.next)));
-    visiting.delete(id);
-    memo.set(id, result);
-    return result;
-  };
-  return scenario.nodes[0] ? best(scenario.nodes[0].id) : 0;
+  return bestPath(scenario).length * GRADE_POINTS.best;
 }
 
 /** One entry in the conversation so far: a line someone said, or the Learner's choice and its feedback. */

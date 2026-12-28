@@ -22,6 +22,8 @@ never keep up, and a video made by hand can't be reviewed in a pull request or m
   picture stay in step on any computer, and text is sharp.
 - **Terminal Labs are typed for real** into the practice terminal, a character at a time, with Enter pressed as the
   narrator finishes describing the command. The render fails if the terminal doesn't accept a command.
+- **Challenges are only introduced, never answered**, except a Scenario, which is played along its best path with the reason
+  each choice is graded best. The other paths are left to explore.
 - **The narrator is Piper's `en_GB-northern_english_male-medium`**, Read Aloud's default voice, chosen by the site
   owner. It runs on this computer with the packages Read Aloud already uses, and is pinned by revision, size and SHA-256
   in `piper-models.ts`. Its recordings are **CC BY-SA 4.0, which requires attribution**: the credit is in

@@ -48,6 +48,21 @@ screen. The commands come from the Lab itself, so you never write them again.
 A **`challenge`** scene shows one of the Lesson's Challenges before anyone has tried it, with something to `say`. Introduce
 it, but never give the answer away. Quiz Questions are never shown.
 
+A **Scenario** is the exception: its `challenge` scene also has a `walkthrough`, which plays it along its best path. There's one
+entry in `choices` for every decision. `before` is said while the question and its Options are on screen, with the best Option
+chosen as it ends, and `after` while its grade and feedback are: say why it's the best choice. `ending` is said over the
+ending.
+
+```yaml
+- challenge: pick-a-style-for-the-cafe
+  say: Let's play this one through together.
+  walkthrough:
+    choices:
+      - before: Kwame asks which style to use. We'll choose REST.
+        after: It's the best choice, because strangers learn it quickly.
+    ending: Each style does the job it suits.
+```
+
 The script is also the subtitles and the transcript, so:
 
 - write for the ear, in plain text and short sentences;
@@ -55,7 +70,7 @@ The script is also the subtitles and the transcript, so:
 - teach nothing that isn't in the Lesson.
 
 `pnpm build` checks that each script covers its whole Lesson: the overview, every Step, the Key Points, every Lab Step, every
-Challenge, and the 3D clip if there is one.
+Challenge, every decision on a Scenario's best path, and the 3D clip if there is one.
 
 A **Course overview** script is `src/content/videos/<course>.yaml`. It has `opening`, `closing` and `pronunciation` as above, and
 `cues` instead of `scenes`: its pictures are of the Course page. Keep it to a minute or two.

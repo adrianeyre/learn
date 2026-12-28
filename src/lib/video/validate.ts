@@ -8,6 +8,7 @@ import {
   videoScriptSchema,
 } from '../content/schemas';
 import type { CourseVideoScriptData, VideoScriptData } from '../content/schemas';
+import { bestPath } from '../challenge/best-path';
 import { extractSteps, terminalLabs } from '../content/rules';
 import { OVERVIEW_STEP } from '../lesson/step-store';
 import { KEY_POINTS, thumbnailHref } from './settings';
@@ -36,7 +37,7 @@ export function checkVideos(input: ContentInput): ContentError[] {
     const labFile = input.labs.find((l) => l.course === file.course && l.id === file.id);
     const labs = labFileSchema.safeParse(labFile?.data).data?.labs ?? [];
     const challengeFile = input.challenges.find((c) => c.course === file.course && c.id === file.id);
-    const challenges = challengeFileSchema.safeParse(challengeFile?.data).data?.challenges.map((c) => c.id) ?? [];
+    const challenges = challengeFileSchema.safeParse(challengeFile?.data).data?.challenges ?? [];
     const hasClip = (input.clips ?? []).includes(`${file.course}-${file.id}`);
 
     const { scenes } = parsed.data;
@@ -44,6 +45,7 @@ export function checkVideos(input: ContentInput): ContentError[] {
       ...[...pages].filter((id) => !scenes.some((s) => 'page' in s && s.page === id)).map((id) => `page "${id}"`),
       ...[...placed].filter((id) => !scenes.some((s) => 'lab' in s && s.lab === id)).map((id) => `lab "${id}"`),
       ...challenges
+        .map((c) => c.id)
         .filter((id) => !scenes.some((s) => 'challenge' in s && s.challenge === id))
         .map((id) => `challenge "${id}"`),
       ...(hasClip && !scenes.some((s) => 'clip' in s) ? ['the 3D clip'] : []),
@@ -58,7 +60,22 @@ export function checkVideos(input: ContentInput): ContentError[] {
         return;
       }
       if ('challenge' in scene) {
-        if (!challenges.includes(scene.challenge)) error(i, `the Lesson has no Challenge "${scene.challenge}"`);
+        const challenge = challenges.find((c) => c.id === scene.challenge);
+        if (!challenge) {
+          error(i, `the Lesson has no Challenge "${scene.challenge}"`);
+          return;
+        }
+        const narrated = scene.walkthrough?.choices.length;
+        if (challenge.type !== 'scenario') {
+          if (narrated !== undefined)
+            error(i, `Challenge "${challenge.id}" isn't a Scenario, so it has no walkthrough`);
+          return;
+        }
+        const decisions = bestPath(challenge).length;
+        if (narrated === undefined) error(i, `Scenario "${challenge.id}" needs a walkthrough of its best path`);
+        else if (narrated !== decisions) {
+          error(i, `Scenario "${challenge.id}" has ${decisions} decisions, but the script narrates ${narrated}`);
+        }
         return;
       }
       if ('page' in scene) {
