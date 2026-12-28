@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.8.0](https://github.com/adrianeyre/learn/compare/v1.7.0...v1.8.0) (2026-12-28)
+
+### Features
+
+* **video:** narration scripts for Data Structures & Algorithms ([74b92b8](https://github.com/adrianeyre/learn/commit/74b92b8e2577bbc99b76d778a8382c36f39689b3))
+* **video:** narration scripts for Functional Programming Concepts ([f2bc69c](https://github.com/adrianeyre/learn/commit/f2bc69cb382b0f237f889eee695742231b4d1780))
+* **video:** narration scripts for Object-Oriented Programming ([da66f28](https://github.com/adrianeyre/learn/commit/da66f283dbbb564bc10c91eff2a9c87094cd03cd))
+* **video:** narration scripts for SOLID Principles ([222ac52](https://github.com/adrianeyre/learn/commit/222ac5243b72662cacaa82569ee67cba7100633e))
+* **video:** narration scripts for Test-Driven Development ([099808e](https://github.com/adrianeyre/learn/commit/099808eb63cf9f12b9454a0916c96f13fa77a9e5))
+* **video:** teach the narrator more Python and algorithm terms ([b2be121](https://github.com/adrianeyre/learn/commit/b2be12122795bbcfa2ca8b62035c06715002f296))
+
+### Bug Fixes
+
+* **content:** correct mistakes found while narrating five Courses ([3c3bc74](https://github.com/adrianeyre/learn/commit/3c3bc7452e9357d508ad3d8defc23ae58ff93991))
+
 ## [1.7.0](https://github.com/adrianeyre/learn/compare/v1.6.0...v1.7.0) (2026-12-27)
 
 ### Features
