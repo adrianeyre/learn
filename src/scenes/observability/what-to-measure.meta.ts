@@ -64,7 +64,7 @@ export default defineSceneMeta({
       highlight: ['saturation'],
       keyTerm: 'Watch saturation',
       description:
-        'The whole panel again during the rush. Of the four gauges, saturation moved first and furthest: the early warning, while every order is still being placed.',
+        'The whole panel again during the rush. Of the four gauges, saturation moved first and furthest: the early warning, while every order except the muffins is still being placed.',
     },
   },
   hotspots: [],
