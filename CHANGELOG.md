@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.13.0](https://github.com/adrianeyre/learn/compare/v1.12.0...v1.13.0) (2026-12-28)
+
+### Features
+
+* **video:** narration scripts for Building High-Performing Teams ([b4eab8e](https://github.com/adrianeyre/learn/commit/b4eab8eec2c65941890d63bc178ae71e79628bd7))
+* **video:** narration scripts for Hiring & Onboarding ([6b62852](https://github.com/adrianeyre/learn/commit/6b628526a61e6f69b007f1c2afd99090e321d87e))
+* **video:** narration scripts for Money & Metrics for Managers ([07c0913](https://github.com/adrianeyre/learn/commit/07c09138116700165418cc37121b3dfd622feacc))
+* **video:** narration scripts for Planning & Delivering Work ([9c13a41](https://github.com/adrianeyre/learn/commit/9c13a4117707a589f9f8bddb78acf0f228adbe37))
+* **video:** narration scripts for Setting Direction ([bcc1105](https://github.com/adrianeyre/learn/commit/bcc1105dc99f3215a1d264da4e677d38d962549b))
+* **video:** show ten more videos of The Command Line and Bash Scripting ([45b981f](https://github.com/adrianeyre/learn/commit/45b981f2077a84d83f8159f10003dfee77a202ec))
+* **video:** teach the narrator money, more years and more authors ([1c56fa3](https://github.com/adrianeyre/learn/commit/1c56fa3e13868c6baffffe8c78dc0595536d1dff))
+
+### Bug Fixes
+
+* **content:** correct mistakes found while narrating five more Courses ([5d1f29d](https://github.com/adrianeyre/learn/commit/5d1f29df001889b14644b1f96da8becef45eba7d))
+
 ## [1.12.0](https://github.com/adrianeyre/learn/compare/v1.11.0...v1.12.0) (2026-12-28)
 
 ### Features
