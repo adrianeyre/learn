@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.14.0](https://github.com/adrianeyre/learn/compare/v1.13.0...v1.14.0) (2026-12-29)
+
+### Features
+
+* **video:** narration scripts for Influencing & Stakeholder Management ([d1a54da](https://github.com/adrianeyre/learn/commit/d1a54dad4caf84354e5ec079962a41203feed409))
+* **video:** narration scripts for Leading Leaders ([3a49471](https://github.com/adrianeyre/learn/commit/3a494714ca694b130ae95ba777af2defe963e703))
+* **video:** narration scripts for Leading Through Change ([6f0c4cb](https://github.com/adrianeyre/learn/commit/6f0c4cbdefdf1f6ac4c0a10229441856494161a2))
+* **video:** narration scripts for Wellbeing & Resilience ([922ed05](https://github.com/adrianeyre/learn/commit/922ed0506a983c4f3dccd0bd86eca52bb63961ba))
+* **video:** teach the narrator more leadership authors, years and models ([86bd4f2](https://github.com/adrianeyre/learn/commit/86bd4f2f584e895cda284a92c6fdb758cf5f1991))
+
+### Bug Fixes
+
+* **content:** correct mistakes found while narrating four more Courses ([fa49b14](https://github.com/adrianeyre/learn/commit/fa49b14275290376aa685ea0356de032ee22c5dd))
+
 ## [1.13.0](https://github.com/adrianeyre/learn/compare/v1.12.0...v1.13.0) (2026-12-28)
 
 ### Features
