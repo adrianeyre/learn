@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.15.0](https://github.com/adrianeyre/learn/compare/v1.14.0...v1.15.0) (2026-12-30)
+
+### Features
+
+* **video:** show ten more videos of Git and Bash Scripting ([009eeb8](https://github.com/adrianeyre/learn/commit/009eeb869998dc8fc3dde3be5acb63ddd273fc0f))
+
 ## [1.14.0](https://github.com/adrianeyre/learn/compare/v1.13.0...v1.14.0) (2026-12-29)
 
 ### Features
