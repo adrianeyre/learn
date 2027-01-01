@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.16.0](https://github.com/adrianeyre/learn/compare/v1.15.0...v1.16.0) (2027-01-01)
+
+### Features
+
+* **video:** show seven more videos of Git and Networking for Developers ([eb9eddb](https://github.com/adrianeyre/learn/commit/eb9eddbd9ecbb2e49fb596e3be974a9ffa07f13a))
+
 ## [1.15.0](https://github.com/adrianeyre/learn/compare/v1.14.0...v1.15.0) (2026-12-30)
 
 ### Features
