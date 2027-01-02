@@ -4,7 +4,7 @@
 
 # ---- Stage 1: build ----------------------------------------------------------
 # Install dependencies into a virtual environment that the final stage copies.
-FROM python:3.15.2-slim AS build
+FROM python:3.15.3-slim AS build
 WORKDIR /app
 RUN python -m venv /venv
 ENV PATH="/venv/bin:$PATH"
@@ -14,7 +14,7 @@ RUN pip install --no-cache-dir --disable-pip-version-check -r requirements.txt
 
 # ---- Stage 2: run ------------------------------------------------------------
 # Only the virtual environment and the app: no build tools, no pip cache.
-FROM python:3.15.2-slim
+FROM python:3.15.3-slim
 LABEL org.opencontainers.image.title="Learn Café Sample App" \
       org.opencontainers.image.source="https://github.com/adrianeyre/learn"
 # A user with no special rights runs the app.
